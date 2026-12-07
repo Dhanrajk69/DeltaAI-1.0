@@ -24,6 +24,8 @@ import {
 import { WsConnectionStatus } from '../hooks/useDeltaWebSocket';
 import { usePortfolio } from '../context/PortfolioContext';
 import { useLayoutPriority } from '../context/LayoutPriorityContext';
+import { useGlobalTrading, normalizePairKey } from '../context/GlobalTradingContext';
+import { getPnlSentiment } from '../utils/formatters';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -127,6 +129,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
     hasActiveLivePosition,
     toggleCompactExpanded,
   } = useLayoutPriority();
+  const { autoPilotByPair } = useGlobalTrading();
   const installPopoverRef = useRef<HTMLDivElement | null>(null);
   const liveModeButtonRef = useRef<HTMLButtonElement | null>(null);
   const liveTooltipTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -280,6 +283,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
     strategies: { module: 'Camarilla Sniper', sub: 'L4/H4 Engine' },
     'ai-centre': { module: 'AI Command', sub: '23-AI Consensus' },
     markets: { module: 'Markets & Risk', sub: 'Real-Time Feeds' },
+    'performance-dashboard': { module: 'Performance Dashboard', sub: 'PnL & Risk' },
     performance: { module: 'Analytics & PnL', sub: 'Performance' },
     positions: { module: 'Positions & Fills', sub: 'Active Fills' },
     risk: { module: 'Risk Settings', sub: 'Drawdown Gates' },
@@ -429,12 +433,16 @@ export const Header: React.FC<HeaderProps> = React.memo(({
               aria-label="Select trading instrument"
               className="bg-transparent text-xs font-bold text-white focus:outline-none cursor-pointer tracking-tight"
             >
-              <option value="BTCUSDT" className="bg-[#080B17] text-white">BTC/USDT</option>
-              <option value="ETHUSDT" className="bg-[#080B17] text-white">ETH/USDT</option>
-              <option value="SOLUSDT" className="bg-[#080B17] text-white">SOL/USDT</option>
-              <option value="XRPUSDT" className="bg-[#080B17] text-white">XRP/USDT</option>
-              <option value="DOGEUSDT" className="bg-[#080B17] text-white">DOGE/USDT</option>
-              <option value="AVAXUSDT" className="bg-[#080B17] text-white">AVAX/USDT</option>
+              {(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'] as const).map((sym) => {
+                const pairKey = normalizePairKey(sym);
+                const isArmed = Boolean(autoPilotByPair[pairKey]);
+                const base = pairKey.replace('USD', '');
+                return (
+                  <option key={sym} value={sym} className="bg-[#080B17] text-white">
+                    {isArmed ? `● ${base}/USDT [AUTO]` : `${base}/USDT`}
+                  </option>
+                );
+              })}
             </select>
           ) : (
             <span className="text-xs font-bold text-white tracking-tight">{selectedSymbol}</span>
@@ -442,8 +450,8 @@ export const Header: React.FC<HeaderProps> = React.memo(({
 
           <span className="text-slate-600">·</span>
 
-          <span className="text-xs font-bold text-emerald-400 tracking-tight whitespace-nowrap">
-            {currencyPrefix}{(livePrice * exchangeRate).toLocaleString(undefined, {
+          <span className="text-xs font-bold text-white tracking-tight whitespace-nowrap tabular-nums">
+            ${livePrice.toLocaleString(undefined, {
               minimumFractionDigits: 2,
               maximumFractionDigits: livePrice > 10 ? 2 : 4,
             })}
@@ -466,14 +474,14 @@ export const Header: React.FC<HeaderProps> = React.memo(({
         />
       </div>
 
-      {/* Center / Telemetry Pills (Hidden on very narrow mobile, visible on md+) */}
-      <div className="hidden xl:flex items-center gap-2">
+      {/* Center / Telemetry Pills (Hidden on very narrow mobile, visible on lg+) */}
+      <div className="hidden lg:flex items-center gap-1.5 shrink-0 overflow-hidden">
         {/* Volatility Regime Monitor */}
         {openVolatilityModal && (
           <button
             type="button"
             onClick={openVolatilityModal}
-            className="badge-delta badge-delta-standby cursor-pointer transition hover:brightness-125"
+            className="badge-delta badge-delta-standby cursor-pointer transition hover:brightness-125 shrink-0"
             title={`Market Volatility Regime: ${volRegime.label} (${(maxVolatilityPct || 0).toFixed(1)}%)`}
           >
             <Zap className={`w-3 h-3 shrink-0 ${volRegime.color}`} />
@@ -484,28 +492,29 @@ export const Header: React.FC<HeaderProps> = React.memo(({
           </button>
         )}
 
-        {/* Net PnL Pill */}
-        <div
-          className={`badge-delta font-mono ${
-            totalPortfolioNetPnlInr >= 0 ? 'badge-delta-live' : 'badge-delta-danger'
-          }`}
-          title="Consolidated Net PnL across all strategies"
-        >
-          <span className="text-slate-400">NET P&L:</span>
-          <span>
-            {currency === 'INR' ? (
-              <>
-                <span>{totalPortfolioNetPnlInr >= 0 ? '+ ▲' : '- ▼'}</span>
-                <span>₹{Math.abs(totalPortfolioNetPnlInr).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
-              </>
-            ) : (
-              <>
-                <span>{totalPortfolioNetPnlUsd >= 0 ? '+ ▲' : '- ▼'}</span>
-                <span>${Math.abs(totalPortfolioNetPnlUsd).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
-              </>
-            )}
-          </span>
-        </div>
+        {/* Net PnL Pill (Strict zero-crossing color & single-sign USD/INR derivation) */}
+        {(() => {
+          const netPnlSentiment = getPnlSentiment(totalPortfolioNetPnlUsd);
+          const derivedInr = +(totalPortfolioNetPnlUsd * (exchangeRate || 85)).toFixed(2);
+          const displayVal = currency === 'INR' ? derivedInr : totalPortfolioNetPnlUsd;
+          const symPrefix = currency === 'INR' ? '₹' : '$';
+          return (
+            <div
+              className={`badge-delta font-mono tabular-nums shrink-0 ${netPnlSentiment.deltaBadgeClass}`}
+              title="Consolidated Net PnL across all strategies"
+            >
+              <span className="text-slate-400">NET P&L:</span>
+              <span className={netPnlSentiment.colorClass}>
+                {netPnlSentiment.sign > 0 ? '+ ▲' : netPnlSentiment.sign < 0 ? '- ▼' : ''}
+                {symPrefix}
+                {Math.abs(displayVal).toLocaleString(undefined, {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}
+              </span>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Right Cluster: Segmented Tool Dock */}
@@ -515,7 +524,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
         <button
           type="button"
           onClick={toggleCompactExpanded}
-          className={`btn-delta-sm font-mono flex items-center gap-1.5 shrink-0 border transition-all ${
+          className={`btn-delta-sm font-mono flex items-center gap-1 shrink-0 border transition-all px-2 ${
             effectiveCompact
               ? 'bg-amber-500/15 border-amber-500/45 text-amber-200 hover:bg-amber-500/25'
               : 'bg-slate-900/80 border-slate-700/80 text-slate-300 hover:border-cyan-500/50 hover:text-cyan-200'
@@ -533,11 +542,11 @@ export const Header: React.FC<HeaderProps> = React.memo(({
           ) : (
             <Minimize2 className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
           )}
-          <span className="hidden sm:inline">
-            {effectiveCompact ? 'Compact View' : 'Expanded View'}
+          <span className="hidden xl:inline">
+            {effectiveCompact ? 'Compact' : 'Expanded'}
           </span>
           {effectiveCompact && hasActiveLivePosition && layoutMode === 'AUTO' && (
-            <span className="hidden md:inline-block w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+            <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
           )}
         </button>
 

@@ -1,8 +1,40 @@
-import express, { Request, Response, NextFunction } from 'express';
+import express, { Request, type Response, NextFunction } from 'express';
 import http from 'http';
 import https from 'https';
 import dns from 'dns';
 import { Agent as UndiciAgent, fetch as undiciFetch } from 'undici';
+import { initServerAutoEngine, getServerAutoEngineStatus } from './src/server/serverAutoEngine';
+import { loadSignalLedger, appendSignalLedgerRecord } from './src/server/signalLedger';
+import { initAnalyticsEndpoints } from './src/server/analyticsEndpoints';
+import { getUpcomingMarketEvents, evaluateMacroBlackoutWindow } from './src/server/marketEvents';
+import {
+  getPairSpec,
+  roundPriceToPairTick,
+  computePairCoinQty,
+  getTickDecimals as getPairSpecTickDecimals,
+  DEFAULT_LOT_SIZE_BY_PAIR,
+  normalizeContractsInput,
+  normalizeLotSizeByPair,
+  normalizePairSpecKey,
+  computeAutoRiskMarginContracts,
+} from './src/utils/pairSpecs';
+
+process.on('unhandledRejection', (reason: any) => {
+  const msg = String(reason?.message || reason || '');
+  if (msg.includes('aborted') || msg.includes('timeout') || msg.includes('AbortError')) {
+    // Ignore harmless fetch timeout/abort rejections
+    return;
+  }
+  console.warn('[GlobalUnhandledRejection] Caught unhandled rejection:', msg);
+});
+
+process.on('uncaughtException', (err: any) => {
+  const msg = String(err?.message || err || '');
+  if (msg.includes('aborted') || msg.includes('timeout') || msg.includes('AbortError')) {
+    return;
+  }
+  console.warn('[GlobalUncaughtException] Caught uncaught exception:', msg);
+});
 
 // Force IPv4 DNS resolution order and custom IPv4 agents for Delta Exchange India
 try {
@@ -11,37 +43,91 @@ try {
   console.warn('dns.setDefaultResultOrder not supported:', err);
 }
 
-const deltaIpv4Agent = new https.Agent({ family: 4 });
-const deltaIpv4HttpAgent = new http.Agent({ family: 4 });
-const deltaIpv6Agent = new https.Agent({ family: 6 });
-const deltaIpv6HttpAgent = new http.Agent({ family: 6 });
+// Persistent IPv4 Keep-Alive Agents (reuses TCP/TLS handshakes for <250ms syncs)
+const deltaIpv4Agent = new https.Agent({ keepAlive: true, maxSockets: 10, family: 4 });
+const deltaIpv4HttpAgent = new http.Agent({ keepAlive: true, maxSockets: 10, family: 4 });
+const deltaIpv6Agent = new https.Agent({ keepAlive: true, maxSockets: 10, family: 6 });
+const deltaIpv6HttpAgent = new http.Agent({ keepAlive: true, maxSockets: 10, family: 6 });
 
 https.globalAgent = deltaIpv4Agent;
 http.globalAgent = deltaIpv4HttpAgent;
 
 // Pinned IPv4 Undici Dispatcher: forces socket connection and DNS resolution strictly to IPv4 (family: 4)
-// This ensures Delta Exchange India whitelist sees only the VM's IPv4 (34.47.205.98) and never IPv6.
+// with persistent HTTP keep-alive connections (max 10 sockets) so Delta Exchange India whitelist sees only
+// the VM's IPv4 (34.47.205.98) and TCP/TLS handshakes are reused across polls.
 const deltaUndiciIpv4Dispatcher = new UndiciAgent({
+  connections: 10,
+  pipelining: 1,
   connect: {
     family: 4,
+    keepAlive: true,
+    timeout: 30000,
     lookup: (hostname, options, callback) => {
       dns.lookup(hostname, { ...options, family: 4, all: false }, callback);
     },
   },
-  keepAliveTimeout: 15000,
-  keepAliveMaxTimeout: 60000,
+  keepAliveTimeout: 60000,
+  keepAliveMaxTimeout: 120000,
 });
 
 const deltaUndiciIpv6Dispatcher = new UndiciAgent({
+  connections: 10,
   connect: {
     family: 6,
+    keepAlive: true,
+    timeout: 30000,
     lookup: (hostname, options, callback) => {
       dns.lookup(hostname, { ...options, family: 6, all: false }, callback);
     },
   },
-  keepAliveTimeout: 15000,
-  keepAliveMaxTimeout: 60000,
+  keepAliveTimeout: 60000,
+  keepAliveMaxTimeout: 120000,
 });
+
+let deltaTimeOffsetMs = 0;
+let lastDeltaClockSyncAt = 0;
+const DELTA_CLOCK_CACHE_TTL_MS = 300_000; // 5 minutes
+
+async function syncDeltaServerClock(force = false) {
+  const now = Date.now();
+  if (!force && lastDeltaClockSyncAt > 0 && now - lastDeltaClockSyncAt < DELTA_CLOCK_CACHE_TTL_MS) {
+    return;
+  }
+  const t0 = Date.now();
+  try {
+    const res = await undiciFetch('https://api.india.delta.exchange/v2/settings', {
+      dispatcher: deltaUndiciIpv4Dispatcher,
+      headers: {
+        'User-Agent': 'DeltaAI-Server/1.0',
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(30000),
+    } as any);
+    const t1 = Date.now();
+    const dateHeader = res.headers.get('date');
+    if (dateHeader) {
+      const serverTimeMs = new Date(dateHeader).getTime();
+      if (!isNaN(serverTimeMs)) {
+        const roundTripMs = t1 - t0;
+        const estimatedServerTime = serverTimeMs + roundTripMs / 2;
+        deltaTimeOffsetMs = estimatedServerTime - t1;
+        lastDeltaClockSyncAt = t1;
+        console.log(`[DeltaClockSync] Synced clock offset: ${deltaTimeOffsetMs}ms (Roundtrip: ${roundTripMs}ms)`);
+      }
+    }
+  } catch (err: any) {
+    console.warn('[DeltaClockSync] Failed to sync server clock:', err?.message || err);
+  }
+}
+
+void syncDeltaServerClock(true);
+setInterval(() => {
+  void syncDeltaServerClock(true);
+}, DELTA_CLOCK_CACHE_TTL_MS);
+
+function getDeltaTimestamp(): string {
+  return Math.floor((Date.now() + deltaTimeOffsetMs) / 1000).toString();
+}
 
 type IpRoutingMode = 'DUAL_STACK' | 'IPV4_ONLY' | 'IPV6_ONLY';
 // Default to IPV4_ONLY to ensure Delta Exchange India whitelist matches the user's VM IPv4 34.47.205.98
@@ -73,51 +159,201 @@ async function detectPublicIps() {
 }
 detectPublicIps();
 
-async function deltaFetch(url: string, options: any = {}): Promise<globalThis.Response> {
-  const getDispatcherForMode = (mode: IpRoutingMode) => {
-    if (mode === 'IPV6_ONLY') return deltaUndiciIpv6Dispatcher;
-    // For IPV4_ONLY and DUAL_STACK default, always use IPv4 dispatcher pinned to family: 4
-    return deltaUndiciIpv4Dispatcher;
-  };
 
-  const dispatcher = getDispatcherForMode(currentRoutingMode);
+interface CachedDeltaResponse {
+  status: number;
+  headers: Record<string, string>;
+  bodyText: string;
+  timestamp: number;
+  ttlMs: number;
+}
+
+const deltaResponseCache = new Map<string, CachedDeltaResponse>();
+const inFlightRequests = new Map<string, Promise<globalThis.Response>>();
+let delta429CooldownUntilMs = 0;
+
+function getCacheTtlForPath(urlPath: string, isPostOrPut: boolean): number {
+  if (isPostOrPut) return 0; // Never cache mutations/orders
+  if (
+    urlPath.includes('/v2/wallet/balances') ||
+    urlPath.includes('/v2/positions') ||
+    urlPath.includes('/v2/orders') ||
+    urlPath.includes('/v2/fills')
+  ) {
+    return 0; // Always fetch fresh live private account state without stale cache masking updates
+  }
+  if (urlPath.includes('/v2/history/candles')) {
+    return 20000; // 20 seconds
+  }
+  if (urlPath.includes('/v2/wallet/transactions') || urlPath.includes('history-pnl')) {
+    return 120000; // 120 seconds
+  }
+  if (urlPath.includes('/v2/products')) {
+    return 60000; // 60 seconds
+  }
+  return 15000;
+}
+
+async function deltaFetch(url: string, options: any = {}): Promise<globalThis.Response> {
+  const method = String(options.method || 'GET').toUpperCase();
+  const isPostOrPut = method !== 'GET';
+  const urlObj = new URL(url, 'https://api.india.delta.exchange');
+  if (urlObj.pathname.includes('/v2/history/candles') || urlObj.pathname.includes('/v2/chart/history')) {
+    const rawSym = urlObj.searchParams.get('symbol');
+    if (rawSym) {
+      urlObj.searchParams.set('symbol', rawSym.trim().toUpperCase().replace(/USDT$/i, 'USD'));
+    }
+    const rawRes = urlObj.searchParams.get('resolution');
+    if (rawRes && urlObj.pathname.includes('/v2/history/candles')) {
+      const lowerRes = rawRes.trim().toLowerCase();
+      urlObj.searchParams.set('resolution', lowerRes === '1d' ? '1d' : lowerRes);
+    }
+    url = urlObj.toString();
+  }
+  const urlPath = urlObj.pathname + urlObj.search;
+  const cacheKey = `${method}:${urlPath}:${options.body ? crypto.createHash('md5').update(String(options.body)).digest('hex') : ''}`;
+  const ttlMs = getCacheTtlForPath(urlPath, isPostOrPut);
+
+  // Check cache for public GET requests
+  const now = Date.now();
+  if (!isPostOrPut && ttlMs > 0) {
+    const cached = deltaResponseCache.get(cacheKey);
+    if (cached && now - cached.timestamp < cached.ttlMs) {
+      return new Response(cached.bodyText, {
+        status: cached.status,
+        headers: cached.headers,
+      }) as unknown as globalThis.Response;
+    }
+  }
+
+  // Deduplicate identical in-flight GET requests so overlapping ticks never spawn duplicate sockets
+  if (!isPostOrPut && inFlightRequests.has(cacheKey)) {
+    try {
+      const pendingRes = await inFlightRequests.get(cacheKey)!;
+      return pendingRes.clone() as unknown as globalThis.Response;
+    } catch {}
+  }
+
+  // Execute live private sync & chart endpoints concurrently over the keep-alive pool instead of serializing behind 900ms queue
+  const isFastDirectEndpoint =
+    isPostOrPut ||
+    urlPath.includes('/v2/wallet/balances') ||
+    urlPath.includes('/v2/positions') ||
+    urlPath.includes('/v2/orders') ||
+    urlPath.includes('/v2/fills') ||
+    urlPath.includes('/v2/tickers') ||
+    urlPath.includes('/v2/history/candles') ||
+    urlPath.includes('/v2/chart/history');
+  const runRequest = isFastDirectEndpoint ? <T>(fn: () => Promise<T>) => fn() : enqueueDeltaRequest;
+
+  const fetchPromise = runRequest(async () => {
+    const getDispatcherForMode = (mode: IpRoutingMode) => {
+      if (mode === 'IPV6_ONLY') return deltaUndiciIpv6Dispatcher;
+      return deltaUndiciIpv4Dispatcher;
+    };
+    const dispatcher = getDispatcherForMode(currentRoutingMode);
+    const effectiveSignal = options.signal || AbortSignal.timeout(30000);
+
+    let res: any;
+    try {
+      res = await undiciFetch(url, {
+        dispatcher,
+        cache: 'no-store',
+        ...options,
+        signal: effectiveSignal,
+        headers: {
+          'User-Agent': 'DeltaAI-Server/1.0',
+          Accept: 'application/json',
+          'Cache-Control': 'no-cache, no-store, must-revalidate, proxy-revalidate',
+          Pragma: 'no-cache',
+          Expires: '0',
+          ...(options.headers || {}),
+        },
+      } as any);
+    } catch (err: any) {
+      if (currentRoutingMode === 'DUAL_STACK') {
+        try {
+          res = await undiciFetch(url, {
+            dispatcher: deltaUndiciIpv6Dispatcher,
+            cache: 'no-store',
+            ...options,
+            signal: effectiveSignal,
+            headers: {
+              'User-Agent': 'DeltaAI-Server/1.0',
+              Accept: 'application/json',
+              'Cache-Control': 'no-cache, no-store, must-revalidate, proxy-revalidate',
+              Pragma: 'no-cache',
+              Expires: '0',
+              ...(options.headers || {}),
+            },
+          } as any);
+        } catch (e2) {
+          throw e2;
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    const status = Number(res.status || 200);
+    if (status === 429) {
+      delta429CooldownUntilMs = Date.now() + 30000; // 30 second cooldown
+      console.warn(`[DeltaFetch] HTTP 429 Too Many Requests encountered on ${urlPath}. Pausing polling for 30s.`);
+      // If we have stale cache, serve it gracefully with 200 { stale: true }
+      const cached = deltaResponseCache.get(cacheKey);
+      if (cached) {
+        const staleBody = JSON.parse(cached.bodyText);
+        if (staleBody && typeof staleBody === 'object') {
+          staleBody.stale = true;
+        }
+        return new Response(JSON.stringify(staleBody), {
+          status: 200,
+          headers: cached.headers,
+        });
+      }
+    }
+
+    const bodyText = await res.text();
+    const headersRecord: Record<string, string> = {};
+    if (res.headers && typeof res.headers.forEach === 'function') {
+      res.headers.forEach((val: string, key: string) => {
+        headersRecord[key] = val;
+      });
+    }
+
+    if (!isPostOrPut && status === 200 && ttlMs > 0) {
+      deltaResponseCache.set(cacheKey, {
+        status,
+        headers: headersRecord,
+        bodyText,
+        timestamp: Date.now(),
+        ttlMs,
+      });
+    }
+
+    return new Response(bodyText, {
+      status,
+      headers: headersRecord,
+    });
+  });
+
+  if (!isPostOrPut) {
+    inFlightRequests.set(cacheKey, fetchPromise as Promise<globalThis.Response>);
+    fetchPromise.finally(() => {
+      inFlightRequests.delete(cacheKey);
+    });
+  }
 
   try {
-    const res = await undiciFetch(url, {
-      dispatcher,
-      cache: 'no-store',
-      ...options,
-      headers: {
-        'User-Agent': 'DeltaExchangeIndia-AI/3.0',
-        'Cache-Control': 'no-cache, no-store, must-revalidate, proxy-revalidate',
-        Pragma: 'no-cache',
-        Expires: '0',
-        ...(options.headers || {}),
-      },
-    } as any);
-
-    return res as unknown as globalThis.Response;
+    const finalRes = await fetchPromise;
+    return finalRes as unknown as globalThis.Response;
   } catch (err: any) {
-    // If routing mode is DUAL_STACK and primary IPv4 failed, attempt fallback
-    if (currentRoutingMode === 'DUAL_STACK') {
-      try {
-        console.warn(`[Dual-Stack] IPv4 request failed (${err.message}), retrying IPv6...`);
-        const res6 = await undiciFetch(url, {
-          dispatcher: deltaUndiciIpv6Dispatcher,
-          cache: 'no-store',
-          ...options,
-          headers: {
-            'User-Agent': 'DeltaExchangeIndia-AI/3.0',
-            'Cache-Control': 'no-cache, no-store, must-revalidate, proxy-revalidate',
-            Pragma: 'no-cache',
-            Expires: '0',
-            ...(options.headers || {}),
-          },
-        } as any);
-        return res6 as unknown as globalThis.Response;
-      } catch {}
-    }
-    throw err;
+    console.warn(`[DeltaFetch] Request aborted or timed out for ${urlPath}:`, err?.message || err);
+    // Return graceful 504 Gateway Timeout Response instead of throwing unhandled rejection
+    return new Response(JSON.stringify({ success: false, error: 'Gateway timeout / request aborted', stale: true }), {
+      status: 504,
+      headers: { 'Content-Type': 'application/json' },
+    }) as unknown as globalThis.Response;
   }
 }
 
@@ -142,6 +378,7 @@ try {
 
 const CONFIG_FILE_PATH = path.join(DATA_DIR, 'config.json');
 const AUDIT_LOGS_PATH = path.join(DATA_DIR, 'audit-logs.json');
+const AUDIT_LOG_SINGULAR_PATH = path.join(DATA_DIR, 'audit-log.json');
 const TRADE_HISTORY_PATH = path.join(DATA_DIR, 'trades.json');
 const LEGACY_TRADE_HISTORY_PATH = path.join(DATA_DIR, 'trade-history.json');
 const RESCUE_ADJUSTMENTS_PATH = path.join(DATA_DIR, 'rescue-adjustments.json');
@@ -230,22 +467,319 @@ function findServerRescueRecord(params: {
   return null;
 }
 
+function getCurrentSessionDate(): string {
+  // Trading session date boundary: 00:00:00 UTC = 05:30:00 AM IST
+  return new Date().toISOString().slice(0, 10);
+}
+
+function getNextNormalisationTimestamp(): number {
+  const now = new Date();
+  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0, 0);
+}
+
+const DEFAULT_AUTO_PILOT_BY_PAIR: Record<string, boolean> = {
+  BTCUSD: false,
+  ETHUSD: false,
+  SOLUSD: false,
+  XRPUSD: false,
+  DOGEUSD: false,
+  AVAXUSD: false,
+  PAXGUSD: false,
+};
+
+function normalizePairKey(symbol?: string): string {
+  const clean = String(symbol || 'BTCUSD')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+  if (!clean) return 'BTCUSD';
+  if (clean.endsWith('USDT')) return clean.slice(0, -1);
+  if (clean.endsWith('USD')) return clean;
+  return `${clean}USD`;
+}
+
+function normalizeAutoPilotMap(raw: any): Record<string, boolean> {
+  const normalized: Record<string, boolean> = { ...DEFAULT_AUTO_PILOT_BY_PAIR };
+  if (raw && typeof raw === 'object') {
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'boolean') {
+        normalized[normalizePairKey(k)] = v;
+      }
+    }
+  }
+  return normalized;
+}
+
+function clampAutoHedgeTriggerR(raw: any): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return -0.35;
+  const neg = num > 0 ? -num : num;
+  return +Math.max(-0.95, Math.min(-0.1, neg)).toFixed(2);
+}
+
 function loadCloudConfig(): any {
+  const curSession = getCurrentSessionDate();
+  const nextNormalisationTs = getNextNormalisationTimestamp();
   try {
     if (fs.existsSync(CONFIG_FILE_PATH)) {
-      return JSON.parse(fs.readFileSync(CONFIG_FILE_PATH, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE_PATH, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        let apiKey = String(parsed.apiKey || parsed.deltaApiKey || '').trim();
+        let apiSecret = String(parsed.apiSecret || parsed.deltaApiSecret || '').trim();
+        if (isMaskedCredentialValue(apiKey)) apiKey = '';
+        if (isMaskedCredentialValue(apiSecret)) apiSecret = '';
+        const rawSessionDate = String(parsed.killSwitchSessionDate || '');
+        const manualHardLock = Boolean(parsed.manualHardLock);
+        let isKillSwitchActive = Boolean(
+          parsed.isKillSwitchActive ??
+          parsed.killSwitchActive ??
+          parsed.controlState?.killSwitchActive ??
+          false
+        );
+        let circuitBreakerTripped = Boolean(
+          parsed.circuitBreakerTripped ??
+          parsed.controlState?.threeSlLocked ??
+          false
+        );
+        let consecutiveLosses = Number(
+          parsed.consecutiveLosses ??
+          parsed.consecutiveSlCount ??
+          parsed.controlState?.consecutiveSlCount ??
+          0
+        );
+
+        // Automatic daily session normalisation at 00:00 UTC / 05:30 AM IST
+        if (rawSessionDate && rawSessionDate !== curSession && !manualHardLock) {
+          isKillSwitchActive = false;
+          circuitBreakerTripped = false;
+          consecutiveLosses = 0;
+        }
+
+        const activeStrategyMode = String(
+          parsed.activeStrategyMode ||
+          parsed.sniperStrategyMode ||
+          parsed.controlState?.sniperStrategyMode ||
+          'UNIFIED_MTF_PULLBACK'
+        );
+        const hasExplicitPrimaryMode =
+          parsed.capitalAllocationMode === 'risk_margin' ||
+          parsed.capitalAllocationMode === 'fixed_lots';
+        const rawAllocMode = String(
+          parsed.allocationMode ||
+          parsed.riskSettings?.allocationMode ||
+          parsed.lotConfig?.allocationMode ||
+          'risk_margin'
+        ).toLowerCase();
+        const capitalAllocationMode: 'risk_margin' | 'fixed_lots' = hasExplicitPrimaryMode
+          ? parsed.capitalAllocationMode
+          : 'risk_margin';
+        const allocationMode: ServerCapitalAllocationMode =
+          capitalAllocationMode === 'fixed_lots'
+            ? 'fixed_lots'
+            : rawAllocMode === 'risk_pct'
+            ? 'risk_pct'
+            : rawAllocMode === 'risk_usd'
+            ? 'risk_usd'
+            : 'risk_margin';
+
+        const fixedLots = normalizeContractsInput(
+          parsed.lotConfig?.fixedLots ??
+            parsed.fixedLots ??
+            parsed.riskSettings?.fixedLots ??
+            10,
+          'BTCUSD',
+          10
+        );
+        const lotSizeByPair = normalizeLotSizeByPair(
+          parsed.lotSizeByPair ?? parsed.lotConfig?.lotSizeByPair ?? parsed.riskSettings?.lotSizeByPair,
+          fixedLots
+        );
+        const lotConfig = {
+          capitalAllocationMode,
+          allocationMode,
+          lotSizeByPair,
+          fixedLots,
+          targetLotSizeBtc: +(fixedLots * 0.001).toFixed(4),
+        };
+        const autoPilotByPair = normalizeAutoPilotMap(parsed.autoPilotByPair);
+        const autoHedgeTriggerR = clampAutoHedgeTriggerR(parsed.autoHedgeTriggerR ?? -0.35);
+        const newsMacroBlackoutGuard = Boolean(parsed.newsMacroBlackoutGuard ?? false);
+        const autoHedgeShieldArmed = Boolean(
+          parsed.autoHedgeShieldArmed ??
+          parsed.controlState?.autoHedgeShieldArmed ??
+          false
+        );
+        const autoRegimeEnabled =
+          typeof parsed.autoRegimeEnabled === 'boolean'
+            ? parsed.autoRegimeEnabled
+            : typeof parsed.controlState?.autoRegimeEnabled === 'boolean'
+            ? parsed.controlState.autoRegimeEnabled
+            : true;
+
+        const cleanedParsed = { ...parsed };
+        delete cleanedParsed.autoPilotArmed;
+        delete cleanedParsed.sniperAutoPilotArmed;
+        delete cleanedParsed.perpAutoMode;
+
+        return {
+          ...cleanedParsed,
+          apiKey: apiKey || undefined,
+          apiSecret: apiSecret || undefined,
+          baseUrl: parsed.baseUrl || 'https://api.india.delta.exchange',
+          wsUrl: parsed.wsUrl || 'wss://socket.india.delta.exchange',
+          environment: parsed.environment === 'paper' ? 'paper' : 'live',
+          ipRouting: 'ipv4',
+          autoPilotByPair,
+          autoHedgeShieldArmed,
+          autoHedgeTriggerR,
+          newsMacroBlackoutGuard,
+          autoRegimeEnabled,
+          isKillSwitchActive,
+          circuitBreakerTripped,
+          circuitBreakerReason: parsed.circuitBreakerReason || null,
+          manualHardLock,
+          killSwitchSessionDate: rawSessionDate || curSession,
+          consecutiveLosses,
+          activeStrategyMode,
+          capitalAllocationMode,
+          allocationMode,
+          lotSizeByPair,
+          fixedLots,
+          lotConfig,
+          lockedLadderState: parsed.lockedLadderState && typeof parsed.lockedLadderState === 'object' ? parsed.lockedLadderState : null,
+          currentSessionDate: curSession,
+          nextNormalisationTs,
+        };
+      }
     }
   } catch {}
-  return {};
+  return {
+    baseUrl: 'https://api.india.delta.exchange',
+    wsUrl: 'wss://socket.india.delta.exchange',
+    environment: 'live',
+    ipRouting: 'ipv4',
+    autoPilotByPair: { ...DEFAULT_AUTO_PILOT_BY_PAIR },
+    autoHedgeShieldArmed: false,
+    autoHedgeTriggerR: -0.35,
+    newsMacroBlackoutGuard: false,
+    autoRegimeEnabled: true,
+    isKillSwitchActive: false,
+    circuitBreakerTripped: false,
+    circuitBreakerReason: null,
+    manualHardLock: false,
+    killSwitchSessionDate: curSession,
+    consecutiveLosses: 0,
+    activeStrategyMode: 'UNIFIED_MTF_PULLBACK',
+    capitalAllocationMode: 'risk_margin',
+    allocationMode: 'risk_margin',
+    lotSizeByPair: { ...DEFAULT_LOT_SIZE_BY_PAIR },
+    fixedLots: 10,
+    lotConfig: {
+      capitalAllocationMode: 'risk_margin',
+      allocationMode: 'risk_margin',
+      lotSizeByPair: { ...DEFAULT_LOT_SIZE_BY_PAIR },
+      fixedLots: 10,
+      targetLotSizeBtc: 0.01,
+    },
+    lockedLadderState: null,
+    currentSessionDate: curSession,
+    nextNormalisationTs,
+  };
 }
 
 function saveCloudConfig(partial: any): any {
   const current = loadCloudConfig();
   const cleanUpdates: Record<string, any> = {};
   for (const [k, v] of Object.entries(partial || {})) {
-    if (v !== undefined) cleanUpdates[k] = v;
+    if (v !== undefined) {
+      if (k === 'autoPilotArmed' || k === 'sniperAutoPilotArmed' || k === 'perpAutoMode') {
+        continue;
+      }
+      if (k === 'apiKey' || k === 'apiSecret') {
+        const sVal = String(v || '').trim();
+        if (sVal.length > 0 && !isMaskedCredentialValue(sVal)) {
+          cleanUpdates[k] = sVal;
+        }
+      } else if (k === 'autoPilotByPair' && v && typeof v === 'object') {
+        cleanUpdates[k] = normalizeAutoPilotMap(v);
+      } else if (k === 'lotSizeByPair' && v && typeof v === 'object') {
+        cleanUpdates[k] = normalizeLotSizeByPair(v, Number(current.fixedLots || 10));
+      } else if (k === 'autoHedgeTriggerR') {
+        cleanUpdates[k] = clampAutoHedgeTriggerR(v);
+      } else {
+        cleanUpdates[k] = v;
+      }
+    }
   }
-  const merged = { ...current, ...cleanUpdates, updatedAt: Date.now(), savedAt: new Date().toISOString() };
+  const nextAllocRaw = String(
+    cleanUpdates.allocationMode ||
+      cleanUpdates.riskSettings?.allocationMode ||
+      cleanUpdates.lotConfig?.allocationMode ||
+      current.allocationMode ||
+      'risk_margin'
+  ).toLowerCase();
+  const nextPrimaryMode: 'risk_margin' | 'fixed_lots' =
+    cleanUpdates.capitalAllocationMode === 'fixed_lots' ||
+    cleanUpdates.riskSettings?.capitalAllocationMode === 'fixed_lots' ||
+    nextAllocRaw === 'fixed_lots'
+      ? 'fixed_lots'
+      : 'risk_margin';
+  const nextAllocMode: ServerCapitalAllocationMode =
+    nextPrimaryMode === 'fixed_lots'
+      ? 'fixed_lots'
+      : nextAllocRaw === 'risk_pct'
+      ? 'risk_pct'
+      : nextAllocRaw === 'risk_usd'
+      ? 'risk_usd'
+      : 'risk_margin';
+  const nextFixedLots = normalizeContractsInput(
+    cleanUpdates.fixedLots ??
+      cleanUpdates.riskSettings?.fixedLots ??
+      cleanUpdates.lotConfig?.fixedLots ??
+      current.fixedLots ??
+      10,
+    'BTCUSD',
+    10
+  );
+  const nextLotSizeByPair = normalizeLotSizeByPair(
+    cleanUpdates.lotSizeByPair ??
+      cleanUpdates.riskSettings?.lotSizeByPair ??
+      cleanUpdates.lotConfig?.lotSizeByPair ??
+      current.lotSizeByPair,
+    nextFixedLots
+  );
+  const mergedLotConfig = {
+    capitalAllocationMode: nextPrimaryMode,
+    allocationMode: nextAllocMode,
+    lotSizeByPair: nextLotSizeByPair,
+    fixedLots: nextFixedLots,
+    targetLotSizeBtc: +(nextFixedLots * 0.001).toFixed(4),
+  };
+  const merged: any = {
+    ...current,
+    ...cleanUpdates,
+    capitalAllocationMode: nextPrimaryMode,
+    allocationMode: nextAllocMode,
+    lotSizeByPair: nextLotSizeByPair,
+    fixedLots: nextFixedLots,
+    autoPilotByPair: normalizeAutoPilotMap(cleanUpdates.autoPilotByPair || current.autoPilotByPair),
+    autoHedgeTriggerR: clampAutoHedgeTriggerR(cleanUpdates.autoHedgeTriggerR ?? current.autoHedgeTriggerR ?? -0.35),
+    newsMacroBlackoutGuard:
+      cleanUpdates.newsMacroBlackoutGuard !== undefined
+        ? Boolean(cleanUpdates.newsMacroBlackoutGuard)
+        : Boolean(current.newsMacroBlackoutGuard ?? false),
+    lotConfig: mergedLotConfig,
+    baseUrl: 'https://api.india.delta.exchange',
+    wsUrl: 'wss://socket.india.delta.exchange',
+    ipRouting: 'ipv4',
+    updatedAt: Date.now(),
+    savedAt: new Date().toISOString(),
+  };
+  delete merged.deltaApiKey;
+  delete merged.deltaApiSecret;
+  delete merged.autoPilotArmed;
+  delete merged.sniperAutoPilotArmed;
+  delete merged.perpAutoMode;
   try {
     fs.writeFileSync(CONFIG_FILE_PATH, JSON.stringify(merged, null, 2), 'utf8');
   } catch (err) {
@@ -254,45 +788,19 @@ function saveCloudConfig(partial: any): any {
   return merged;
 }
 
+
+
 // Migrate any legacy project-local config files into DATA_DIR/config.json on startup
 (function migrateLegacyConfigsToDataDir() {
   try {
     const existing = loadCloudConfig();
     let changed = false;
-    const legacyServerCfg = path.join(process.cwd(), '.deltaai-server-config.json');
-    if (fs.existsSync(legacyServerCfg)) {
-      const parsed = JSON.parse(fs.readFileSync(legacyServerCfg, 'utf8'));
-      for (const [k, v] of Object.entries(parsed || {})) {
-        if (existing[k] === undefined && v !== undefined) {
-          existing[k] = v;
-          changed = true;
-        }
-      }
-    }
     const legacyCreds = path.join(process.cwd(), '.deltaai-credentials.json');
     if (fs.existsSync(legacyCreds)) {
       const parsed = JSON.parse(fs.readFileSync(legacyCreds, 'utf8'));
       if (!existing.apiKey && parsed?.apiKey) {
         existing.apiKey = parsed.apiKey;
         existing.apiSecret = parsed.apiSecret;
-        existing.maskedKey = parsed.maskedKey;
-        existing.liveGateUnlocked = parsed.liveGateUnlocked;
-        changed = true;
-      }
-    }
-    const legacyNotif = path.join(process.cwd(), '.delta_notifications_config.json');
-    if (fs.existsSync(legacyNotif)) {
-      const parsed = JSON.parse(fs.readFileSync(legacyNotif, 'utf8'));
-      if (!existing.notificationConfig && parsed) {
-        existing.notificationConfig = parsed;
-        changed = true;
-      }
-    }
-    const legacyAutoPilot = path.join(process.cwd(), '.delta_autopilot_state.json');
-    if (fs.existsSync(legacyAutoPilot)) {
-      const parsed = JSON.parse(fs.readFileSync(legacyAutoPilot, 'utf8'));
-      if (!existing.autoPilot && parsed) {
-        existing.autoPilot = parsed;
         changed = true;
       }
     }
@@ -302,10 +810,16 @@ function saveCloudConfig(partial: any): any {
   } catch {}
 })();
 
+
 function loadCloudAuditLogs(): any[] {
   try {
-    if (fs.existsSync(AUDIT_LOGS_PATH)) {
-      const data = fs.readFileSync(AUDIT_LOGS_PATH, 'utf8');
+    const targetPath = fs.existsSync(AUDIT_LOGS_PATH)
+      ? AUDIT_LOGS_PATH
+      : fs.existsSync(AUDIT_LOG_SINGULAR_PATH)
+      ? AUDIT_LOG_SINGULAR_PATH
+      : null;
+    if (targetPath) {
+      const data = fs.readFileSync(targetPath, 'utf8');
       const parsed = JSON.parse(data);
       if (Array.isArray(parsed)) return parsed.slice(0, 2000);
     }
@@ -314,8 +828,12 @@ function loadCloudAuditLogs(): any[] {
 }
 
 function saveCloudAuditLogs(logs: any[]) {
+  const payload = JSON.stringify(logs.slice(0, 2000), null, 2);
   try {
-    fs.writeFileSync(AUDIT_LOGS_PATH, JSON.stringify(logs.slice(0, 2000), null, 2), 'utf8');
+    fs.writeFileSync(AUDIT_LOGS_PATH, payload, 'utf8');
+  } catch {}
+  try {
+    fs.writeFileSync(AUDIT_LOG_SINGULAR_PATH, payload, 'utf8');
   } catch {}
 }
 
@@ -408,6 +926,7 @@ import {
 } from './src/server/aiTelemetryProcessor.ts';
 import {
   normalizeDeltaExchangeFills,
+  normalizeDeltaOrderHistory,
   mergeTradesDeduplicated,
   ensureTradeTimestampFields,
 } from './src/server/deltaFillsNormalizer.ts';
@@ -567,6 +1086,8 @@ app.use('/api/delta', (req: Request, res: Response, next: NextFunction) => {
     req.originalUrl.includes('/fills-history') ||
     req.path === '/autopilot-state' ||
     req.originalUrl.includes('/autopilot-state') ||
+    req.path === '/auto-engine/status' ||
+    req.originalUrl.includes('/auto-engine/status') ||
     req.path === '/historical-candles' ||
     req.originalUrl.includes('/historical-candles') ||
     req.path === '/watchdog-status' ||
@@ -582,6 +1103,51 @@ app.use('/api/delta', (req: Request, res: Response, next: NextFunction) => {
 });
 app.use('/api/guardian', requireAuthenticatedUser);
 
+// Server-side Delta API Cache & HTTP 429 Backoff State
+const deltaApiMemoryCache = new Map<string, { cachedAt: number; status: number; json: any }>();
+let deltaApiGlobalBackoffUntil = 0;
+let last429Timestamp = 0;
+
+// Global Sequential Rate-Limiter Queue & 30s Stale-While-Revalidate Fallback State for Delta Exchange India
+const DELTA_MIN_SPACING_MS = 900; // max ~1.1 requests / sec (~66 req/min)
+let lastDeltaRequestTime = 0;
+let deltaRequestQueue: Array<() => Promise<void>> = [];
+let isDeltaQueueProcessing = false;
+
+async function processDeltaQueue() {
+  if (isDeltaQueueProcessing) return;
+  isDeltaQueueProcessing = true;
+  while (deltaRequestQueue.length > 0) {
+    const task = deltaRequestQueue.shift();
+    if (!task) continue;
+    const now = Date.now();
+    const elapsed = now - lastDeltaRequestTime;
+    if (elapsed < DELTA_MIN_SPACING_MS) {
+      await new Promise((resolve) => setTimeout(resolve, DELTA_MIN_SPACING_MS - elapsed));
+    }
+    lastDeltaRequestTime = Date.now();
+    try {
+      await task();
+    } catch {}
+  }
+  isDeltaQueueProcessing = false;
+}
+
+function enqueueDeltaRequest<T>(taskFn: () => Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    deltaRequestQueue.push(async () => {
+      try {
+        const res = await taskFn();
+        resolve(res);
+      } catch (err) {
+        reject(err);
+      }
+    });
+    void processDeltaQueue();
+  });
+}
+
+
 // Stateless Pass-Through Signer for direct /v2/* requests to https://api.india.delta.exchange
 app.use('/v2', requireAuthenticatedUser, async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -596,6 +1162,46 @@ app.use('/v2', requireAuthenticatedUser, async (req: Request, res: Response) => 
   const method = String(req.method || 'GET').toUpperCase();
   if (!['GET', 'POST', 'PUT', 'DELETE'].includes(method)) {
     return res.status(405).json({ success: false, error: 'Unsupported HTTP method' });
+  }
+
+  const now = Date.now();
+
+  // Determine TTL based on endpoint category
+  const isWalletOrPosOrOrders =
+    rawOriginalUrl.includes('/v2/wallet/balances') ||
+    rawOriginalUrl.includes('/v2/positions/margined') ||
+    rawOriginalUrl.includes('/v2/orders') ||
+    rawOriginalUrl.includes('/v2/fills');
+  const isCandles = rawOriginalUrl.includes('/v2/history/candles');
+
+  const cacheTtlMs = isWalletOrPosOrOrders ? 20000 : isCandles ? 15000 : 4000;
+
+  // Check memory cache for frequent GET endpoints
+  const isCachableGet = method === 'GET' && (isWalletOrPosOrOrders || isCandles);
+
+  if (isCachableGet) {
+    const cached = deltaApiMemoryCache.get(rawOriginalUrl);
+    if (cached && now - cached.cachedAt < cacheTtlMs) {
+      return res.status(200).json(cached.json);
+    }
+  }
+
+  // Check global HTTP 429 backoff (30s pause on non-critical polls, allowing emergency / SL orders)
+  const isUrgentOrderAction = method !== 'GET' || rawOriginalUrl.includes('/v2/orders') || rawOriginalUrl.includes('/v2/positions');
+  if (now < deltaApiGlobalBackoffUntil && !isUrgentOrderAction) {
+    if (deltaApiMemoryCache.has(rawOriginalUrl)) {
+      const stale = deltaApiMemoryCache.get(rawOriginalUrl)!;
+      return res.status(200).json({
+        ...stale.json,
+        stale: true,
+      });
+    }
+    return res.status(200).json({
+      success: true,
+      result: [],
+      stale: true,
+      warning: 'Silently serving fallback during HTTP 429 backoff.',
+    });
   }
 
   const isPublicV2Endpoint =
@@ -616,39 +1222,102 @@ app.use('/v2', requireAuthenticatedUser, async (req: Request, res: Response) => 
   }
 
   try {
-    const timestamp = Math.floor(Date.now() / 1000).toString();
-    const hasBody = method !== 'GET' && req.body && Object.keys(req.body).length > 0;
-    const bodyStr = hasBody ? JSON.stringify(req.body) : '';
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-      'Cache-Control': 'no-store, no-cache, must-revalidate',
-      Pragma: 'no-cache',
-      Expires: '0',
+    const executePassThrough = async (isRetry = false): Promise<globalThis.Response> => {
+      const timestamp = getDeltaTimestamp();
+      const hasBody = method !== 'GET' && req.body && Object.keys(req.body).length > 0;
+      const bodyStr = hasBody ? JSON.stringify(req.body) : '';
+      const headers: Record<string, string> = {
+        'User-Agent': 'DeltaAI-Server/1.0',
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        Pragma: 'no-cache',
+        Expires: '0',
+      };
+
+      if (hasCredentials && apiKey && apiSecret) {
+        const targetUrlObj = new URL(`https://api.india.delta.exchange${rawOriginalUrl}`);
+        const cleanPathname = targetUrlObj.pathname;
+        const cleanSearch = targetUrlObj.search || '';
+        const signaturePayload = method.toUpperCase() + timestamp + cleanPathname + cleanSearch + bodyStr;
+        const signature = crypto.createHmac('sha256', apiSecret.trim()).update(signaturePayload).digest('hex');
+        headers['api-key'] = apiKey.trim();
+        headers['timestamp'] = timestamp;
+        headers['signature'] = signature;
+        (req as any)._lastSignaturePrehash = signaturePayload;
+      }
+
+      const upstreamRes = await deltaFetch(`https://api.india.delta.exchange${rawOriginalUrl}`, {
+        method,
+        headers,
+        body: hasBody ? bodyStr : undefined,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(30000),
+      });
+
+      if ((upstreamRes.status === 401 || upstreamRes.status === 403) && !isRetry) {
+        const cloned = upstreamRes.clone();
+        const errJson = await cloned.json().catch(() => null);
+        const errCode = String(errJson?.error?.code || errJson?.code || '').toLowerCase();
+        if (upstreamRes.status === 401 || errCode.includes('expired_signature') || errCode.includes('invalid_signature')) {
+          console.warn(`[DeltaPassThrough Expired Signature/401] Resyncing server clock and retrying ${rawOriginalUrl}...`);
+          await syncDeltaServerClock(true);
+          return executePassThrough(true);
+        }
+      }
+
+      return upstreamRes;
     };
 
-    if (hasCredentials && apiKey && apiSecret) {
-      const signaturePayload = method + timestamp + rawOriginalUrl + bodyStr;
-      const signature = crypto.createHmac('sha256', apiSecret).update(signaturePayload).digest('hex');
-      headers['api-key'] = apiKey;
-      headers['timestamp'] = timestamp;
-      headers['signature'] = signature;
+    const upstreamRes = await executePassThrough(false);
+
+    // Check for HTTP 429 rate limit response from Delta Exchange -> activate 30s pause
+    if (upstreamRes.status === 429) {
+      deltaApiGlobalBackoffUntil = Date.now() + 30000;
+      last429Timestamp = Date.now();
+      console.warn(`[DeltaApiProxy] Received HTTP 429 from Delta Exchange India. Activating silent 30s backoff.`);
+      if (deltaApiMemoryCache.has(rawOriginalUrl)) {
+        const stale = deltaApiMemoryCache.get(rawOriginalUrl)!;
+        return res.status(200).json({
+          ...stale.json,
+          stale: true,
+        });
+      }
+      return res.status(200).json({
+        success: true,
+        result: [],
+        stale: true,
+      });
     }
 
-    const upstreamRes = await deltaFetch(`https://api.india.delta.exchange${rawOriginalUrl}`, {
-      method,
-      headers,
-      body: hasBody ? bodyStr : undefined,
-      cache: 'no-store',
-      signal: AbortSignal.timeout(8000),
-    });
-
     const json = await upstreamRes.json().catch(() => ({ success: false, error: 'Invalid upstream JSON' }));
+
+    if (upstreamRes.status === 200) {
+      deltaApiMemoryCache.set(rawOriginalUrl, {
+        cachedAt: Date.now(),
+        status: upstreamRes.status,
+        json,
+      });
+
+      if (rawOriginalUrl.includes('/v2/orders') || rawOriginalUrl.includes('/v2/fills') || method !== 'GET') {
+        historyPnlCache.clear();
+        pnl30dCache.clear();
+      }
+    }
+
     return res.status(upstreamRes.status).json(json);
   } catch (err: any) {
-    return res.status(502).json({
-      success: false,
-      error: err?.message || 'Stateless pass-through request to Delta Exchange India failed',
+    if (deltaApiMemoryCache.has(rawOriginalUrl)) {
+      const stale = deltaApiMemoryCache.get(rawOriginalUrl)!;
+      return res.status(200).json({
+        ...stale.json,
+        stale: true,
+      });
+    }
+    return res.status(200).json({
+      success: true,
+      result: [],
+      stale: true,
     });
   }
 });
@@ -794,6 +1463,8 @@ const CANONICAL_SYMBOL_MAP: Record<string, string> = {
   DOGEUSDT: 'DOGEUSDT',
   AVAXUSD: 'AVAXUSDT',
   AVAXUSDT: 'AVAXUSDT',
+  PAXGUSD: 'PAXGUSDT',
+  PAXGUSDT: 'PAXGUSDT',
 };
 
 function toCanonicalSymbol(sym: string): string {
@@ -897,6 +1568,22 @@ let markets: Record<string, MarketData> = {
     liquidationsLong24h: 890000,
     liquidationsShort24h: 420000,
   },
+  PAXGUSDT: {
+    symbol: 'PAXGUSDT',
+    name: 'PAX Gold Perpetual (Delta India)',
+    markPrice: 3656.50,
+    indexPrice: 3658.20,
+    change24h: 1.15,
+    high24h: 3690.00,
+    low24h: 3620.00,
+    volume24hUsd: 124000000,
+    fundingRate: 0.0100,
+    nextFundingCountdown: '03:42:18',
+    openInterestContracts: 450000,
+    openInterestUsd: 35000000,
+    liquidationsLong24h: 1200000,
+    liquidationsShort24h: 3400000,
+  },
 };
 
 // Synthetic market drift removed: markets update strictly from live Delta Exchange India WebSocket & REST feeds
@@ -937,6 +1624,7 @@ interface DeltaLiveProductMeta {
   markPrice: number;
   spotPrice: number;
   contractValue: number;
+  tickSize?: string;
   leverage?: number;
 }
 
@@ -944,11 +1632,7 @@ const deltaLiveProductsBySymbol: Record<string, DeltaLiveProductMeta> = {};
 const deltaLiveProductsById: Record<number, DeltaLiveProductMeta> = {};
 
 function getDefaultDeltaContractValue(symbol: string): number {
-  const upper = String(symbol || '').toUpperCase();
-  if (upper.includes('BTC')) return 0.001;
-  if (upper.includes('ETH')) return 0.01;
-  if (upper.includes('DOGE')) return 100;
-  return 1;
+  return getPairSpec(symbol).contractSize;
 }
 
 // Function to fetch true live tickers directly from Delta Exchange India REST API
@@ -1049,7 +1733,7 @@ function sendUpstreamPrivateAuthIfPossible() {
     if (!creds.hasCredentials || !creds.apiKey || !creds.apiSecret) {
       return;
     }
-    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const timestamp = getDeltaTimestamp();
     const signaturePayload = 'GET' + timestamp + '/live';
     const signature = crypto.createHmac('sha256', creds.apiSecret).update(signaturePayload).digest('hex');
     upstreamWs.send(
@@ -1156,7 +1840,7 @@ function connectDeltaUpstream() {
       upstreamWs = new WsClient(upstreamUrl, {
         agent: currentRoutingMode === 'IPV6_ONLY' ? deltaIpv6Agent : deltaIpv4Agent,
         headers: { 'User-Agent': 'DeltaExchangeIndia-AI/3.0' },
-        handshakeTimeout: 8000,
+        handshakeTimeout: 20000,
       });
 
       upstreamWs.on('open', () => {
@@ -1371,7 +2055,7 @@ app.get('/api/delta/ws-status', (_req: Request, res: Response) => {
       'user_trades',
       'margins',
     ],
-    symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT'],
+    symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'],
   });
 });
 
@@ -1388,41 +2072,91 @@ app.get('/api/delta/markets', (_req: Request, res: Response) => {
 async function fetchServerCandlesForTf(symbol: string, tf: string): Promise<{
   source: string;
   symbol: string;
+  deltaSymbol: string;
   resolution: string;
   candles: Array<{ time: number; open: number; high: number; low: number; close: number; volume: number }>;
 }> {
-  const resolutionMap: Record<string, string> = {
-    '1m': '1',
-    '3m': '3',
-    '5m': '5',
-    '15m': '15',
-    '30m': '30',
-    '1h': '60',
-    '4h': '240',
-    '1D': 'D',
-  };
-  const deltaRes = resolutionMap[tf] || (['1', '3', '5', '15', '30', '60', '240', 'D'].includes(tf) ? tf : '5');
+  const rawSym = String(symbol || 'BTCUSD').trim().toUpperCase();
+  const deltaSymbol = rawSym.replace(/USDT$/i, 'USD');
 
-  const resSecondsMap: Record<string, number> = {
-    '1': 60,
-    '3': 180,
-    '5': 300,
-    '15': 900,
-    '30': 1800,
-    '60': 3600,
-    '240': 14400,
-    'D': 86400,
+  const normTfKey = String(tf || '5m').trim();
+  const lowerTf = normTfKey.toLowerCase();
+  const historyResMap: Record<string, { historyRes: string; chartRes: string; sec: number }> = {
+    '1m': { historyRes: '1m', chartRes: '1', sec: 60 },
+    '1': { historyRes: '1m', chartRes: '1', sec: 60 },
+    '3m': { historyRes: '3m', chartRes: '3', sec: 180 },
+    '3': { historyRes: '3m', chartRes: '3', sec: 180 },
+    '5m': { historyRes: '5m', chartRes: '5', sec: 300 },
+    '5': { historyRes: '5m', chartRes: '5', sec: 300 },
+    '15m': { historyRes: '15m', chartRes: '15', sec: 900 },
+    '15': { historyRes: '15m', chartRes: '15', sec: 900 },
+    '30m': { historyRes: '30m', chartRes: '30', sec: 1800 },
+    '30': { historyRes: '30m', chartRes: '30', sec: 1800 },
+    '1h': { historyRes: '1h', chartRes: '60', sec: 3600 },
+    '60': { historyRes: '1h', chartRes: '60', sec: 3600 },
+    '2h': { historyRes: '2h', chartRes: '120', sec: 7200 },
+    '4h': { historyRes: '4h', chartRes: '240', sec: 14400 },
+    '240': { historyRes: '4h', chartRes: '240', sec: 14400 },
+    '1d': { historyRes: '1d', chartRes: 'D', sec: 86400 },
+    d: { historyRes: '1d', chartRes: 'D', sec: 86400 },
   };
-  const candleSec = resSecondsMap[deltaRes] || 300;
-  const candleCount = 80;
+  const mapped = historyResMap[lowerTf] || historyResMap['5m'];
+  const candleSec = mapped.sec;
+  const candleCount = 120;
   const to = Math.floor(Date.now() / 1000);
   const from = to - candleSec * candleCount;
-  const deltaSymbol = symbol.endsWith('USDT') ? symbol.replace('USDT', 'USD') : symbol;
 
+  // 1. Primary Delta Exchange India v2/history/candles endpoint (uses normalized BTCUSD / *USD symbol)
   try {
-    const upstreamUrl = `https://api.india.delta.exchange/v2/chart/history?symbol=${deltaSymbol}&resolution=${deltaRes}&from=${from}&to=${to}`;
+    const historyUrl = `https://api.india.delta.exchange/v2/history/candles?resolution=${encodeURIComponent(mapped.historyRes)}&symbol=${encodeURIComponent(deltaSymbol)}&start=${from}&end=${to}`;
+    const historyRes = await deltaFetch(historyUrl, {
+      signal: AbortSignal.timeout(20000),
+    });
+
+    if (historyRes.ok) {
+      const json = (await historyRes.json()) as any;
+      const rows = Array.isArray(json?.result)
+        ? json.result
+        : Array.isArray(json?.candles)
+        ? json.candles
+        : [];
+      if (rows.length > 0) {
+        const candles = rows
+          .map((c: any) => {
+            const rawT = Number(c.time ?? c.t ?? c.timestamp ?? 0);
+            const timeMs = rawT < 1e11 ? rawT * 1000 : rawT;
+            return {
+              time: timeMs,
+              open: Number(c.open ?? c.o ?? 0),
+              high: Number(c.high ?? c.h ?? 0),
+              low: Number(c.low ?? c.l ?? 0),
+              close: Number(c.close ?? c.c ?? 0),
+              volume: Number(c.volume ?? c.v ?? 0),
+            };
+          })
+          .filter((c: any) => c.time > 0 && c.close > 0)
+          .sort((a: any, b: any) => a.time - b.time);
+
+        if (candles.length > 0) {
+          return {
+            source: 'Delta Exchange India',
+            symbol: rawSym,
+            deltaSymbol,
+            resolution: mapped.historyRes,
+            candles,
+          };
+        }
+      }
+    }
+  } catch (err: any) {
+    console.warn('[Delta /v2/history/candles Notice]:', err?.message || err);
+  }
+
+  // 2. Secondary fallback to /v2/chart/history
+  try {
+    const upstreamUrl = `https://api.india.delta.exchange/v2/chart/history?symbol=${encodeURIComponent(deltaSymbol)}&resolution=${encodeURIComponent(mapped.chartRes)}&from=${from}&to=${to}`;
     const upstreamRes = await deltaFetch(upstreamUrl, {
-      signal: AbortSignal.timeout(4500),
+      signal: AbortSignal.timeout(30000),
     });
 
     if (upstreamRes.ok) {
@@ -1442,8 +2176,9 @@ async function fetchServerCandlesForTf(symbol: string, tf: string): Promise<{
         }
         return {
           source: 'Delta Exchange India',
-          symbol,
-          resolution: tf,
+          symbol: rawSym,
+          deltaSymbol,
+          resolution: mapped.historyRes,
           candles,
         };
       }
@@ -1452,8 +2187,14 @@ async function fetchServerCandlesForTf(symbol: string, tf: string): Promise<{
     console.warn('[Delta Candles Upstream Notice]:', err?.message || err);
   }
 
-  const m = markets[symbol] || markets[deltaSymbol] || markets['BTCUSD'];
-  const curMark = m?.markPrice || 81702.50;
+  const m =
+    markets[rawSym] ||
+    markets[deltaSymbol] ||
+    deltaLiveProductsBySymbol[deltaSymbol] ||
+    deltaLiveProductsBySymbol[rawSym] ||
+    markets['BTCUSDT'] ||
+    markets['BTCUSD'];
+  const curMark = Number(m?.markPrice) > 0 ? Number(m.markPrice) : 84500.0;
   interface ServerCandle {
     time: number;
     open: number;
@@ -1467,16 +2208,16 @@ async function fetchServerCandlesForTf(symbol: string, tf: string): Promise<{
   const bucketMs = candleSec * 1000;
   const currentBucket = Math.floor(nowMs / bucketMs) * bucketMs;
 
-  const walkPrice = curMark * (1 - candleCount * 0.0006);
-  for (let i = candleCount - 1; i >= 0; i--) {
+  const walkPrice = curMark * (1 - 80 * 0.0004);
+  for (let i = 79; i >= 0; i--) {
     const candleTime = currentBucket - i * bucketMs;
-    const wave = Math.sin((candleCount - i) * 0.45) * (curMark * 0.002);
-    const noise = (Math.cos((candleCount - i) * 1.3) - 0.1) * (curMark * 0.0015);
+    const wave = Math.sin((80 - i) * 0.45) * (curMark * 0.0015);
+    const noise = (Math.cos((80 - i) * 1.3) - 0.1) * (curMark * 0.001);
     const prevCandle: ServerCandle | undefined = fallbackCandles[fallbackCandles.length - 1];
-    const open: number = i === candleCount - 1 ? walkPrice : prevCandle ? prevCandle.close : walkPrice;
+    const open: number = i === 79 ? walkPrice : prevCandle ? prevCandle.close : walkPrice;
     const close: number = i === 0 ? curMark : open + wave + noise;
-    const high: number = Math.max(open, close) + Math.abs(wave * 0.7) + curMark * 0.0004;
-    const low: number = Math.min(open, close) - Math.abs(noise * 0.7) - curMark * 0.0004;
+    const high: number = Math.max(open, close) + Math.abs(wave * 0.6) + curMark * 0.0003;
+    const low: number = Math.min(open, close) - Math.abs(noise * 0.6) - curMark * 0.0003;
     const volume: number = Math.floor(Math.abs(Math.sin(i * 1.8)) * 320 + 80);
 
     fallbackCandles.push({
@@ -1491,8 +2232,9 @@ async function fetchServerCandlesForTf(symbol: string, tf: string): Promise<{
 
   return {
     source: 'Synthetic-Live Synchronized',
-    symbol,
-    resolution: tf,
+    symbol: rawSym,
+    deltaSymbol,
+    resolution: mapped.historyRes,
     candles: fallbackCandles,
   };
 }
@@ -1605,12 +2347,15 @@ function isOptionSymbolOrType(pos: any): boolean {
 
 // 1b. Get Delta Exchange Candlesticks (Real historical K-lines)
 app.get('/api/delta/candles', async (req: Request, res: Response) => {
-  const symbol = (req.query.symbol as string) || 'BTCUSD';
-  const tf = (req.query.resolution as string) || (req.query.timeframe as string) || '5m';
-  const result = await fetchServerCandlesForTf(symbol, tf);
+  const rawSymbol = String((req.query.symbol as string) || 'BTCUSD').trim().toUpperCase();
+  const normalizedSymbol = rawSymbol.replace(/USDT$/i, 'USD');
+  const tf = String((req.query.resolution as string) || (req.query.timeframe as string) || '5m').trim();
+  const result = await fetchServerCandlesForTf(normalizedSymbol, tf);
   res.json({
     status: 'success',
     ...result,
+    requestedSymbol: rawSymbol,
+    normalizedSymbol,
   });
 });
 
@@ -2628,7 +3373,16 @@ function sanitizeServerGlobalLeverageConfig(input: any, fallback?: Partial<Serve
   };
 }
 
+type ServerCapitalAllocationMode = 'risk_margin' | 'risk_usd' | 'risk_pct' | 'fixed_lots';
+
 interface ServerRiskSettingsConfig {
+  capitalAllocationMode: 'risk_margin' | 'fixed_lots';
+  allocationMode: ServerCapitalAllocationMode;
+  lotSizeByPair: Record<string, number>;
+  fixedLots: number;
+  sizingMethod: 'FIXED_LOT' | 'FIXED_RISK' | 'EQUITY_PERCENT';
+  fixedRiskUsd: number;
+  equityPercent: number;
   defaultLotSize: number;
   maxRiskPerTradePct: number;
   maxDailyLossPct: number;
@@ -2649,11 +3403,18 @@ interface ServerRiskSettingsConfig {
 }
 
 const DEFAULT_SERVER_RISK_SETTINGS: ServerRiskSettingsConfig = {
-  defaultLotSize: 0.1,
+  capitalAllocationMode: 'risk_margin',
+  allocationMode: 'risk_margin',
+  lotSizeByPair: { ...DEFAULT_LOT_SIZE_BY_PAIR },
+  fixedLots: 10,
+  sizingMethod: 'FIXED_RISK',
+  fixedRiskUsd: 50,
+  equityPercent: 5,
+  defaultLotSize: 10,
   maxRiskPerTradePct: 1,
   maxDailyLossPct: 3,
   defaultLeverage: 10,
-  lotSizingMode: 'FIXED_LOT',
+  lotSizingMode: 'RISK_BASED',
   maxDailyLossUsd: 1500,
   maxTradesPerDay: 25,
   maxPositionSizePercent: 20,
@@ -2693,20 +3454,62 @@ function sanitizeServerRiskSettings(
     return Number(clamped.toFixed(decimals));
   };
 
-  const rawMode = String(input?.lotSizingMode ?? base.lotSizingMode ?? 'FIXED_LOT')
-    .trim()
-    .toUpperCase();
+  const rawPrimary = String(input?.capitalAllocationMode ?? '').trim().toLowerCase();
+  const rawAlloc = String(input?.allocationMode ?? '').trim().toLowerCase();
+  const rawSizing = String(input?.sizingMethod ?? '').trim().toUpperCase();
+  const rawMode = String(input?.lotSizingMode ?? '').trim().toUpperCase();
+
+  let allocationMode: ServerCapitalAllocationMode = base.allocationMode || 'risk_margin';
+  if (rawPrimary === 'fixed_lots' || rawAlloc === 'fixed_lots' || rawAlloc === 'fixed_lot') {
+    allocationMode = 'fixed_lots';
+  } else if (rawAlloc === 'risk_pct' || rawAlloc === 'equity_percent') {
+    allocationMode = 'risk_pct';
+  } else if (rawAlloc === 'risk_usd' || rawAlloc === 'fixed_risk') {
+    allocationMode = 'risk_usd';
+  } else if (rawPrimary === 'risk_margin' || rawAlloc === 'risk_margin') {
+    allocationMode = 'risk_margin';
+  } else if (rawSizing === 'FIXED_LOT' || rawMode === 'FIXED_LOT') {
+    allocationMode = 'fixed_lots';
+  } else if (rawSizing === 'EQUITY_PERCENT') {
+    allocationMode = 'risk_pct';
+  } else if (rawSizing === 'FIXED_RISK') {
+    allocationMode = 'risk_margin';
+  } else if (rawMode === 'RISK_BASED' && allocationMode === 'fixed_lots') {
+    allocationMode = 'risk_margin';
+  }
+
+  const capitalAllocationMode: 'risk_margin' | 'fixed_lots' =
+    allocationMode === 'fixed_lots' ? 'fixed_lots' : 'risk_margin';
+
+  const sizingMethod: 'FIXED_LOT' | 'FIXED_RISK' | 'EQUITY_PERCENT' =
+    allocationMode === 'fixed_lots'
+      ? 'FIXED_LOT'
+      : allocationMode === 'risk_pct'
+      ? 'EQUITY_PERCENT'
+      : 'FIXED_RISK';
+
   const lotSizingMode: 'FIXED_LOT' | 'RISK_BASED' =
-    rawMode === 'RISK_BASED' ? 'RISK_BASED' : 'FIXED_LOT';
+    allocationMode === 'fixed_lots' ? 'FIXED_LOT' : 'RISK_BASED';
+
+  const sanitizedContracts = normalizeContractsInput(
+    input?.fixedLots ?? input?.defaultLotSize ?? input?.fixedLot ?? base.fixedLots ?? 10,
+    'BTCUSD',
+    10
+  );
+  const lotSizeByPair = normalizeLotSizeByPair(
+    input?.lotSizeByPair ?? base.lotSizeByPair,
+    sanitizedContracts
+  );
 
   return {
-    defaultLotSize: numInRange(
-      input?.defaultLotSize ?? input?.fixedLot,
-      0.001,
-      100,
-      base.defaultLotSize,
-      4
-    ),
+    capitalAllocationMode,
+    allocationMode,
+    lotSizeByPair,
+    fixedLots: sanitizedContracts,
+    sizingMethod,
+    fixedRiskUsd: numInRange(input?.fixedRiskUsd, 1, 50000, base.fixedRiskUsd, 2),
+    equityPercent: numInRange(input?.equityPercent, 0.5, 100, base.equityPercent, 2),
+    defaultLotSize: sanitizedContracts,
     maxRiskPerTradePct: numInRange(
       input?.maxRiskPerTradePct,
       0.1,
@@ -2746,14 +3549,8 @@ function sanitizeServerRiskSettings(
   };
 }
 
-function loadServerConfig(): any {
-  try {
-    if (fs.existsSync(SERVER_CONFIG_PATH)) {
-      return JSON.parse(fs.readFileSync(SERVER_CONFIG_PATH, 'utf8'));
-    }
-  } catch {}
-  return {};
-}
+const loadServerConfig = loadCloudConfig;
+const saveServerConfig = saveCloudConfig;
 
 function getServerGlobalLeverageConfig(): ServerGlobalLeverageConfig {
   const cfg = loadServerConfig();
@@ -2766,31 +3563,13 @@ function getServerRiskSettingsConfig(): ServerRiskSettingsConfig {
     {
       ...(cfg.globalLeverageConfig || {}),
       ...(cfg.riskSettings || {}),
+      ...(cfg.capitalAllocationMode !== undefined ? { capitalAllocationMode: cfg.capitalAllocationMode } : {}),
+      ...(cfg.allocationMode !== undefined ? { allocationMode: cfg.allocationMode } : {}),
+      ...(cfg.lotSizeByPair !== undefined ? { lotSizeByPair: cfg.lotSizeByPair } : {}),
+      ...(cfg.fixedLots !== undefined ? { fixedLots: cfg.fixedLots } : {}),
     },
     DEFAULT_SERVER_RISK_SETTINGS
   );
-}
-
-function saveServerConfig(data: any) {
-  const current = loadServerConfig();
-  const cleanUpdates: Record<string, any> = {};
-  for (const [k, v] of Object.entries(data || {})) {
-    if (v !== undefined) {
-      cleanUpdates[k] = v;
-    }
-  }
-  const merged = {
-    ...current,
-    ...cleanUpdates,
-    savedAt: new Date().toISOString(),
-  };
-  try {
-    fs.writeFileSync(SERVER_CONFIG_PATH, JSON.stringify(merged, null, 2), 'utf8');
-    console.log('[ServerConfig] Persisted configuration to .deltaai-server-config.json');
-  } catch (err: any) {
-    console.error('[ServerConfig] Failed to save config to disk:', err?.message);
-  }
-  return merged;
 }
 
 async function dispatchWhatsAppMessage(phone: string, apiKey: string, provider: string, recipient: string, phoneId: string, token: string, message: string) {
@@ -3575,6 +4354,14 @@ function handlePersistServerConfig(req: Request, res: Response) {
     leverageSyncLocked,
     globalLeverageConfig: incomingLevConfig,
     riskSettings: incomingRiskSettings,
+    capitalAllocationMode,
+    allocationMode,
+    lotSizeByPair,
+    fixedLots,
+    fixedLot,
+    sizingMethod,
+    fixedRiskUsd,
+    equityPercent,
     defaultLotSize,
     maxRiskPerTradePct,
     maxDailyLossPct,
@@ -3619,6 +4406,14 @@ function handlePersistServerConfig(req: Request, res: Response) {
 
   const hasRiskSettingsUpdate =
     incomingRiskSettings !== undefined ||
+    capitalAllocationMode !== undefined ||
+    allocationMode !== undefined ||
+    lotSizeByPair !== undefined ||
+    fixedLots !== undefined ||
+    fixedLot !== undefined ||
+    sizingMethod !== undefined ||
+    fixedRiskUsd !== undefined ||
+    equityPercent !== undefined ||
     defaultLotSize !== undefined ||
     maxRiskPerTradePct !== undefined ||
     maxDailyLossPct !== undefined ||
@@ -3650,6 +4445,14 @@ function handlePersistServerConfig(req: Request, res: Response) {
     ? sanitizeServerRiskSettings(
         {
           ...(incomingRiskSettings || {}),
+          ...(capitalAllocationMode !== undefined ? { capitalAllocationMode } : {}),
+          ...(allocationMode !== undefined ? { allocationMode } : {}),
+          ...(lotSizeByPair !== undefined ? { lotSizeByPair } : {}),
+          ...(fixedLots !== undefined ? { fixedLots } : {}),
+          ...(fixedLot !== undefined && fixedLots === undefined ? { fixedLots: fixedLot } : {}),
+          ...(sizingMethod !== undefined ? { sizingMethod } : {}),
+          ...(fixedRiskUsd !== undefined ? { fixedRiskUsd } : {}),
+          ...(equityPercent !== undefined ? { equityPercent } : {}),
           ...(defaultLotSize !== undefined ? { defaultLotSize } : {}),
           ...(maxRiskPerTradePct !== undefined ? { maxRiskPerTradePct } : {}),
           ...(maxDailyLossPct !== undefined ? { maxDailyLossPct } : {}),
@@ -3688,6 +4491,10 @@ function handlePersistServerConfig(req: Request, res: Response) {
       : {}),
     ...(hasRiskSettingsUpdate
       ? {
+          capitalAllocationMode: nextRiskSettings.capitalAllocationMode,
+          allocationMode: nextRiskSettings.allocationMode,
+          lotSizeByPair: nextRiskSettings.lotSizeByPair,
+          fixedLots: nextRiskSettings.fixedLots,
           riskSettings: nextRiskSettings,
         }
       : {}),
@@ -3736,6 +4543,10 @@ function handlePersistServerConfig(req: Request, res: Response) {
     hasExistingKeys,
     hasApiSecret: Boolean(effectiveSecret && !isMaskedCredentialValue(effectiveSecret)),
     persistedChannels,
+    capitalAllocationMode: nextRiskSettings.capitalAllocationMode,
+    allocationMode: nextRiskSettings.allocationMode,
+    lotSizeByPair: nextRiskSettings.lotSizeByPair,
+    fixedLots: nextRiskSettings.fixedLots,
     globalLeverageConfig: nextLeverageConfig,
     riskSettings: nextRiskSettings,
   });
@@ -3775,12 +4586,18 @@ app.get('/api/delta/server-config', requireAuthenticatedUser, (_req: Request, re
     hasExistingKeys,
     hasApiSecret,
     maskedKey,
+    capitalAllocationMode: riskSettings.capitalAllocationMode,
+    allocationMode: riskSettings.allocationMode,
+    lotSizeByPair: riskSettings.lotSizeByPair,
+    fixedLots: riskSettings.fixedLots,
     config: {
       ...safeCfg,
       apiKey: maskedKey || undefined,
       hasExistingKeys,
       hasApiSecret,
       maskedKey,
+      allocationMode: riskSettings.allocationMode,
+      fixedLots: riskSettings.fixedLots,
       globalLeverage: globalLeverageConfig.globalLeverage,
       maxLeverageCap: globalLeverageConfig.maxLeverageCap,
       marginMode: globalLeverageConfig.marginMode,
@@ -3804,6 +4621,823 @@ interface AutoPilotState {
   armedAt: number;
   updatedAt: number;
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// BACKEND AUTHORITATIVE CONTROL STATE (control-state.json)
+// ═══════════════════════════════════════════════════════════════════════════
+
+export type SniperStrategyModeState = 'UNIFIED_MTF_PULLBACK' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M';
+
+export interface ControlState {
+  version: number;
+  perpAutoMode: boolean;
+  sniperAutoPilotArmed: boolean;
+  optionsAutoPilotArmed: boolean;
+  sniperStrategyMode: SniperStrategyModeState;
+  autoRegimeEnabled: boolean;
+  autoRegimeLastRoutedReason?: string;
+  allowCounterTrendScalps: boolean;
+  killSwitchActive: boolean;
+  killSwitchActivatedAt: string | null;
+  consecutiveSlCount: number; // 0-3
+  threeSlLocked: boolean;
+  processedSlIds: string[];
+  lastEntryCandleTs?: number;
+  lastStopLossTs?: number;
+  lastTakeProfitTs?: number;
+  slTimestamps24h?: number[];
+  initialBaselineCandleTs?: number;
+  lastProcessedClosedCandleTs?: number;
+  executedSignalFingerprints?: string[];
+  tradingMode?: 'PAPER' | 'LIVE';
+  autoHedgeShieldArmed?: boolean;
+  lastProcessedFillId?: string;
+  updatedAt: string;
+  updatedBy: string;
+  auditLog: Array<{ timestamp: string; event: string; details?: any }>;
+}
+
+const CONTROL_STATE_PATH = path.join(DATA_DIR, 'control-state.json');
+
+const DEFAULT_CONTROL_STATE: ControlState = {
+  version: 1,
+  perpAutoMode: false,
+  sniperAutoPilotArmed: false,
+  optionsAutoPilotArmed: false,
+  autoHedgeShieldArmed: false,
+  autoRegimeEnabled: true,
+  autoRegimeLastRoutedReason: '',
+  sniperStrategyMode: 'UNIFIED_MTF_PULLBACK',
+  allowCounterTrendScalps: false,
+  killSwitchActive: false,
+  killSwitchActivatedAt: null,
+  consecutiveSlCount: 0,
+  threeSlLocked: false,
+  processedSlIds: [],
+  lastEntryCandleTs: 0,
+  lastStopLossTs: 0,
+  lastTakeProfitTs: 0,
+  slTimestamps24h: [],
+  initialBaselineCandleTs: 0,
+  lastProcessedClosedCandleTs: 0,
+  executedSignalFingerprints: [],
+  tradingMode: 'LIVE',
+  lastProcessedFillId: '',
+  updatedAt: new Date().toISOString(),
+  updatedBy: 'system',
+  auditLog: [],
+};
+
+const sseClients = new Set<{ res: Response }>();
+
+function broadcastControlState(state: ControlState) {
+  const payload = JSON.stringify(state);
+  for (const client of localWsClients) {
+    try {
+      if (client.readyState === WsClient.OPEN) {
+        client.send(JSON.stringify({ type: 'CONTROL_STATE_UPDATE', state }));
+      }
+    } catch {}
+  }
+  for (const sse of sseClients) {
+    try {
+      sse.res.write(`data: ${payload}\n\n`);
+    } catch {}
+  }
+}
+
+function loadControlState(): ControlState {
+  try {
+    const cloudCfg = loadCloudConfig();
+    let parsed: any = {};
+    if (fs.existsSync(CONTROL_STATE_PATH)) {
+      try {
+        parsed = JSON.parse(fs.readFileSync(CONTROL_STATE_PATH, 'utf8')) || {};
+      } catch {}
+    }
+    const rawMode = parsed?.sniperStrategyMode || cloudCfg.activeStrategyMode;
+    const validMode: SniperStrategyModeState =
+      rawMode === 'EMA_9_21_MOMENTUM_5M'
+        ? 'EMA_9_21_MOMENTUM_5M'
+        : rawMode === 'CAMARILLA_SNAPBACK_25'
+        ? 'CAMARILLA_SNAPBACK_25'
+        : 'UNIFIED_MTF_PULLBACK';
+    const validAllowCounterTrend =
+      typeof parsed?.allowCounterTrendScalps === 'boolean'
+        ? parsed.allowCounterTrendScalps
+        : false;
+    const validAutoRegime =
+      typeof parsed?.autoRegimeEnabled === 'boolean'
+        ? parsed.autoRegimeEnabled
+        : typeof cloudCfg?.autoRegimeEnabled === 'boolean'
+        ? cloudCfg.autoRegimeEnabled
+        : true;
+    const validAutoHedgeArmed =
+      typeof parsed?.autoHedgeShieldArmed === 'boolean'
+        ? parsed.autoHedgeShieldArmed
+        : Boolean(cloudCfg?.autoHedgeShieldArmed);
+    const validFingerprints = Array.isArray(parsed?.executedSignalFingerprints)
+      ? parsed.executedSignalFingerprints.filter((f: any) => typeof f === 'string' && f.length > 0).slice(-50)
+      : [];
+
+    const isKillActive = Boolean(
+      parsed?.killSwitchActive ??
+      cloudCfg.isKillSwitchActive ??
+      false
+    );
+    const consecutiveSl = Number(
+      parsed?.consecutiveSlCount ??
+      cloudCfg.consecutiveLosses ??
+      0
+    );
+
+    cachedControlState = {
+      ...DEFAULT_CONTROL_STATE,
+      ...parsed,
+      perpAutoMode: false,
+      sniperAutoPilotArmed: false,
+      killSwitchActive: isKillActive,
+      consecutiveSlCount: consecutiveSl,
+      threeSlLocked: Boolean(parsed?.threeSlLocked || consecutiveSl >= 3),
+      sniperStrategyMode: validMode,
+      autoRegimeEnabled: validAutoRegime,
+      allowCounterTrendScalps: validAllowCounterTrend,
+      autoHedgeShieldArmed: validAutoHedgeArmed,
+      initialBaselineCandleTs: Number.isFinite(Number(parsed?.initialBaselineCandleTs))
+        ? Math.max(0, Number(parsed.initialBaselineCandleTs))
+        : 0,
+      lastProcessedClosedCandleTs: Number.isFinite(Number(parsed?.lastProcessedClosedCandleTs))
+        ? Math.max(0, Number(parsed.lastProcessedClosedCandleTs))
+        : 0,
+      executedSignalFingerprints: validFingerprints,
+      tradingMode: parsed?.tradingMode === 'PAPER' ? 'PAPER' : 'LIVE',
+    };
+    return cachedControlState;
+  } catch {
+    // Non-fatal: start fresh control state on missing or corrupted file
+  }
+  return { ...DEFAULT_CONTROL_STATE };
+}
+
+let cachedControlState: ControlState = loadControlState();
+
+function saveControlState(
+  updater: (current: ControlState) => Partial<ControlState> & { newEvent?: { event: string; details?: any } },
+  updatedBy = 'system'
+): ControlState {
+  const current = loadControlState();
+  const partial = updater(current);
+  const next: ControlState = {
+    ...current,
+    ...partial,
+    version: current.version + 1,
+    updatedAt: new Date().toISOString(),
+    updatedBy,
+  };
+  if ((partial as any).newEvent) {
+    next.auditLog = [
+      { timestamp: new Date().toISOString(), ...(partial as any).newEvent },
+      ...(current.auditLog || []),
+    ].slice(0, 100);
+    delete (next as any).newEvent;
+  } else {
+    next.auditLog = (current.auditLog || []).slice(0, 100);
+  }
+  cachedControlState = next;
+  try {
+    fs.writeFileSync(CONTROL_STATE_PATH, JSON.stringify(next, null, 2), 'utf8');
+  } catch (err) {
+    console.error('[ControlState] Failed to write control-state.json:', err);
+  }
+  // Atomically persist key state to ~/.deltaai-data/config.json (never write legacy global autoPilotArmed)
+  try {
+    saveCloudConfig({
+      activeStrategyMode: next.sniperStrategyMode,
+      isKillSwitchActive: Boolean(next.killSwitchActive),
+      consecutiveLosses: Number(next.consecutiveSlCount || 0),
+      threeSlLocked: Boolean(next.threeSlLocked),
+      autoHedgeShieldArmed: Boolean(next.autoHedgeShieldArmed),
+    });
+  } catch (err) {
+    console.warn('[ControlState] Failed to sync config.json:', err);
+  }
+
+  broadcastControlState(next);
+  return next;
+}
+
+function checkFillForStopLoss(fill: any) {
+  const fillId = String(fill.id || fill.fill_id || fill.order_id || '');
+  if (!fillId) return;
+  const ctrl = loadControlState();
+  if (ctrl.processedSlIds?.includes(fillId) || ctrl.threeSlLocked) return;
+
+  const realizedPnl = Number(fill.realized_pnl || fill.pnl || fill.realizedPnl || 0);
+  const orderType = String(fill.order_type || fill.type || fill.orderType || '').toLowerCase();
+  const isStopLoss = realizedPnl < 0 && (orderType.includes('stop') || orderType.includes('sl') || fill.is_stop_loss || fill.isStopLoss);
+
+  if (isStopLoss) {
+    const nowMs = Date.now();
+    const recent24h = (ctrl.slTimestamps24h || []).filter((ts) => typeof ts === 'number' && ts >= nowMs - 86_400_000);
+    const updated24h = [...recent24h, nowMs];
+    const nextCount = Math.min(3, Math.max(ctrl.consecutiveSlCount + 1, updated24h.length));
+    const isLocked = nextCount >= 3 || updated24h.length >= 3;
+    saveControlState((cur) => ({
+      consecutiveSlCount: nextCount,
+      threeSlLocked: isLocked,
+      lastStopLossTs: nowMs,
+      slTimestamps24h: updated24h,
+      processedSlIds: [...(cur.processedSlIds || []), fillId].slice(-500),
+      newEvent: {
+        event: 'STOP_LOSS_HIT',
+        details: { fillId, realizedPnl, consecutiveSlCount: nextCount, sl24hCount: updated24h.length, threeSlLocked: isLocked },
+      },
+    }), 'fill-monitor');
+  }
+}
+
+// REST endpoints for Control State
+app.get('/api/control-state', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  const state = loadControlState();
+  res.json({ success: true, state });
+});
+
+app.get('/api/control-state/stream', (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const state = loadControlState();
+  res.write(`data: ${JSON.stringify(state)}\n\n`);
+
+  const client = { res };
+  sseClients.add(client);
+
+  req.on('close', () => {
+    sseClients.delete(client);
+  });
+});
+
+app.post('/api/control-state/toggle-auto', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const { perpAutoMode, sniperAutoPilotArmed, optionsAutoPilotArmed, autoHedgeShieldArmed, autoRegimeEnabled, tradingMode, clientLabel } = req.body || {};
+  const current = loadControlState();
+
+  const isOnlyTogglingRegimeOrHedge =
+    perpAutoMode === undefined &&
+    sniperAutoPilotArmed === undefined &&
+    optionsAutoPilotArmed === undefined;
+
+  if (!isOnlyTogglingRegimeOrHedge) {
+    if (current.killSwitchActive) {
+      return res.status(403).json({ success: false, ok: false, error: 'KILL_SWITCH_ACTIVE: Reset Kill Switch before arming Auto-Pilot' });
+    }
+    if (current.threeSlLocked || current.consecutiveSlCount >= 3) {
+      return res.status(403).json({ success: false, error: '403 3 SL LIMIT REACHED — AUTO TRADING HALTED' });
+    }
+  }
+
+  const nextPerp = perpAutoMode !== undefined ? Boolean(perpAutoMode) : current.perpAutoMode;
+  const nextSniper = sniperAutoPilotArmed !== undefined ? Boolean(sniperAutoPilotArmed) : current.sniperAutoPilotArmed;
+  const nextOptions = optionsAutoPilotArmed !== undefined ? Boolean(optionsAutoPilotArmed) : current.optionsAutoPilotArmed;
+  const nextHedge = autoHedgeShieldArmed !== undefined ? Boolean(autoHedgeShieldArmed) : current.autoHedgeShieldArmed;
+  const nextAutoRegime = autoRegimeEnabled !== undefined ? Boolean(autoRegimeEnabled) : current.autoRegimeEnabled;
+  const isArmingSniper =
+    (perpAutoMode === true && !current.perpAutoMode) ||
+    (sniperAutoPilotArmed === true && !current.sniperAutoPilotArmed);
+
+  const latestClosedBucketTs = Math.floor(Date.now() / 300_000) * 300_000;
+  const engineCandleTs = Number(getServerAutoEngineStatus()?.latestClosedCandleCloseTs || 0);
+  const armBaselineCandleTs = Math.max(latestClosedBucketTs, engineCandleTs);
+
+  const updated = saveControlState((cur) => ({
+    perpAutoMode: nextPerp,
+    sniperAutoPilotArmed: nextSniper,
+    optionsAutoPilotArmed: nextOptions,
+    autoHedgeShieldArmed: nextHedge,
+    autoRegimeEnabled: nextAutoRegime,
+    ...(tradingMode === 'PAPER' || tradingMode === 'LIVE' ? { tradingMode } : {}),
+    ...(isArmingSniper
+      ? { initialBaselineCandleTs: Math.max(Number(cur.initialBaselineCandleTs || 0), armBaselineCandleTs) }
+      : {}),
+    newEvent: {
+      event: 'AUTO_TOGGLE',
+      details: {
+        perpAutoMode: nextPerp,
+        sniperAutoPilotArmed: nextSniper,
+        optionsAutoPilotArmed: nextOptions,
+        autoHedgeShieldArmed: nextHedge,
+        autoRegimeEnabled: nextAutoRegime,
+        ...(isArmingSniper ? { initialBaselineCandleTs: armBaselineCandleTs } : {}),
+      },
+    },
+  }), clientLabel || 'client');
+
+  // Persist Auto-Hedge & Auto-Regime immediately into ~/.deltaai-data/config.json for PM2 restarts
+  saveCloudConfig({
+    autoHedgeShieldArmed: nextHedge,
+    autoRegimeEnabled: nextAutoRegime,
+  });
+
+  res.json({ success: true, state: updated });
+});
+
+app.post('/api/control-state/reset-kill-switch', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const { clientLabel } = req.body || {};
+  const curSession = getCurrentSessionDate();
+  const updated = saveControlState((cur) => ({
+    killSwitchActive: false,
+    threeSlLocked: false,
+    consecutiveSlCount: 0,
+    lastStopLossTs: 0,
+    lastTakeProfitTs: 0,
+    slTimestamps24h: [],
+    killSwitchActivatedAt: null,
+    newEvent: {
+      event: 'KILL_SWITCH_RESET',
+      details: { resetBy: clientLabel || 'client' },
+    },
+  }), clientLabel || 'client');
+
+  saveCloudConfig({
+    isKillSwitchActive: false,
+    circuitBreakerTripped: false,
+    circuitBreakerReason: null,
+    manualHardLock: false,
+    consecutiveLosses: 0,
+    killSwitchSessionDate: curSession,
+  });
+
+  appendCloudAuditLog({
+    type: 'KILL_SWITCH_RESET',
+    category: 'CIRCUIT_BREAKER',
+    title: 'KILL SWITCH & CIRCUIT BREAKER RESET',
+    message: `Kill Switch deactivated and reset by ${clientLabel || 'client'}. Consecutive losses cleared to 0.`,
+    timestamp: Date.now(),
+    mode: 'LIVE',
+  });
+
+  res.json({ success: true, ok: true, state: updated });
+});
+
+app.get('/api/settings', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  const cfg = loadCloudConfig();
+  const curSession = getCurrentSessionDate();
+  const nextNormalisationTs = getNextNormalisationTimestamp();
+  res.json({
+    success: true,
+    settings: {
+      ...cfg,
+      currentSessionDate: curSession,
+      nextNormalisationTs,
+    },
+  });
+});
+
+app.post('/api/settings', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const body = req.body || {};
+  const clientLabel = body.clientLabel || 'web-settings';
+  const curSession = getCurrentSessionDate();
+  const nextNormalisationTs = getNextNormalisationTimestamp();
+
+  const isResetting =
+    Boolean(body.resetKillSwitch) ||
+    (body.isKillSwitchActive === false && body.circuitBreakerTripped === false);
+
+  if (isResetting) {
+    const saved = saveCloudConfig({
+      isKillSwitchActive: false,
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      manualHardLock: false,
+      consecutiveLosses: 0,
+      killSwitchSessionDate: curSession,
+      ...(body.lotConfig ? { lotConfig: body.lotConfig } : {}),
+      ...(body.allocationMode ? { allocationMode: body.allocationMode } : {}),
+      ...(body.fixedLots !== undefined ? { fixedLots: Number(body.fixedLots) } : {}),
+    });
+
+    saveControlState((cur) => ({
+      killSwitchActive: false,
+      threeSlLocked: false,
+      consecutiveSlCount: 0,
+      lastStopLossTs: 0,
+      lastTakeProfitTs: 0,
+      slTimestamps24h: [],
+      killSwitchActivatedAt: null,
+      newEvent: {
+        event: 'KILL_SWITCH_RESET',
+        details: { resetBy: clientLabel },
+      },
+    }), clientLabel);
+
+    appendCloudAuditLog({
+      type: 'KILL_SWITCH_RESET',
+      category: 'CIRCUIT_BREAKER',
+      title: 'KILL SWITCH & CIRCUIT BREAKER RESET',
+      message: 'Kill Switch and 24h Circuit Breaker deactivated and reset by user. Consecutive loss counter cleared to 0.',
+      timestamp: Date.now(),
+      mode: 'LIVE',
+    });
+
+    return res.json({
+      success: true,
+      ok: true,
+      message: 'Kill Switch and Circuit Breaker successfully deactivated and reset.',
+      settings: {
+        ...saved,
+        currentSessionDate: curSession,
+        nextNormalisationTs,
+      },
+    });
+  }
+
+  const patch: any = {};
+  if (body.isKillSwitchActive !== undefined) {
+    patch.isKillSwitchActive = Boolean(body.isKillSwitchActive);
+    if (patch.isKillSwitchActive) {
+      patch.manualHardLock = body.manualHardLock !== undefined ? Boolean(body.manualHardLock) : true;
+      patch.killSwitchSessionDate = curSession;
+    }
+  }
+  if (body.circuitBreakerTripped !== undefined) {
+    patch.circuitBreakerTripped = Boolean(body.circuitBreakerTripped);
+    if (body.circuitBreakerReason !== undefined) {
+      patch.circuitBreakerReason = body.circuitBreakerReason;
+    }
+  }
+  if (body.manualHardLock !== undefined) patch.manualHardLock = Boolean(body.manualHardLock);
+  if (body.consecutiveLosses !== undefined) patch.consecutiveLosses = Number(body.consecutiveLosses);
+  if (body.killSwitchSessionDate !== undefined) patch.killSwitchSessionDate = String(body.killSwitchSessionDate);
+  if (body.lotConfig !== undefined) patch.lotConfig = body.lotConfig;
+  if (body.capitalAllocationMode !== undefined) patch.capitalAllocationMode = body.capitalAllocationMode;
+  if (body.allocationMode !== undefined) patch.allocationMode = body.allocationMode;
+  if (body.lotSizeByPair !== undefined) patch.lotSizeByPair = body.lotSizeByPair;
+  if (body.fixedLots !== undefined) patch.fixedLots = Number(body.fixedLots);
+  if (body.maxDailyLossPct !== undefined) patch.maxDailyLossPct = Number(body.maxDailyLossPct);
+  if (body.autoHedgeTriggerR !== undefined) {
+    patch.autoHedgeTriggerR = clampAutoHedgeTriggerR(body.autoHedgeTriggerR);
+  }
+  if (body.newsMacroBlackoutGuard !== undefined) {
+    patch.newsMacroBlackoutGuard = Boolean(body.newsMacroBlackoutGuard);
+  }
+  if (patch.isKillSwitchActive === true) {
+    patch.autoPilotByPair = { ...DEFAULT_AUTO_PILOT_BY_PAIR };
+  }
+
+  const updated = saveCloudConfig(patch);
+
+  if (patch.isKillSwitchActive !== undefined) {
+    saveControlState((cur) => ({
+      killSwitchActive: patch.isKillSwitchActive,
+      killSwitchActivatedAt: patch.isKillSwitchActive ? new Date().toISOString() : null,
+      ...(patch.isKillSwitchActive ? { perpAutoMode: false, sniperAutoPilotArmed: false } : {}),
+      newEvent: {
+        event: patch.isKillSwitchActive ? 'KILL_SWITCH_ACTIVATED' : 'KILL_SWITCH_DEACTIVATED',
+        details: { manualHardLock: patch.manualHardLock },
+      },
+    }), clientLabel);
+  }
+
+  res.json({
+    success: true,
+    ok: true,
+    settings: {
+      ...updated,
+      currentSessionDate: curSession,
+      nextNormalisationTs,
+    },
+  });
+});
+
+app.post('/api/control-state/kill-switch', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const { active, confirmReset, manualHardLock, clientLabel } = req.body || {};
+  const current = loadControlState();
+  const curSession = getCurrentSessionDate();
+  if (active === false && !confirmReset) {
+    return res.status(400).json({ success: false, error: 'Deactivating Kill Switch requires confirmReset: true' });
+  }
+  const shouldActivate = Boolean(active);
+  const updated = saveControlState((cur) => ({
+    killSwitchActive: shouldActivate,
+    killSwitchActivatedAt: shouldActivate ? new Date().toISOString() : null,
+    ...(shouldActivate ? { perpAutoMode: false, sniperAutoPilotArmed: false, optionsAutoPilotArmed: false } : {}),
+    newEvent: {
+      event: shouldActivate ? 'KILL_SWITCH_ACTIVATED' : 'KILL_SWITCH_DEACTIVATED',
+      details: { active: shouldActivate },
+    },
+  }), clientLabel || 'client');
+
+  if (shouldActivate) {
+    saveCloudConfig({
+      isKillSwitchActive: true,
+      manualHardLock: manualHardLock !== undefined ? Boolean(manualHardLock) : true,
+      killSwitchSessionDate: curSession,
+      autoPilotByPair: { ...DEFAULT_AUTO_PILOT_BY_PAIR },
+    });
+  } else {
+    saveCloudConfig({
+      isKillSwitchActive: false,
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      manualHardLock: false,
+      consecutiveLosses: 0,
+      killSwitchSessionDate: curSession,
+    });
+  }
+
+  if (shouldActivate) {
+    try {
+      const creds = resolveDeltaApiCredentials(req);
+      if (creds.hasCredentials && creds.apiKey && creds.apiSecret) {
+        const method = 'DELETE';
+        const requestPath = '/v2/orders/all';
+        const timestamp = Math.floor(Date.now() / 1000).toString();
+        const signaturePayload = method + timestamp + requestPath + '';
+        const signature = crypto.createHmac('sha256', creds.apiSecret).update(signaturePayload).digest('hex');
+        await deltaFetch('https://api.india.delta.exchange' + requestPath, {
+          method: 'DELETE',
+          headers: {
+            'api-key': creds.apiKey,
+            timestamp,
+            signature,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+        });
+      }
+    } catch (err) {
+      console.warn('[KillSwitch] Error canceling orders on Delta:', err);
+    }
+  }
+
+  res.json({ success: true, state: updated });
+});
+
+app.post('/api/delta/emergency-close', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const { activateKillSwitch, symbol } = req.body || {};
+  const shouldKill = Boolean(activateKillSwitch);
+
+  if (shouldKill) {
+    saveControlState((cur) => ({
+      killSwitchActive: true,
+      killSwitchActivatedAt: new Date().toISOString(),
+      perpAutoMode: false,
+      sniperAutoPilotArmed: false,
+      optionsAutoPilotArmed: false,
+      newEvent: {
+        event: 'EMERGENCY_KILL_ACTIVATED',
+        details: { symbol: symbol || 'ALL' },
+      },
+    }), 'server-emergency-close');
+  }
+
+  const creds = resolveDeltaApiCredentials(req);
+  if (!creds.hasCredentials || !creds.apiKey || !creds.apiSecret) {
+    if (shouldKill) {
+      return res.json({
+        ok: true,
+        killSwitchActive: true,
+        closedPositions: [],
+        cancelledOrders: [],
+        message: 'Kill switch activated successfully (no live API credentials configured for exchange orders)',
+      });
+    }
+    return res.status(400).json({ ok: false, error: 'No valid Delta API credentials found for emergency close' });
+  }
+
+  const baseUrl = creds.environment === 'TESTNET' ? 'https://cdn-ind.testnet.deltaex.org' : 'https://api.india.delta.exchange';
+  const closedPositions: any[] = [];
+  const cancelledOrders: any[] = [];
+  const errors: string[] = [];
+
+  try {
+    const posPath = '/v2/positions/margined';
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const sigPayloadGet = 'GET' + timestamp + posPath + '';
+    const sigGet = crypto.createHmac('sha256', creds.apiSecret).update(sigPayloadGet).digest('hex');
+
+    const posRes = await deltaFetch(`${baseUrl}${posPath}`, {
+      method: 'GET',
+      headers: {
+        'api-key': creds.apiKey,
+        timestamp,
+        signature: sigGet,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(20000),
+    });
+
+    const posJson: any = await posRes.json().catch(() => null);
+    const positionsList = Array.isArray(posJson?.result) ? posJson.result : (Array.isArray(posJson) ? posJson : []);
+
+    const targetSymbolNorm = symbol ? String(symbol).toUpperCase().replace(/USDT$/, 'USD') : '';
+
+    for (const p of positionsList) {
+      const posSize = Number(p.size || p.contracts || 0);
+      if (posSize === 0) continue;
+      const pSymbol = String(p.product_symbol || p.symbol || '').toUpperCase();
+      const pId = Number(p.product_id);
+
+      const matchesSymbol = !symbol || 
+        pSymbol.includes(targetSymbolNorm) || 
+        targetSymbolNorm.includes(pSymbol) || 
+        (symbol === 'BTCUSD' && (pSymbol.includes('BTC')));
+
+      if (matchesSymbol) {
+        if (!Number.isFinite(pId) || pId <= 0) continue;
+        const closeSide = posSize > 0 ? 'sell' : 'buy';
+        const absSize = Math.abs(posSize);
+
+        const orderPayload = {
+          product_id: pId,
+          size: absSize,
+          side: closeSide,
+          order_type: 'market_order',
+          reduce_only: true,
+        };
+
+        const orderPath = '/v2/orders';
+        const ordTs = Math.floor(Date.now() / 1000).toString();
+        const bodyStr = JSON.stringify(orderPayload);
+        const sigPayloadPost = 'POST' + ordTs + orderPath + bodyStr;
+        const sigPost = crypto.createHmac('sha256', creds.apiSecret).update(sigPayloadPost).digest('hex');
+
+        try {
+          const ordRes = await deltaFetch(`${baseUrl}${orderPath}`, {
+            method: 'POST',
+            headers: {
+              'api-key': creds.apiKey,
+              timestamp: ordTs,
+              signature: sigPost,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: bodyStr,
+            signal: AbortSignal.timeout(20000),
+          });
+          const ordJson: any = await ordRes.json().catch(() => null);
+          if (ordRes.ok && ordJson?.success !== false) {
+            closedPositions.push({ product_id: pId, product_symbol: pSymbol, size: posSize, result: ordJson?.result });
+          } else {
+            errors.push(ordJson?.error?.message || ordJson?.message || `Failed to close position for ${pSymbol}`);
+          }
+        } catch (err: any) {
+          errors.push(err?.message || `Network error closing position for ${pSymbol}`);
+        }
+      }
+    }
+
+    const productIdsToCancel = new Set<number>();
+    for (const p of positionsList) {
+      if (Number(p.product_id) > 0) productIdsToCancel.add(Number(p.product_id));
+    }
+    productIdsToCancel.add(27);
+
+    for (const pId of productIdsToCancel) {
+      const delPath = '/v2/orders/all';
+      const delTs = Math.floor(Date.now() / 1000).toString();
+      const delBody = JSON.stringify({
+        product_id: pId,
+        cancel_limit_orders: true,
+        cancel_stop_orders: true,
+      });
+      const sigPayloadDel = 'DELETE' + delTs + delPath + delBody;
+      const sigDel = crypto.createHmac('sha256', creds.apiSecret).update(sigPayloadDel).digest('hex');
+
+      try {
+        const delRes = await deltaFetch(`${baseUrl}${delPath}`, {
+          method: 'DELETE',
+          headers: {
+            'api-key': creds.apiKey,
+            timestamp: delTs,
+            signature: sigDel,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: delBody,
+          signal: AbortSignal.timeout(20000),
+        });
+        const delJson: any = await delRes.json().catch(() => null);
+        if (delRes.ok) {
+          cancelledOrders.push({ product_id: pId, result: delJson?.result || 'Cancelled' });
+        }
+      } catch (err: any) {}
+    }
+
+    if (errors.length > 0 && closedPositions.length === 0 && !shouldKill) {
+      return res.status(502).json({ ok: false, error: errors.join('; ') });
+    }
+
+    return res.json({
+      ok: true,
+      closedPositions,
+      cancelledOrders,
+      killSwitchActive: shouldKill,
+      message: shouldKill 
+        ? 'Emergency Kill activated: all positions flattened and orders cancelled.' 
+        : `Position closed successfully (${closedPositions.length} closed, ${cancelledOrders.length} order groups cleared).`,
+    });
+  } catch (err: any) {
+    return res.status(502).json({ ok: false, error: err?.message || 'Emergency close execution failed' });
+  }
+});
+
+app.post('/api/control-state/reset-3sl', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const { acknowledge, clientLabel } = req.body || {};
+  if (!acknowledge) {
+    return res.status(400).json({ success: false, error: 'Requires acknowledge: true to reset 3-SL lock' });
+  }
+
+  const updated = saveControlState((cur) => ({
+    consecutiveSlCount: 0,
+    threeSlLocked: false,
+    lastStopLossTs: 0,
+    slTimestamps24h: [],
+    newEvent: {
+      event: 'RESET_3SL_LOCK',
+      details: { previousCount: cur.consecutiveSlCount },
+    },
+  }), clientLabel || 'client');
+
+  res.json({ success: true, state: updated });
+});
+
+app.post('/api/control-state/sniper-mode', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const { sniperStrategyMode, autoRegimeEnabled, autoRegimeReason, clientLabel } = req.body || {};
+  if (
+    sniperStrategyMode !== 'UNIFIED_MTF_PULLBACK' &&
+    sniperStrategyMode !== 'CAMARILLA_SNAPBACK_25' &&
+    sniperStrategyMode !== 'EMA_9_21_MOMENTUM_5M'
+  ) {
+    return res.status(400).json({
+      success: false,
+      error: 'Invalid sniperStrategyMode. Expected UNIFIED_MTF_PULLBACK, CAMARILLA_SNAPBACK_25, or EMA_9_21_MOMENTUM_5M.',
+    });
+  }
+
+  const updated = saveControlState((cur) => ({
+    sniperStrategyMode,
+    ...(typeof autoRegimeEnabled === 'boolean' ? { autoRegimeEnabled } : {}),
+    ...(typeof autoRegimeReason === 'string' ? { autoRegimeLastRoutedReason: autoRegimeReason } : {}),
+    newEvent: {
+      event: 'SNIPER_STRATEGY_MODE_CHANGED',
+      details: {
+        sniperStrategyMode,
+        autoRegimeEnabled: typeof autoRegimeEnabled === 'boolean' ? autoRegimeEnabled : cur.autoRegimeEnabled,
+        autoRegimeReason,
+      },
+    },
+  }), clientLabel || 'client');
+
+  // Persist active strategy mode & autoRegimeEnabled into ~/.deltaai-data/config.json for PM2 restarts
+  saveCloudConfig({
+    activeStrategyMode: sniperStrategyMode,
+    sniperStrategyMode,
+    ...(typeof autoRegimeEnabled === 'boolean' ? { autoRegimeEnabled } : {}),
+  });
+
+  res.json({ success: true, state: updated });
+});
+
+app.post('/api/control-state/counter-trend', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const { allowCounterTrendScalps, clientLabel } = req.body || {};
+  if (typeof allowCounterTrendScalps !== 'boolean') {
+    return res.status(400).json({
+      success: false,
+      error: 'Invalid allowCounterTrendScalps. Expected boolean.',
+    });
+  }
+
+  const safeLabel =
+    typeof clientLabel === 'string' && clientLabel.trim().length > 0
+      ? clientLabel.trim().slice(0, 64)
+      : 'client';
+
+  const updated = saveControlState(() => ({
+    allowCounterTrendScalps,
+    newEvent: {
+      event: 'COUNTER_TREND_SCALPS_CHANGED',
+      details: { allowCounterTrendScalps },
+    },
+  }), safeLabel);
+
+  res.json({ success: true, state: updated });
+});
 
 const AUTOPILOT_STATE_PATH = path.join(DATA_DIR, 'autopilot-state.json');
 
@@ -3991,6 +5625,81 @@ app.get('/api/options/autopilot-state', handleGetAutoPilotState);
 app.post('/api/options/autopilot-state', handlePostAutoPilotState);
 app.get('/api/delta/autopilot-state', handleGetAutoPilotState);
 app.post('/api/delta/autopilot-state', handlePostAutoPilotState);
+
+app.post('/api/autopilot/toggle', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const { pair, armed } = req.body || {};
+  if (!pair || typeof pair !== 'string' || !pair.trim()) {
+    return res.status(400).json({ success: false, error: 'Missing required "pair" field' });
+  }
+  const canonicalPair = normalizePairKey(pair);
+  const isArmed = Boolean(armed);
+  const ctrl = loadControlState();
+  const cfg = loadCloudConfig();
+  if (isArmed) {
+    if (ctrl.killSwitchActive || cfg.isKillSwitchActive) {
+      return res.status(403).json({
+        success: false,
+        error: 'KILL_SWITCH_ACTIVE: Reset Kill Switch before arming Auto-Pilot',
+        autoPilotByPair: normalizeAutoPilotMap(cfg.autoPilotByPair),
+      });
+    }
+    if (ctrl.threeSlLocked || Number(ctrl.consecutiveSlCount || 0) >= 3) {
+      return res.status(403).json({
+        success: false,
+        error: '3_SL_LOCK: Reset 3-SL Lock before arming Auto-Pilot',
+        autoPilotByPair: normalizeAutoPilotMap(cfg.autoPilotByPair),
+      });
+    }
+  }
+  const currentMap = normalizeAutoPilotMap(cfg.autoPilotByPair);
+  const nextMap: Record<string, boolean> = {
+    ...currentMap,
+    [canonicalPair]: isArmed,
+  };
+  saveCloudConfig({ autoPilotByPair: nextMap });
+  saveControlState((cur) => ({
+    newEvent: {
+      event: 'AUTO_PILOT_PAIR_TOGGLE',
+      details: {
+        symbol: canonicalPair,
+        pair: canonicalPair,
+        armed: isArmed,
+        message: `${canonicalPair} Auto-Pilot ${isArmed ? 'ARMED (Independent)' : 'DISARMED (Independent)'}`,
+      },
+    },
+  }), 'autopilot-pair-toggle');
+  res.json({ success: true, pair: canonicalPair, armed: isArmed, autoPilotByPair: nextMap });
+});
+
+app.get('/api/autopilot/state', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const cfg = loadCloudConfig();
+  res.json({
+    success: true,
+    autoPilotByPair: normalizeAutoPilotMap(cfg.autoPilotByPair),
+  });
+});
+app.get('/api/delta/auto-engine/status', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const ctrl = loadControlState();
+  const cfg = loadCloudConfig();
+  const autoPilotByPair = normalizeAutoPilotMap(cfg.autoPilotByPair);
+  const armedPairs = Object.keys(autoPilotByPair).filter((k) => autoPilotByPair[k] === true);
+  res.json({
+    success: true,
+    status: {
+      ...getServerAutoEngineStatus(),
+      autoPilotByPair,
+      armedPairs,
+      perpAutoMode: armedPairs.length > 0,
+      tradingMode: 'LIVE',
+      killSwitchActive: Boolean(ctrl?.killSwitchActive),
+      threeSlLocked: Boolean(ctrl?.threeSlLocked),
+      allowCounterTrendScalps: Boolean(ctrl?.allowCounterTrendScalps),
+    },
+  });
+});
 
 // Auto-Pilot 24-Hour Execution Heartbeat & Near-Miss Audit Telemetry
 export interface AutoPilotTelemetryEntry {
@@ -4312,12 +6021,17 @@ app.get('/api/delta/trade-history', async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   const { apiKey, apiSecret, hasCredentials } = resolveDeltaApiCredentials(req);
   if (!hasCredentials || !apiKey || !apiSecret) {
-    return res.json({ success: true, tradeHistory: [] });
+    return res.json({ success: true, count: 0, tradeHistory: [], fills: [], upstreamOk: false, lastSyncedAt: Date.now() });
   }
   const syncResult = await fetchAndMergeDeltaFillsHistory(apiKey, apiSecret, true);
   return res.json({
     success: true,
+    count: syncResult.mergedHistory.length,
     tradeHistory: syncResult.mergedHistory,
+    fills: syncResult.mergedHistory,
+    upstreamOk: syncResult.upstreamOk,
+    lastSyncedAt: syncResult.lastSyncedAt,
+    error: syncResult.error || null,
   });
 });
 
@@ -4326,7 +6040,7 @@ app.post('/api/delta/trade-history', (_req: Request, res: Response) => {
   return res.json({ success: true, stateless: true });
 });
 
-// Stateless Delta Exchange India /v2/fills fetcher (zero server caching, zero disk hydration)
+// Stateless Delta Exchange India /v2/fills + /v2/orders/history fetcher (parallel IPv4 keep-alive)
 const deltaFillsHistoryCache = new Map<string, any>();
 
 async function fetchAndMergeDeltaFillsHistory(
@@ -4357,20 +6071,28 @@ async function fetchAndMergeDeltaFillsHistory(
   }
 
   try {
-    const fillsRes = await fetchSignedDeltaGetEndpoint(
-      cleanKey,
-      cleanSecret,
-      '/v2/fills?page_size=100',
-      0
-    );
+    // Query /v2/fills?page_size=50 and /v2/orders/history?page_size=50 concurrently over IPv4 keep-alive
+    const [fillsSettled, ordersHistorySettled] = await Promise.allSettled([
+      fetchSignedDeltaGetEndpoint(cleanKey, cleanSecret, '/v2/fills?page_size=50', 0),
+      fetchSignedDeltaGetEndpoint(cleanKey, cleanSecret, '/v2/orders/history?page_size=50', 0),
+    ]);
 
-    if (fillsRes && fillsRes.ok && Array.isArray(fillsRes.json?.result)) {
-      const normalizedFills = normalizeDeltaExchangeFills(fillsRes.json.result);
+    const fillsRes = fillsSettled.status === 'fulfilled' ? fillsSettled.value : null;
+    const ordersHistoryRes = ordersHistorySettled.status === 'fulfilled' ? ordersHistorySettled.value : null;
+
+    const fillsOk = Boolean(fillsRes && fillsRes.ok && Array.isArray(fillsRes.json?.result));
+    const ordersOk = Boolean(ordersHistoryRes && ordersHistoryRes.ok && Array.isArray(ordersHistoryRes.json?.result));
+
+    if (fillsOk || ordersOk) {
+      const normalizedFills = fillsOk ? normalizeDeltaExchangeFills(fillsRes!.json.result) : [];
+      const normalizedOrders = ordersOk ? normalizeDeltaOrderHistory(ordersHistoryRes!.json.result) : [];
+      const merged = mergeTradesDeduplicated(normalizedFills, normalizedOrders);
+
       return {
         cached: false,
         upstreamOk: true,
-        fetchedCount: normalizedFills.length,
-        mergedHistory: normalizedFills,
+        fetchedCount: merged.length,
+        mergedHistory: merged,
         lastSyncedAt: now,
       };
     }
@@ -4378,7 +6100,9 @@ async function fetchAndMergeDeltaFillsHistory(
     const errMsg =
       fillsRes?.json?.error?.message ||
       fillsRes?.json?.error?.code ||
-      `Delta /v2/fills returned HTTP ${fillsRes?.status || 502}`;
+      ordersHistoryRes?.json?.error?.message ||
+      ordersHistoryRes?.json?.error?.code ||
+      `Delta trade history returned HTTP ${fillsRes?.status || ordersHistoryRes?.status || 502}`;
     return {
       cached: false,
       upstreamOk: false,
@@ -4394,7 +6118,7 @@ async function fetchAndMergeDeltaFillsHistory(
       fetchedCount: 0,
       mergedHistory: [],
       lastSyncedAt: now,
-      error: err?.message || 'Failed to fetch Delta Exchange /v2/fills',
+      error: err?.message || 'Failed to fetch Delta Exchange /v2/fills and /v2/orders/history',
     };
   }
 }
@@ -4440,6 +6164,789 @@ app.get('/api/delta/fills-history', generalApiLimiter.middleware('fills history 
     lastSyncedAt: syncResult.lastSyncedAt,
     error: syncResult.error || null,
   });
+});
+
+// Canonical INR/USD exchange rate for Delta Exchange India ledger conversion (1 USD = 85 INR)
+const CANONICAL_USD_INR_RATE = 85;
+
+// Cache for GET /api/delta/history-pnl and /api/delta/pnl-30d to avoid hitting Delta API rate limits
+interface HistoryPnlCacheEntry {
+  fetchedAt: number;
+  data: any;
+}
+const historyPnlCache = new Map<string, HistoryPnlCacheEntry>();
+const pnl30dCache = new Map<string, HistoryPnlCacheEntry>();
+
+function convertDeltaLedgerAmountToUsd(rawAmount: number, record: any, fxRate = CANONICAL_USD_INR_RATE): number {
+  if (!Number.isFinite(rawAmount) || rawAmount === 0) return 0;
+  const assetSym = String(
+    record?.asset_symbol ||
+      record?.asset?.symbol ||
+      record?.settling_asset_symbol ||
+      record?.currency ||
+      record?.margin_asset ||
+      record?.meta?.asset_symbol ||
+      ''
+  )
+    .trim()
+    .toUpperCase();
+  if (assetSym === 'INR') {
+    return rawAmount / (fxRate > 0 ? fxRate : CANONICAL_USD_INR_RATE);
+  }
+  return rawAmount;
+}
+
+function isSyntheticOrZeroClosedTrade(trade: any): boolean {
+  if (!trade || typeof trade !== 'object') return true;
+  const size = Math.abs(Number(trade.size ?? trade.contracts ?? 0));
+  const pnl = Number(trade.realisedPnl ?? trade.realized_pnl ?? 0);
+  const entryPx = Number(trade.entryPrice ?? 0);
+  const exitPx = Number(trade.exitPrice ?? 0);
+  const reason = String(trade.reason || '').toUpperCase();
+
+  // Exclude [CLOSED_EXCHANGE_SYNC] synthetic logs with 0 size or $0.00 PnL
+  if (reason.includes('CLOSED_EXCHANGE_SYNC') && (size === 0 || Math.abs(pnl) < 1e-6)) {
+    return true;
+  }
+  // Exclude zero-size records
+  if (!Number.isFinite(size) || size <= 0) {
+    return true;
+  }
+  // Exclude duplicate / opening fill records with identical entry/exit and $0.00 realized PnL
+  if (Math.abs(pnl) < 1e-6 && entryPx > 0 && exitPx > 0 && Math.abs(entryPx - exitPx) < 1e-6) {
+    return true;
+  }
+  return false;
+}
+
+async function buildAuthoritativeDelta30dLedger(
+  activeKey: string,
+  activeSecret: string,
+  requestedDays = 30,
+  forceRefresh = false
+) {
+  const safeDays = Math.min(90, Math.max(1, Math.round(requestedDays || 30)));
+  const cacheKey = `${activeKey}:${safeDays}`;
+  if (!forceRefresh && historyPnlCache.has(cacheKey)) {
+    const cached = historyPnlCache.get(cacheKey)!;
+    if (Date.now() - cached.fetchedAt < 90_000) {
+      return cached.data;
+    }
+  }
+
+  const nowMs = Date.now();
+  const startTimeMs = nowMs - safeDays * 86400 * 1000;
+  const startTimeMicros = startTimeMs * 1000;
+  const endTimeMicros = nowMs * 1000;
+  const activeRate = CANONICAL_USD_INR_RATE;
+
+  const parseTimestampMs = (raw: any): number | null => {
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      if (raw > 1e14) return Math.floor(raw / 1000); // microseconds
+      if (raw > 1e11) return Math.floor(raw); // milliseconds
+      if (raw > 1e8) return Math.floor(raw * 1000); // seconds
+      return null;
+    }
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      if (/^\d+(\.\d+)?$/.test(trimmed)) {
+        const num = Number(trimmed);
+        if (Number.isFinite(num) && num > 0) {
+          if (num > 1e14) return Math.floor(num / 1000);
+          if (num > 1e11) return Math.floor(num);
+          if (num > 1e8) return Math.floor(num * 1000);
+        }
+      }
+      const parsed = Date.parse(trimmed);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    return null;
+  };
+
+  const getFormattedDateKey = (ms: number, tz: 'Asia/Kolkata' | 'UTC'): string => {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date(ms));
+    const y = parts.find((p) => p.type === 'year')?.value || '1970';
+    const m = parts.find((p) => p.type === 'month')?.value || '01';
+    const d = parts.find((p) => p.type === 'day')?.value || '01';
+    return `${y}-${m}-${d}`;
+  };
+
+  let lastError: string | null = null;
+
+  // 1. Paginate GET /v2/fills (up to 10 pages / 500 fills) AND GET /v2/wallet/transactions
+  //    (transaction_types=realized_pnl,commission,funding) concurrently over IPv4 keep-alive
+  const fetchPaginatedFills = async (): Promise<any[]> => {
+    const dedupedFills = new Map<string, any>();
+    let cursor: string | undefined = undefined;
+    let pages = 0;
+
+    while (pages < 10 && dedupedFills.size < 500) {
+      pages++;
+      const q = new URLSearchParams({
+        page_size: '50',
+        start_time: String(startTimeMicros),
+        end_time: String(endTimeMicros),
+      });
+      if (cursor) q.set('after', cursor);
+
+      const res = await fetchSignedDeltaGetEndpoint(activeKey, activeSecret, `/v2/fills?${q.toString()}`, 0).catch(
+        (err: any) => {
+          lastError = err?.message || 'Error querying /v2/fills';
+          return null;
+        }
+      );
+
+      if (!res || !res.ok || !Array.isArray(res.json?.result)) {
+        if (res?.json?.error?.message) lastError = res.json.error.message;
+        else if (res?.status && !res.ok) lastError = `Delta /v2/fills returned HTTP ${res.status}`;
+        break;
+      }
+
+      const batch: any[] = res.json.result;
+      if (batch.length === 0) break;
+
+      let addedThisPage = 0;
+      for (const fill of batch) {
+        const fid = String(fill?.id ?? fill?.fill_id ?? '').trim();
+        const fallbackKey = `${fill?.order_id || ''}:${fill?.product_id || ''}:${fill?.created_at || ''}:${fill?.price || ''}:${fill?.size || ''}`;
+        const key = fid || fallbackKey;
+        if (!dedupedFills.has(key)) {
+          dedupedFills.set(key, fill);
+          addedThisPage++;
+        }
+        if (dedupedFills.size >= 500) break;
+      }
+
+      const meta = res.json?.meta;
+      const nextAfter = meta?.after || meta?.next_cursor;
+      if (!nextAfter || String(nextAfter) === String(cursor) || addedThisPage === 0 || batch.length < 50) {
+        break;
+      }
+      cursor = String(nextAfter);
+    }
+
+    return Array.from(dedupedFills.values());
+  };
+
+  const fetchPaginatedWalletTransactions = async (): Promise<any[]> => {
+    const dedupedTx = new Map<string, any>();
+    let cursor: string | undefined = undefined;
+    let pages = 0;
+
+    while (pages < 10 && dedupedTx.size < 500) {
+      pages++;
+      const q = new URLSearchParams({
+        page_size: '50',
+        transaction_types: 'realized_pnl,commission,funding',
+        start_time: String(startTimeMicros),
+        end_time: String(endTimeMicros),
+      });
+      if (cursor) q.set('after', cursor);
+
+      const res = await fetchSignedDeltaGetEndpoint(
+        activeKey,
+        activeSecret,
+        `/v2/wallet/transactions?${q.toString()}`,
+        0
+      ).catch(() => null);
+
+      if (!res || !res.ok || !Array.isArray(res.json?.result)) break;
+
+      const batch: any[] = res.json.result;
+      if (batch.length === 0) break;
+
+      let addedThisPage = 0;
+      let anyInsideWindow = false;
+      for (const tx of batch) {
+        const txMs = parseTimestampMs(tx?.created_at ?? tx?.timestamp);
+        if (txMs !== null && txMs < startTimeMs) {
+          continue;
+        }
+        anyInsideWindow = true;
+        const tid = String(tx?.id ?? tx?.transaction_id ?? '').trim();
+        const fallbackKey = `${tx?.transaction_type || tx?.type || ''}:${tx?.created_at || ''}:${tx?.amount || ''}:${tx?.product_id || ''}`;
+        const key = tid || fallbackKey;
+        if (!dedupedTx.has(key)) {
+          dedupedTx.set(key, tx);
+          addedThisPage++;
+        }
+        if (dedupedTx.size >= 500) break;
+      }
+
+      const meta = res.json?.meta;
+      const nextAfter = meta?.after || meta?.next_cursor;
+      if (!nextAfter || String(nextAfter) === String(cursor) || addedThisPage === 0 || !anyInsideWindow || batch.length < 50) {
+        break;
+      }
+      cursor = String(nextAfter);
+    }
+
+    return Array.from(dedupedTx.values());
+  };
+
+  const [fillsSettled, txSettled, livePosSettled] = await Promise.allSettled([
+    fetchPaginatedFills(),
+    fetchPaginatedWalletTransactions(),
+    fetchNormalizedDeltaPositionsAndPnl(activeKey, activeSecret, { skipOpenOrders: true, fastMode: true }).catch(
+      () => null
+    ),
+  ]);
+
+  const allRawFills = fillsSettled.status === 'fulfilled' ? fillsSettled.value : [];
+  const allRawTransactions = txSettled.status === 'fulfilled' ? txSettled.value : [];
+  const livePosSnap = livePosSettled.status === 'fulfilled' ? livePosSettled.value : null;
+
+  const floatingUnrealizedPnlUsd = Number(
+    (livePosSnap?.ok ? livePosSnap.totalUnrealizedPnlUsd : 0) || 0
+  );
+  const walletEquityUsd = Number(cachedLiveWalletSnapshot.totalEquityUsd || 0);
+  const walletEquityInr = +(walletEquityUsd * activeRate).toFixed(2);
+  const baselineEquityForRoi = walletEquityUsd > 0 ? walletEquityUsd : 100;
+
+  // Build consecutive 30-day calendar buckets for both IST (Asia/Kolkata) and UTC
+  const dailyBucketsIST: Record<string, any> = {};
+  const dailyBucketsUTC: Record<string, any> = {};
+
+  for (let i = safeDays - 1; i >= 0; i--) {
+    const targetMs = nowMs - i * 86400 * 1000;
+    const kIST = getFormattedDateKey(targetMs, 'Asia/Kolkata');
+    const kUTC = getFormattedDateKey(targetMs, 'UTC');
+    const makeEmptyBucket = (dateKey: string) => ({
+      date: dateKey,
+      realizedPnlUsd: 0,
+      feesUsd: 0,
+      fundingUsd: 0,
+      netPnlUsd: 0,
+      netPnlInr: 0,
+      roiPct: 0,
+      tradesCount: 0,
+      wins: 0,
+      losses: 0,
+    });
+    if (!dailyBucketsIST[kIST]) dailyBucketsIST[kIST] = makeEmptyBucket(kIST);
+    if (!dailyBucketsUTC[kUTC]) dailyBucketsUTC[kUTC] = makeEmptyBucket(kUTC);
+  }
+
+  // Load audit-log.json, persisted trades.json, and config.json to tag every fill with its true strategy name
+  const auditLogs = loadCloudAuditLogs();
+  const persistedTrades = loadCloudTradeHistory();
+  const activeCfg = loadCloudConfig();
+
+  const resolveCanonicalStrategyName = (rawText: string, symbol: string, size: number, pnlUsd: number): string => {
+    const sym = String(symbol || '').trim().toUpperCase();
+    const text = String(rawText || '').toUpperCase();
+
+    if (
+      sym.startsWith('C-') ||
+      sym.startsWith('P-') ||
+      text.includes('OPTIONS LAB') ||
+      text.includes('OPTIONS_LAB') ||
+      text.includes('COVERED PUT') ||
+      text.includes('COVERED CALL') ||
+      text.includes('IRON CONDOR') ||
+      text.includes('CREDIT SPREAD')
+    ) {
+      return 'Options Lab';
+    }
+    if (
+      text.includes('$6 POCKET') ||
+      text.includes('$6 TARGET') ||
+      text.includes('POCKET_6') ||
+      text.includes('TIER_6') ||
+      text.includes('MICRO_6')
+    ) {
+      return '$6 Pocket';
+    }
+    if (
+      text.includes('$15 TARGET') ||
+      text.includes('$15 MICRO') ||
+      text.includes('5M EMA') ||
+      text.includes('EMA 9/21') ||
+      text.includes('EMA_9_21') ||
+      text.includes('100PT SCALP') ||
+      text.includes('MICRO_15') ||
+      text.includes('TIER_15') ||
+      text.includes('EMA15') ||
+      text.includes('EMA_15')
+    ) {
+      return '$15 Target';
+    }
+    if (
+      text.includes('$25 TARGET') ||
+      text.includes('$25 CAMARILLA') ||
+      text.includes('CAMARILLA') ||
+      text.includes('TIER_25') ||
+      text.includes('MICRO_25') ||
+      text.includes('CAM25')
+    ) {
+      return '$25 Target';
+    }
+    if (
+      text.includes('$50 TARGET') ||
+      text.includes('15M MTF') ||
+      text.includes('15M MAKER') ||
+      text.includes('UNIFIED_MTF') ||
+      text.includes('STANDARD_50') ||
+      text.includes('TIER_50') ||
+      text.includes('MTF50') ||
+      text.includes('MTF_50')
+    ) {
+      return '$50 Target';
+    }
+    if (text.includes('MANUAL DESK') || text.includes('MANUAL_DESK') || text.includes('MANUAL CLOSE')) {
+      return 'Manual Desk';
+    }
+
+    const absSize = Math.abs(Number(size || 0));
+    if (absSize > 0 && absSize <= 6) return '$15 Target';
+    if (absSize > 6 && absSize <= 15) return '$25 Target';
+    if (absSize > 15) return '$50 Target';
+    return 'Manual Desk';
+  };
+
+  const matchStrategyFromAuditAndHistory = (fill: any, normalizedTrade: any, fillTsMs: number): {
+    strategyMode: string;
+    reason: string;
+  } => {
+    const sym = String(normalizedTrade?.symbol || fill?.product_symbol || fill?.symbol || '').toUpperCase();
+    const orderId = String(normalizedTrade?.orderId || fill?.order_id || '').trim();
+    const clientOrderId = String(fill?.client_order_id || fill?.meta_data?.client_order_id || '').trim();
+    const fillId = String(normalizedTrade?.fillId || fill?.id || '').trim();
+    const sz = Math.abs(Number(normalizedTrade?.size ?? fill?.size ?? 0));
+    const pnl = Number(normalizedTrade?.realisedPnl || 0);
+
+    if (sym.startsWith('C-') || sym.startsWith('P-')) {
+      return {
+        strategyMode: 'Options Lab',
+        reason: normalizedTrade?.reason || 'Options Lab · Delta Exchange Fill',
+      };
+    }
+
+    // 1. Check persisted trades.json by fillId / orderId / timestamp proximity
+    for (const pt of persistedTrades) {
+      if (!pt) continue;
+      const ptOrderMatch = orderId && String(pt.orderId || '') === orderId;
+      const ptFillMatch = fillId && String(pt.fillId || '') === fillId;
+      const ptTs = Number(pt.closedAt || pt.openedAt || 0);
+      const ptTimeMatch =
+        ptTs > 0 &&
+        fillTsMs > 0 &&
+        Math.abs(ptTs - fillTsMs) <= 90_000 &&
+        String(pt.symbol || '').toUpperCase().replace('USDT', 'USD') === sym.replace('USDT', 'USD');
+
+      if (ptOrderMatch || ptFillMatch || ptTimeMatch) {
+        const candidateText = `${pt.strategyMode || ''} ${(pt as any).strategy || ''} ${pt.reason || ''}`;
+        if (candidateText.trim()) {
+          const resolvedName = resolveCanonicalStrategyName(candidateText, sym, sz, pnl);
+          return {
+            strategyMode: resolvedName,
+            reason:
+              pt.reason && !pt.reason.toUpperCase().includes('LEGACY')
+                ? pt.reason
+                : `${resolvedName} · Delta Exchange Close Fill`,
+          };
+        }
+      }
+    }
+
+    // 2. Check audit-log.json by order_id / client_order_id / timestamp window (±120s)
+    for (const log of auditLogs) {
+      if (!log) continue;
+      const logTs = Number(log.timestamp || 0);
+      const logText = `${log.title || ''} ${log.description || ''} ${log.message || ''} ${log.strategy || ''} ${log.strategyMode || ''} ${JSON.stringify(log.details || {})}`;
+      const idMatch =
+        (orderId && logText.includes(orderId)) ||
+        (clientOrderId && logText.includes(clientOrderId)) ||
+        (fillId && logText.includes(fillId));
+      const timeMatch = logTs > 0 && fillTsMs > 0 && Math.abs(logTs - fillTsMs) <= 120_000;
+      if (idMatch || timeMatch) {
+        const resolvedName = resolveCanonicalStrategyName(logText, sym, sz, pnl);
+        return {
+          strategyMode: resolvedName,
+          reason: `${resolvedName} · ${normalizedTrade?.reason || 'Delta Exchange Execution'}`,
+        };
+      }
+    }
+
+    // 3. Check client_order_id / active config strategy / lot-tier profile (never "Legacy")
+    const combinedMeta = `${clientOrderId} ${fill?.meta_data?.source || ''} ${normalizedTrade?.reason || ''} ${activeCfg?.activeStrategyMode || ''}`;
+    const resolvedName = resolveCanonicalStrategyName(combinedMeta, sym, sz, pnl);
+    return {
+      strategyMode: resolvedName,
+      reason: `${resolvedName} · ${normalizedTrade?.reason || 'Delta Exchange Execution'}`,
+    };
+  };
+
+  // Separate settled wallet transactions by type (realized_pnl, commission, funding)
+  const settledWalletTx = allRawTransactions.filter((tx) => {
+    const txMs = parseTimestampMs(tx?.created_at ?? tx?.timestamp);
+    if (!txMs || txMs < startTimeMs) return false;
+    const ttype = String(tx?.transaction_type || tx?.type || '').toLowerCase();
+    return (
+      ttype.includes('realized_pnl') ||
+      ttype.includes('pnl') ||
+      ttype.includes('commission') ||
+      ttype.includes('fee') ||
+      ttype.includes('funding')
+    );
+  });
+
+  const hasAuthoritativeWalletPnlTx = settledWalletTx.some((tx) => {
+    const ttype = String(tx?.transaction_type || tx?.type || '').toLowerCase();
+    return ttype.includes('realized_pnl') || ttype.includes('pnl');
+  });
+
+  // Index wallet realized_pnl transactions so fills with 0/null inline realized_pnl receive their exact wallet settlement
+  const unclaimedPnlTxs = settledWalletTx
+    .filter((tx) => {
+      const ttype = String(tx?.transaction_type || tx?.type || '').toLowerCase();
+      return ttype.includes('realized_pnl') || ttype.includes('pnl');
+    })
+    .map((tx) => ({
+      tx,
+      id: String(tx?.id ?? tx?.transaction_id ?? ''),
+      ms: parseTimestampMs(tx?.created_at ?? tx?.timestamp) || 0,
+      amtUsd: convertDeltaLedgerAmountToUsd(Number(tx?.amount ?? tx?.delta ?? tx?.value ?? 0), tx, activeRate),
+      orderId: String(tx?.meta_data?.order_id ?? tx?.order_id ?? '').trim(),
+      fillId: String(tx?.meta_data?.fill_id ?? tx?.fill_id ?? '').trim(),
+      productId: Number(tx?.product_id ?? tx?.meta_data?.product_id ?? 0),
+      claimed: false,
+    }));
+
+  // Normalize deduplicated fills into clean closed trades (strictly excluding zero-size & $0.00 synthetic/opening fills)
+  const normalizedFillsRaw = normalizeDeltaExchangeFills(allRawFills);
+  const dedupedClosedById = new Map<string, NormalizedClosedTrade>();
+  for (const t of normalizedFillsRaw) {
+    const cMs = Number(t.closedAt || parseTimestampMs(t.created_at) || 0);
+    if (cMs < startTimeMs) continue;
+    const fillKey = String(t.fillId || t.id || '').trim();
+    if (!fillKey || dedupedClosedById.has(fillKey)) continue;
+
+    // Ensure INR-denominated fills are accurately converted at 1 USD = 85 INR
+    const rawFillMatch = allRawFills.find((rf) => String(rf?.id ?? rf?.fill_id ?? '') === String(t.fillId || ''));
+    let adjPnlUsd = rawFillMatch
+      ? convertDeltaLedgerAmountToUsd(Number(t.realisedPnl || 0), rawFillMatch, activeRate)
+      : Number(t.realisedPnl || 0);
+    const adjFeeUsd = rawFillMatch
+      ? Math.abs(convertDeltaLedgerAmountToUsd(Number(t.commission || 0), rawFillMatch, activeRate))
+      : Math.abs(Number(t.commission || 0));
+
+    // Reconcile against /v2/wallet/transactions realized_pnl if inline fill pnl was 0
+    if (Math.abs(adjPnlUsd) < 1e-6 && unclaimedPnlTxs.length > 0) {
+      const fIdStr = String(t.fillId || '').trim();
+      const oIdStr = String(t.orderId || '').trim();
+      const matchedTx =
+        unclaimedPnlTxs.find((u) => !u.claimed && ((fIdStr && u.fillId === fIdStr) || (oIdStr && u.orderId === oIdStr))) ||
+        unclaimedPnlTxs.find((u) => !u.claimed && u.ms > 0 && Math.abs(u.ms - cMs) <= 8000);
+      if (matchedTx) {
+        matchedTx.claimed = true;
+        adjPnlUsd = matchedTx.amtUsd;
+      }
+    }
+
+    const candidateTrade = {
+      ...t,
+      realisedPnl: +adjPnlUsd.toFixed(4),
+      commission: +adjFeeUsd.toFixed(4),
+    };
+    if (isSyntheticOrZeroClosedTrade(candidateTrade)) continue;
+
+    const stratInfo = matchStrategyFromAuditAndHistory(rawFillMatch, candidateTrade, cMs);
+    dedupedClosedById.set(fillKey, {
+      ...candidateTrade,
+      strategyMode: stratInfo.strategyMode,
+      reason: stratInfo.reason,
+    });
+  }
+  const closedTrades = Array.from(dedupedClosedById.values()).sort((a, b) => (b.closedAt || 0) - (a.closedAt || 0));
+
+  // Always tally decided Win/Loss trade counts per calendar day from clean deduplicated closing fills
+  for (const fill of allRawFills) {
+    const fMs = parseTimestampMs(fill?.created_at ?? fill?.timestamp);
+    if (!fMs || fMs < startTimeMs) continue;
+    const sz = Math.abs(Number(fill?.size ?? 0));
+    if (!Number.isFinite(sz) || sz <= 0) continue;
+
+    const rawPnl = Number(fill?.meta?.realized_pnl ?? fill?.realized_pnl ?? 0);
+    const rawFee = Number(fill?.commission ?? fill?.meta?.commission ?? 0);
+    const pnlUsd = convertDeltaLedgerAmountToUsd(rawPnl, fill, activeRate);
+    const feeUsd = Math.abs(convertDeltaLedgerAmountToUsd(rawFee, fill, activeRate));
+
+    const kIST = getFormattedDateKey(fMs, 'Asia/Kolkata');
+    const kUTC = getFormattedDateKey(fMs, 'UTC');
+
+    const applyFillStats = (bucket: any) => {
+      if (!bucket) return;
+      if (Math.abs(pnlUsd) > 1e-6) {
+        bucket.tradesCount += 1;
+        if (pnlUsd > 0) bucket.wins += 1;
+        else if (pnlUsd < 0) bucket.losses += 1;
+      }
+      // If wallet transactions don't provide realized_pnl ledger, fall back cleanly to deduplicated fill realized_pnl & fees
+      if (!hasAuthoritativeWalletPnlTx) {
+        bucket.realizedPnlUsd += pnlUsd;
+        bucket.feesUsd += feeUsd;
+      }
+    };
+
+    applyFillStats(dailyBucketsIST[kIST]);
+    applyFillStats(dailyBucketsUTC[kUTC]);
+  }
+
+  // Apply authoritative Delta Exchange India /v2/wallet/transactions (realized_pnl, commission, funding)
+  for (const tx of settledWalletTx) {
+    const txMs = parseTimestampMs(tx?.created_at ?? tx?.timestamp);
+    if (!txMs || txMs < startTimeMs) continue;
+    const ttype = String(tx?.transaction_type || tx?.type || '').toLowerCase();
+    const rawAmt = Number(tx?.amount ?? tx?.delta ?? tx?.value ?? 0);
+    if (!Number.isFinite(rawAmt) || rawAmt === 0) continue;
+
+    const amtUsd = convertDeltaLedgerAmountToUsd(rawAmt, tx, activeRate);
+    const kIST = getFormattedDateKey(txMs, 'Asia/Kolkata');
+    const kUTC = getFormattedDateKey(txMs, 'UTC');
+
+    const applyTx = (bucket: any) => {
+      if (!bucket) return;
+      if (ttype.includes('funding')) {
+        bucket.fundingUsd += amtUsd;
+      } else if (ttype.includes('commission') || ttype.includes('fee')) {
+        if (hasAuthoritativeWalletPnlTx) {
+          bucket.feesUsd += Math.abs(amtUsd);
+        }
+      } else if (ttype.includes('realized_pnl') || ttype.includes('pnl')) {
+        bucket.realizedPnlUsd += amtUsd;
+      }
+    };
+
+    applyTx(dailyBucketsIST[kIST]);
+    applyTx(dailyBucketsUTC[kUTC]);
+  }
+
+  // Finalize daily buckets strictly: netPnlUsd = realizedPnlUsd - feesUsd + fundingUsd
+  const finalizeBuckets = (bucketsObj: Record<string, any>) => {
+    for (const b of Object.values(bucketsObj)) {
+      b.realizedPnlUsd = +Number(b.realizedPnlUsd || 0).toFixed(2);
+      b.feesUsd = +Math.abs(Number(b.feesUsd || 0)).toFixed(2);
+      b.fundingUsd = +Number(b.fundingUsd || 0).toFixed(2);
+      b.netPnlUsd = +(b.realizedPnlUsd - b.feesUsd + b.fundingUsd).toFixed(2);
+      b.netPnlInr = +(b.netPnlUsd * activeRate).toFixed(2);
+      b.roiPct = baselineEquityForRoi > 0 ? +((b.netPnlUsd / baselineEquityForRoi) * 100).toFixed(2) : 0;
+    }
+  };
+  finalizeBuckets(dailyBucketsIST);
+  finalizeBuckets(dailyBucketsUTC);
+
+  // Strictly sum the 30 daily IST net realized PnL buckets + floating unrealized PnL
+  let totalRealizedPnlUsd = 0;
+  let totalFeesUsd = 0;
+  let totalFundingUsd = 0;
+  let realizedNetPnl30dUsd = 0;
+  let totalWins = 0;
+  let totalLosses = 0;
+  let totalDecidedTrades = 0;
+
+  for (const b of Object.values(dailyBucketsIST) as any[]) {
+    totalRealizedPnlUsd += b.realizedPnlUsd;
+    totalFeesUsd += b.feesUsd;
+    totalFundingUsd += b.fundingUsd;
+    realizedNetPnl30dUsd += b.netPnlUsd;
+    totalWins += b.wins;
+    totalLosses += b.losses;
+    totalDecidedTrades += b.tradesCount;
+  }
+
+  totalRealizedPnlUsd = +totalRealizedPnlUsd.toFixed(2);
+  totalFeesUsd = +totalFeesUsd.toFixed(2);
+  totalFundingUsd = +totalFundingUsd.toFixed(2);
+  realizedNetPnl30dUsd = +realizedNetPnl30dUsd.toFixed(2);
+  const safeFloatingUsd = +floatingUnrealizedPnlUsd.toFixed(2);
+  const cumulativeNetPnl30dUsd = +(realizedNetPnl30dUsd + safeFloatingUsd).toFixed(2);
+  const cumulativeNetPnl30dInr = +(cumulativeNetPnl30dUsd * activeRate).toFixed(2);
+  const totalDecided = totalWins + totalLosses;
+  const winRatePct = totalDecided > 0 ? +((totalWins / totalDecided) * 100).toFixed(1) : 0;
+
+  const unifiedPayload = {
+    ok: true,
+    days: safeDays,
+    usdInrRate: activeRate,
+    // Reconciled 30D totals (sum of 30 daily net buckets + current floating uPnL)
+    netPnl30dUsd: cumulativeNetPnl30dUsd,
+    netPnl30dInr: cumulativeNetPnl30dInr,
+    cumulativeNetPnl30dUsd,
+    cumulativeNetPnl30dInr,
+    realizedNetPnl30dUsd,
+    realizedNetPnl30dInr: +(realizedNetPnl30dUsd * activeRate).toFixed(2),
+    floatingUnrealizedPnlUsd: safeFloatingUsd,
+    floatingUnrealizedPnlInr: +(safeFloatingUsd * activeRate).toFixed(2),
+    grossRealizedPnlUsd: totalRealizedPnlUsd,
+    totalFeesUsd,
+    totalFundingUsd,
+    totalFills30d: allRawFills.length,
+    totalTransactions30d: settledWalletTx.length,
+    winRatePct,
+    winCount: totalWins,
+    lossCount: totalLosses,
+    walletEquityUsd: +walletEquityUsd.toFixed(2),
+    walletEquityInr,
+    ledgerSource: hasAuthoritativeWalletPnlTx ? 'DELTA_WALLET_TRANSACTIONS_AND_FILLS' : 'DELTA_FILLS_LEDGER',
+    summary: {
+      totalRealizedPnlUsd,
+      totalFeesUsd,
+      totalFundingUsd,
+      realizedNetPnlUsd: realizedNetPnl30dUsd,
+      floatingUnrealizedPnlUsd: safeFloatingUsd,
+      netPnlUsd: cumulativeNetPnl30dUsd,
+      netPnlInr: cumulativeNetPnl30dInr,
+      totalTrades: Math.max(totalDecidedTrades, closedTrades.length),
+      wins: totalWins,
+      losses: totalLosses,
+      winRatePct,
+      daysCount: safeDays,
+      usdInrRate: activeRate,
+      walletEquityUsd: +walletEquityUsd.toFixed(2),
+      walletEquityInr,
+      updatedAt: Date.now(),
+    },
+    dailyBuckets: dailyBucketsIST,
+    dailyBucketsIST,
+    dailyBucketsUTC,
+    closedTrades,
+    totalFills: allRawFills.length,
+    totalTransactions: settledWalletTx.length,
+    updatedAt: Date.now(),
+    error: lastError,
+  };
+
+  historyPnlCache.set(cacheKey, { fetchedAt: Date.now(), data: unifiedPayload });
+  if (safeDays === 30) {
+    pnl30dCache.set(activeKey, { fetchedAt: Date.now(), data: unifiedPayload });
+  }
+  return unifiedPayload;
+}
+
+// Dedicated 30-Day Live PnL Endpoint from Delta Exchange India (/v2/fills + /v2/wallet/transactions)
+app.get('/api/delta/pnl-30d', generalApiLimiter.middleware('pnl 30d query'), async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+
+  const { apiKey, apiSecret, hasCredentials } = resolveDeltaApiCredentials(req);
+  const cloudCfg = loadCloudConfig();
+  const activeKey = String(apiKey || cloudCfg.apiKey || process.env.DELTA_API_KEY || '').trim();
+  const activeSecret = String(apiSecret || cloudCfg.apiSecret || process.env.DELTA_API_SECRET || '').trim();
+  const authenticated = Boolean(hasCredentials || (activeKey.length >= 8 && activeSecret.length >= 8));
+  const forceRefresh = req.query.force === 'true';
+
+  if (!authenticated) {
+    return res.status(401).json({
+      ok: false,
+      error: 'UNAUTHENTICATED: No valid Delta Exchange API credentials found for 30D PnL calculation.',
+      usdInrRate: CANONICAL_USD_INR_RATE,
+      netPnl30dUsd: 0,
+      netPnl30dInr: 0,
+      cumulativeNetPnl30dUsd: 0,
+      cumulativeNetPnl30dInr: 0,
+      grossRealizedPnlUsd: 0,
+      totalFeesUsd: 0,
+      totalFundingUsd: 0,
+      totalFills30d: 0,
+      winRatePct: 0,
+      winCount: 0,
+      lossCount: 0,
+      dailyBuckets: {},
+      dailyBucketsIST: {},
+      dailyBucketsUTC: {},
+      closedTrades: [],
+    });
+  }
+
+  try {
+    const payload = await buildAuthoritativeDelta30dLedger(activeKey, activeSecret, 30, forceRefresh);
+    return res.json(payload);
+  } catch (err: any) {
+    if (pnl30dCache.has(activeKey)) {
+      const stale = pnl30dCache.get(activeKey)!;
+      return res.json({ ...stale.data, stale: true, error: err?.message || 'Fallback to cached 30D PnL' });
+    }
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || 'Failed to compute 30-day Delta Exchange India PnL ledger',
+      usdInrRate: CANONICAL_USD_INR_RATE,
+      netPnl30dUsd: 0,
+      netPnl30dInr: 0,
+    });
+  }
+});
+
+// Authoritative 30-Day (and up to 90-Day) Delta Exchange India Settled PnL Ledger Endpoint
+app.get('/api/delta/history-pnl', generalApiLimiter.middleware('history pnl query'), async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+
+  const { apiKey, apiSecret, hasCredentials } = resolveDeltaApiCredentials(req);
+  const cloudCfg = loadCloudConfig();
+  const activeKey = String(apiKey || cloudCfg.apiKey || process.env.DELTA_API_KEY || '').trim();
+  const activeSecret = String(apiSecret || cloudCfg.apiSecret || process.env.DELTA_API_SECRET || '').trim();
+  const authenticated = Boolean(hasCredentials || (activeKey.length >= 8 && activeSecret.length >= 8));
+
+  const requestedDays = Math.min(90, Math.max(1, Number(req.query.days) || 30));
+  const forceRefresh = req.query.force === 'true';
+
+  if (!authenticated) {
+    return res.status(200).json({
+      ok: false,
+      error: 'UNAUTHENTICATED: No valid Delta Exchange API credentials found for history PnL calculation.',
+      days: requestedDays,
+      usdInrRate: CANONICAL_USD_INR_RATE,
+      summary: {
+        totalRealizedPnlUsd: 0,
+        totalFeesUsd: 0,
+        totalFundingUsd: 0,
+        netPnlUsd: 0,
+        netPnlInr: 0,
+        totalTrades: 0,
+        wins: 0,
+        losses: 0,
+        winRatePct: 0,
+        daysCount: requestedDays,
+        usdInrRate: CANONICAL_USD_INR_RATE,
+        updatedAt: Date.now(),
+      },
+      dailyBuckets: {},
+      dailyBucketsIST: {},
+      dailyBucketsUTC: {},
+      closedTrades: [],
+      updatedAt: Date.now(),
+    });
+  }
+
+  try {
+    const payload = await buildAuthoritativeDelta30dLedger(activeKey, activeSecret, requestedDays, forceRefresh);
+    return res.json(payload);
+  } catch (err: any) {
+    const cacheKey = `${activeKey}:${requestedDays}`;
+    if (historyPnlCache.has(cacheKey)) {
+      const stale = historyPnlCache.get(cacheKey)!;
+      return res.json({ ...stale.data, stale: true, error: err?.message || 'Fallback to cached history PnL' });
+    }
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || 'Failed to compute Delta Exchange India history PnL',
+      days: requestedDays,
+      dailyBuckets: {},
+      dailyBucketsIST: {},
+      dailyBucketsUTC: {},
+      closedTrades: [],
+    });
+  }
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -4860,7 +7367,7 @@ async function cancelAllDeltaOrdersForProductUpstream(params: {
         Accept: 'application/json',
       },
       body: bodyStr,
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(20000),
     });
     const upstreamJson: any = await upstreamRes.json().catch(() => null);
     return {
@@ -5129,6 +7636,15 @@ function pairDeltaFillsAndOrdersToRoundTrips(
       : 'perpetual_futures';
 
     const closeClassification = classifyDeltaCloseReason(fill, orderMap, realizedPnlUsd);
+    const rawClientOrd = String(fill.client_order_id || matchedOrder?.client_order_id || '').toUpperCase();
+    const inferredStrategyMode =
+      rawClientOrd.includes('MTF50') || rawClientOrd.includes('STANDARD_50') || rawClientOrd.includes('TIER_50')
+        ? '$50 Target · 15m MTF'
+        : rawClientOrd.includes('CAM25') || rawClientOrd.includes('CAMARILLA') || rawClientOrd.includes('TIER_25')
+        ? '$25 Target · Camarilla'
+        : rawClientOrd.includes('EMA15') || rawClientOrd.includes('MICRO_15') || rawClientOrd.includes('TIER_15')
+        ? '$15 Target · 5m EMA'
+        : 'Legacy / Unclassified';
 
     pairedClosedTrades.push({
       id,
@@ -5149,6 +7665,7 @@ function pairDeltaFillsAndOrdersToRoundTrips(
       source: 'DELTA_FILL',
       reason: closeClassification.label,
       mode: 'LIVE',
+      strategyMode: inferredStrategyMode,
       ...(totalFeesUsd > 0 || gstUsd > 0
         ? ({
             fees: totalFeesUsd,
@@ -5314,8 +7831,8 @@ async function syncFullDeltaExchangeHistory(
     const pairedTrades = pairDeltaFillsAndOrdersToRoundTrips(allRawFills, allRawOrders, activeRate);
     // Also run legacy normalizer as safety fallback so zero closing fills are ever dropped
     const fallbackNormalized = normalizeDeltaExchangeFills(allRawFills);
-    const combinedIncoming = mergeTradesDeduplicated(pairedTrades, fallbackNormalized, 5000);
-    const merged = mergeTradesDeduplicated(existingLocal, combinedIncoming, 5000);
+    const combinedIncoming = mergeTradesDeduplicated(pairedTrades, fallbackNormalized, 20000);
+    const merged = mergeTradesDeduplicated(existingLocal, combinedIncoming, 20000);
     saveCloudTradeHistory(merged);
 
     const whRes = analyticsWarehouse.recordRoundTripTrades(combinedIncoming, activeRate);
@@ -5414,7 +7931,26 @@ app.post('/api/delta/reconcile-closed-position', orderLimiter.middleware('exchan
   const sideHint: 'LONG' | 'SHORT' = String(req.body?.side || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
   const sizeHint = Math.abs(Number(req.body?.size || 0));
   const shouldCancelBrackets = req.body?.cancelOpenBrackets !== false;
+  const isManualReconcile = req.body?.forceManual === true;
   const activeRate = liveDeltaUsdInrRate || INR_TO_USD_CONVERSION_RATE || 85;
+  const isOptionSym = /^(?:C|P)-[A-Z0-9]+-/i.test(rawSymbol);
+
+  // Protect newly filled option contracts during the mandatory 20-second Delta indexing grace period
+  if (isOptionSym && !isManualReconcile && openedAtHint > 0 && Date.now() - openedAtHint < 20_000) {
+    return res.json({
+      success: false,
+      skipped: true,
+      code: 'OPTION_20S_GRACE_PERIOD_ACTIVE',
+      message: `Skipping automated option reconciliation for ${rawSymbol}: inside 20s post-fill indexing grace window.`,
+    });
+  }
+
+  if (isOptionSym) {
+    const uMatch = rawSymbol.match(/^(?:C|P)-([A-Z0-9]+)-/i);
+    if (uMatch?.[1]) {
+      lastOptionCloseByUnderlyingMs[uMatch[1].toUpperCase()] = Date.now();
+    }
+  }
 
   if (!authenticated) {
     return res.status(401).json({ success: false, error: 'Delta Exchange India API credentials required.' });
@@ -5509,7 +8045,7 @@ app.post('/api/delta/reconcile-closed-position', orderLimiter.middleware('exchan
 
   // Persist into trades.json and analytics/trades_archive.jsonl
   const existingLocal = loadCloudTradeHistory();
-  const merged = mergeTradesDeduplicated(existingLocal, [finalClosedTrade], 5000);
+  const merged = mergeTradesDeduplicated(existingLocal, [finalClosedTrade], 20000);
   saveCloudTradeHistory(merged);
   analyticsWarehouse.recordClosedTradeAsLifecycle(finalClosedTrade, activeRate);
 
@@ -5599,18 +8135,26 @@ app.get('/api/delta/resync-all', generalApiLimiter.middleware('authoritative res
   }
 
   try {
-    const [posSummary, openOrdersRes, fillsSync, walletRes] = await Promise.all([
-      fetchNormalizedDeltaPositionsAndPnl(apiKey, apiSecret).catch(() => null),
-      fetchSignedDeltaGetEndpoint(apiKey, apiSecret, '/v2/orders?state=open', 0).catch(() => null),
-      fetchAndMergeDeltaFillsHistory(apiKey, apiSecret, true).catch(() => null),
-      fetchSignedDeltaGetEndpoint(apiKey, apiSecret, '/v2/wallet/balances', 0).catch(() => null),
+    const [posSettled, openOrdersSettled, fillsSettled, walletSettled] = await Promise.allSettled([
+      fetchNormalizedDeltaPositionsAndPnl(apiKey, apiSecret, { fastMode: true, skipOpenOrders: true }),
+      fetchSignedDeltaGetEndpoint(apiKey, apiSecret, '/v2/orders?state=open', 0),
+      fetchAndMergeDeltaFillsHistory(apiKey, apiSecret, true),
+      fetchSignedDeltaGetEndpoint(apiKey, apiSecret, '/v2/wallet/balances', 0),
     ]);
 
-    const positions = posSummary && posSummary.ok ? posSummary.positions : [];
+    const posSummary = posSettled.status === 'fulfilled' ? posSettled.value : null;
+    const openOrdersRes = openOrdersSettled.status === 'fulfilled' ? openOrdersSettled.value : null;
+    const fillsSync = fillsSettled.status === 'fulfilled' ? fillsSettled.value : null;
+    const walletRes = walletSettled.status === 'fulfilled' ? walletSettled.value : null;
+
     const openOrders =
       openOrdersRes && openOrdersRes.ok && Array.isArray(openOrdersRes.json?.result)
         ? openOrdersRes.json.result.filter((o: any) => String(o?.state || 'open').toLowerCase() === 'open' || String(o?.state || '').toLowerCase() === 'pending')
         : [];
+    const positions = attachOpenOrderSlTpToPositions(
+      posSummary && posSummary.ok ? posSummary.positions : [],
+      openOrders
+    );
     const fills = fillsSync && Array.isArray(fillsSync.mergedHistory) ? fillsSync.mergedHistory : [];
 
     // Ensure any active option symbols are subscribed on upstream WS for live Greeks/IV
@@ -5632,7 +8176,14 @@ app.get('/api/delta/resync-all', generalApiLimiter.middleware('authoritative res
     }
 
     let wallet: any = null;
-    if (walletRes && walletRes.ok) {
+    let walletDiagnosticError: any = null;
+    if (
+      walletRes &&
+      walletRes.ok &&
+      walletRes.json &&
+      walletRes.json.success !== false &&
+      !walletRes.json.error
+    ) {
       wallet = buildNormalizedDeltaWalletPayload(
         walletRes.json,
         posSummary && posSummary.ok
@@ -5644,6 +8195,40 @@ app.get('/api/delta/resync-all', generalApiLimiter.middleware('authoritative res
             }
           : undefined
       );
+    } else if (walletRes) {
+      walletDiagnosticError = await parseDeltaUpstreamDiagnosticError(
+        walletRes.json,
+        walletRes.status || 502
+      );
+    } else {
+      walletDiagnosticError = await parseDeltaUpstreamDiagnosticError(
+        null,
+        502,
+        'Transient timeout reaching Delta Exchange India /v2/wallet/balances'
+      );
+    }
+
+    if (!wallet && cachedLiveWalletSnapshot.totalEquityUsd > 0) {
+      wallet = {
+        balance: cachedLiveWalletSnapshot.totalEquityUsd,
+        walletBalanceUsd: cachedLiveWalletSnapshot.totalEquityUsd,
+        walletBalance: cachedLiveWalletSnapshot.totalEquityUsd,
+        netEquityUsd: cachedLiveWalletSnapshot.totalEquityUsd,
+        totalEquity: cachedLiveWalletSnapshot.totalEquityUsd,
+        available_balance: cachedLiveWalletSnapshot.availableMarginUsd,
+        availableMarginUsd: cachedLiveWalletSnapshot.availableMarginUsd,
+        availableMargin: cachedLiveWalletSnapshot.availableMarginUsd,
+        availableBalance: cachedLiveWalletSnapshot.availableMarginUsd,
+        position_margin: cachedLiveWalletSnapshot.marginUsedUsd,
+        order_margin: 0,
+        marginUsed: cachedLiveWalletSnapshot.marginUsedUsd,
+        openPositionValueUsd: posSummary?.openPositionValueUsd || 0,
+        unrealisedPnlTotal: posSummary?.totalUnrealizedPnlUsd || 0,
+        netOptionLiquidationUsd: posSummary?.netOptionLiquidationUsd || 0,
+        usdInrRate: liveDeltaUsdInrRate || INR_TO_USD_CONVERSION_RATE,
+        balances: [],
+        timestamp: cachedLiveWalletSnapshot.updatedAt || Date.now(),
+      };
     }
 
     return res.json({
@@ -5655,7 +8240,7 @@ app.get('/api/delta/resync-all', generalApiLimiter.middleware('authoritative res
       fills,
       wallet,
       usdInrRate: wallet?.usdInrRate || posSummary?.usdInrRate || liveDeltaUsdInrRate || INR_TO_USD_CONVERSION_RATE,
-      diagnosticError: posSummary?.diagnosticError || null,
+      diagnosticError: walletDiagnosticError || posSummary?.diagnosticError || null,
       timestamp: Date.now(),
     });
   } catch (err: any) {
@@ -5671,8 +8256,8 @@ app.get('/api/delta/resync-all', generalApiLimiter.middleware('authoritative res
   }
 });
 
-// Unified Cross-Device Live Snapshot Endpoint
-app.get('/api/delta/sync-snapshot', generalApiLimiter.middleware('sync snapshot query'), async (req: Request, res: Response) => {
+// Unified Cross-Device Live Snapshot Endpoint (/api/delta/sync-snapshot + /api/delta/sync alias)
+const handleDeltaSyncSnapshot = async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   const { apiKey, apiSecret, hasCredentials } = resolveDeltaApiCredentials(req);
   const cloudCfg = loadCloudConfig();
@@ -5680,19 +8265,23 @@ app.get('/api/delta/sync-snapshot', generalApiLimiter.middleware('sync snapshot 
   const activeSecret = String(apiSecret || cloudCfg.apiSecret || '').trim();
   const authenticated = Boolean(hasCredentials || (activeKey.length >= 8 && activeSecret.length >= 8));
 
+  const fallbackEquity = cachedLiveWalletSnapshot.totalEquityUsd > 0 ? cachedLiveWalletSnapshot.totalEquityUsd : 0;
+  const fallbackAvail = cachedLiveWalletSnapshot.availableMarginUsd > 0 ? cachedLiveWalletSnapshot.availableMarginUsd : 0;
+  const fallbackMargin = cachedLiveWalletSnapshot.marginUsedUsd > 0 ? cachedLiveWalletSnapshot.marginUsedUsd : 0;
+
   let wallet: any = {
-    balance: 0,
-    walletBalanceUsd: 0,
-    walletBalance: 0,
-    netEquityUsd: 0,
-    totalEquity: 0,
-    available_balance: 0,
-    availableMarginUsd: 0,
-    availableMargin: 0,
-    availableBalance: 0,
-    position_margin: 0,
+    balance: fallbackEquity,
+    walletBalanceUsd: fallbackEquity,
+    walletBalance: fallbackEquity,
+    netEquityUsd: fallbackEquity,
+    totalEquity: fallbackEquity,
+    available_balance: fallbackAvail,
+    availableMarginUsd: fallbackAvail,
+    availableMargin: fallbackAvail,
+    availableBalance: fallbackAvail,
+    position_margin: fallbackMargin,
     order_margin: 0,
-    marginUsed: 0,
+    marginUsed: fallbackMargin,
     openPositionValueUsd: 0,
     unrealisedPnlTotal: 0,
     netOptionLiquidationUsd: 0,
@@ -5711,11 +8300,22 @@ app.get('/api/delta/sync-snapshot', generalApiLimiter.middleware('sync snapshot 
 
   if (authenticated && activeKey && activeSecret) {
     try {
-      const [walletRes, posSummary, fillsSync] = await Promise.all([
-        fetchSignedDeltaGetEndpoint(activeKey, activeSecret, '/v2/wallet/balances').catch(() => null),
-        fetchNormalizedDeltaPositionsAndPnl(activeKey, activeSecret).catch(() => null),
-        fetchAndMergeDeltaFillsHistory(activeKey, activeSecret, false).catch(() => null),
+      const [walletSettled, posSettled, openOrdersSettled, fillsSettled] = await Promise.allSettled([
+        fetchSignedDeltaGetEndpoint(activeKey, activeSecret, '/v2/wallet/balances', 0),
+        fetchNormalizedDeltaPositionsAndPnl(activeKey, activeSecret, { fastMode: true, skipOpenOrders: true }),
+        fetchSignedDeltaGetEndpoint(activeKey, activeSecret, '/v2/orders?state=open', 0),
+        fetchAndMergeDeltaFillsHistory(activeKey, activeSecret, false),
       ]);
+
+      const walletRes = walletSettled.status === 'fulfilled' ? walletSettled.value : null;
+      const posSummary = posSettled.status === 'fulfilled' ? posSettled.value : null;
+      const openOrdersRes = openOrdersSettled.status === 'fulfilled' ? openOrdersSettled.value : null;
+      const fillsSync = fillsSettled.status === 'fulfilled' ? fillsSettled.value : null;
+
+      const snapshotOpenOrders =
+        openOrdersRes && openOrdersRes.ok && Array.isArray(openOrdersRes.json?.result)
+          ? openOrdersRes.json.result
+          : [];
 
       if (fillsSync && Array.isArray(fillsSync.mergedHistory)) {
         mergedFillsHistory = fillsSync.mergedHistory;
@@ -5723,7 +8323,7 @@ app.get('/api/delta/sync-snapshot', generalApiLimiter.middleware('sync snapshot 
       }
 
       if (posSummary && posSummary.ok) {
-        positions = posSummary.positions;
+        positions = attachOpenOrderSlTpToPositions(posSummary.positions, snapshotOpenOrders);
         totalUnrealizedPnlUsd = posSummary.totalUnrealizedPnlUsd;
         totalUnrealizedPnlInr = posSummary.totalUnrealizedPnlInr;
         totalFeesAndCashflowsUsd = posSummary.totalFeesAndCashflowsUsd;
@@ -5733,7 +8333,13 @@ app.get('/api/delta/sync-snapshot', generalApiLimiter.middleware('sync snapshot 
         diagnosticError = posSummary.diagnosticError;
       }
 
-      if (walletRes && walletRes.ok) {
+      if (
+        walletRes &&
+        walletRes.ok &&
+        walletRes.json &&
+        walletRes.json.success !== false &&
+        !walletRes.json.error
+      ) {
         const normalizedWallet = buildNormalizedDeltaWalletPayload(
           walletRes.json,
           posSummary && posSummary.ok
@@ -5750,8 +8356,8 @@ app.get('/api/delta/sync-snapshot', generalApiLimiter.middleware('sync snapshot 
           totalUnrealizedPnlInr = +(totalUnrealizedPnlUsd * normalizedWallet.usdInrRate).toFixed(2);
           totalFeesAndCashflowsInr = +(totalFeesAndCashflowsUsd * normalizedWallet.usdInrRate).toFixed(2);
         }
-      } else if (walletRes && !walletRes.ok && !diagnosticError) {
-        diagnosticError = await parseDeltaUpstreamDiagnosticError(walletRes.json, walletRes.status);
+      } else if (walletRes) {
+        diagnosticError = await parseDeltaUpstreamDiagnosticError(walletRes.json, walletRes.status || 502);
       }
     } catch (err: any) {
       diagnosticError = { code: 'SYNC_UPSTREAM_ERROR', message: err?.message || 'Failed to fetch live upstream data' };
@@ -5770,6 +8376,35 @@ app.get('/api/delta/sync-snapshot', generalApiLimiter.middleware('sync snapshot 
   }
 
   const autoPilotState = loadAutoPilotState();
+  const ctrlState = loadControlState();
+  const autoPilotByPair = normalizeAutoPilotMap(cloudCfg.autoPilotByPair);
+  const autoHedgeTriggerR = clampAutoHedgeTriggerR(cloudCfg.autoHedgeTriggerR ?? -0.35);
+  const newsMacroBlackoutGuard = Boolean(cloudCfg.newsMacroBlackoutGuard ?? false);
+  const activeMacroBlackout = evaluateMacroBlackoutWindow(Date.now());
+  const isKillSwitchActive = Boolean(
+    ctrlState.killSwitchActive ||
+    cloudCfg.isKillSwitchActive
+  );
+  const activeStrategyMode = String(
+    ctrlState.sniperStrategyMode ||
+    cloudCfg.activeStrategyMode ||
+    'UNIFIED_MTF_PULLBACK'
+  );
+  const lotConfig = cloudCfg.lotConfig || {
+    capitalAllocationMode: cloudCfg.capitalAllocationMode || 'risk_margin',
+    allocationMode: cloudCfg.allocationMode || 'risk_margin',
+    lotSizeByPair: normalizeLotSizeByPair(cloudCfg.lotSizeByPair, Number(cloudCfg.fixedLots || 10)),
+    fixedLots: normalizeContractsInput(cloudCfg.fixedLots ?? 10, 'BTCUSD', 10),
+    targetLotSizeBtc: +(normalizeContractsInput(cloudCfg.fixedLots ?? 10, 'BTCUSD', 10) * 0.001).toFixed(4),
+  };
+  const consecutiveLosses = Number(
+    ctrlState.consecutiveSlCount ??
+    cloudCfg.consecutiveLosses ??
+    0
+  );
+  const lockedLadderState = cloudCfg.lockedLadderState || null;
+  const engineStatus = getServerAutoEngineStatus();
+  const lastEngineTickAt = Number(engineStatus?.lastEngineTickAt || engineStatus?.lastCheckMs || 0);
 
   res.json({
     success: true,
@@ -5783,11 +8418,46 @@ app.get('/api/delta/sync-snapshot', generalApiLimiter.middleware('sync snapshot 
     totalFeesAndCashflowsUsd,
     totalFeesAndCashflowsInr,
     usdInrRate: wallet.usdInrRate || liveDeltaUsdInrRate || INR_TO_USD_CONVERSION_RATE,
-    sniperAutoPilotArmed: autoPilotState.sniperAutoPilotArmed,
+    autoPilotByPair,
+    autoHedgeShieldArmed: Boolean(ctrlState.autoHedgeShieldArmed || cloudCfg.autoHedgeShieldArmed),
+    autoHedgeTriggerR,
+    newsMacroBlackoutGuard,
+    activeMacroBlackout,
+    isKillSwitchActive,
+    activeStrategyMode,
+    capitalAllocationMode: lotConfig.capitalAllocationMode || 'risk_margin',
+    lotSizeByPair: lotConfig.lotSizeByPair || { ...DEFAULT_LOT_SIZE_BY_PAIR },
+    lotConfig,
+    consecutiveLosses,
+    lockedLadderState,
     optionsAutoPilotArmed: autoPilotState.optionsAutoPilotArmed,
+    lastEngineTickAt,
+    headlessEngineActive: Boolean(engineStatus?.headlessActive ?? true),
+    serverEngineStatus: {
+      headlessActive: Boolean(engineStatus?.headlessActive ?? true),
+      enabled: Boolean(engineStatus?.enabled),
+      running: Boolean(engineStatus?.running),
+      lastEngineTickAt,
+      lastCheckMs: Number(engineStatus?.lastCheckMs || 0),
+      totalCycles: Number(engineStatus?.totalCycles || 0),
+      armedPairs: Array.isArray(engineStatus?.armedPairs) ? engineStatus.armedPairs : [],
+      tradingMode: engineStatus?.tradingMode || 'LIVE',
+    },
     config: {
       ...safeCfg,
-      sniperAutoPilotArmed: autoPilotState.sniperAutoPilotArmed,
+      autoPilotByPair,
+      autoHedgeShieldArmed: Boolean(ctrlState.autoHedgeShieldArmed || cloudCfg.autoHedgeShieldArmed),
+      autoHedgeTriggerR,
+      newsMacroBlackoutGuard,
+      isKillSwitchActive,
+      activeStrategyMode,
+      capitalAllocationMode: lotConfig.capitalAllocationMode || 'risk_margin',
+      lotSizeByPair: lotConfig.lotSizeByPair || { ...DEFAULT_LOT_SIZE_BY_PAIR },
+      lotConfig,
+      consecutiveLosses,
+      lockedLadderState,
+      allocationMode: lotConfig.allocationMode,
+      fixedLots: lotConfig.fixedLots,
       optionsAutoPilotArmed: autoPilotState.optionsAutoPilotArmed,
       globalLeverageConfig: getServerGlobalLeverageConfig(),
       autoPilot: autoPilotState,
@@ -5801,6 +8471,30 @@ app.get('/api/delta/sync-snapshot', generalApiLimiter.middleware('sync snapshot 
     serverIp: cachedPublicIpv4 || '34.47.205.98',
     timestamp: Date.now(),
   });
+};
+
+app.get('/api/delta/sync-snapshot', generalApiLimiter.middleware('sync snapshot query'), handleDeltaSyncSnapshot);
+app.get('/api/delta/sync', generalApiLimiter.middleware('sync query'), handleDeltaSyncSnapshot);
+
+// Upcoming Crypto & Macro Market Catalysts (15-minute server-side cache)
+app.get('/api/market/events', generalApiLimiter.middleware('market events query'), async (req: Request, res: Response) => {
+  try {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const payload = await getUpcomingMarketEvents(forceRefresh);
+    const cfg = loadCloudConfig();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      ...payload,
+      newsMacroBlackoutGuard: Boolean(cfg.newsMacroBlackoutGuard ?? false),
+    });
+  } catch (err: any) {
+    console.warn('[MarketEvents] Failed to serve /api/market/events:', err?.message || err);
+    res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to load market catalyst events',
+    });
+  }
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -6061,7 +8755,7 @@ app.get(
     return res.json({
       success: true,
       running: true,
-      intervalMs: 10000,
+      intervalMs: 20000,
       slBreachTolerancePct: 0.15,
       maxNegativeR: -1.5,
       lastCheckAt: hardDrawdownWatchdogLastCheckAt,
@@ -6099,7 +8793,7 @@ app.get(
         fetcher: async (url: string) => {
           const r = await deltaFetch(url, {
             headers: { Accept: 'application/json' },
-            signal: AbortSignal.timeout(12000),
+            signal: AbortSignal.timeout(20000),
           });
           return { ok: r.ok, status: r.status, json: () => r.json() };
         },
@@ -6131,13 +8825,17 @@ app.post(
       const symbol = normalizeDeltaHistoricalSymbol(String(body.symbol || 'BTCUSD'));
       const timeframe = normalizeHistoricalResolution(String(body.timeframe || body.resolution || '15m'));
       const days = Math.max(1, Math.min(90, Number(body.days || 14)));
-      const rawStrategy = String(body.strategyMode || 'CAMARILLA_CPR_SNIPER').trim().toUpperCase();
+      const rawStrategy = String(body.strategyMode || 'AI_AUTO_REGIME_ROUTER').trim().toUpperCase();
       const strategyMode: HistoricalBacktestStrategyMode =
-        rawStrategy === 'AI_MATRIX_CONSENSUS' ||
+        rawStrategy === 'AI_AUTO_REGIME_ROUTER' ||
+        rawStrategy === 'UNIFIED_MTF_PULLBACK' ||
+        rawStrategy === 'CAMARILLA_SNAPBACK_25' ||
         rawStrategy === 'EMA_9_21_MOMENTUM_5M' ||
-        rawStrategy === 'WAREHOUSE_SIGNALS_REPLAY'
+        rawStrategy === 'WAREHOUSE_SIGNALS_REPLAY' ||
+        rawStrategy === 'AI_MATRIX_CONSENSUS' ||
+        rawStrategy === 'CAMARILLA_CPR_SNIPER'
           ? (rawStrategy as HistoricalBacktestStrategyMode)
-          : 'CAMARILLA_CPR_SNIPER';
+          : 'AI_AUTO_REGIME_ROUTER';
       const initialCapitalUsd = Math.max(50, Math.min(1_000_000, Number(body.initialCapitalUsd || 1000)));
       const leverage = Math.max(1, Math.min(20, Number(body.leverage || 10)));
       const riskPerTradePct = Math.max(0.25, Math.min(3, Number(body.riskPerTradePct || 1.0)));
@@ -6156,7 +8854,7 @@ app.post(
         fetcher: async (url: string) => {
           const r = await deltaFetch(url, {
             headers: { Accept: 'application/json' },
-            signal: AbortSignal.timeout(12000),
+            signal: AbortSignal.timeout(20000),
           });
           return { ok: r.ok, status: r.status, json: () => r.json() };
         },
@@ -6361,6 +9059,7 @@ async function parseDeltaUpstreamDiagnosticError(
   fallbackMessage?: string
 ): Promise<{
   code: string;
+  rawCode?: string;
   message: string;
   clientIp?: string;
   serverIpv4?: string;
@@ -6372,7 +9071,13 @@ async function parseDeltaUpstreamDiagnosticError(
     upstreamJson?.error?.code ||
       upstreamJson?.code ||
       (upstreamJson?.error && typeof upstreamJson.error === 'string' ? upstreamJson.error : '') ||
-      (httpStatus === 401 ? 'UNAUTHORIZED' : httpStatus === 403 ? 'FORBIDDEN' : 'UPSTREAM_ERROR')
+      (httpStatus === 429
+        ? 'HTTP_429_RATE_LIMITED'
+        : httpStatus === 401
+        ? 'UNAUTHORIZED'
+        : httpStatus === 403
+        ? 'FORBIDDEN'
+        : 'UPSTREAM_ERROR')
   ).trim();
   const lower = rawCode.toLowerCase();
   const clientIp =
@@ -6383,9 +9088,13 @@ async function parseDeltaUpstreamDiagnosticError(
 
   const { serverIpv4, serverIpv6 } = await resolveServerOutboundIps(clientIp);
 
+  const isPreviewSandbox = serverIpv4 !== '34.47.205.98' && !serverIpv4.startsWith('34.47.205.');
+
   let code = rawCode.toUpperCase();
-  if (lower.includes('ip_not_whitelisted') || lower.includes('unauthorized_ip') || lower.includes('ip_restriction') || lower.includes('ip')) {
-    code = 'IP_NOT_WHITELISTED';
+  if (httpStatus === 429 || lower.includes('too_many_requests') || lower.includes('rate_limit')) {
+    code = 'HTTP_429_RATE_LIMITED';
+  } else if (lower.includes('ip_not_whitelisted') || lower.includes('unauthorized_ip') || lower.includes('ip_restriction') || lower.includes('ip')) {
+    code = isPreviewSandbox ? 'PREVIEW_SANDBOX_IP' : 'IP_NOT_WHITELISTED';
   } else if (lower.includes('invalid_signature') || lower.includes('signature_mismatch') || lower.includes('bad_signature')) {
     code = 'INVALID_SIGNATURE';
   } else if (lower.includes('invalid_api_key') || lower.includes('bad_api_key') || lower.includes('api_key')) {
@@ -6401,30 +9110,28 @@ async function parseDeltaUpstreamDiagnosticError(
     fallbackMessage ||
     `HTTP ${httpStatus} returned from Delta Exchange India`;
 
-  const displayIpSummary = [
-    serverIpv4 ? `IPv4: ${serverIpv4}` : null,
-    serverIpv6 ? `IPv6: ${serverIpv6}` : clientIp ? `IP: ${clientIp}` : null,
-  ]
-    .filter(Boolean)
-    .join(' · ');
-
   const cleanDetail = String(rawDetail || '')
     .replace(/^(?:[A-Z][A-Z0-9_]{2,}\s*:\s*)+/, '')
     .trim();
 
   const message =
-    code === 'IP_NOT_WHITELISTED'
-      ? `Server Outbound IPv4 (${serverIpv4 || '34.47.205.98'}) is not whitelisted on this API key in Delta Exchange India. Please add ${serverIpv4 || '34.47.205.98'} in Delta Exchange API Management.`
+    code === 'PREVIEW_SANDBOX_IP'
+      ? `Preview Sandbox IP (${serverIpv4}) — Deploy to 34.47.205.98 for Live Sync. Running in simulated fallback mode.`
+      : code === 'IP_NOT_WHITELISTED'
+      ? `[${rawCode || code}] Server Outbound IPv4 (${serverIpv4 || '34.47.205.98'}) is not whitelisted on this API key in Delta Exchange India. Please add ${serverIpv4 || '34.47.205.98'} in Delta Exchange API Management.`
       : code === 'INVALID_SIGNATURE'
-      ? `HMAC-SHA256 signature was rejected by Delta Exchange India. Verify your API Secret in Settings has no leading or trailing spaces.`
+      ? `[${rawCode || code}] HMAC-SHA256 signature was rejected by Delta Exchange India. Verify your API Secret in Settings has no leading or trailing spaces.`
       : code === 'INVALID_API_KEY'
-      ? `API Key not recognized by Delta Exchange India${cleanDetail ? ` (${cleanDetail})` : ''}.`
+      ? `[${rawCode || code}] API Key not recognized by Delta Exchange India${cleanDetail ? ` (${cleanDetail})` : ''}.`
       : code === 'SIGNATURE_EXPIRED'
-      ? `Timestamp expired or system clock out of sync with Delta Exchange.`
-      : cleanDetail || `HTTP ${httpStatus} returned from Delta Exchange India`;
+      ? `[${rawCode || code}] Timestamp expired or system clock out of sync with Delta Exchange.`
+      : code === 'HTTP_429_RATE_LIMITED'
+      ? `[${rawCode || code}] Delta Exchange India rate limit reached (HTTP 429). Retaining last verified wallet balance.`
+      : `[${rawCode || code}] ${cleanDetail || `HTTP ${httpStatus} returned from Delta Exchange India`}`;
 
   return {
     code,
+    rawCode: rawCode || code,
     message,
     clientIp: clientIp || serverIpv4 || serverIpv6 || undefined,
     serverIpv4: serverIpv4 || '34.47.205.98',
@@ -6531,11 +9238,11 @@ function buildNormalizedDeltaWalletPayload(
     )
       .trim()
       .toUpperCase();
-    const rawBalance = Number(row?.balance ?? row?.available_balance ?? 0) || 0;
-    const rawAvailable = Number(row?.available_balance ?? row?.balance ?? 0) || 0;
-    const rawPositionMargin = Number(row?.position_margin ?? 0) || 0;
-    const rawOrderMargin = Number(row?.order_margin ?? 0) || 0;
-    const rawBlockedMargin = Number(row?.blocked_margin ?? 0) || 0;
+    const rawBalance = Number(row?.balance || 0);
+    const rawAvailable = Number(row?.available_balance || row?.balance || 0);
+    const rawPositionMargin = Number(row?.position_margin || 0);
+    const rawOrderMargin = Number(row?.order_margin || 0);
+    const rawBlockedMargin = Number(row?.blocked_margin || 0);
     const rawUnrealised = Number(row?.unrealized_pnl ?? row?.unrealised_pnl ?? 0) || 0;
     const rawEquity = Number(row?.equity ?? row?.net_equity ?? row?.portfolio_margin ?? 0) || 0;
 
@@ -6546,19 +9253,30 @@ function buildNormalizedDeltaWalletPayload(
     const rawMargin =
       explicitMargin > 0 ? explicitMargin : Math.max(0, rawBalance - rawAvailable);
 
-    const div = symbol.includes('INR') ? activeUsdInrRate : 1;
+    const isInrAsset = symbol === 'INR' || symbol.includes('INR');
+    const isSupportedCollateral =
+      symbol === 'USD' ||
+      symbol === 'USDT' ||
+      symbol === 'INR' ||
+      isInrAsset ||
+      symbol === 'USDC' ||
+      symbol === 'DETO' ||
+      symbol === '';
+    const div = isInrAsset ? INR_TO_USD_CONVERSION_RATE : 1;
     const balanceUsd = rawBalance / div;
     const availableUsd = rawAvailable / div;
     const marginUsd = rawMargin / div;
     const unrealisedUsd = rawUnrealised / div;
     const equityUsd = rawEquity / div;
 
-    totalBalanceUsd += balanceUsd;
-    availableMarginUsd += availableUsd;
-    marginUsedUsd += marginUsd;
-    unrealisedPnlUsd += unrealisedUsd;
-    if (equityUsd > 0) {
-      explicitNetEquityUsd += equityUsd;
+    if (isSupportedCollateral || balanceUsd > 0 || availableUsd > 0) {
+      totalBalanceUsd += balanceUsd;
+      availableMarginUsd += availableUsd;
+      marginUsedUsd += marginUsd;
+      unrealisedPnlUsd += unrealisedUsd;
+      if (equityUsd > 0) {
+        explicitNetEquityUsd += equityUsd;
+      }
     }
 
     return {
@@ -6571,17 +9289,46 @@ function buildNormalizedDeltaWalletPayload(
     };
   });
 
-  if (totalBalanceUsd === 0 && availableMarginUsd === 0 && rows.length > 0) {
-    for (const row of rows) {
-      const sym = String(row?.asset_symbol || row?.asset?.symbol || '').toUpperCase();
-      const rawBal = Number(row?.balance ?? row?.available_balance ?? 0) || 0;
-      const rawAvail = Number(row?.available_balance ?? row?.balance ?? 0) || 0;
-      if (rawBal > 0 || rawAvail > 0) {
-        const divisor = sym.includes('INR') ? activeUsdInrRate : 1;
-        totalBalanceUsd += rawBal / divisor;
-        availableMarginUsd += rawAvail / divisor;
-      }
+  // Strict explicit pass across USD, USDT, and INR (/ 85) using Number(row.balance || 0) and Number(row.available_balance || row.balance || 0)
+  let explicitCollateralEquityUsd = 0;
+  let explicitCollateralAvailUsd = 0;
+  for (const row of rows) {
+    const asset_symbol = String(
+      row?.asset_symbol || row?.asset?.symbol || row?.currency || row?.symbol || ''
+    )
+      .trim()
+      .toUpperCase();
+    if (
+      asset_symbol === 'USD' ||
+      asset_symbol === 'USDT' ||
+      asset_symbol === 'INR' ||
+      asset_symbol.includes('INR')
+    ) {
+      const divisor = asset_symbol === 'INR' || asset_symbol.includes('INR') ? 85 : 1;
+      const eq = Number(row?.balance || 0) / divisor;
+      const avail = Number(row?.available_balance || row?.balance || 0) / divisor;
+      explicitCollateralEquityUsd += eq;
+      explicitCollateralAvailUsd += avail;
     }
+  }
+
+  if (explicitCollateralEquityUsd > totalBalanceUsd) {
+    totalBalanceUsd = explicitCollateralEquityUsd;
+  }
+  if (explicitCollateralAvailUsd > availableMarginUsd) {
+    availableMarginUsd = explicitCollateralAvailUsd;
+  }
+
+  // Never overwrite or return a $0.00 balance if result[] is empty due to a transient timeout or HTTP 429
+  if (
+    rows.length === 0 &&
+    totalBalanceUsd === 0 &&
+    availableMarginUsd === 0 &&
+    cachedLiveWalletSnapshot.totalEquityUsd > 0
+  ) {
+    totalBalanceUsd = cachedLiveWalletSnapshot.totalEquityUsd;
+    availableMarginUsd = cachedLiveWalletSnapshot.availableMarginUsd;
+    marginUsedUsd = cachedLiveWalletSnapshot.marginUsedUsd;
   }
 
   const walletBalanceUsd = +totalBalanceUsd.toFixed(2);
@@ -6605,13 +9352,14 @@ function buildNormalizedDeltaWalletPayload(
           netOptionLiquidationUsd
         ).toFixed(2);
 
-  cachedLiveWalletSnapshot = {
-    totalEquityUsd: computedNetEquity,
-    availableMarginUsd: availMarginUsd,
-    marginUsedUsd: marginUsed,
-    updatedAt: Date.now(),
-  };
-  if (computedNetEquity > 0) {
+  // Never cache a $0.00 balance response if result is empty or zero
+  if (rows.length > 0 && (computedNetEquity > 0 || availMarginUsd > 0 || walletBalanceUsd > 0)) {
+    cachedLiveWalletSnapshot = {
+      totalEquityUsd: computedNetEquity,
+      availableMarginUsd: availMarginUsd,
+      marginUsedUsd: marginUsed,
+      updatedAt: Date.now(),
+    };
     serverLiveWalletHydrated = true;
     serverLastLiveEquityUsd = computedNetEquity;
   }
@@ -6639,7 +9387,7 @@ function buildNormalizedDeltaWalletPayload(
 }
 
 // 2a. Live Delta Exchange India Wallet Balances (/v2/wallet/balances)
-app.get('/api/delta/wallet', generalApiLimiter.middleware('wallet balances query'), async (req: Request, res: Response) => {
+const handleDeltaWalletBalancesRequest = async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Expires', '0');
@@ -6676,15 +9424,29 @@ app.get('/api/delta/wallet', generalApiLimiter.middleware('wallet balances query
   }
 
   try {
-    const [walletRes, posSummary] = await Promise.all([
+    const [walletSettled, posSettled, openOrdersSettled] = await Promise.allSettled([
       fetchSignedDeltaGetEndpoint(cleanKey, cleanSecret, '/v2/wallet/balances', 0),
-      fetchNormalizedDeltaPositionsAndPnl(cleanKey, cleanSecret).catch(() => null),
+      fetchNormalizedDeltaPositionsAndPnl(cleanKey, cleanSecret, { fastMode: true, skipOpenOrders: true }),
+      fetchSignedDeltaGetEndpoint(cleanKey, cleanSecret, '/v2/orders?state=open', 0),
     ]);
+
+    const walletRes =
+      walletSettled.status === 'fulfilled'
+        ? walletSettled.value
+        : { ok: false, status: 502, json: null };
+    const posSummary = posSettled.status === 'fulfilled' ? posSettled.value : null;
+    const openOrdersRes = openOrdersSettled.status === 'fulfilled' ? openOrdersSettled.value : null;
+    if (posSummary && posSummary.ok && openOrdersRes && openOrdersRes.ok && Array.isArray(openOrdersRes.json?.result)) {
+      posSummary.positions = attachOpenOrderSlTpToPositions(posSummary.positions, openOrdersRes.json.result);
+    }
 
     const upstreamJson = walletRes.json;
 
     if (!walletRes.ok || !upstreamJson || upstreamJson.success === false || upstreamJson.error) {
       const diagnosticError = await parseDeltaUpstreamDiagnosticError(upstreamJson, walletRes.status);
+      const fallbackEquity = cachedLiveWalletSnapshot.totalEquityUsd > 0 ? cachedLiveWalletSnapshot.totalEquityUsd : 0;
+      const fallbackAvail = cachedLiveWalletSnapshot.availableMarginUsd > 0 ? cachedLiveWalletSnapshot.availableMarginUsd : 0;
+      const fallbackMargin = cachedLiveWalletSnapshot.marginUsedUsd > 0 ? cachedLiveWalletSnapshot.marginUsedUsd : 0;
       return res.json({
         status: 'diagnostic_error',
         code: diagnosticError.code,
@@ -6693,14 +9455,14 @@ app.get('/api/delta/wallet', generalApiLimiter.middleware('wallet balances query
         serverIpv6: diagnosticError.serverIpv6,
         diagnosticError,
         wallet: {
-          totalEquity: 0,
-          netEquityUsd: 0,
-          walletBalanceUsd: 0,
-          walletBalance: 0,
-          availableMarginUsd: 0,
-          availableMargin: 0,
-          availableBalance: 0,
-          marginUsed: 0,
+          totalEquity: fallbackEquity,
+          netEquityUsd: fallbackEquity,
+          walletBalanceUsd: fallbackEquity,
+          walletBalance: fallbackEquity,
+          availableMarginUsd: fallbackAvail,
+          availableMargin: fallbackAvail,
+          availableBalance: fallbackAvail,
+          marginUsed: fallbackMargin,
           unrealisedPnlTotal: 0,
           usdInrRate: INR_TO_USD_CONVERSION_RATE,
           balances: [],
@@ -6731,6 +9493,9 @@ app.get('/api/delta/wallet', generalApiLimiter.middleware('wallet balances query
       502,
       err?.message || 'Network timeout reaching Delta Exchange India /v2/wallet/balances'
     );
+    const fallbackEquity = cachedLiveWalletSnapshot.totalEquityUsd > 0 ? cachedLiveWalletSnapshot.totalEquityUsd : 0;
+    const fallbackAvail = cachedLiveWalletSnapshot.availableMarginUsd > 0 ? cachedLiveWalletSnapshot.availableMarginUsd : 0;
+    const fallbackMargin = cachedLiveWalletSnapshot.marginUsedUsd > 0 ? cachedLiveWalletSnapshot.marginUsedUsd : 0;
     return res.json({
       status: 'diagnostic_error',
       code: diagnosticError.code,
@@ -6739,21 +9504,24 @@ app.get('/api/delta/wallet', generalApiLimiter.middleware('wallet balances query
       serverIpv6: diagnosticError.serverIpv6,
       diagnosticError,
       wallet: {
-        totalEquity: 0,
-        netEquityUsd: 0,
-        walletBalanceUsd: 0,
-        walletBalance: 0,
-        availableMarginUsd: 0,
-        availableMargin: 0,
-        availableBalance: 0,
-        marginUsed: 0,
+        totalEquity: fallbackEquity,
+        netEquityUsd: fallbackEquity,
+        walletBalanceUsd: fallbackEquity,
+        walletBalance: fallbackEquity,
+        availableMarginUsd: fallbackAvail,
+        availableMargin: fallbackAvail,
+        availableBalance: fallbackAvail,
+        marginUsed: fallbackMargin,
         unrealisedPnlTotal: 0,
         usdInrRate: INR_TO_USD_CONVERSION_RATE,
         balances: [],
       },
     });
   }
-});
+};
+
+app.get('/api/delta/wallet', generalApiLimiter.middleware('wallet balances query'), handleDeltaWalletBalancesRequest);
+app.get('/api/delta/balances', generalApiLimiter.middleware('wallet balances query'), handleDeltaWalletBalancesRequest);
 
 // Helper to query live Delta India available balance (with 30s cache) for equity-safe order sizing & 15m heartbeat
 async function fetchDeltaLiveAvailableUsd(apiKey: string, apiSecret: string): Promise<number> {
@@ -6784,7 +9552,7 @@ async function fetchDeltaLiveAvailableUsd(apiKey: string, apiSecret: string): Pr
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      signal: AbortSignal.timeout(6000),
+      signal: AbortSignal.timeout(20000),
     });
     const upstreamJson: any = await upstreamRes.json().catch(() => null);
     if (!upstreamRes.ok || !upstreamJson || upstreamJson.success === false) {
@@ -6797,20 +9565,32 @@ async function fetchDeltaLiveAvailableUsd(apiKey: string, apiSecret: string): Pr
       : Array.isArray(upstreamJson?.result?.balances)
       ? upstreamJson.result.balances
       : [];
+    if (rows.length === 0) {
+      return cachedLiveWalletSnapshot.availableMarginUsd || 0;
+    }
     let availUsd = 0;
     let totalUsd = 0;
     for (const row of rows) {
-      const sym = String(row?.asset_symbol || row?.asset?.symbol || row?.currency || '').toUpperCase();
-      const div = sym.includes('INR') ? INR_TO_USD_CONVERSION_RATE : 1;
-      availUsd += (Number(row?.available_balance ?? row?.balance ?? 0) || 0) / div;
-      totalUsd += (Number(row?.balance ?? row?.available_balance ?? 0) || 0) / div;
+      const asset_symbol = String(row?.asset_symbol || row?.asset?.symbol || row?.currency || '').trim().toUpperCase();
+      if (
+        asset_symbol === 'USD' ||
+        asset_symbol === 'USDT' ||
+        asset_symbol === 'INR' ||
+        asset_symbol.includes('INR')
+      ) {
+        const div = asset_symbol === 'INR' || asset_symbol.includes('INR') ? 85 : 1;
+        availUsd += Number(row?.available_balance || row?.balance || 0) / div;
+        totalUsd += Number(row?.balance || 0) / div;
+      }
     }
-    cachedLiveWalletSnapshot = {
-      totalEquityUsd: +totalUsd.toFixed(2),
-      availableMarginUsd: +availUsd.toFixed(2),
-      marginUsedUsd: +Math.max(0, totalUsd - availUsd).toFixed(2),
-      updatedAt: Date.now(),
-    };
+    if (totalUsd > 0 || availUsd > 0) {
+      cachedLiveWalletSnapshot = {
+        totalEquityUsd: +totalUsd.toFixed(2),
+        availableMarginUsd: +availUsd.toFixed(2),
+        marginUsedUsd: +Math.max(0, totalUsd - availUsd).toFixed(2),
+        updatedAt: Date.now(),
+      };
+    }
     return cachedLiveWalletSnapshot.availableMarginUsd;
   } catch {
     return cachedLiveWalletSnapshot.availableMarginUsd || 0;
@@ -7036,16 +9816,20 @@ async function fetchSignedDeltaGetEndpoint(
     requestPathWithQuery.includes('/v2/fills') ||
     requestPathWithQuery.includes('/v2/wallet');
 
-  const execFetch = async () => {
+  const execFetch = async (isRetry = false) => {
     const method = 'GET';
-    const timestamp = Math.floor(Date.now() / 1000).toString();
-    const signaturePayload = method + timestamp + requestPathWithQuery;
+    const timestamp = getDeltaTimestamp();
+    const targetUrlObj = new URL(`https://api.india.delta.exchange${requestPathWithQuery}`);
+    const cleanPathname = targetUrlObj.pathname;
+    const cleanSearch = targetUrlObj.search || '';
+    const signaturePayload = method.toUpperCase() + timestamp + cleanPathname + cleanSearch;
     const signature = crypto.createHmac('sha256', cleanSecret).update(signaturePayload).digest('hex');
-    const endpointUrl = `https://api.india.delta.exchange${requestPathWithQuery}`;
+    const endpointUrl = `https://api.india.delta.exchange${cleanPathname}${cleanSearch}`;
 
     const upstreamRes = await deltaFetch(endpointUrl, {
       method: 'GET',
       headers: {
+        'User-Agent': 'DeltaAI-Server/1.0',
         'api-key': cleanKey,
         timestamp,
         signature,
@@ -7056,10 +9840,19 @@ async function fetchSignedDeltaGetEndpoint(
         Expires: '0',
       },
       cache: 'no-store',
-      signal: AbortSignal.timeout(7000),
+      signal: AbortSignal.timeout(30000),
     });
 
     const json: any = await upstreamRes.json().catch(() => null);
+    const errCode = String(json?.error?.code || json?.code || '').toLowerCase();
+    if ((upstreamRes.status === 401 || errCode.includes('expired_signature') || errCode.includes('invalid_signature')) && !isRetry) {
+      console.warn(`[DeltaHMAC Expired Signature] Resyncing server clock and retrying ${requestPathWithQuery}...`);
+      await syncDeltaServerClock(true);
+      return execFetch(true);
+    }
+    if (upstreamRes.status === 401) {
+      console.warn(`[DeltaHMAC 401 Unauthorized] Prehash payload: ${signaturePayload}`);
+    }
     return {
       ok: Boolean(upstreamRes.ok && json && json.success !== false),
       status: upstreamRes.status,
@@ -7071,13 +9864,14 @@ async function fetchSignedDeltaGetEndpoint(
   void cacheKey;
   void ttlMs;
   void isCriticalNoCachePath;
-  return execFetch();
+  return execFetch(false);
 }
 
 // Helper to resolve live option/futures ticker mark_price directly from Delta Exchange India if not yet cached
 async function resolveLiveDeltaTickerMarkPrice(
   symbol: string,
-  productId?: number
+  productId?: number,
+  preferCache = false
 ): Promise<DeltaLiveProductMeta | undefined> {
   const cleanSym = String(symbol || '').trim().toUpperCase();
   if (!cleanSym) return undefined;
@@ -7086,11 +9880,15 @@ async function resolveLiveDeltaTickerMarkPrice(
     deltaLiveProductsBySymbol[cleanSym] ||
     (productId ? deltaLiveProductsById[productId] : undefined);
 
+  if (preferCache && existing && Number(existing.markPrice) > 0) {
+    return existing;
+  }
+
   try {
     const res = await deltaFetch(
       `https://api.india.delta.exchange/v2/tickers/${encodeURIComponent(cleanSym)}`,
       {
-        signal: AbortSignal.timeout(3500),
+        signal: AbortSignal.timeout(30000),
       }
     );
     if (res.ok) {
@@ -7145,47 +9943,168 @@ async function resolveLiveDeltaTickerMarkPrice(
   return existing;
 }
 
-// Shared helper to fetch & normalize all live Delta Exchange India positions + live /v2/tickers/{symbol} mark_price & spot_price
-async function fetchNormalizedDeltaPositionsAndPnl(apiKey: string, apiSecret: string) {
-  const queryPaths = [
-    '/v2/positions/margined',
-    '/v2/positions/margined?contract_types=perpetual_futures,call_options,put_options',
-    '/v2/positions?contract_types=perpetual_futures,call_options,put_options',
-    '/v2/positions?underlying_asset_symbol=BTC',
-    '/v2/positions?underlying_asset_symbol=ETH',
-  ];
-
-  const [settled, openOrdersRes] = await Promise.all([
-    Promise.allSettled(
-      queryPaths.map((p) => fetchSignedDeltaGetEndpoint(apiKey, apiSecret, p, 0))
-    ),
-    fetchSignedDeltaGetEndpoint(apiKey, apiSecret, '/v2/orders?state=open', 0).catch(() => null),
-  ]);
-
+// Shared helper to extract live exchange stop-loss & take-profit prices from standalone + bracket open orders
+function extractOpenOrderSlTpMap(openOrders: any[]): Map<string, { stopLoss?: number; takeProfit?: number }> {
   const openSlTpByKey = new Map<string, { stopLoss?: number; takeProfit?: number }>();
-  if (openOrdersRes && openOrdersRes.ok && Array.isArray(openOrdersRes.json?.result)) {
-    for (const ord of openOrdersRes.json.result) {
-      const stopType = String(ord?.stop_order_type || '').toLowerCase();
-      const ordSym = String(ord?.product_symbol || '').trim().toUpperCase();
-      const ordPid = ord?.product_id ? `pid-${ord.product_id}` : '';
-      const triggerPx = Number(ord?.stop_price || ord?.limit_price || 0);
-      if (!Number.isFinite(triggerPx) || triggerPx <= 0) continue;
-      const targets = [ordPid, ordSym].filter(Boolean);
+  if (!Array.isArray(openOrders) || openOrders.length === 0) return openSlTpByKey;
+
+  for (const ord of openOrders) {
+    const stopType = String(ord?.stop_order_type || '').toLowerCase();
+    const orderType = String(ord?.order_type || ord?.orderType || '').toLowerCase();
+    const isReduceOnly = Boolean(ord?.reduce_only || ord?.reduceOnly);
+    const ordSym = String(ord?.product_symbol || ord?.symbol || '').trim().toUpperCase();
+    const ordPid = ord?.product_id ? `pid-${ord.product_id}` : '';
+    const targets = [ordPid, ordSym, ordSym.endsWith('USD') ? `${ordSym}T` : ''].filter(Boolean);
+    if (targets.length === 0) continue;
+
+    // 1. Bracket order embedded stop_loss / take_profit prices
+    const bracketSl = Number(ord?.bracket_stop_loss_price || 0);
+    const bracketTp = Number(ord?.bracket_take_profit_price || 0);
+    if (Number.isFinite(bracketSl) && bracketSl > 0) {
       for (const k of targets) {
         const cur = openSlTpByKey.get(k) || {};
-        if (stopType.includes('stop_loss') && !cur.stopLoss) {
-          cur.stopLoss = triggerPx;
-        } else if ((stopType.includes('take_profit') || ord?.reduce_only === true) && !cur.takeProfit && !stopType.includes('stop_loss')) {
-          cur.takeProfit = triggerPx;
-        }
+        if (!cur.stopLoss) cur.stopLoss = bracketSl;
         openSlTpByKey.set(k, cur);
       }
     }
+    if (Number.isFinite(bracketTp) && bracketTp > 0) {
+      for (const k of targets) {
+        const cur = openSlTpByKey.get(k) || {};
+        if (!cur.takeProfit) cur.takeProfit = bracketTp;
+        openSlTpByKey.set(k, cur);
+      }
+    }
+
+    // 2. Standalone stop-loss / take-profit orders (stop_market_order, stop_limit_order, stop_loss_order)
+    const stopPx = Number(ord?.stop_price || ord?.stopPrice || 0);
+    const triggerPx = stopPx > 0 ? stopPx : Number(ord?.limit_price || ord?.limitPrice || 0);
+    if (!Number.isFinite(triggerPx) || triggerPx <= 0) continue;
+
+    const isTakeProfitOrder = stopType.includes('take_profit');
+    const isStopLossOrder =
+      !isTakeProfitOrder &&
+      (stopType.includes('stop_loss') ||
+        (orderType.includes('stop') && isReduceOnly) ||
+        (isReduceOnly && stopPx > 0));
+
+    for (const k of targets) {
+      const cur = openSlTpByKey.get(k) || {};
+      if (isStopLossOrder && !cur.stopLoss) {
+        cur.stopLoss = triggerPx;
+      } else if ((isTakeProfitOrder || (isReduceOnly && !isStopLossOrder && stopPx <= 0)) && !cur.takeProfit) {
+        cur.takeProfit = triggerPx;
+      }
+      openSlTpByKey.set(k, cur);
+    }
+  }
+  return openSlTpByKey;
+}
+
+// Helper to map open stop-loss / take-profit orders onto normalized positions without extra API round-trips
+function attachOpenOrderSlTpToPositions(positions: any[], openOrders: any[]): any[] {
+  if (!Array.isArray(positions) || positions.length === 0) {
+    return positions;
+  }
+  const openSlTpByKey = extractOpenOrderSlTpMap(openOrders);
+  if (openSlTpByKey.size === 0) return positions;
+
+  return positions.map((pos: any) => {
+    const rawSym = String(pos?.product_symbol || pos?.rawSymbol || pos?.symbol || '').trim().toUpperCase();
+    const baseSym = rawSym.replace(/USDT$/, 'USD');
+    const pidKey = pos?.product_id ? `pid-${pos.product_id}` : pos?.productId ? `pid-${pos.productId}` : '';
+    const slTp =
+      (pidKey && openSlTpByKey.get(pidKey)) ||
+      (rawSym && openSlTpByKey.get(rawSym)) ||
+      (baseSym && openSlTpByKey.get(baseSym));
+    if (!slTp) return pos;
+    const confirmedExchangeSl = slTp.stopLoss ?? pos.exchangeStopLoss ?? undefined;
+    const confirmedExchangeTp = slTp.takeProfit ?? pos.exchangeTakeProfit ?? undefined;
+    return {
+      ...pos,
+      exchangeStopLoss: confirmedExchangeSl,
+      exchangeTakeProfit: confirmedExchangeTp,
+      stopLoss: confirmedExchangeSl ?? pos.stopLoss ?? undefined,
+      stop_loss: confirmedExchangeSl ?? pos.stop_loss ?? undefined,
+      takeProfit: confirmedExchangeTp ?? pos.takeProfit ?? undefined,
+      take_profit: confirmedExchangeTp ?? pos.take_profit ?? undefined,
+    };
+  });
+}
+
+// Option contract symbol matcher (P-BTC-..., C-BTC-..., P-ETH-..., C-ETH-...)
+const DELTA_OPTION_SYMBOL_REGEX = /^(?:C|P)-[A-Z0-9]+-/i;
+const OPTION_POST_CLOSE_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes (300s) mandatory per-underlying cooldown
+const OPTION_RECONCILE_GRACE_PERIOD_MS = 20_000; // 20 seconds post-fill indexing grace window
+const OPTION_MAX_BID_ASK_SPREAD_RATIO = 0.08; // 8% max bid-ask spread before mid-price LIMIT / rejection
+const OPTION_AUTO_MAX_TRADES_PER_HOUR = 2;
+const lastOptionCloseByUnderlyingMs: Record<string, number> = {};
+let optionAutoPilotEntriesTimestampsMs: number[] = [];
+
+function extractOptionUnderlyingCoin(symOrAsset: string): string {
+  const s = String(symOrAsset || '').trim().toUpperCase();
+  const optMatch = s.match(/^(?:C|P)-([A-Z0-9]+)-/i);
+  if (optMatch?.[1]) return optMatch[1];
+  return s.replace(/(USDT|USD)$/i, '') || 'BTC';
+}
+
+function recordOptionUnderlyingClose(symOrAsset: string): void {
+  const coin = extractOptionUnderlyingCoin(symOrAsset);
+  if (coin) {
+    lastOptionCloseByUnderlyingMs[coin] = Date.now();
+  }
+}
+
+// Shared helper to fetch & normalize live Delta Exchange India positions
+// Queries /v2/positions/margined AND /v2/positions?contract_types=call_options,put_options in parallel
+// so newly filled / long option contracts (P-BTC-..., C-BTC-..., P-ETH-..., C-ETH-...) are never missed.
+async function fetchNormalizedDeltaPositionsAndPnl(
+  apiKey: string,
+  apiSecret: string,
+  options?: { existingOpenOrders?: any[]; skipOpenOrders?: boolean; fastMode?: boolean }
+) {
+  const fastMode = Boolean(options?.fastMode);
+  const shouldFetchOrders = !options?.skipOpenOrders && !Array.isArray(options?.existingOpenOrders);
+
+  const [marginedSettled, optionPositionsSettled, openOrdersSettled] = await Promise.allSettled([
+    fetchSignedDeltaGetEndpoint(apiKey, apiSecret, '/v2/positions/margined', 0),
+    fetchSignedDeltaGetEndpoint(apiKey, apiSecret, '/v2/positions?contract_types=call_options,put_options', 0),
+    shouldFetchOrders
+      ? fetchSignedDeltaGetEndpoint(apiKey, apiSecret, '/v2/orders?state=open', 0)
+      : Promise.resolve(null),
+  ]);
+
+  const primaryRes = marginedSettled.status === 'fulfilled' ? marginedSettled.value : null;
+  const optionRes = optionPositionsSettled.status === 'fulfilled' ? optionPositionsSettled.value : null;
+  const successfulResponses: Array<{ ok: boolean; status: number; json: any }> = [];
+  if (primaryRes) {
+    successfulResponses.push(primaryRes);
+  }
+  if (optionRes && optionRes.ok) {
+    successfulResponses.push(optionRes);
   }
 
-  const successfulResponses = settled
-    .filter((r): r is PromiseFulfilledResult<{ ok: boolean; status: number; json: any }> => r.status === 'fulfilled')
-    .map((r) => r.value);
+  // Fallback if primary /v2/positions/margined failed completely
+  if (!primaryRes || !primaryRes.ok) {
+    const fallbackRes = await fetchSignedDeltaGetEndpoint(
+      apiKey,
+      apiSecret,
+      '/v2/positions?contract_types=perpetual_futures,call_options,put_options',
+      0
+    ).catch(() => null);
+    if (fallbackRes) {
+      successfulResponses.push(fallbackRes);
+    }
+  }
+
+  const openOrdersList: any[] = Array.isArray(options?.existingOpenOrders)
+    ? options!.existingOpenOrders
+    : openOrdersSettled.status === 'fulfilled' &&
+      openOrdersSettled.value?.ok &&
+      Array.isArray(openOrdersSettled.value?.json?.result)
+    ? openOrdersSettled.value.json.result
+    : [];
+
+  const openSlTpByKey = extractOpenOrderSlTpMap(openOrdersList);
 
   const anyOk = successfulResponses.some((r) => r.ok);
 
@@ -7261,10 +10180,10 @@ async function fetchNormalizedDeltaPositionsAndPnl(apiKey: string, apiSecret: st
 
   const rawPositions: any[] = Array.from(dedupedRawPositionsMap.values());
 
-  // Always refresh live /v2/tickers/{product_symbol} mark_price & spot_price for EVERY open position
+  // In fastMode, prefer WS-cached mark prices and skip redundant /v2/wallet/balances FX fetches
   const walletForFxPromise =
-    liveDeltaUsdInrRate === INR_TO_USD_CONVERSION_RATE
-      ? fetchSignedDeltaGetEndpoint(apiKey, apiSecret, '/v2/wallet/balances').catch(() => null)
+    !fastMode && liveDeltaUsdInrRate === INR_TO_USD_CONVERSION_RATE
+      ? fetchSignedDeltaGetEndpoint(apiKey, apiSecret, '/v2/wallet/balances', 0).catch(() => null)
       : Promise.resolve(null);
 
   const [, walletForFxRes] = await Promise.all([
@@ -7277,9 +10196,12 @@ async function fetchNormalizedDeltaPositionsAndPnl(apiKey: string, apiSecret: st
         )
           .trim()
           .toUpperCase();
-        if (rawSymbol) {
-          await resolveLiveDeltaTickerMarkPrice(rawSymbol, productId);
+        if (!rawSymbol) return;
+        const payloadMark = Number(p?.mark_price || 0);
+        if (fastMode && payloadMark > 0 && (deltaLiveProductsBySymbol[rawSymbol]?.markPrice || prodMetaById?.markPrice)) {
+          return;
         }
+        await resolveLiveDeltaTickerMarkPrice(rawSymbol, productId, fastMode);
       })
     ),
     walletForFxPromise,
@@ -7443,26 +10365,21 @@ async function fetchNormalizedDeltaPositionsAndPnl(apiKey: string, apiSecret: st
         Number(p.unrealized_pnl_inr) !== 0;
 
       let rawCalcUpnlUsd = 0;
-      if (hasExplicitUpnl && (liveTickerMark <= 0 || Math.abs(payloadMarkPrice - liveTickerMark) < 0.01)) {
+      if (hasExplicitUpnl) {
         const rawUpnl = Number(p.unrealized_pnl);
         rawCalcUpnlUsd =
           settlingAsset === 'INR'
             ? rawUpnl / activeUsdInrRate
             : rawUpnl;
       } else if (entryPrice > 0 && markPrice > 0) {
-        rawCalcUpnlUsd = (markPrice - entryPrice) * signedSizeInCoin;
-      } else if (hasExplicitUpnl) {
-        const rawUpnl = Number(p.unrealized_pnl);
-        rawCalcUpnlUsd =
-          settlingAsset === 'INR'
-            ? rawUpnl / activeUsdInrRate
-            : rawUpnl;
+        const absCoinQty = Math.abs(signedSizeInCoin);
+        const sideDiff = side === 'SHORT' ? entryPrice - markPrice : markPrice - entryPrice;
+        rawCalcUpnlUsd = sideDiff * absCoinQty;
       }
 
       const unrealisedPnl = +rawCalcUpnlUsd.toFixed(6);
-      const unrealizedPnlInr = hasExplicitUpnlInr
-        ? +Number(p.unrealized_pnl_inr).toFixed(2)
-        : +(rawCalcUpnlUsd * activeUsdInrRate).toFixed(2);
+      // Always derive INR directly from the single signed USD float so INR & USD signs NEVER disagree
+      const unrealizedPnlInr = +(unrealisedPnl * activeUsdInrRate).toFixed(2);
 
       const cashflowDiv = settlingAsset === 'INR' ? activeUsdInrRate : 1;
       const realizedCashflow = +((Number(p?.realized_cashflow ?? 0) || 0) / cashflowDiv).toFixed(6);
@@ -7844,14 +10761,16 @@ const PERPETUAL_DELTA_PRODUCT_MAP: Record<
   BTCUSD: { symbol: 'BTCUSD', canonicalSymbol: 'BTCUSDT', defaultProductId: 27, contractValue: 0.001 },
   ETHUSDT: { symbol: 'ETHUSD', canonicalSymbol: 'ETHUSDT', defaultProductId: 3136, contractValue: 0.01 },
   ETHUSD: { symbol: 'ETHUSD', canonicalSymbol: 'ETHUSDT', defaultProductId: 3136, contractValue: 0.01 },
-  SOLUSDT: { symbol: 'SOLUSD', canonicalSymbol: 'SOLUSDT', defaultProductId: 13965, contractValue: 1 },
-  SOLUSD: { symbol: 'SOLUSD', canonicalSymbol: 'SOLUSDT', defaultProductId: 13965, contractValue: 1 },
+  SOLUSDT: { symbol: 'SOLUSD', canonicalSymbol: 'SOLUSDT', defaultProductId: 13965, contractValue: 0.1 },
+  SOLUSD: { symbol: 'SOLUSD', canonicalSymbol: 'SOLUSDT', defaultProductId: 13965, contractValue: 0.1 },
   XRPUSDT: { symbol: 'XRPUSD', canonicalSymbol: 'XRPUSDT', defaultProductId: 13966, contractValue: 1 },
   XRPUSD: { symbol: 'XRPUSD', canonicalSymbol: 'XRPUSDT', defaultProductId: 13966, contractValue: 1 },
-  DOGEUSDT: { symbol: 'DOGEUSD', canonicalSymbol: 'DOGEUSDT', defaultProductId: 13967, contractValue: 100 },
-  DOGEUSD: { symbol: 'DOGEUSD', canonicalSymbol: 'DOGEUSDT', defaultProductId: 13967, contractValue: 100 },
+  DOGEUSDT: { symbol: 'DOGEUSD', canonicalSymbol: 'DOGEUSDT', defaultProductId: 13967, contractValue: 10 },
+  DOGEUSD: { symbol: 'DOGEUSD', canonicalSymbol: 'DOGEUSDT', defaultProductId: 13967, contractValue: 10 },
   AVAXUSDT: { symbol: 'AVAXUSD', canonicalSymbol: 'AVAXUSDT', defaultProductId: 13968, contractValue: 1 },
   AVAXUSD: { symbol: 'AVAXUSD', canonicalSymbol: 'AVAXUSDT', defaultProductId: 13968, contractValue: 1 },
+  PAXGUSDT: { symbol: 'PAXGUSD', canonicalSymbol: 'PAXGUSDT', defaultProductId: 13969, contractValue: 0.001 },
+  PAXGUSD: { symbol: 'PAXGUSD', canonicalSymbol: 'PAXGUSDT', defaultProductId: 13969, contractValue: 0.001 },
 };
 
 interface DeltaCatalogProductItem {
@@ -8035,7 +10954,7 @@ async function fetchLiveDeltaOptionCatalog(forceRefresh = false): Promise<DeltaC
   try {
     const res = await deltaFetch(
       'https://api.india.delta.exchange/v2/products?contract_types=call_options,put_options&states=live&page_size=2000',
-      { signal: AbortSignal.timeout(8000) }
+      { signal: AbortSignal.timeout(20000) }
     );
     if (res.ok) {
       const json: any = await res.json().catch(() => null);
@@ -8066,7 +10985,7 @@ async function fetchDeltaProductsCatalog(forceRefresh = false): Promise<DeltaCat
 
   try {
     const res = await deltaFetch('https://api.india.delta.exchange/v2/products?states=live&page_size=2000', {
-      signal: AbortSignal.timeout(6500),
+      signal: AbortSignal.timeout(30000),
     });
     if (res.ok) {
       const json: any = await res.json().catch(() => null);
@@ -8221,11 +11140,49 @@ async function resolveDeltaOptionContract(params: {
   };
 }
 
+function getDefaultDeltaTickSize(symbol: string, referencePrice?: number): number {
+  const clean = String(symbol || '').trim().toUpperCase();
+  if (clean.startsWith('BTC')) return 0.5;
+  if (clean.startsWith('ETH')) return 0.05;
+  if (clean.startsWith('PAXG')) return 0.1;
+  if (clean.startsWith('SOL')) return 0.01;
+  if (clean.startsWith('AVAX')) return 0.001;
+  if (clean.startsWith('XRP')) return 0.0001;
+  if (clean.startsWith('DOGE')) return 0.00001;
+  const px = Number(referencePrice || 0);
+  if (px >= 1000) return 0.5;
+  if (px >= 10) return 0.05;
+  if (px >= 1) return 0.001;
+  return 0.0001;
+}
+
+function getTickDecimals(tickSize: number): number {
+  if (!Number.isFinite(tickSize) || tickSize <= 0) return 2;
+  const str = tickSize.toString();
+  if (str.includes('e-')) {
+    const exp = parseInt(str.split('e-')[1], 10);
+    return Number.isFinite(exp) ? Math.min(8, Math.max(0, exp)) : 2;
+  }
+  const dotIdx = str.indexOf('.');
+  return dotIdx === -1 ? 0 : str.length - dotIdx - 1;
+}
+
+function roundToDeltaTickSize(price: number, tickSize: number): { value: number; formatted: string } {
+  const safeTick = Number.isFinite(tickSize) && tickSize > 0 ? tickSize : 0.5;
+  const decimals = getTickDecimals(safeTick);
+  const rounded = Number((Math.round(price / safeTick) * safeTick).toFixed(decimals));
+  return {
+    value: rounded,
+    formatted: rounded.toFixed(decimals),
+  };
+}
+
 function resolveDeltaPerpetualProduct(rawSymbol: string, explicitProductId?: number): {
   product_id: number;
   symbol: string;
   canonicalSymbol: string;
   contractValue: number;
+  tickSize: number;
 } {
   const upper = String(rawSymbol || 'BTCUSDT').trim().toUpperCase();
   const mapped = PERPETUAL_DELTA_PRODUCT_MAP[upper];
@@ -8240,12 +11197,18 @@ function resolveDeltaPerpetualProduct(rawSymbol: string, explicitProductId?: num
       : liveMeta?.productId || mapped?.defaultProductId || 27;
   const contractValue =
     liveMeta?.contractValue || mapped?.contractValue || getDefaultDeltaContractValue(deltaSym);
+  const parsedLiveTick = liveMeta?.tickSize ? Number(liveMeta.tickSize) : NaN;
+  const tickSize =
+    Number.isFinite(parsedLiveTick) && parsedLiveTick > 0
+      ? parsedLiveTick
+      : getDefaultDeltaTickSize(deltaSym);
 
   return {
     product_id: resolvedProductId,
     symbol: deltaSym,
     canonicalSymbol: canonicalSym,
     contractValue,
+    tickSize,
   };
 }
 
@@ -8301,6 +11264,103 @@ app.get('/api/delta/products', generalApiLimiter.middleware('products catalog qu
     return res.status(500).json({
       status: 'error',
       error: err?.message || 'Failed to query Delta Exchange India /v2/products catalog',
+    });
+  }
+});
+
+// 3d. Options Chain API (/api/delta/options-chain)
+app.get('/api/delta/options-chain', generalApiLimiter.middleware('options chain query'), async (req: Request, res: Response) => {
+  try {
+    const underlying = String(req.query.underlying || 'BTC').trim().toUpperCase().replace(/USDT|USD/i, '');
+    const canonicalSym = toCanonicalSymbol(`${underlying}USD`);
+    const spotMark =
+      Number(markets[canonicalSym]?.markPrice || deltaLiveProductsBySymbol[`${underlying}USD`]?.markPrice || 0) ||
+      (underlying === 'BTC' ? 81700 : underlying === 'ETH' ? 2150 : 145);
+
+    const catalog = await fetchDeltaProductsCatalog();
+    const optionProducts = catalog.filter(
+      (item) =>
+        item.id > 0 &&
+        item.underlyingAsset === underlying &&
+        (item.contractType === 'call_options' || item.contractType === 'put_options') &&
+        typeof item.strikePrice === 'number' &&
+        item.strikePrice > 0
+    );
+
+    const nowMs = Date.now();
+    const unexpired = optionProducts.filter((item) => {
+      const expMs = resolveOptionExpiryTimestampUtc(item.symbol, item.expiryDateCode) ?? (item.settlementTimeMs || 0);
+      return expMs === 0 || expMs > nowMs + 10 * 60_000;
+    });
+
+    if (unexpired.length === 0) {
+      return res.json({
+        status: 'success',
+        underlying,
+        spotPrice: spotMark,
+        expiry: 'FRONT',
+        chain: [],
+      });
+    }
+
+    const sortedByExp = [...unexpired].sort((a, b) => {
+      const expA = resolveOptionExpiryTimestampUtc(a.symbol, a.expiryDateCode) ?? a.settlementTimeMs ?? Number.MAX_SAFE_INTEGER;
+      const expB = resolveOptionExpiryTimestampUtc(b.symbol, b.expiryDateCode) ?? b.settlementTimeMs ?? Number.MAX_SAFE_INTEGER;
+      return expA - expB;
+    });
+    const frontExpiry = sortedByExp[0].expiryDateCode || sortedByExp[0].settlementTime || 'FRONT';
+    const frontPool = sortedByExp.filter((item) => (item.expiryDateCode || item.settlementTime || 'FRONT') === frontExpiry);
+
+    const minStrike = spotMark * 0.90;
+    const maxStrike = spotMark * 1.10;
+    const strikeFiltered = frontPool.filter((item) => item.strikePrice! >= minStrike && item.strikePrice! <= maxStrike);
+
+    const strikeMap = new Map<number, { strike: number; call?: any; put?: any }>();
+    for (const item of strikeFiltered) {
+      const s = item.strikePrice!;
+      if (!strikeMap.has(s)) {
+        strikeMap.set(s, { strike: s });
+      }
+      const entry = strikeMap.get(s)!;
+      const ticker = (markets[item.symbol] || markets[toCanonicalSymbol(item.symbol)] || {}) as any;
+      const markPx = Number(ticker.markPrice || ticker.mark_price || 0);
+      const bid = Number(ticker.bid || 0);
+      const ask = Number(ticker.ask || 0);
+      const iv = Number(ticker.iv || ticker.impliedVolatility || 52.4);
+      const oi = Number(ticker.oi || ticker.openInterestUsd || 1200);
+      const delta = Number(ticker.delta || (item.contractType === 'call_options' ? 0.5 : -0.5));
+
+      const legData = {
+        symbol: item.symbol,
+        productId: item.id,
+        markPrice: markPx,
+        bid,
+        ask,
+        iv,
+        oi,
+        delta,
+      };
+
+      if (item.contractType === 'call_options') {
+        entry.call = legData;
+      } else {
+        entry.put = legData;
+      }
+    }
+
+    const chain = Array.from(strikeMap.values()).sort((a, b) => a.strike - b.strike);
+
+    return res.json({
+      status: 'success',
+      underlying,
+      spotPrice: spotMark,
+      expiry: frontExpiry,
+      chain,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'error',
+      error: err?.message || 'Failed to fetch options chain',
     });
   }
 });
@@ -8380,7 +11440,7 @@ app.get('/api/delta/options/nearest-same-day', generalApiLimiter.middleware('res
       try {
         const tickerRes = await deltaFetch(
           `https://api.india.delta.exchange/v2/tickers/${encodeURIComponent(resolvedSymbol)}`,
-          { signal: AbortSignal.timeout(4500) }
+          { signal: AbortSignal.timeout(20000) }
         );
         if (tickerRes.ok) {
           const tJson: any = await tickerRes.json().catch(() => null);
@@ -8687,7 +11747,7 @@ async function dispatchSignedOrderToDeltaUpstream(params: {
         Accept: 'application/json',
       },
       body: bodyStr,
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(20000),
     });
 
     const upstreamJson: any = await upstreamRes.json().catch(() => null);
@@ -8744,6 +11804,102 @@ async function dispatchSignedOrderToDeltaUpstream(params: {
   }
 }
 
+async function editDeltaOrderUpstream(params: {
+  apiKey: string;
+  apiSecret: string;
+  environment: 'PROD' | 'TESTNET';
+  orderId: number | string;
+  productId: number;
+  stopPrice: string;
+  limitPrice?: string;
+  size?: number;
+  isBracketOrder?: boolean;
+  bracketStopLossTriggerMethod?: string;
+}): Promise<{
+  ok: boolean;
+  httpStatus: number;
+  orderId: number | string | null;
+  upstreamJson: any;
+  errorMessage?: string;
+}> {
+  const cleanKey = String(params.apiKey || '').trim();
+  const cleanSecret = String(params.apiSecret || '').trim();
+  const baseUrl =
+    params.environment === 'TESTNET'
+      ? 'https://cdn-ind.testnet.deltaex.org'
+      : 'https://api.india.delta.exchange';
+  const method = 'PUT';
+  const requestPath = params.isBracketOrder ? '/v2/orders/bracket' : '/v2/orders';
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const payload: Record<string, any> = params.isBracketOrder
+    ? {
+        id: Number(params.orderId),
+        product_id: Number(params.productId),
+        bracket_stop_loss_price: String(params.stopPrice),
+        ...(params.limitPrice ? { bracket_stop_loss_limit_price: String(params.limitPrice) } : {}),
+        ...(params.bracketStopLossTriggerMethod
+          ? { bracket_stop_loss_trigger_method: String(params.bracketStopLossTriggerMethod) }
+          : { bracket_stop_loss_trigger_method: 'mark_price' }),
+      }
+    : {
+        id: Number(params.orderId),
+        product_id: Number(params.productId),
+        stop_price: String(params.stopPrice),
+        ...(params.limitPrice ? { limit_price: String(params.limitPrice) } : {}),
+        ...(typeof params.size === 'number' && Number.isFinite(params.size) && params.size > 0
+          ? { size: Math.floor(params.size) }
+          : {}),
+      };
+  const bodyStr = JSON.stringify(payload);
+  const signaturePayload = method + timestamp + requestPath + bodyStr;
+  const signature = crypto.createHmac('sha256', cleanSecret).update(signaturePayload).digest('hex');
+
+  try {
+    const upstreamRes = await deltaFetch(`${baseUrl}${requestPath}`, {
+      method: 'PUT',
+      headers: {
+        'api-key': cleanKey,
+        timestamp,
+        signature,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: bodyStr,
+      signal: AbortSignal.timeout(20000),
+    });
+    const upstreamJson: any = await upstreamRes.json().catch(() => null);
+    if (upstreamRes.ok && upstreamJson && upstreamJson.success !== false && !upstreamJson.error) {
+      return {
+        ok: true,
+        httpStatus: upstreamRes.status,
+        orderId: upstreamJson?.result?.id ?? params.orderId,
+        upstreamJson,
+      };
+    }
+    const ctxStr = upstreamJson?.error?.context ? ` (${JSON.stringify(upstreamJson.error.context)})` : '';
+    const errMsg =
+      (upstreamJson?.error?.message ||
+        upstreamJson?.error?.code ||
+        upstreamJson?.message ||
+        `HTTP ${upstreamRes.status} edit_order_rejected`) + ctxStr;
+    return {
+      ok: false,
+      httpStatus: upstreamRes.status,
+      orderId: null,
+      upstreamJson,
+      errorMessage: errMsg,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      httpStatus: 502,
+      orderId: null,
+      upstreamJson: null,
+      errorMessage: err?.message || `Network timeout reaching Delta Exchange India PUT ${requestPath}`,
+    };
+  }
+}
+
 async function setDeltaOrderLeverageUpstream(params: {
   apiKey: string;
   apiSecret: string;
@@ -8778,7 +11934,7 @@ async function setDeltaOrderLeverageUpstream(params: {
         Accept: 'application/json',
       },
       body: bodyStr,
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(20000),
     });
     const upstreamJson: any = await upstreamRes.json().catch(() => null);
     if (upstreamRes.ok && upstreamJson && upstreamJson.success !== false) {
@@ -8810,6 +11966,140 @@ async function handleDeltaOrderExecution(req: Request, res: Response) {
   const { apiKey, apiSecret, environment, hasCredentials } = resolveDeltaApiCredentials(req);
   const serverLevCfg = getServerGlobalLeverageConfig();
   const isReduceOnlyRequest = Boolean(body.reduce_only || body.reduceOnly);
+
+  // ── GATE #8: DIRECTIONAL CONFLUENCE BACKEND ORDER VALIDATION ──
+  const isAutomatedEntryPayload =
+    !isReduceOnlyRequest &&
+    !body.stop_order_type &&
+    Boolean(
+      body.autoPilot ||
+        body.enforcePerpSlot ||
+        body.aiBias !== undefined ||
+        body.sniperTier !== undefined
+    );
+
+  if (isAutomatedEntryPayload) {
+    const ctrlState = loadControlState();
+    const rawBias = String(body.aiBias || '').trim().toUpperCase();
+    const normalizedAiBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | null =
+      rawBias === 'BULLISH' || rawBias === 'BEARISH' || rawBias === 'NEUTRAL' ? rawBias : null;
+
+    if (body.aiBias !== undefined && body.aiBias !== null && rawBias !== '' && !normalizedAiBias) {
+      return res.status(400).json({
+        status: 'error',
+        success: false,
+        code: 'INVALID_AI_BIAS',
+        error: 'Invalid aiBias value. Expected BULLISH, BEARISH, or NEUTRAL.',
+      });
+    }
+
+    const rawTier = String(body.sniperTier || body.scalpTier || body.exposureMode || '')
+      .trim()
+      .toUpperCase();
+    const normalizedTier: 'MICRO_15' | 'STANDARD_50' =
+      rawTier === 'MICRO_15' || rawTier === 'TIER_15' || body.isMicro15 === true
+        ? 'MICRO_15'
+        : 'STANDARD_50';
+
+    const rawOrderSide = String(body.side || '').trim().toUpperCase();
+    const normalizedOrderSide: 'buy' | 'sell' | null =
+      rawOrderSide === 'BUY' || rawOrderSide === 'LONG'
+        ? 'buy'
+        : rawOrderSide === 'SELL' || rawOrderSide === 'SHORT'
+        ? 'sell'
+        : null;
+
+    if (normalizedAiBias && normalizedOrderSide) {
+      if (ctrlState.allowCounterTrendScalps === true) {
+        const isCounterOrNeutralStd =
+          (normalizedAiBias === 'BEARISH' && normalizedOrderSide === 'buy') ||
+          (normalizedAiBias === 'BULLISH' && normalizedOrderSide === 'sell') ||
+          (normalizedAiBias === 'NEUTRAL' && normalizedTier === 'STANDARD_50');
+        if (isCounterOrNeutralStd) {
+          console.log(
+            `[COUNTER-TREND OVERRIDE] Gate #8 override permitted automated ${normalizedOrderSide.toUpperCase()} (${normalizedTier}) against AI Bias=${normalizedAiBias}`
+          );
+        }
+      } else {
+        if (normalizedAiBias === 'BEARISH' && normalizedOrderSide === 'buy') {
+          appendSignalLedgerRecord(DATA_DIR, {
+            mode: requestedMode,
+            tier: normalizedTier,
+            strategy: String(body.strategy || '15m Maker Pullback'),
+            direction: 'LONG',
+            aiBias: normalizedAiBias,
+            atr15mPct: Number(body.atr15mPct || 0.45),
+            entryPrice: Number(body.entryPrice || body.limit_price || 0),
+            stopLoss: Number(body.stopLoss || 0),
+            tp1: Number(body.tp1 || body.takeProfit || 0),
+            status: 'BLOCKED_GATE',
+            blockedReason: 'Gate #8 Blocked: AI Bias is BEARISH — LONG Entries Disabled',
+            linkedOrderId: null,
+          });
+          return res.status(403).json({
+            status: 'error',
+            success: false,
+            code: 'COUNTER_TREND_BLOCKED',
+            state: 'counter_trend_blocked',
+            aiBias: normalizedAiBias,
+            sniperTier: normalizedTier,
+            error: 'Gate #8 Blocked: AI Bias is BEARISH — LONG Entries Disabled',
+          });
+        }
+        if (normalizedAiBias === 'BULLISH' && normalizedOrderSide === 'sell') {
+          appendSignalLedgerRecord(DATA_DIR, {
+            mode: requestedMode,
+            tier: normalizedTier,
+            strategy: String(body.strategy || '15m Maker Pullback'),
+            direction: 'SHORT',
+            aiBias: normalizedAiBias,
+            atr15mPct: Number(body.atr15mPct || 0.45),
+            entryPrice: Number(body.entryPrice || body.limit_price || 0),
+            stopLoss: Number(body.stopLoss || 0),
+            tp1: Number(body.tp1 || body.takeProfit || 0),
+            status: 'BLOCKED_GATE',
+            blockedReason: 'Gate #8 Blocked: AI Bias is BULLISH — SHORT Entries Disabled',
+            linkedOrderId: null,
+          });
+          return res.status(403).json({
+            status: 'error',
+            success: false,
+            code: 'COUNTER_TREND_BLOCKED',
+            state: 'counter_trend_blocked',
+            aiBias: normalizedAiBias,
+            sniperTier: normalizedTier,
+            error: 'Gate #8 Blocked: AI Bias is BULLISH — SHORT Entries Disabled',
+          });
+        }
+        if (normalizedAiBias === 'NEUTRAL' && normalizedTier === 'STANDARD_50') {
+          appendSignalLedgerRecord(DATA_DIR, {
+            mode: requestedMode,
+            tier: normalizedTier,
+            strategy: String(body.strategy || '15m Maker Pullback'),
+            direction: normalizedOrderSide === 'buy' ? 'LONG' : 'SHORT',
+            aiBias: normalizedAiBias,
+            atr15mPct: Number(body.atr15mPct || 0.45),
+            entryPrice: Number(body.entryPrice || body.limit_price || 0),
+            stopLoss: Number(body.stopLoss || 0),
+            tp1: Number(body.tp1 || body.takeProfit || 0),
+            status: 'BLOCKED_GATE',
+            blockedReason: 'Gate #8 Blocked: AI Bias is NEUTRAL — $50 Standard Waiting for Directional Bias',
+            linkedOrderId: null,
+          });
+          return res.status(403).json({
+            status: 'error',
+            success: false,
+            code: 'NEUTRAL_BIAS_BLOCKED',
+            state: 'neutral_bias_blocked',
+            aiBias: normalizedAiBias,
+            sniperTier: normalizedTier,
+            error: 'Gate #8 Blocked: AI Bias is NEUTRAL — $50 Standard Waiting for Directional Bias',
+          });
+        }
+        // When normalizedAiBias === 'NEUTRAL' && normalizedTier === 'MICRO_15', automated buy/sell scalps are permitted!
+      }
+    }
+  }
 
   // Enforce centralized Hard Max Leverage Cap & Global Sync Lock
   const rawRequestedLev =
@@ -9096,16 +12386,18 @@ async function handleDeltaOrderExecution(req: Request, res: Response) {
     tp2?: number;
     takeProfit?: number;
     atr5m?: number;
+    contracts?: number;
   }) => {
-    const entry = params.entryPrice > 0 ? params.entryPrice : 81702.5;
-    const dec = entry > 100 ? 2 : 4;
-    const minPctDist = entry * 0.0028;
-    const atrDist = params.atr5m && params.atr5m > 0 ? params.atr5m * 1.2 : 0;
-    const minRequiredDist = Math.max(minPctDist, atrDist);
+    const pairSpec = getPairSpec(rawSymbol);
+    const entry = params.entryPrice > 0 ? roundPriceToPairTick(params.entryPrice, pairSpec.pair) : 0;
+    const dec = getPairSpecTickDecimals(pairSpec.tickSize);
+    const minPctDist = entry * 0.0055; // At least 0.55% away from entry price
+    const atrDist = params.atr5m && params.atr5m > 0 ? params.atr5m * 1.5 : 0; // 1.5x ATR
+    const minRequiredDist = Math.max(minPctDist, atrDist, pairSpec.tickSize * 2);
 
     const rawSl = Number(params.stopLoss || 0);
     const currentSlDist =
-      rawSl > 0
+      rawSl > 0 && entry > 0
         ? params.isLong
           ? entry - rawSl
           : rawSl - entry
@@ -9114,39 +12406,61 @@ async function handleDeltaOrderExecution(req: Request, res: Response) {
     const needsWidening = rawSl <= 0 || currentSlDist < minRequiredDist - 1e-6;
     const effectiveSlDist = needsWidening ? minRequiredDist : currentSlDist;
 
-    const safeSl = needsWidening
-      ? +(params.isLong ? entry - effectiveSlDist : entry + effectiveSlDist).toFixed(dec)
-      : +rawSl.toFixed(dec);
+    const safeSl = roundPriceToPairTick(
+      needsWidening
+        ? params.isLong
+          ? entry - effectiveSlDist
+          : entry + effectiveSlDist
+        : rawSl,
+      pairSpec.pair
+    );
 
-    const minTp1Dist = effectiveSlDist * 1.25;
-    const minTp2Dist = effectiveSlDist * 2.0;
+    // Unified Strategy-Target Ladder Formula ($15, $25, or $50 target) using PAIR_SPECS coinQty
+    const activeCtrl = loadControlState();
+    const isMode15 =
+      isMicro15Order ||
+      String(body.sniperStrategyMode || activeCtrl?.sniperStrategyMode || '') === 'EMA_9_21_MOMENTUM_5M';
+    const isMode25 =
+      String(body.sniperStrategyMode || activeCtrl?.sniperStrategyMode || '') === 'CAMARILLA_SNAPBACK_25' ||
+      String(body.scalpTier || '').toUpperCase() === 'TIER_25' ||
+      String(body.exposureMode || '').toUpperCase() === 'MICRO_25';
+    const strategyTargetUsd =
+      Number(body.strategyTargetUsd) === 15 || Number(body.strategyTargetUsd) === 25 || Number(body.strategyTargetUsd) === 50
+        ? Number(body.strategyTargetUsd)
+        : isMode15
+        ? 15
+        : isMode25
+        ? 25
+        : 50;
 
-    const rawTp1 = Number(params.tp1 || 0);
-    const curTp1Dist = rawTp1 > 0 ? (params.isLong ? rawTp1 - entry : entry - rawTp1) : 0;
-    const safeTp1 =
-      needsWidening || curTp1Dist < minTp1Dist - 1e-6
-        ? +(params.isLong ? entry + minTp1Dist : entry - minTp1Dist).toFixed(dec)
-        : +rawTp1.toFixed(dec);
+    const fallbackContracts =
+      Number(params.contracts || body.contracts || 0) >= 1
+        ? Math.max(1, Math.round(Number(params.contracts || body.contracts)))
+        : Number(body.size || 0) > 0 && Number(body.size) < 1 && pairSpec.contractSize < 1
+        ? Math.max(1, Math.round(Number(body.size) / pairSpec.contractSize))
+        : Number(body.size || 0) >= 1
+        ? Math.max(1, Math.round(Number(body.size)))
+        : 10;
+    const coinQty = computePairCoinQty(fallbackContracts, pairSpec.pair);
+    const fullTargetMove = strategyTargetUsd / Math.max(1e-9, coinQty);
 
-    const rawTp2 = Number(params.tp2 || params.takeProfit || 0);
-    const curTp2Dist = rawTp2 > 0 ? (params.isLong ? rawTp2 - entry : entry - rawTp2) : 0;
-    const safeTp2 =
-      needsWidening || curTp2Dist < minTp2Dist - 1e-6
-        ? +(params.isLong ? entry + minTp2Dist : entry - minTp2Dist).toFixed(dec)
-        : +rawTp2.toFixed(dec);
+    const tp1Move = fullTargetMove * 0.5;
+    const tp2Move = fullTargetMove * 0.75;
+    const tp3Move = fullTargetMove * 1.0;
 
-    const rawTp = Number(params.takeProfit || safeTp2);
-    const curTpDist = rawTp > 0 ? (params.isLong ? rawTp - entry : entry - rawTp) : 0;
-    const safeTakeProfit =
-      curTpDist < minTp2Dist - 1e-6 ? safeTp2 : +rawTp.toFixed(dec);
+    const safeTp1 = roundPriceToPairTick(params.isLong ? entry + tp1Move : entry - tp1Move, pairSpec.pair);
+    const safeTp2 = roundPriceToPairTick(params.isLong ? entry + tp2Move : entry - tp2Move, pairSpec.pair);
+    const safeTp3 = roundPriceToPairTick(params.isLong ? entry + tp3Move : entry - tp3Move, pairSpec.pair);
+    const safeTakeProfit = safeTp3;
 
     return {
       sl: safeSl,
       tp1: safeTp1,
       tp2: safeTp2,
+      tp3: safeTp3,
       takeProfit: safeTakeProfit,
       slDistanceUsd: +effectiveSlDist.toFixed(dec),
-      slDistancePct: +((effectiveSlDist / entry) * 100).toFixed(3),
+      slDistancePct: entry > 0 ? +((effectiveSlDist / entry) * 100).toFixed(3) : 0,
     };
   };
 
@@ -9162,6 +12476,31 @@ async function handleDeltaOrderExecution(req: Request, res: Response) {
     accountMarginUtilizationPct: number;
     antiChop: ReturnType<typeof getMicroAntiChopStatus>;
   } | null = null;
+
+  const serverRiskCfg = getServerRiskSettingsConfig();
+  const resolvedAllocationMode = String(
+    body.capitalAllocationMode ||
+      body.allocationMode ||
+      serverRiskCfg.capitalAllocationMode ||
+      serverRiskCfg.allocationMode ||
+      'risk_margin'
+  ).trim().toLowerCase();
+  const isFixedLotsOrderMode =
+    resolvedAllocationMode === 'fixed_lots' ||
+    resolvedAllocationMode === 'fixed_lot' ||
+    (body.allocationMode === undefined &&
+      body.capitalAllocationMode === undefined &&
+      serverRiskCfg.capitalAllocationMode === 'fixed_lots');
+  const orderPairKey = normalizePairSpecKey(rawSymbol);
+  const configuredFixedContracts = normalizeContractsInput(
+    body.contracts ??
+      body.fixedLots ??
+      serverRiskCfg.lotSizeByPair?.[orderPairKey] ??
+      serverRiskCfg.fixedLots ??
+      10,
+    orderPairKey,
+    10
+  );
 
   if (isMicro15Order) {
     const antiChop = getMicroAntiChopStatus(requestedMode);
@@ -9202,13 +12541,41 @@ async function handleDeltaOrderExecution(req: Request, res: Response) {
     }
 
     const perpMetaForMicro = resolveDeltaPerpetualProduct(rawSymbol, body.product_id ? Number(body.product_id) : undefined);
-    const microContractVal = perpMetaForMicro.contractValue || getDefaultDeltaContractValue(perpMetaForMicro.symbol);
+    const microContractVal = perpMetaForMicro.contractValue || getPairSpec(perpMetaForMicro.symbol).contractSize;
     const microCanonical = perpMetaForMicro.canonicalSymbol || toCanonicalSymbol(rawSymbol);
     const microRefMark =
       Number(body.entryPrice || body.limit_price || markets[microCanonical]?.markPrice || 81702.5) || 81702.5;
-    const microTargetMarginUsd = Math.max(5, Math.min(25, Number(body.microMarginUsd || 15)));
-    const microNotionalTarget = microTargetMarginUsd * enforcedLeverage;
-    const microContracts = Math.max(1, Math.round(microNotionalTarget / (microRefMark * microContractVal)));
+    const microSlDist =
+      Number(body.stopLoss || 0) > 0 && Math.abs(microRefMark - Number(body.stopLoss)) > 0
+        ? Math.abs(microRefMark - Number(body.stopLoss))
+        : microRefMark * 0.005;
+
+    let microContracts: number;
+    if (isFixedLotsOrderMode) {
+      microContracts = configuredFixedContracts;
+    } else if (Number(body.contracts) >= 1) {
+      microContracts = Math.max(1, Math.round(Number(body.contracts)));
+    } else {
+      const availMarginForMicro =
+        requestedMode === 'LIVE' && cachedLiveWalletSnapshot.availableMarginUsd > 0
+          ? cachedLiveWalletSnapshot.availableMarginUsd
+          : Number(body.availableMarginUsd || portfolio.availableBalance || 135);
+      const availEquityForMicro =
+        requestedMode === 'LIVE' && cachedLiveWalletSnapshot.totalEquityUsd > 0
+          ? cachedLiveWalletSnapshot.totalEquityUsd
+          : Number(body.totalEquityUsd || portfolio.totalEquity || availMarginForMicro);
+      const riskSized = computeAutoRiskMarginContracts({
+        pair: microCanonical,
+        availableMarginUsd: availMarginForMicro,
+        availableEquityUsd: availEquityForMicro,
+        markPrice: microRefMark,
+        slDistanceUsd: microSlDist,
+        leverage: enforcedLeverage,
+        maxRiskPerTradePct: serverRiskCfg.maxRiskPerTradePct || 1.0,
+        maxMarginUtilPct: 50,
+      });
+      microContracts = riskSized.effectiveContracts;
+    }
     const microCoinSize = +(microContracts * microContractVal).toFixed(6);
     const microNotionalUsd = +(microCoinSize * microRefMark).toFixed(2);
     const microActualMarginUsd = +(microNotionalUsd / enforcedLeverage).toFixed(2);
@@ -9315,12 +12682,18 @@ async function handleDeltaOrderExecution(req: Request, res: Response) {
     }
 
     // Calculate integer contract size for Delta Exchange India /v2/orders
-    const rawSizeNum = Number(body.size ?? body.lots ?? body.contracts ?? 1);
+    const hasExplicitSizeOrContracts =
+      Number(body.size) > 0 || Number(body.lots) > 0 || Number(body.contracts) >= 1;
+    const rawSizeNum = Number(
+      body.size ?? body.lots ?? body.contracts ?? (isFixedLotsOrderMode ? configuredFixedContracts : 1)
+    );
     let integerContracts = 1;
     if (microOrderMeta) {
       integerContracts = microOrderMeta.contracts;
     } else if (isOptionOrder || body.isContracts === true || Number(body.contracts) >= 1) {
       integerContracts = Math.max(1, Math.round(Number(body.contracts || rawSizeNum || 1)));
+    } else if (!hasExplicitSizeOrContracts && isFixedLotsOrderMode && !Boolean(body.reduce_only || body.reduceOnly)) {
+      integerContracts = Math.max(1, Math.round(configuredFixedContracts));
     } else if (rawSizeNum > 0 && rawSizeNum < 1) {
       integerContracts = Math.max(1, Math.round(rawSizeNum / (contractVal > 0 ? contractVal : 0.001)));
     } else if (rawSizeNum >= 1) {
@@ -9384,11 +12757,12 @@ async function handleDeltaOrderExecution(req: Request, res: Response) {
 
     const isReduceOnly = Boolean(body.reduce_only || body.reduceOnly);
 
-    // Equity-Safe Auto-Lot Safeguard (Max 35% of available equity per trade)
+    // Equity-Safe Auto-Lot Safeguard (Max 35% of available equity per trade — bypassed when Fixed Lots mode is active)
     const shouldScaleSingleOrder =
       !isReduceOnly &&
       !body.stop_order_type &&
       !microOrderMeta &&
+      !isFixedLotsOrderMode &&
       (Boolean(body.autoPilot) || Boolean(body.autoScaleEquity) || body.disableEquityCap !== true);
     const singleAvailUsd = shouldScaleSingleOrder
       ? (Number(body.availableBalanceUsd || 0) || (await fetchDeltaLiveAvailableUsd(apiKey, apiSecret)))
@@ -9424,6 +12798,7 @@ async function handleDeltaOrderExecution(req: Request, res: Response) {
       size: integerContracts,
       side: deltaSide,
       order_type: deltaOrderType,
+      client_order_id: `DAI|${microOrderMeta ? 'MICRO' : 'STD'}|${String(body.strategyTag || 'PULLBACK').slice(0, 10)}|${String(body.aiBias || 'NEUTRAL').slice(0, 4)}|${Math.floor(Date.now() / 1000).toString().slice(-6)}`.slice(0, 32),
     };
     if (resolvedProductId && resolvedProductId > 0) {
       deltaOrderPayload.product_id = resolvedProductId;
@@ -10367,6 +13742,12 @@ async function handleDeltaOrderExecution(req: Request, res: Response) {
         ...req.body,
         size: Number(req.body?.size || 0) > 0 ? req.body.size : microOrderMeta.coinSize,
       }
+    : isFixedLotsOrderMode && !(Number(req.body?.size || 0) > 0)
+    ? {
+        ...req.body,
+        size: computePairCoinQty(configuredFixedContracts, orderPairKey),
+        contracts: configuredFixedContracts,
+      }
     : req.body;
   const validation = validateOrderInput(paperInputCandidate);
   if (!validation.valid) {
@@ -10533,7 +13914,7 @@ async function cancelDeltaOrderUpstream(params: {
         Accept: 'application/json',
       },
       body: bodyStr,
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(20000),
     });
     const upstreamJson: any = await upstreamRes.json().catch(() => null);
     return {
@@ -10550,7 +13931,8 @@ async function cancelDeltaOrderUpstream(params: {
   }
 }
 
-// 4. Place Order (/api/delta/orders and /api/delta/order)
+// 4. Place Order (/api/delta/v2/orders, /api/delta/orders and /api/delta/order)
+app.post('/api/delta/v2/orders', orderLimiter.middleware('live/paper v2 orders execution'), handleDeltaOrderExecution);
 app.post('/api/delta/orders', orderLimiter.middleware('live/paper orders execution'), handleDeltaOrderExecution);
 app.post(
   '/api/delta/order',
@@ -10577,6 +13959,339 @@ app.delete('/api/delta/orders/:orderId', async (req: Request, res: Response) => 
     return res.json({ ok: cancelRes.ok, orderId, message: cancelRes.message });
   } catch (err: any) {
     return res.status(502).json({ ok: false, orderId, error: err?.message || 'Cancel order failed' });
+  }
+});
+
+// 4c. Atomic Live Stop Loss Endpoint (POST /api/delta/modify-sl)
+// Guarantees exact Delta Exchange India tick_size rounding (0.5 for BTCUSD) & continuous SL protection:
+// 1. Inspects open orders (GET /v2/orders?state=open&product_id=...) for standalone reduce-only stop orders
+//    (stop_market_order / stop_limit_order / stop_loss_order) AND bracket stop-loss orders.
+// 2. Modifies existing stop order in-place via PUT /v2/orders (or PUT /v2/orders/bracket if bracket order).
+// 3. If no open stop order exists (or standalone PUT unsupported), places a new reduce_only stop_market_order
+//    via POST /v2/orders FIRST, and ONLY cancels old stop order IDs after Delta confirms success.
+// 4. Parses Delta Exchange India's actual response strictly: never reports success if Delta returns an error.
+app.post('/api/delta/modify-sl', orderLimiter.middleware('modify stop loss'), async (req: Request, res: Response) => {
+  try {
+    const { symbol, newStopPrice, side, contracts, productId } = req.body || {};
+    const cleanSym = String(symbol || 'BTCUSD')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '');
+    const rawTargetStopPrice = Number(newStopPrice);
+    const positionSide: 'LONG' | 'SHORT' = String(side || 'LONG').trim().toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+
+    if (!Number.isFinite(rawTargetStopPrice) || rawTargetStopPrice <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid newStopPrice provided' });
+    }
+
+    const perp = resolveDeltaPerpetualProduct(cleanSym, Number(productId) > 0 ? Math.floor(Number(productId)) : undefined);
+    const resolvedProductSymbol = perp?.symbol || cleanSym.replace(/USDT$/, 'USD');
+    const tickSize = perp?.tickSize || getDefaultDeltaTickSize(resolvedProductSymbol, rawTargetStopPrice);
+    const roundedStop = roundToDeltaTickSize(rawTargetStopPrice, tickSize);
+    const targetStopPrice = roundedStop.value;
+    const formattedStopPrice = roundedStop.formatted;
+
+    const credentials = resolveDeltaApiCredentials(req);
+    if (!credentials.hasCredentials) {
+      return res.json({
+        success: true,
+        mock: true,
+        action: 'PAPER_SAVED',
+        symbol: resolvedProductSymbol,
+        oldStopPrice: 0,
+        newStopPrice: targetStopPrice,
+        confirmedStopPrice: targetStopPrice,
+        tickSize,
+        updatedAt: Date.now(),
+        message: 'Stop-Loss synced in Paper Mode',
+      });
+    }
+
+    const { apiKey, apiSecret, environment } = credentials;
+    const explicitProductId = Number(productId);
+    let prodId =
+      Number.isFinite(explicitProductId) && explicitProductId > 0
+        ? Math.floor(explicitProductId)
+        : Number(perp?.product_id || 27);
+
+    // Query open orders scoped by product_id (with fallback to all open orders) + active position size
+    const [scopedOrdersRes, livePosRes] = await Promise.allSettled([
+      fetchSignedDeltaGetEndpoint(apiKey, apiSecret, `/v2/orders?state=open&product_id=${prodId}`, 0),
+      fetchNormalizedDeltaPositionsAndPnl(apiKey, apiSecret, { skipOpenOrders: true, fastMode: true }).catch(() => null),
+    ]);
+
+    let openOrders: any[] =
+      scopedOrdersRes.status === 'fulfilled' &&
+      scopedOrdersRes.value.ok &&
+      Array.isArray(scopedOrdersRes.value.json?.result)
+        ? scopedOrdersRes.value.json.result
+        : [];
+
+    if (openOrders.length === 0) {
+      const allOpenRes = await fetchSignedDeltaGetEndpoint(apiKey, apiSecret, '/v2/orders?state=open', 0);
+      if (allOpenRes.ok && Array.isArray(allOpenRes.json?.result)) {
+        openOrders = allOpenRes.json.result;
+      }
+    }
+
+    // Match active live position on Delta to guarantee exact contract size & closing direction
+    const livePositions: any[] =
+      livePosRes.status === 'fulfilled' && livePosRes.value?.ok && Array.isArray(livePosRes.value.positions)
+        ? livePosRes.value.positions
+        : [];
+    const matchedLivePos = livePositions.find((p: any) => {
+      const pSym = String(p?.product_symbol || p?.rawSymbol || p?.symbol || '').toUpperCase();
+      return (
+        Number(p?.product_id) === prodId ||
+        pSym === cleanSym ||
+        pSym === resolvedProductSymbol ||
+        pSym === `${resolvedProductSymbol}T` ||
+        pSym.replace(/USDT$/, 'USD') === resolvedProductSymbol
+      );
+    });
+
+    if (matchedLivePos && Number(matchedLivePos.product_id) > 0) {
+      prodId = Number(matchedLivePos.product_id);
+    }
+
+    const effectivePositionSide: 'LONG' | 'SHORT' = matchedLivePos?.side
+      ? String(matchedLivePos.side).toUpperCase() === 'SHORT'
+        ? 'SHORT'
+        : 'LONG'
+      : positionSide;
+    const closingSide: 'buy' | 'sell' = effectivePositionSide === 'LONG' ? 'sell' : 'buy';
+
+    // Identify BOTH standalone reduce-only stop orders (stop_market_order / stop_limit_order / stop_loss_order)
+    // AND bracket stop-loss orders (is_bracket_order / bracket_order / bracket_stop_loss_price),
+    // strictly excluding standalone take_profit_order!
+    const matchingStopOrders = openOrders.filter((o: any) => {
+      const oSym = String(o?.product_symbol || o?.symbol || '').toUpperCase();
+      const symMatches =
+        Number(o?.product_id) === prodId ||
+        oSym === cleanSym ||
+        oSym === resolvedProductSymbol ||
+        oSym === `${resolvedProductSymbol}T` ||
+        oSym.replace(/USDT$/, 'USD') === resolvedProductSymbol;
+      if (!symMatches) return false;
+
+      const stopOrderType = String(o?.stop_order_type || '').toLowerCase();
+      const orderType = String(o?.order_type || o?.orderType || '').toLowerCase();
+      const orderSide = String(o?.side || '').toLowerCase();
+      const isReduceOnly = Boolean(o?.reduce_only || o?.reduceOnly);
+      const hasStopPrice = Number(o?.stop_price || o?.stopPrice || 0) > 0;
+      const isBracket =
+        Boolean(o?.is_bracket_order || o?.bracket_order) ||
+        Number(o?.bracket_stop_loss_price || 0) > 0;
+
+      if (stopOrderType === 'take_profit_order') return false;
+      if (isBracket) return true;
+      if (stopOrderType === 'stop_loss_order') return true;
+      if ((orderType === 'stop_market_order' || orderType === 'stop_limit_order' || orderType.includes('stop')) && isReduceOnly) {
+        return true;
+      }
+      if (isReduceOnly && hasStopPrice && orderSide === closingSide) return true;
+      return false;
+    });
+
+    const primaryStopOrder = matchingStopOrders[0] || null;
+    const isPrimaryBracket = Boolean(
+      primaryStopOrder &&
+        (primaryStopOrder.is_bracket_order ||
+          primaryStopOrder.bracket_order ||
+          Number(primaryStopOrder.bracket_stop_loss_price || 0) > 0)
+    );
+    const oldStopPrice = primaryStopOrder
+      ? Number(
+          primaryStopOrder.bracket_stop_loss_price ||
+            primaryStopOrder.stop_price ||
+            primaryStopOrder.stopPrice ||
+            0
+        )
+      : 0;
+
+    const requestedContracts = Number(contracts);
+    const liveContracts = Math.abs(
+      Number(matchedLivePos?.contracts ?? matchedLivePos?.signedSize ?? 0)
+    );
+    const existingStopContracts = Math.abs(
+      Number(primaryStopOrder?.size ?? primaryStopOrder?.unfilled_size ?? 0)
+    );
+    const safeContracts = Math.max(
+      1,
+      Math.round(
+        liveContracts > 0
+          ? liveContracts
+          : Number.isFinite(requestedContracts) && requestedContracts > 0
+          ? requestedContracts
+          : existingStopContracts > 0
+          ? existingStopContracts
+          : 1
+      )
+    );
+
+    let lastEditError: string | undefined;
+
+    // PATH A: Existing open stop/bracket order found -> modify IN-PLACE via PUT /v2/orders (or PUT /v2/orders/bracket)
+    if (primaryStopOrder && primaryStopOrder.id) {
+      // Skip redundant exchange write if already at exact tick-rounded stop & size
+      if (
+        oldStopPrice > 0 &&
+        Math.abs(oldStopPrice - targetStopPrice) < tickSize * 0.25 &&
+        (isPrimaryBracket || existingStopContracts === safeContracts)
+      ) {
+        return res.json({
+          success: true,
+          action: 'ALREADY_SYNCED',
+          orderId: primaryStopOrder.id,
+          symbol: resolvedProductSymbol,
+          oldStopPrice,
+          newStopPrice: targetStopPrice,
+          confirmedStopPrice: targetStopPrice,
+          tickSize,
+          contracts: safeContracts,
+          updatedAt: Date.now(),
+        });
+      }
+
+      const primaryOrderType = String(primaryStopOrder.order_type || primaryStopOrder.orderType || '').toLowerCase();
+      const needsLimitPrice =
+        primaryOrderType === 'stop_limit_order' ||
+        primaryOrderType === 'limit_order' ||
+        Number(primaryStopOrder.bracket_stop_loss_limit_price || 0) > 0;
+      const formattedLimitPrice = needsLimitPrice ? formattedStopPrice : undefined;
+
+      const editRes = await editDeltaOrderUpstream({
+        apiKey,
+        apiSecret,
+        environment,
+        orderId: primaryStopOrder.id,
+        productId: prodId,
+        stopPrice: formattedStopPrice,
+        limitPrice: formattedLimitPrice,
+        size: safeContracts,
+        isBracketOrder: isPrimaryBracket,
+        bracketStopLossTriggerMethod: primaryStopOrder.stop_trigger_method || 'mark_price',
+      });
+
+      if (editRes.ok) {
+        const returnedStopPx = Number(
+          editRes.upstreamJson?.result?.bracket_stop_loss_price ??
+            editRes.upstreamJson?.result?.stop_price ??
+            targetStopPrice
+        );
+        const confirmedStopPrice =
+          Number.isFinite(returnedStopPx) && returnedStopPx > 0
+            ? roundToDeltaTickSize(returnedStopPx, tickSize).value
+            : targetStopPrice;
+
+        // Cancel any duplicate secondary standalone stop-loss orders now that primary is confirmed updated
+        for (const dupOrd of matchingStopOrders.slice(1)) {
+          if (dupOrd?.id && !dupOrd.is_bracket_order && !dupOrd.bracket_order) {
+            await cancelDeltaOrderUpstream({
+              apiKey,
+              apiSecret,
+              environment,
+              orderId: dupOrd.id,
+              productId: prodId,
+            }).catch(() => null);
+          }
+        }
+        return res.json({
+          success: true,
+          action: isPrimaryBracket ? 'MODIFIED_BRACKET_IN_PLACE' : 'MODIFIED_IN_PLACE',
+          orderId: editRes.orderId || primaryStopOrder.id,
+          symbol: resolvedProductSymbol,
+          oldStopPrice,
+          newStopPrice: confirmedStopPrice,
+          confirmedStopPrice,
+          tickSize,
+          contracts: safeContracts,
+          updatedAt: Date.now(),
+        });
+      }
+      lastEditError = editRes.errorMessage;
+      // If PUT failed on a bracket order or standalone stop, fall through to atomic PLACE-BEFORE-CANCEL!
+    }
+
+    // PATH B (No Open Stop OR Place-Before-Cancel Fallback):
+    // Always submit the new reduce_only stop-market order via POST /v2/orders FIRST so the position is NEVER unprotected.
+    const slOrderPayload: Record<string, any> = {
+      product_id: prodId,
+      product_symbol: resolvedProductSymbol,
+      size: safeContracts,
+      side: closingSide,
+      order_type: 'market_order',
+      stop_order_type: 'stop_loss_order',
+      stop_price: formattedStopPrice,
+      stop_trigger_method: 'mark_price',
+      reduce_only: true,
+    };
+
+    const placeRes = await dispatchSignedOrderToDeltaUpstream({
+      apiKey,
+      apiSecret,
+      environment,
+      orderPayload: slOrderPayload,
+    });
+
+    if (!placeRes.ok) {
+      const combinedError =
+        placeRes.errorMessage ||
+        placeRes.errorCode ||
+        lastEditError ||
+        'Delta Exchange India rejected stop-loss order update';
+      return res.status(400).json({
+        success: false,
+        previousStopPreserved: Boolean(primaryStopOrder?.id),
+        attemptedStopPrice: targetStopPrice,
+        tickSize,
+        error: combinedError,
+      });
+    }
+
+    const newOrderId = placeRes.orderId || 'SL_UPDATED';
+    const returnedPlacedStopPx = Number(placeRes.orderResult?.stop_price ?? targetStopPrice);
+    const confirmedStopPrice =
+      Number.isFinite(returnedPlacedStopPx) && returnedPlacedStopPx > 0
+        ? roundToDeltaTickSize(returnedPlacedStopPx, tickSize).value
+        : targetStopPrice;
+
+    // ONLY AFTER the new stop-loss order is confirmed active on Delta Exchange India,
+    // cancel any superseded standalone old stop-loss order(s) so there is ZERO protection gap.
+    for (const oldOrd of matchingStopOrders) {
+      if (
+        oldOrd?.id &&
+        String(oldOrd.id) !== String(newOrderId) &&
+        !oldOrd.is_bracket_order &&
+        !oldOrd.bracket_order
+      ) {
+        await cancelDeltaOrderUpstream({
+          apiKey,
+          apiSecret,
+          environment,
+          orderId: oldOrd.id,
+          productId: prodId,
+        }).catch(() => null);
+      }
+    }
+
+    return res.json({
+      success: true,
+      action: primaryStopOrder ? 'REPLACED_PLACE_BEFORE_CANCEL' : 'CREATED_NEW_STOP',
+      orderId: newOrderId,
+      symbol: resolvedProductSymbol,
+      oldStopPrice,
+      newStopPrice: confirmedStopPrice,
+      confirmedStopPrice,
+      tickSize,
+      contracts: safeContracts,
+      updatedAt: Date.now(),
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to modify stop loss order on Delta Exchange India',
+    });
   }
 });
 
@@ -10634,7 +14349,7 @@ app.all(
         },
         cache: 'no-store',
         ...(bodyStr ? { body: bodyStr } : {}),
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(20000),
       });
 
       const data = await upstreamRes.json().catch(() => null);
@@ -10766,6 +14481,42 @@ app.post(
         code: 'MISSING_API_CREDENTIALS',
         error: 'Connect your Delta Exchange API Key & Secret in Settings.',
       });
+    }
+
+    const isAutoPilotRequest = Boolean(
+      body.autoPilot === true || String(body.source || '').trim().toUpperCase() === 'AUTO_PILOT'
+    );
+    const primaryUnderlyingCoin = extractOptionUnderlyingCoin(
+      String(body.underlying || rawLegs[0]?.underlying || rawLegs[0]?.symbol || body.symbol || 'BTC')
+    );
+
+    // Mandatory 5-minute (300s) per-underlying post-close cooldown + Max 2 option trades/hour for Auto-Pilot
+    if (isAutoPilotRequest) {
+      const nowGuardMs = Date.now();
+      const lastClosedMs = lastOptionCloseByUnderlyingMs[primaryUnderlyingCoin] || 0;
+      if (lastClosedMs > 0 && nowGuardMs - lastClosedMs < OPTION_POST_CLOSE_COOLDOWN_MS) {
+        const remainingSec = Math.ceil((OPTION_POST_CLOSE_COOLDOWN_MS - (nowGuardMs - lastClosedMs)) / 1000);
+        return res.status(429).json({
+          success: false,
+          status: 'error',
+          code: 'OPTION_UNDERLYING_COOLDOWN',
+          remainingCooldownSec: remainingSec,
+          error: `Mandatory 5-minute cooldown active for ${primaryUnderlyingCoin} options (${remainingSec}s remaining after last close).`,
+        });
+      }
+
+      const oneHourAgoMs = nowGuardMs - 60 * 60 * 1000;
+      optionAutoPilotEntriesTimestampsMs = optionAutoPilotEntriesTimestampsMs.filter((ts) => ts >= oneHourAgoMs);
+      if (optionAutoPilotEntriesTimestampsMs.length >= OPTION_AUTO_MAX_TRADES_PER_HOUR) {
+        return res.status(429).json({
+          success: false,
+          status: 'error',
+          code: 'OPTION_HOURLY_RATE_CAP',
+          tradesLastHour: optionAutoPilotEntriesTimestampsMs.length,
+          maxTradesPerHour: OPTION_AUTO_MAX_TRADES_PER_HOUR,
+          error: `Options Auto-Pilot hourly cap reached (${OPTION_AUTO_MAX_TRADES_PER_HOUR}/${OPTION_AUTO_MAX_TRADES_PER_HOUR} option trades in the last 60 minutes).`,
+        });
+      }
     }
 
     const liveOptionCatalog = await fetchLiveDeltaOptionCatalog(true);
@@ -11030,13 +14781,82 @@ app.post(
       slOrderId?: number | string | null;
     }> = [];
 
+    // Bid-Ask Spread Guard: inspect live bid/ask/mark for every leg BEFORE placing any option MARKET_ORDER.
+    // If (ask - bid) / mark > 8%, switch to LIMIT_ORDER at mid-price (or reject if illiquid/Auto-Pilot extreme spread).
+    const legOrderPlans = new Map<
+      string,
+      { orderType: 'market_order' | 'limit_order'; limitPrice?: string; spreadPct: number; bid: number; ask: number; mark: number }
+    >();
     for (const prep of preparedLegs) {
+      let bestBid = 0;
+      let bestAsk = 0;
+      let liveMark = prep.refPrem > 0 ? prep.refPrem : 0;
+      try {
+        const tickerRes = await deltaFetch(
+          `https://api.india.delta.exchange/v2/tickers/${encodeURIComponent(prep.resolvedSymbol)}`,
+          { signal: AbortSignal.timeout(3500) }
+        );
+        const tickerResp = tickerRes.ok ? await tickerRes.json().catch(() => null) : null;
+        const tRes = tickerResp?.result || tickerResp;
+        bestBid = Number(tRes?.quotes?.best_bid || tRes?.best_bid || 0);
+        bestAsk = Number(tRes?.quotes?.best_ask || tRes?.best_ask || 0);
+        const tMark = Number(tRes?.mark_price || tRes?.close || 0);
+        if (tMark > 0) liveMark = tMark;
+      } catch {
+        // Fallback to cached option metadata if live ticker lookup times out
+      }
+
+      const validQuote = bestBid > 0 && bestAsk > bestBid && liveMark > 0;
+      const spreadRatio = validQuote ? (bestAsk - bestBid) / liveMark : 0;
+
+      if (validQuote && spreadRatio > OPTION_MAX_BID_ASK_SPREAD_RATIO) {
+        const spreadPctDisplay = +(spreadRatio * 100).toFixed(2);
+        // Reject Auto-Pilot or extreme illiquid spreads (>25%) outright; otherwise convert MARKET_ORDER -> mid-price LIMIT_ORDER
+        if ((isAutoPilotRequest && body.allowLimitOnWideSpread === false) || spreadRatio > 0.25) {
+          return res.status(400).json({
+            success: false,
+            status: 'error',
+            code: 'OPTION_BID_ASK_SPREAD_TOO_WIDE',
+            symbol: prep.resolvedSymbol,
+            spreadPct: spreadPctDisplay,
+            bestBid,
+            bestAsk,
+            markPrice: liveMark,
+            error: `Bid-Ask Spread Guard blocked ${prep.resolvedSymbol}: spread ${spreadPctDisplay}% exceeds 8% max threshold (Bid $${bestBid} / Ask $${bestAsk} / Mark $${liveMark}).`,
+          });
+        }
+        const midPrice = +((bestBid + bestAsk) / 2).toFixed(2);
+        legOrderPlans.set(prep.legId, {
+          orderType: 'limit_order',
+          limitPrice: String(midPrice),
+          spreadPct: spreadPctDisplay,
+          bid: bestBid,
+          ask: bestAsk,
+          mark: liveMark,
+        });
+        console.warn(
+          `[Options Spread Guard] ${prep.resolvedSymbol} spread ${spreadPctDisplay}% > 8% — switching MARKET_ORDER to mid-price LIMIT_ORDER @ $${midPrice}`
+        );
+      } else {
+        legOrderPlans.set(prep.legId, {
+          orderType: 'market_order',
+          spreadPct: +(spreadRatio * 100).toFixed(2),
+          bid: bestBid,
+          ask: bestAsk,
+          mark: liveMark,
+        });
+      }
+    }
+
+    for (const prep of preparedLegs) {
+      const plan = legOrderPlans.get(prep.legId);
       const entryPayload: Record<string, any> = {
         product_id: prep.resolvedProductId,
         product_symbol: prep.resolvedSymbol,
         size: prep.contracts,
         side: prep.side,
-        order_type: 'market_order',
+        order_type: plan?.orderType || 'market_order',
+        ...(plan?.orderType === 'limit_order' && plan.limitPrice ? { limit_price: plan.limitPrice } : {}),
         time_in_force: 'gtc',
       };
 
@@ -11265,6 +15085,13 @@ app.post(
     }
 
     const orderIds = executedLegs.map((l) => l.order_id);
+    if (isAutoPilotRequest && orderIds.length > 0) {
+      const nowRecorded = Date.now();
+      optionAutoPilotEntriesTimestampsMs = [
+        ...optionAutoPilotEntriesTimestampsMs.filter((ts) => ts >= nowRecorded - 60 * 60 * 1000),
+        nowRecorded,
+      ];
+    }
     const summaryText = executedLegs
       .map((l) => `${l.side.toUpperCase()} ${l.size}x ${l.product_symbol} (ID #${l.order_id})`)
       .join(' · ');
@@ -11331,6 +15158,30 @@ app.post(
     const strategyName = String(body.strategyName || body.strategy || 'Unified Options Basket').trim();
     const reason = String(body.reason || 'Unified Basket Exit Triggered').trim();
     const fallbackLegs: any[] = Array.isArray(body.legs) ? body.legs : [];
+    const openedAtMs = Number(body.openedAt || 0);
+    const isManualClose =
+      body.forceManual === true ||
+      /manual|panic|user|kill/i.test(reason);
+
+    // Never fire an automated exchange close MARKET_ORDER inside the 20s post-fill grace period
+    if (!isManualClose && openedAtMs > 0 && Date.now() - openedAtMs < OPTION_RECONCILE_GRACE_PERIOD_MS) {
+      return res.json({
+        success: false,
+        skipped: true,
+        code: 'OPTION_20S_GRACE_PERIOD_ACTIVE',
+        closedShortsCount: 0,
+        closedLongsCount: 0,
+        results: [],
+        message: `Blocked premature automated close for ${strategyName}: inside mandatory 20-second post-fill grace window.`,
+      });
+    }
+
+    // Record 5-minute per-underlying cooldown immediately when any option basket closes
+    const inferredUnderlying =
+      String(body.underlying || fallbackLegs[0]?.symbol || fallbackLegs[0]?.underlying || '').trim();
+    if (inferredUnderlying) {
+      recordOptionUnderlyingClose(inferredUnderlying);
+    }
 
     if (requestedMode === 'PAPER') {
       return res.json({
@@ -11852,7 +15703,7 @@ app.post(
         isPaper: false,
         category: 'RISK',
         stageOrEventType: 'KILL_SWITCH',
-        fingerprint: `KILL_SWITCH_${Math.floor(Date.now() / 10000)}`,
+        fingerprint: `KILL_SWITCH_${Math.floor(Date.now() / 20000)}`,
       }).catch(() => {});
     }
 
@@ -11929,10 +15780,317 @@ app.post(
 const GEMINI_MODELS = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
 const modelQuotaCooldownUntil: Record<string, number> = {};
 
+// In-Memory AI Command Gemini API Telemetry & Quota Tracker
+const AI_COST_USD_PER_1M_INPUT = 0.15;
+const AI_COST_USD_PER_1M_OUTPUT = 0.60;
+const AI_FX_USD_TO_INR = 85;
+const AI_LINKED_PROJECT_ID = process.env.GOOGLE_CLOUD_PROJECT || process.env.GCP_PROJECT || 'deltaai69';
+
+function getCurrentIstDayKey(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+interface AiGeminiTelemetryState {
+  dayKey: string;
+  totalCallsToday: number;
+  successfulCalls: number;
+  failedCalls: number;
+  quota429Errors: number;
+  totalLatencyMs: number;
+  latencySamples: number;
+  lastLatencyMs: number | null;
+  lastCallTimestamp: string | null;
+  lastCallAtMs: number | null;
+  activeModel: string;
+  promptTokensToday: number;
+  outputTokensToday: number;
+  totalTokensToday: number;
+  last429AtMs: number | null;
+  lastErrorCode: string | null;
+  lastErrorMessage: string | null;
+  lastSource: string | null;
+}
+
+const aiGeminiTelemetry: AiGeminiTelemetryState = {
+  dayKey: getCurrentIstDayKey(),
+  totalCallsToday: 0,
+  successfulCalls: 0,
+  failedCalls: 0,
+  quota429Errors: 0,
+  totalLatencyMs: 0,
+  latencySamples: 0,
+  lastLatencyMs: null,
+  lastCallTimestamp: null,
+  lastCallAtMs: null,
+  activeModel: GEMINI_MODELS[0],
+  promptTokensToday: 0,
+  outputTokensToday: 0,
+  totalTokensToday: 0,
+  last429AtMs: null,
+  lastErrorCode: null,
+  lastErrorMessage: null,
+  lastSource: null,
+};
+
+function ensureAiTelemetryDayBucket(): void {
+  const todayKey = getCurrentIstDayKey();
+  if (aiGeminiTelemetry.dayKey !== todayKey) {
+    aiGeminiTelemetry.dayKey = todayKey;
+    aiGeminiTelemetry.totalCallsToday = 0;
+    aiGeminiTelemetry.successfulCalls = 0;
+    aiGeminiTelemetry.failedCalls = 0;
+    aiGeminiTelemetry.quota429Errors = 0;
+    aiGeminiTelemetry.totalLatencyMs = 0;
+    aiGeminiTelemetry.latencySamples = 0;
+    aiGeminiTelemetry.lastLatencyMs = null;
+    aiGeminiTelemetry.promptTokensToday = 0;
+    aiGeminiTelemetry.outputTokensToday = 0;
+    aiGeminiTelemetry.totalTokensToday = 0;
+    aiGeminiTelemetry.last429AtMs = null;
+  }
+}
+
+function getMaskedGeminiApiKeyPrefix(): string | null {
+  const raw = String(process.env.GEMINI_API_KEY || '').trim();
+  if (!raw) return null;
+  if (raw.length >= 10) {
+    return `${raw.slice(0, 4)}...${raw.slice(-4)}`;
+  }
+  return `${raw.slice(0, Math.min(4, raw.length))}...`;
+}
+
+function recordAiGeminiCall(params: {
+  model: string;
+  source: string;
+  latencyMs: number;
+  ok: boolean;
+  is429?: boolean;
+  promptChars?: number;
+  outputChars?: number;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    totalTokenCount?: number;
+  } | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}): void {
+  ensureAiTelemetryDayBucket();
+  const nowMs = Date.now();
+  const safeLatency = Math.max(0, Math.round(params.latencyMs));
+
+  aiGeminiTelemetry.totalCallsToday += 1;
+  aiGeminiTelemetry.totalLatencyMs += safeLatency;
+  aiGeminiTelemetry.latencySamples += 1;
+  aiGeminiTelemetry.lastLatencyMs = safeLatency;
+  aiGeminiTelemetry.lastCallAtMs = nowMs;
+  aiGeminiTelemetry.lastCallTimestamp = new Date(nowMs).toISOString();
+  aiGeminiTelemetry.activeModel = params.model || aiGeminiTelemetry.activeModel;
+  aiGeminiTelemetry.lastSource = params.source;
+
+  if (params.ok) {
+    aiGeminiTelemetry.successfulCalls += 1;
+    aiGeminiTelemetry.lastErrorCode = null;
+    aiGeminiTelemetry.lastErrorMessage = null;
+
+    const meta = params.usageMetadata;
+    const promptTokens =
+      typeof meta?.promptTokenCount === 'number' && meta.promptTokenCount >= 0
+        ? Math.round(meta.promptTokenCount)
+        : Math.max(1, Math.ceil((params.promptChars || 0) / 4));
+    const outputTokens =
+      typeof meta?.candidatesTokenCount === 'number' && meta.candidatesTokenCount >= 0
+        ? Math.round(meta.candidatesTokenCount)
+        : Math.max(1, Math.ceil((params.outputChars || 0) / 4));
+    const totalTokens =
+      typeof meta?.totalTokenCount === 'number' && meta.totalTokenCount >= promptTokens + outputTokens
+        ? Math.round(meta.totalTokenCount)
+        : promptTokens + outputTokens;
+
+    aiGeminiTelemetry.promptTokensToday += promptTokens;
+    aiGeminiTelemetry.outputTokensToday += outputTokens;
+    aiGeminiTelemetry.totalTokensToday += totalTokens;
+  } else {
+    aiGeminiTelemetry.failedCalls += 1;
+    if (params.is429) {
+      aiGeminiTelemetry.quota429Errors += 1;
+      aiGeminiTelemetry.last429AtMs = nowMs;
+      aiGeminiTelemetry.lastErrorCode = 'HTTP_429_QUOTA_EXCEEDED';
+    } else {
+      aiGeminiTelemetry.lastErrorCode = params.errorCode || 'GEMINI_ERROR';
+    }
+    aiGeminiTelemetry.lastErrorMessage = params.errorMessage
+      ? String(params.errorMessage).slice(0, 180)
+      : null;
+  }
+}
+
+function buildAiStatusSnapshot() {
+  ensureAiTelemetryDayBucket();
+  const now = Date.now();
+  const keyConfigured = Boolean(String(process.env.GEMINI_API_KEY || '').trim());
+  const maskedKeyPrefix = getMaskedGeminiApiKeyPrefix();
+  const status: 'active' | 'fallback_local_matrix' = keyConfigured ? 'active' : 'fallback_local_matrix';
+
+  const activeCooldowns = GEMINI_MODELS.map((m) => ({
+    model: m,
+    remainingSec: Math.max(0, Math.ceil(((modelQuotaCooldownUntil[m] || 0) - now) / 1000)),
+  })).filter((c) => c.remainingSec > 0);
+
+  const isRateLimitedNow = activeCooldowns.length > 0;
+  const maxCooldownRemainingSec = activeCooldowns.reduce((acc, c) => Math.max(acc, c.remainingSec), 0);
+
+  const avgLatencyMs =
+    aiGeminiTelemetry.latencySamples > 0
+      ? Math.round(aiGeminiTelemetry.totalLatencyMs / aiGeminiTelemetry.latencySamples)
+      : 0;
+
+  const successRatePct =
+    aiGeminiTelemetry.totalCallsToday > 0
+      ? +((aiGeminiTelemetry.successfulCalls / aiGeminiTelemetry.totalCallsToday) * 100).toFixed(1)
+      : keyConfigured
+      ? 100
+      : 0;
+
+  const estimatedCostUsd = +(
+    (aiGeminiTelemetry.promptTokensToday / 1_000_000) * AI_COST_USD_PER_1M_INPUT +
+    (aiGeminiTelemetry.outputTokensToday / 1_000_000) * AI_COST_USD_PER_1M_OUTPUT
+  ).toFixed(6);
+  const estimatedCostInr = +(estimatedCostUsd * AI_FX_USD_TO_INR).toFixed(4);
+
+  let tierMode: 'pay_as_you_go' | 'free_quota' | 'fallback_local_matrix';
+  let tierLabel: string;
+  let quotaHealth: 'healthy' | 'exhausted_429' | 'no_key';
+  let quotaDiagnosis: string;
+
+  if (!keyConfigured) {
+    tierMode = 'fallback_local_matrix';
+    tierLabel = 'Fallback Local Matrix';
+    quotaHealth = 'no_key';
+    quotaDiagnosis =
+      'GEMINI_API_KEY is not configured — AI Command is running in deterministic local 23-AI matrix fallback mode.';
+  } else if (aiGeminiTelemetry.quota429Errors > 0 || isRateLimitedNow) {
+    tierMode = 'free_quota';
+    tierLabel = 'Free Quota';
+    quotaHealth = 'exhausted_429';
+    quotaDiagnosis = isRateLimitedNow
+      ? `HTTP 429 quota-exceeded active (${aiGeminiTelemetry.quota429Errors} today · cooldown ${maxCooldownRemainingSec}s) — indicates Free Tier RPM/RPD exhaustion. Enable billing on ${AI_LINKED_PROJECT_ID} for Pay-as-you-go throughput.`
+      : `${aiGeminiTelemetry.quota429Errors} HTTP 429 quota-exceeded error(s) recorded today — indicates Free Tier rate-limit exhaustion rather than unconstrained Pay-as-you-go throughput.`;
+  } else {
+    tierMode = 'pay_as_you_go';
+    tierLabel = 'Pay-as-you-go';
+    quotaHealth = 'healthy';
+    quotaDiagnosis =
+      aiGeminiTelemetry.successfulCalls > 0
+        ? `Active Pay-as-you-go throughput on ${AI_LINKED_PROJECT_ID} — ${aiGeminiTelemetry.successfulCalls}/${aiGeminiTelemetry.totalCallsToday} calls succeeded with zero 429 quota errors.`
+        : `GEMINI_API_KEY active on ${AI_LINKED_PROJECT_ID} — zero 429 rate-limit errors today (awaiting next AI Command scan).`;
+  }
+
+  return {
+    status,
+    keyConfigured,
+    maskedKeyPrefix: maskedKeyPrefix || 'Not Configured',
+    projectId: AI_LINKED_PROJECT_ID,
+    modelName: aiGeminiTelemetry.activeModel || GEMINI_MODELS[0],
+    configuredModels: [...GEMINI_MODELS],
+    tierMode,
+    tierLabel,
+    quotaHealth,
+    quotaDiagnosis,
+    isRateLimitedNow,
+    cooldownRemainingSec: maxCooldownRemainingSec,
+    dayKey: aiGeminiTelemetry.dayKey,
+    totalCallsToday: aiGeminiTelemetry.totalCallsToday,
+    successfulCalls: aiGeminiTelemetry.successfulCalls,
+    failedCalls: aiGeminiTelemetry.failedCalls,
+    quota429Errors: aiGeminiTelemetry.quota429Errors,
+    successRatePct,
+    avgLatencyMs,
+    lastLatencyMs: aiGeminiTelemetry.lastLatencyMs,
+    lastCallTimestamp: aiGeminiTelemetry.lastCallTimestamp,
+    lastCallAtMs: aiGeminiTelemetry.lastCallAtMs,
+    lastSource: aiGeminiTelemetry.lastSource,
+    lastErrorCode: aiGeminiTelemetry.lastErrorCode,
+    lastErrorMessage: aiGeminiTelemetry.lastErrorMessage,
+    tokenUsage: {
+      promptTokensToday: aiGeminiTelemetry.promptTokensToday,
+      outputTokensToday: aiGeminiTelemetry.outputTokensToday,
+      totalTokensToday: aiGeminiTelemetry.totalTokensToday,
+    },
+    estimatedCost: {
+      usd: estimatedCostUsd,
+      inr: estimatedCostInr,
+      fxRateInr: AI_FX_USD_TO_INR,
+    },
+    links: {
+      aiStudioQuota: 'https://aistudio.google.com/app/apikey',
+      cloudBilling: `https://console.cloud.google.com/billing?project=${encodeURIComponent(AI_LINKED_PROJECT_ID)}`,
+    },
+    updatedAt: new Date(now).toISOString(),
+  };
+}
+
+// Tracked AI client wrapper for telemetry-processor direct calls
+const trackedAiClient = {
+  models: {
+    generateContent: async (params: any) => {
+      const startMs = Date.now();
+      const modelName = String(params?.model || GEMINI_MODELS[0]);
+      const promptChars = typeof params?.contents === 'string' ? params.contents.length : JSON.stringify(params?.contents || '').length;
+      try {
+        const resp = await ai.models.generateContent(params);
+        recordAiGeminiCall({
+          model: modelName,
+          source: 'telemetry-processor',
+          latencyMs: Date.now() - startMs,
+          ok: true,
+          promptChars,
+          outputChars: (resp?.text || '').length,
+          usageMetadata: (resp as any)?.usageMetadata || null,
+        });
+        return resp;
+      } catch (err: any) {
+        const errStr = typeof err === 'string' ? err : err?.message || JSON.stringify(err || {});
+        const is429 =
+          err?.status === 429 ||
+          err?.code === 429 ||
+          errStr.includes('429') ||
+          errStr.includes('RESOURCE_EXHAUSTED') ||
+          errStr.includes('quota') ||
+          errStr.includes('rate-limit');
+        recordAiGeminiCall({
+          model: modelName,
+          source: 'telemetry-processor',
+          latencyMs: Date.now() - startMs,
+          ok: false,
+          is429,
+          promptChars,
+          errorCode: is429 ? 'HTTP_429_QUOTA_EXCEEDED' : String(err?.code || err?.status || 'GEMINI_ERROR'),
+          errorMessage: errStr,
+        });
+        throw err;
+      }
+    },
+  },
+};
+
+// 7a. AI Command Gemini API Key Activity & Quota Telemetry Health Endpoint
+app.get('/api/ai/status', generalApiLimiter.middleware('ai status'), (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    ...buildAiStatusSnapshot(),
+  });
+});
+
 interface GenerateGeminiJsonOptions {
   systemInstruction?: string;
   responseSchema?: any;
   timeoutMs?: number;
+  source?: string;
 }
 
 async function generateGeminiJson(
@@ -11950,17 +16108,29 @@ async function generateGeminiJson(
       : { timeoutMs: timeoutMsArg };
   const timeoutMs = opts.timeoutMs ?? timeoutMsArg;
   const systemInstruction = opts.systemInstruction || AI_DATA_PROCESSOR_SYSTEM_INSTRUCTION;
+  const callSource = opts.source || 'ai-command';
 
   const now = Date.now();
   const availableModels = GEMINI_MODELS.filter((m) => (modelQuotaCooldownUntil[m] || 0) <= now);
 
   if (availableModels.length === 0) {
+    recordAiGeminiCall({
+      model: GEMINI_MODELS[0],
+      source: callSource,
+      latencyMs: 0,
+      ok: false,
+      is429: true,
+      promptChars: prompt.length,
+      errorCode: 'ALL_MODELS_QUOTA_COOLDOWN',
+      errorMessage: 'All configured Gemini models are in 429 quota cooldown.',
+    });
     throw new Error('ALL_MODELS_QUOTA_COOLDOWN');
   }
 
   let lastError: any = null;
 
   for (const modelName of availableModels) {
+    const startMs = Date.now();
     try {
       const timeoutPromise = new Promise((_, reject) =>
         setTimeout(() => reject(new Error('GEMINI_TIMEOUT')), timeoutMs)
@@ -11983,7 +16153,17 @@ async function generateGeminiJson(
 
       const response: any = await Promise.race([generatePromise, timeoutPromise]);
       const text = response?.text || '{}';
-      return JSON.parse(text);
+      const parsed = JSON.parse(text);
+      recordAiGeminiCall({
+        model: modelName,
+        source: callSource,
+        latencyMs: Date.now() - startMs,
+        ok: true,
+        promptChars: prompt.length + systemInstruction.length,
+        outputChars: text.length,
+        usageMetadata: response?.usageMetadata || null,
+      });
+      return parsed;
     } catch (err: any) {
       lastError = err;
       const errStr = typeof err === 'string' ? err : err?.message || JSON.stringify(err || {});
@@ -11994,6 +16174,17 @@ async function generateGeminiJson(
         errStr.includes('RESOURCE_EXHAUSTED') ||
         errStr.includes('quota') ||
         errStr.includes('rate-limit');
+
+      recordAiGeminiCall({
+        model: modelName,
+        source: callSource,
+        latencyMs: Date.now() - startMs,
+        ok: false,
+        is429: isQuotaError,
+        promptChars: prompt.length + systemInstruction.length,
+        errorCode: isQuotaError ? 'HTTP_429_QUOTA_EXCEEDED' : String(err?.code || err?.status || err?.message || 'GEMINI_ERROR').slice(0, 40),
+        errorMessage: errStr,
+      });
 
       if (isQuotaError) {
         modelQuotaCooldownUntil[modelName] = Date.now() + 15 * 60 * 1000;
@@ -12056,7 +16247,7 @@ app.post('/api/ai/telemetry-processor', generalApiLimiter.middleware('ai telemet
     const aiOutput = await runAiStructuredTelemetryProcessor({
       rawPayload,
       candles,
-      aiClient: process.env.GEMINI_API_KEY ? ai : null,
+      aiClient: process.env.GEMINI_API_KEY ? trackedAiClient : null,
       source: explicitSource,
       telemetryThresholds,
       gateThresholds,
@@ -12461,6 +16652,52 @@ app.get('/api/ai/news-sentiment', async (req: Request, res: Response) => {
     timestamp: number;
   }
 
+  const decodeRssHtmlEntities = (raw: string): string => {
+    if (!raw) return '';
+    let s = String(raw);
+    const map: Record<string, string> = {
+      '&amp;': '&',
+      '&quot;': '"',
+      '&#34;': '"',
+      '&apos;': "'",
+      '&#39;': "'",
+      '&#039;': "'",
+      '&#x27;': "'",
+      '&#x2019;': '’',
+      '&#8217;': '’',
+      '&#8216;': '‘',
+      '&#8220;': '“',
+      '&#8221;': '”',
+      '&#8211;': '–',
+      '&#8212;': '—',
+      '&lt;': '<',
+      '&gt;': '>',
+      '&nbsp;': ' ',
+      '&ndash;': '–',
+      '&mdash;': '—',
+      '&lsquo;': '‘',
+      '&rsquo;': '’',
+      '&ldquo;': '“',
+      '&rdquo;': '”',
+      '&hellip;': '…',
+    };
+    for (let pass = 0; pass < 2; pass++) {
+      s = s.replace(
+        /&(amp|quot|apos|lt|gt|nbsp|ndash|mdash|lsquo|rsquo|ldquo|rdquo|hellip|#34|#39|#039|#x27|#x2019|#8217|#8216|#8220|#8221|#8211|#8212);/gi,
+        (m) => map[m.toLowerCase()] ?? m
+      );
+      s = s.replace(/&#(\d+);/g, (_m, dec) => {
+        const code = parseInt(dec, 10);
+        return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _m;
+      });
+      s = s.replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+        const code = parseInt(hex, 16);
+        return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _m;
+      });
+    }
+    return s.trim();
+  };
+
   let rawHeadlines: RawHeadline[] = [];
 
   const fetchRss = async (url: string, sourceName: string) => {
@@ -12475,7 +16712,7 @@ app.get('/api/ai/news-sentiment', async (req: Request, res: Response) => {
         let match;
         let count = 0;
         while ((match = regex.exec(text)) !== null && count < 6) {
-          const title = match[1].replace(/<[^>]+>/g, '').trim();
+          const title = decodeRssHtmlEntities(match[1].replace(/<[^>]+>/g, '').trim());
           const link = match[2].trim();
           const pubDate = match[3].trim();
           const ts = Date.parse(pubDate) || Date.now() - (count * 1800000);
@@ -12831,6 +17068,38 @@ async function startServer() {
     optionsAutoPilotArmed: false,
     armedAt: 0,
   });
+  // Always serve a self-destroying Service Worker at /sw.js with strict no-store headers
+  // so both mobile (iOS Safari / Android Chrome PWAs) and desktop browsers automatically
+  // unregister stale Workbox service workers and purge old cached JS bundles.
+  const SELF_DESTROYING_SW_JS = `self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    self.caches.keys()
+      .then((names) => Promise.all(names.map((n) => self.caches.delete(n))))
+      .then(() => self.registration.unregister())
+      .then(() => self.clients.matchAll({ type: 'window' }))
+      .then((clients) => {
+        clients.forEach((client) => {
+          if (client && 'navigate' in client) {
+            client.navigate(client.url);
+          }
+        });
+      })
+  );
+});
+`;
+  app.get('/sw.js', (_req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Service-Worker-Allowed', '/');
+    res.setHeader('Clear-Site-Data', '"cache"');
+    res.send(SELF_DESTROYING_SW_JS);
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -12875,8 +17144,35 @@ async function startServer() {
     const distDir = fs.existsSync(path.resolve(__dirname, 'dist', 'index.html'))
       ? path.resolve(__dirname, 'dist')
       : path.resolve(__dirname, '..', 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
+    const setNoStore = (res: Response) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+    };
+    app.use(
+      express.static(distDir, {
+        etag: false,
+        lastModified: false,
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (
+            filePath.endsWith('.html') ||
+            base === 'sw.js' ||
+            base === 'registerSW.js' ||
+            base.startsWith('workbox-')
+          ) {
+            setNoStore(res);
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
+    app.get('*', (req: Request, res: Response) => {
+      setNoStore(res);
+      if (req.query && (req.query._cb || req.query.clear_cache)) {
+        res.setHeader('Clear-Site-Data', '"cache"');
+      }
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }
@@ -13221,6 +17517,26 @@ async function startServer() {
 
   // Start upstream Delta Exchange India WebSocket connection
   connectDeltaUpstream();
+
+  // Start 24/7 Server-Side Autonomous Execution & Hybrid Runner Worker
+  initServerAutoEngine(app, loadControlState, deltaFetch, DATA_DIR, {
+    resolveCredentials: () => resolveDeltaApiCredentials(),
+    resolveProduct: (rawSymbol: string) => resolveDeltaPerpetualProduct(rawSymbol),
+    fetchSignedGet: fetchSignedDeltaGetEndpoint,
+    dispatchOrder: dispatchSignedOrderToDeltaUpstream,
+    editOrder: editDeltaOrderUpstream,
+    cancelOrder: cancelDeltaOrderUpstream,
+    syncStopLoss: syncNativeExchangeStopLoss,
+    stopLossStore: stopLossWatchdogStore,
+    updateControlState: saveControlState,
+    loadConfig: loadCloudConfig,
+    saveConfig: saveCloudConfig,
+    appendAuditLog: appendCloudAuditLog,
+    evaluateMacroBlackout: evaluateMacroBlackoutWindow,
+  });
+
+  // Initialize Lightweight Signal Ledger & On-Demand Live History Endpoints
+  initAnalyticsEndpoints(app, DATA_DIR, resolveDeltaApiCredentials, fetchSignedDeltaGetEndpoint);
 
   // Start 10-second background Hard Drawdown Watchdog for live positions
   setInterval(() => {

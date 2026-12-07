@@ -1,10 +1,15 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { Candle, NewsSentimentRadarData, NewsHeadlineItem, BacktestTradeOverlay, VirginCprZone } from '../types';
+import { Candle, NewsSentimentRadarData, NewsHeadlineItem, BacktestTradeOverlay, VirginCprZone, Position } from '../types';
 import { computeDailyFibonacciLevels, detectFibCamarillaConfluence } from '../utils/fibonacciUtils';
 import { computeVirginCprZones, findNearestVirginCprMagnet } from '../utils/camarillaUtils';
 import { getCachedDailyCandles, subscribeDailyAnchorUpdates } from '../utils/dailyAnchorUtils';
 import { resolveVerticalLabelCollisions, VerticalLabelItem } from '../utils/chartLabelCollision';
 import { detectPatterns, DetectedChartPattern, computeInstitutionalVolumeProfile } from '../utils/chartUtils';
+import { getPnlColorClass, deriveDualCurrencyPnl } from '../utils/formatters';
+import { computeStrategyTargetLadderLevels } from '../utils/profitLadder';
+import { useGlobalTrading } from '../context/GlobalTradingContext';
+import { useControlState } from '../context/ControlStateContext';
+import { usePortfolio } from '../context/PortfolioContext';
 export { resolveVerticalLabelCollisions, type VerticalLabelItem };
 import {
   Eye,
@@ -76,7 +81,10 @@ export interface InteractiveChartProps {
     stopLoss?: number;
     tp1?: number;
     tp2?: number;
+    tp3?: number;
   } | null;
+  positions?: Position[];
+  onClosePosition?: (idOrSymbol: string) => Promise<void> | void;
   isExpandedPane?: boolean;
   onToggleExpandPane?: () => void;
   compactProDesk?: boolean;
@@ -152,18 +160,63 @@ function detectEma921Crossovers(candles: EnhancedCandle[]): EmaCrossoverSignal[]
   return crosses;
 }
 
+// Normalize BTCUSDT -> BTCUSD and *USDT -> *USD for Delta Exchange India candle queries
+function normalizeDeltaCandleSymbol(sym: string): string {
+  return String(sym || 'BTCUSD')
+    .trim()
+    .toUpperCase()
+    .replace(/USDT$/i, 'USD');
+}
+
+function normalizeDeltaResolution(tf: string): string {
+  const lower = String(tf || '5m').trim().toLowerCase();
+  if (lower === '1d' || lower === 'd') return '1D';
+  if (['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h'].includes(lower)) return lower;
+  return '5m';
+}
+
 // Resolution to milliseconds helper
 function getIntervalMs(tf: string): number {
-  switch (tf) {
+  switch (normalizeDeltaResolution(tf)) {
     case '1m': return 60 * 1000;
     case '3m': return 3 * 60 * 1000;
     case '5m': return 5 * 60 * 1000;
     case '15m': return 15 * 60 * 1000;
+    case '30m': return 30 * 60 * 1000;
     case '1h': return 60 * 60 * 1000;
+    case '2h': return 2 * 60 * 60 * 1000;
     case '4h': return 4 * 60 * 60 * 1000;
     case '1D': return 24 * 60 * 60 * 1000;
     default: return 5 * 60 * 1000;
   }
+}
+
+function buildSeedCandles(anchorPrice: number, tf: string, count = 80): Candle[] {
+  const curMark = anchorPrice > 0 ? anchorPrice : 84500;
+  const bucketMs = getIntervalMs(tf);
+  const currentBucket = Math.floor(Date.now() / bucketMs) * bucketMs;
+  const seed: Candle[] = [];
+  const walkStart = curMark * (1 - count * 0.00035);
+  for (let i = count - 1; i >= 0; i--) {
+    const candleTime = currentBucket - i * bucketMs;
+    const wave = Math.sin((count - i) * 0.45) * (curMark * 0.0014);
+    const noise = (Math.cos((count - i) * 1.3) - 0.1) * (curMark * 0.0009);
+    const prev = seed[seed.length - 1];
+    const open = i === count - 1 ? walkStart : prev ? prev.close : walkStart;
+    const close = i === 0 ? curMark : open + wave + noise;
+    const high = Math.max(open, close) + Math.abs(wave * 0.55) + curMark * 0.00025;
+    const low = Math.min(open, close) - Math.abs(noise * 0.55) - curMark * 0.00025;
+    const decimals = curMark > 100 ? 2 : 4;
+    seed.push({
+      time: candleTime,
+      open: +open.toFixed(decimals),
+      high: +high.toFixed(decimals),
+      low: +low.toFixed(decimals),
+      close: +close.toFixed(decimals),
+      volume: Math.floor(Math.abs(Math.sin(i * 1.8)) * 280 + 90),
+    });
+  }
+  return seed;
 }
 
 // Indicator Calculation Engine
@@ -286,11 +339,31 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   defaultShowCamarilla,
   camarillaLevels,
   liveSignalLevels,
+  positions: propPositions,
+  onClosePosition: propOnClosePosition,
   isExpandedPane = false,
   onToggleExpandPane,
   compactProDesk = false,
 }) => {
   const { lockedActiveSignal, signalValidity } = useAiMatrixCorrelation();
+  const { getConfirmedStopLossForSymbol, getLockedStopLossForSymbol } = useGlobalTrading();
+  const { sniperStrategyMode } = useControlState();
+  const portfolioCtx = usePortfolio();
+  const effectivePositions: Position[] = propPositions ?? portfolioCtx.positions ?? [];
+  const activeChartStrategyType =
+    sniperStrategyMode === 'EMA_9_21_MOMENTUM_5M'
+      ? 'PERP_MICRO_15'
+      : sniperStrategyMode === 'CAMARILLA_SNAPBACK_25'
+      ? 'PERP_CAMARILLA_25'
+      : 'PERP_STANDARD_50';
+  const handleCloseChartPosition = useCallback(
+    (idOrSymbol: string) => {
+      if (propOnClosePosition) {
+        propOnClosePosition(idOrSymbol);
+      }
+    },
+    [propOnClosePosition]
+  );
   const activeLockedChartSignal = useMemo(() => {
     if (liveSignalLevels && (liveSignalLevels.entryPrice || 0) > 0) {
       const ep = liveSignalLevels.entryPrice || 0;
@@ -303,7 +376,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
           stopLoss: liveSignalLevels.stopLoss || 0,
           tp1: liveSignalLevels.tp1 || 0,
           tp2: liveSignalLevels.tp2 || 0,
-          tp3: 0,
+          tp3: liveSignalLevels.tp3 || 0,
           tp4: 0,
           convictionPct: 85,
           timestamp: Date.now(),
@@ -322,6 +395,107 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
     }
     return lockedActiveSignal;
   }, [liveSignalLevels, lockedActiveSignal, symbol, markPrice]);
+
+  // Resolve active open positions matching the chart's symbol for on-canvas position lines & tags
+  const chartOpenPositions = useMemo(() => {
+    const normChartSym = normalizeDeltaCandleSymbol(symbol);
+    const fxRate = Number.isFinite(exchangeRate) && exchangeRate > 1 ? exchangeRate : 85;
+    const lotMult = normChartSym.includes('BTC') ? 0.001 : normChartSym.includes('ETH') ? 0.01 : 1;
+
+    return (effectivePositions || [])
+      .filter((pos) => {
+        if (!pos) return false;
+        const rawSym = String(pos.rawSymbol || pos.symbol || '').toUpperCase();
+        // Exclude option legs (P-BTC-..., C-BTC-...) whose entry price is option premium rather than underlying price
+        if (rawSym.startsWith('C-') || rawSym.startsWith('P-')) return false;
+        const normPosSym = normalizeDeltaCandleSymbol(rawSym);
+        if (normPosSym !== normChartSym) return false;
+        const ep = Number(pos.entryPrice);
+        const sz = Math.abs(Number(pos.size ?? pos.contracts ?? 0));
+        return Number.isFinite(ep) && ep > 0 && sz > 0;
+      })
+      .map((pos) => {
+        const entryPrice = Number(pos.entryPrice);
+        const side: 'LONG' | 'SHORT' = pos.side === 'SHORT' ? 'SHORT' : 'LONG';
+        const rawSize = Math.abs(Number(pos.size || 0));
+        const contracts =
+          Number(pos.contracts) > 0
+            ? Math.round(Number(pos.contracts))
+            : rawSize >= 1 && Number.isInteger(rawSize)
+            ? rawSize
+            : Math.max(1, Math.round(rawSize / lotMult));
+
+        const posSymKey = pos.rawSymbol || pos.symbol;
+        const confirmedSl =
+          getConfirmedStopLossForSymbol(posSymKey) || getLockedStopLossForSymbol(posSymKey);
+        const exchangeSl = Number(pos.exchangeStopLoss || 0);
+        const localSl = Number(pos.stopLoss || 0);
+        const fallbackSignalSl =
+          activeLockedChartSignal &&
+          activeLockedChartSignal.direction === side &&
+          activeLockedChartSignal.stopLoss > 0
+            ? activeLockedChartSignal.stopLoss
+            : 0;
+
+        const stopLoss =
+          confirmedSl && confirmedSl > 0
+            ? confirmedSl
+            : Number.isFinite(exchangeSl) && exchangeSl > 0
+            ? exchangeSl
+            : Number.isFinite(localSl) && localSl > 0
+            ? localSl
+            : fallbackSignalSl;
+
+        const posLadder = computeStrategyTargetLadderLevels({
+          side,
+          entryPrice,
+          contracts,
+          strategyType: activeChartStrategyType,
+          usdInrRate: fxRate,
+        });
+        const takeProfit = posLadder.tp3;
+
+        const reportedPnl = Number(pos.unrealisedPnl ?? pos.unrealized_pnl);
+        const currentMark = markPrice > 0 ? markPrice : Number(pos.markPrice) || entryPrice;
+        const coinQty = rawSize > 0 && rawSize < contracts ? rawSize : contracts * lotMult;
+        const computedFallbackPnl =
+          (side === 'SHORT' ? entryPrice - currentMark : currentMark - entryPrice) * coinQty;
+
+        const pnlUsd =
+          Number.isFinite(reportedPnl) && Math.abs(reportedPnl) > 1e-6
+            ? reportedPnl
+            : computedFallbackPnl;
+
+        const dualPnl = deriveDualCurrencyPnl(pnlUsd, fxRate);
+
+        return {
+          id: pos.id || posSymKey,
+          symbol: posSymKey,
+          side,
+          contracts,
+          entryPrice,
+          stopLoss: Number.isFinite(stopLoss) && stopLoss > 0 ? stopLoss : 0,
+          tp1: posLadder.tp1,
+          tp2: posLadder.tp2,
+          tp3: posLadder.tp3,
+          takeProfit: Number.isFinite(takeProfit) && takeProfit > 0 ? takeProfit : 0,
+          pnlUsd: dualPnl.rawPnlUsd,
+          pnlInr: dualPnl.rawPnlInr,
+          usdText: dualPnl.usdText,
+          inrText: dualPnl.inrText,
+          pnlColorClass: getPnlColorClass(dualPnl.rawPnlUsd),
+        };
+      });
+  }, [
+    effectivePositions,
+    symbol,
+    exchangeRate,
+    markPrice,
+    getConfirmedStopLossForSymbol,
+    getLockedStopLossForSymbol,
+    activeLockedChartSignal,
+    activeChartStrategyType,
+  ]);
 
   // Chart Display Options (Clean TradingView defaults: Candles + EMA 9/20 + VWAP + CPR + Volume; heavy overlays toggleable)
   const [chartType, setChartType] = useState<ChartType>('CANDLES');
@@ -376,6 +550,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   const [bearCandleColor, setBearCandleColor] = useState<string>('#F43F5E');
   const [crosshairMode, setCrosshairMode] = useState<'FREE' | 'MAGNET' | 'OFF'>('FREE');
   const [autoFitPriceScale, setAutoFitPriceScale] = useState<boolean>(true);
+  const [isIndicatorPillExpanded, setIsIndicatorPillExpanded] = useState<boolean>(false);
 
   // Manual Fibonacci Anchor Override & Drag Handle State
   const [customSwingHigh, setCustomSwingHigh] = useState<number | null>(null);
@@ -383,16 +558,17 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   const [draggingFibAnchor, setDraggingFibAnchor] = useState<'PDH' | 'PDL' | null>(null);
 
   // Zoom and pan (X-axis & Y-axis interactive TradingView scaling)
-  const [zoomLevel, setZoomLevel] = useState<number>(48); // number of visible candles (X-axis zoom)
-  const [panOffset, setPanOffset] = useState<number>(0); // 0 = right-aligned (latest), > 0 = panned back in time
+  const [zoomLevel, setZoomLevel] = useState<number>(80); // number of visible candle slots (X-axis zoom, default 80 bars)
+  const [panOffset, setPanOffset] = useState<number>(0); // 0 = right-aligned (latest), > 0 = panned back in history, < 0 = panned into future right-margin space
   const [yScaleFactor, setYScaleFactor] = useState<number>(1); // 1 = auto-scale Y, < 1 = zoomed in vertically, > 1 = compressed vertically
   const [yPanOffset, setYPanOffset] = useState<number>(0); // vertical price shift when dragging up/down
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  const [hoverGlobalIndex, setHoverGlobalIndex] = useState<number | null>(null);
   const [hoverY, setHoverY] = useState<number | null>(null);
   const [hoverZone, setHoverZone] = useState<'PLOT' | 'PRICE_AXIS' | 'TIME_AXIS'>('PLOT');
-  const [activeDragMode, setActiveDragMode] = useState<'NONE' | 'PAN_XY' | 'SCALE_Y' | 'SCALE_X'>('NONE');
+  const [activeDragMode, setActiveDragMode] = useState<'NONE' | 'PAN_XY' | 'PAN_X' | 'SCALE_Y' | 'SCALE_X'>('NONE');
   const dragStateRef = useRef<{
-    mode: 'NONE' | 'PAN_XY' | 'SCALE_Y' | 'SCALE_X';
+    mode: 'NONE' | 'PAN_XY' | 'PAN_X' | 'SCALE_Y' | 'SCALE_X';
     startX: number;
     startY: number;
     startPanOffset: number;
@@ -434,9 +610,11 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   const [candleCountdown, setCandleCountdown] = useState<string>('00:00');
 
   // Primary Candle State: persistent array updated directly by live ticks
-  const [rawCandles, setRawCandles] = useState<Candle[]>([]);
+  const [rawCandles, setRawCandles] = useState<Candle[]>(() =>
+    buildSeedCandles(markPrice > 0 ? markPrice : 84500, timeframe, 80)
+  );
   const [historicalVolumeCandles, setHistoricalVolumeCandles] = useState<Candle[]>([]);
-  const [isLoadingCandles, setIsLoadingCandles] = useState<boolean>(true);
+  const [isLoadingCandles, setIsLoadingCandles] = useState<boolean>(false);
   const chartWrapperRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const lastBucketRef = useRef<number>(0);
@@ -444,24 +622,33 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   // 1. Fetch authentic historical candles + wider institutional VAP anchor candles from Delta India API
   useEffect(() => {
     let isCancelled = false;
-    setIsLoadingCandles(true);
+    const deltaSym = normalizeDeltaCandleSymbol(symbol);
+    const normTf = normalizeDeltaResolution(timeframe);
+
+    // Ensure chart always has valid bars immediately while upstream K-lines stream in
+    setRawCandles((prev) =>
+      prev && prev.length > 0 ? prev : buildSeedCandles(markPriceRef.current > 0 ? markPriceRef.current : 84500, normTf, 80)
+    );
 
     const fetchHistory = async () => {
       try {
-        const deltaSym = symbol.endsWith('USDT') ? symbol.replace('USDT', 'USD') : symbol;
         const histTf =
-          timeframe === '1m' || timeframe === '3m' || timeframe === '5m'
+          normTf === '1m' || normTf === '3m' || normTf === '5m'
             ? '15m'
-            : timeframe === '15m'
+            : normTf === '15m'
             ? '1h'
-            : timeframe === '1h'
+            : normTf === '1h'
             ? '4h'
             : '1D';
 
         const [primaryRes, histRes] = await Promise.all([
-          fetch(`/api/delta/candles?symbol=${deltaSym}&resolution=${timeframe}`),
-          histTf !== timeframe
-            ? fetch(`/api/delta/candles?symbol=${deltaSym}&resolution=${histTf}`).catch(() => null)
+          fetch(`/api/delta/candles?symbol=${encodeURIComponent(deltaSym)}&resolution=${encodeURIComponent(normTf)}`, {
+            signal: AbortSignal.timeout(5000),
+          }),
+          histTf !== normTf
+            ? fetch(`/api/delta/candles?symbol=${encodeURIComponent(deltaSym)}&resolution=${encodeURIComponent(histTf)}`, {
+                signal: AbortSignal.timeout(5000),
+              }).catch(() => null)
             : Promise.resolve(null),
         ]);
 
@@ -471,14 +658,15 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
         if (!isCancelled && data.candles && Array.isArray(data.candles) && data.candles.length > 0) {
           const loaded: Candle[] = data.candles;
           // Synchronize last candle's close with current live markPrice
-          if (markPrice > 0 && loaded.length > 0) {
+          const liveMark = markPriceRef.current > 0 ? markPriceRef.current : markPrice;
+          if (liveMark > 0 && loaded.length > 0) {
             const last = loaded[loaded.length - 1];
-            last.close = markPrice;
-            last.high = Math.max(last.high, markPrice);
-            last.low = Math.min(last.low, markPrice);
+            last.close = liveMark;
+            last.high = Math.max(last.high, liveMark);
+            last.low = Math.min(last.low, liveMark);
           }
           setRawCandles(loaded);
-          const interval = getIntervalMs(timeframe);
+          const interval = getIntervalMs(normTf);
           lastBucketRef.current = Math.floor(Date.now() / interval) * interval;
         }
 
@@ -487,11 +675,17 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
           if (!isCancelled && Array.isArray(histData?.candles)) {
             setHistoricalVolumeCandles(histData.candles);
           }
-        } else if (!isCancelled && histTf === timeframe) {
+        } else if (!isCancelled && histTf === normTf) {
           setHistoricalVolumeCandles([]);
         }
       } catch {
-        // Keep current/synthetic candles silently when network fetch is interrupted
+        if (!isCancelled) {
+          setRawCandles((prev) =>
+            prev && prev.length > 0
+              ? prev
+              : buildSeedCandles(markPriceRef.current > 0 ? markPriceRef.current : 84500, normTf, 80)
+          );
+        }
       } finally {
         if (!isCancelled) setIsLoadingCandles(false);
       }
@@ -509,8 +703,12 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
     let isCancelled = false;
     const refreshCandlesSilently = async () => {
       try {
-        const deltaSym = symbol.endsWith('USDT') ? symbol.replace('USDT', 'USD') : symbol;
-        const res = await fetch(`/api/delta/candles?symbol=${deltaSym}&resolution=${timeframe}`);
+        const deltaSym = normalizeDeltaCandleSymbol(symbol);
+        const normTf = normalizeDeltaResolution(timeframe);
+        const res = await fetch(
+          `/api/delta/candles?symbol=${encodeURIComponent(deltaSym)}&resolution=${encodeURIComponent(normTf)}`,
+          { signal: AbortSignal.timeout(5000) }
+        );
         if (!res.ok) return;
         const data = await res.json();
         if (!isCancelled && data.candles && Array.isArray(data.candles) && data.candles.length > 0) {
@@ -523,7 +721,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             last.low = Math.min(last.low, liveMark);
           }
           setRawCandles(loaded);
-          const interval = getIntervalMs(timeframe);
+          const interval = getIntervalMs(normTf);
           lastBucketRef.current = Math.floor(Date.now() / interval) * interval;
         }
       } catch {}
@@ -552,7 +750,9 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
     if (!markPrice || markPrice <= 0) return;
 
     setRawCandles((prev) => {
-      if (!prev || prev.length === 0) return prev;
+      if (!prev || prev.length === 0) {
+        return buildSeedCandles(markPrice, timeframe, 80);
+      }
 
       const interval = getIntervalMs(timeframe);
       const now = Date.now();
@@ -607,18 +807,38 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
     return computeIndicators(rawCandles);
   }, [rawCandles]);
 
-  // 5. Slice candles according to zoom and pan
-  const visibleCandles = useMemo(() => {
-    if (enhancedCandles.length === 0) return [];
-    const count = Math.min(enhancedCandles.length, zoomLevel);
-    const end = Math.max(count, enhancedCandles.length - panOffset);
-    const start = Math.max(0, end - count);
-    return enhancedCandles.slice(start, end);
-  }, [enhancedCandles, zoomLevel, panOffset]);
+  // 5. Continuous floating-point viewport mapping (supports unrestricted -x future & +x historical panning)
+  const slotCount = Math.max(10, zoomLevel);
+  const rightGlobalIndex = (enhancedCandles.length > 0 ? enhancedCandles.length - 1 : 0) - panOffset;
+  const leftGlobalIndex = rightGlobalIndex - (slotCount - 1);
 
-  // Focused Y-Axis Auto-Scaling: strictly fit visible candles + active trade SL/Entry/TP1-TP2 with 8% padding
+  const { visibleCandles, visibleStartIndex } = useMemo(() => {
+    if (enhancedCandles.length === 0) {
+      return { visibleCandles: [] as EnhancedCandle[], visibleStartIndex: 0 };
+    }
+    const startIdx = Math.max(0, Math.floor(leftGlobalIndex) - 1);
+    const endIdx = Math.min(enhancedCandles.length, Math.ceil(rightGlobalIndex) + 2);
+    if (startIdx >= endIdx) {
+      return { visibleCandles: [] as EnhancedCandle[], visibleStartIndex: startIdx };
+    }
+    return {
+      visibleCandles: enhancedCandles.slice(startIdx, endIdx),
+      visibleStartIndex: startIdx,
+    };
+  }, [enhancedCandles, leftGlobalIndex, rightGlobalIndex]);
+
+  // Focused Y-Axis Auto-Scaling: strictly fit visible recent candles (with smooth fallback when panned into open future/past space)
   const { minPrice, maxPrice, maxVolume, autoMinPrice, autoMaxPrice } = useMemo(() => {
-    if (visibleCandles.length === 0) {
+    const scaleSource =
+      visibleCandles.length >= 4
+        ? visibleCandles.slice(-80)
+        : enhancedCandles.length > 0
+        ? panOffset <= 0
+          ? enhancedCandles.slice(-Math.min(enhancedCandles.length, 40))
+          : enhancedCandles.slice(0, Math.min(enhancedCandles.length, 40))
+        : [];
+
+    if (scaleSource.length === 0) {
       return {
         minPrice: markPrice * 0.99,
         maxPrice: markPrice * 1.01,
@@ -628,35 +848,75 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       };
     }
 
+    const recentSlice = scaleSource;
+    const latestClose = recentSlice[recentSlice.length - 1]?.close || markPrice;
+    const isLiveRegion = panOffset <= 1;
+    const refAnchor =
+      isLiveRegion && Number.isFinite(markPrice) && markPrice > 0 ? markPrice : latestClose;
+
+    // Filter out any stale historical outlier bars (e.g. >12% away from current live price) so stale bars never squish current candles
+    const saneRecentCandles = recentSlice.filter(
+      (c) =>
+        refAnchor <= 0 ||
+        (Math.abs(c.close - refAnchor) / refAnchor <= 0.12 &&
+          Math.abs(c.high - refAnchor) / refAnchor <= 0.14 &&
+          Math.abs(c.low - refAnchor) / refAnchor <= 0.14)
+    );
+    const scaleCandles =
+      saneRecentCandles.length >= 4 ? saneRecentCandles : recentSlice.slice(-24);
+
     let low = Math.min(
-      ...visibleCandles.map((c) =>
+      ...scaleCandles.map((c) =>
         showBollinger && c.bbLower !== undefined ? Math.min(c.low, c.bbLower) : c.low
       )
     );
     let high = Math.max(
-      ...visibleCandles.map((c) =>
+      ...scaleCandles.map((c) =>
         showBollinger && c.bbUpper !== undefined ? Math.max(c.high, c.bbUpper) : c.high
       )
     );
-    const vol = Math.max(...visibleCandles.map((c) => c.volume || 1));
+    const vol = Math.max(...recentSlice.map((c) => c.volume || 1));
 
-    // Keep live markPrice inside auto-fit bounds when viewing the live edge
-    if (panOffset === 0 && Number.isFinite(markPrice) && markPrice > 0) {
+    // Keep live markPrice inside auto-fit bounds when viewing the live edge or panned into future right-margin space
+    if (isLiveRegion && Number.isFinite(markPrice) && markPrice > 0) {
       low = Math.min(low, markPrice);
       high = Math.max(high, markPrice);
     }
 
-    // Include active trade SL / Entry / TP1 / TP2 so active order geometry is framed cleanly
-    if (activeLockedChartSignal) {
+    // Include only the nearest active SL / Entry / TP1 levels (within 3.5% of current price) so distant levels never squish candles
+    if (activeLockedChartSignal && refAnchor > 0) {
       const levels = [
         activeLockedChartSignal.entryPrice,
         activeLockedChartSignal.stopLoss,
         activeLockedChartSignal.tp1,
-        activeLockedChartSignal.tp2,
-      ].filter((lvl): lvl is number => typeof lvl === 'number' && Number.isFinite(lvl) && lvl > 0);
+      ].filter(
+        (lvl): lvl is number =>
+          typeof lvl === 'number' &&
+          Number.isFinite(lvl) &&
+          lvl > 0 &&
+          Math.abs(lvl - refAnchor) / refAnchor <= 0.035
+      );
       levels.forEach((lvl) => {
         low = Math.min(low, lvl);
         high = Math.max(high, lvl);
+      });
+    }
+
+    // Also include active open position Entry, SL, and TP levels (within 5% of reference anchor) so open position lines stay visible
+    if (chartOpenPositions.length > 0 && refAnchor > 0) {
+      chartOpenPositions.forEach((pos) => {
+        [pos.entryPrice, pos.stopLoss, pos.takeProfit]
+          .filter(
+            (lvl): lvl is number =>
+              typeof lvl === 'number' &&
+              Number.isFinite(lvl) &&
+              lvl > 0 &&
+              Math.abs(lvl - refAnchor) / refAnchor <= 0.05
+          )
+          .forEach((lvl) => {
+            low = Math.min(low, lvl);
+            high = Math.max(high, lvl);
+          });
       });
     }
 
@@ -675,7 +935,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       autoMinPrice: baseMin,
       autoMaxPrice: baseMax,
     };
-  }, [visibleCandles, markPrice, showBollinger, panOffset, activeLockedChartSignal, yScaleFactor, yPanOffset]);
+  }, [visibleCandles, enhancedCandles, markPrice, showBollinger, panOffset, activeLockedChartSignal, chartOpenPositions, yScaleFactor, yPanOffset]);
 
   // Chart dimensions & layout coordinates (TradingView layout: Volume overlaid in bottom 18% of main price pane)
   const chartWidth = 960;
@@ -687,10 +947,25 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   const rsiPlotHeight = showRsi ? 68 : 0;
   const paddingRight = 88; // right-hand price scale gutter width for crisp $XX,XXX.XX badges
 
-  const candleCount = visibleCandles.length || 1;
-  const candleWidth = (chartWidth - paddingRight) / candleCount;
+  const candleWidth = (chartWidth - paddingRight) / slotCount;
 
-  // Coordinate projections
+  // X-axis coordinate projections (continuous across past, present, and future space)
+  const getGlobalX = useCallback(
+    (globalIdx: number) => (globalIdx - leftGlobalIndex) * candleWidth + candleWidth / 2,
+    [leftGlobalIndex, candleWidth]
+  );
+
+  const getCandleLeftX = useCallback(
+    (localIdx: number) => (visibleStartIndex + localIdx - leftGlobalIndex) * candleWidth,
+    [visibleStartIndex, leftGlobalIndex, candleWidth]
+  );
+
+  const getCandleCenterX = useCallback(
+    (localIdx: number) => (visibleStartIndex + localIdx - leftGlobalIndex) * candleWidth + candleWidth / 2,
+    [visibleStartIndex, leftGlobalIndex, candleWidth]
+  );
+
+  // Y-axis coordinate projections
   const getY = useCallback(
     (val: number) => {
       if (maxPrice <= minPrice) return pricePlotHeight / 2;
@@ -1052,9 +1327,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   }, [fibConfluenceData, markPrice]);
 
   // Active Candle for OHLCV Inspection Header
-  const activeCandle = hoverIndex !== null && visibleCandles[hoverIndex]
-    ? visibleCandles[hoverIndex]
-    : visibleCandles[visibleCandles.length - 1];
+  const activeCandle =
+    hoverIndex !== null && visibleCandles[hoverIndex]
+      ? visibleCandles[hoverIndex]
+      : visibleCandles[visibleCandles.length - 1] ?? enhancedCandles[enhancedCandles.length - 1];
 
   const activeSentimentPoint = hoverIndex !== null && sentimentCandlePoints[hoverIndex]
     ? sentimentCandlePoints[hoverIndex]
@@ -1063,17 +1339,16 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   const candleDelta = activeCandle ? activeCandle.close - activeCandle.open : 0;
   const candleDeltaPct = activeCandle && activeCandle.open > 0 ? (candleDelta / activeCandle.open) * 100 : 0;
 
-  // Format crisp institutional Y-axis gutter price values (e.g. $62,886.53)
+  // Format crisp institutional Y-axis gutter price values strictly in $ USD (never multiplied by exchangeRate)
   const formatAxisPrice = useCallback(
     (val: number) => {
-      const converted = val * exchangeRate;
       const decimals = markPrice >= 100 ? 2 : markPrice >= 1 ? 3 : 4;
-      return `${currencyPrefix}${converted.toLocaleString('en-US', {
+      return `$${val.toLocaleString('en-US', {
         minimumFractionDigits: decimals,
         maximumFractionDigits: decimals,
       })}`;
     },
-    [exchangeRate, markPrice, currencyPrefix]
+    [markPrice]
   );
 
   // Format concise volume for Row 2 telemetry strip
@@ -1099,6 +1374,49 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
     const levelItems: LevelDescriptor[] = [];
     const inRange = (p: number | undefined | null): p is number =>
       typeof p === 'number' && Number.isFinite(p) && p > 0 && p >= minPrice && p <= maxPrice;
+
+    // 0. Live Open Positions (Entry, active SL, and active TP right-axis price tags)
+    chartOpenPositions.forEach((pos, idx) => {
+      if (inRange(pos.entryPrice)) {
+        levelItems.push({
+          id: `pos-entry-${pos.id}-${idx}`,
+          title: `${pos.side} ${pos.contracts}c`,
+          price: pos.entryPrice,
+          rawY: getY(pos.entryPrice),
+          stroke: pos.side === 'LONG' ? '#10B981' : '#F43F5E',
+          badgeBg: pos.side === 'LONG' ? '#047857' : '#BE123C',
+          textColor: '#FFFFFF',
+          priority: 99,
+          opacity: 1,
+        });
+      }
+      if (inRange(pos.stopLoss)) {
+        levelItems.push({
+          id: `pos-sl-${pos.id}-${idx}`,
+          title: 'POS SL',
+          price: pos.stopLoss,
+          rawY: getY(pos.stopLoss),
+          stroke: '#F43F5E',
+          badgeBg: '#BE123C',
+          textColor: '#FFF1F2',
+          priority: 98,
+          opacity: 1,
+        });
+      }
+      if (inRange(pos.takeProfit)) {
+        levelItems.push({
+          id: `pos-tp-${pos.id}-${idx}`,
+          title: 'POS TP',
+          price: pos.takeProfit,
+          rawY: getY(pos.takeProfit),
+          stroke: '#10B981',
+          badgeBg: '#047857',
+          textColor: '#ECFDF5',
+          priority: 97,
+          opacity: 1,
+        });
+      }
+    });
 
     // 1. Active Locked Signal (highest priority overlays: SL / ENTRY / TP1 / TP2)
     if (activeLockedChartSignal) {
@@ -1139,6 +1457,15 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
           badgeBg: '#6D28D9',
           textColor: '#F5F3FF',
           priority: 92,
+        },
+        {
+          id: 'sig-tp3',
+          title: 'TP3',
+          price: activeLockedChartSignal.tp3 || 0,
+          stroke: '#14B8A6',
+          badgeBg: '#0F766E',
+          textColor: '#F0FDFA',
+          priority: 93,
         },
       ];
       sigDefs.forEach((lvl) => {
@@ -1273,31 +1600,32 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       });
     }
 
-    const minY = 12;
-    const maxY = Math.max(24, pricePlotHeight - 12);
-    const maxSlotsAt16px = Math.max(4, Math.floor((maxY - minY) / 16) + 1);
+    const minY = 14;
+    const maxY = Math.max(28, pricePlotHeight - 14);
+    const minSpacingPx = 18;
+    const maxSlotsAt18px = Math.max(4, Math.floor((maxY - minY) / minSpacingPx) + 1);
 
-    // Keep highest-priority levels if total simultaneous overlays exceed viewport 16px slot capacity
+    // Keep highest-priority levels if total simultaneous overlays exceed viewport 18px slot capacity
     const prioritizedLevels =
       showIndicatorLabels
         ? [...levelItems]
             .sort((a, b) => b.priority - a.priority)
-            .slice(0, Math.max(1, maxSlotsAt16px - 1))
+            .slice(0, Math.max(1, maxSlotsAt18px - 1))
         : [];
 
     const canvasTitles = resolveVerticalLabelCollisions(
       prioritizedLevels,
-      16,
+      minSpacingPx,
       minY,
       maxY
     );
 
-    // Right Y-axis gutter includes Live Mark Price (highest priority) + visible level price badges
+    // Right Y-axis gutter includes Live Mark Price (highest priority) + visible level price badges (18px collision avoidance)
     const gutterInput: LevelDescriptor[] = [...prioritizedLevels];
     if (inRange(markPrice)) {
       gutterInput.push({
         id: 'live-mark',
-        title: 'MARK',
+        title: 'LIVE',
         price: markPrice,
         rawY: getY(markPrice),
         stroke: tickFlash === 'DOWN' ? '#f23645' : '#089981',
@@ -1310,7 +1638,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
 
     const gutterBadges = resolveVerticalLabelCollisions(
       gutterInput,
-      16,
+      minSpacingPx,
       minY,
       maxY
     );
@@ -1320,6 +1648,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       resolvedGutterBadges: gutterBadges,
     };
   }, [
+    chartOpenPositions,
     activeLockedChartSignal,
     signalValidity.status,
     showCamarilla,
@@ -1382,13 +1711,13 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       }
     });
 
-    // Position the Trend Smoothing HUD away from off-screen V-CPR pills & pattern/candle clusters
-    let trendHudPosClass = 'top-2.5 left-3';
+    // Position the Trend Smoothing HUD below the top-left OHLC & Volume HUD and away from off-screen V-CPR pills
+    let trendHudPosClass = 'top-9 left-2.5';
     if (showShortTermTrend) {
       if (topLeftBusy && !bottomLeftBusy && !isVcprBelow) {
-        trendHudPosClass = showVolume ? 'bottom-16 left-3' : 'bottom-7 left-3';
+        trendHudPosClass = showVolume ? 'bottom-16 left-2.5' : 'bottom-7 left-2.5';
       } else if (isVcprAbove) {
-        trendHudPosClass = 'top-7 left-3';
+        trendHudPosClass = 'top-11 left-2.5';
       }
     }
     const trendHudIsTopLeft = trendHudPosClass.startsWith('top-');
@@ -1562,7 +1891,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
 
   // Zoom & Scale handlers (X-axis and Y-axis)
   const isAutoScaleY = Math.abs(yScaleFactor - 1) < 0.001 && Math.abs(yPanOffset) < 1e-6;
-  const isViewModified = !isAutoScaleY || panOffset > 0 || zoomLevel !== 48;
+  const isViewModified = !isAutoScaleY || Math.abs(panOffset) > 0.01 || zoomLevel !== 80;
 
   const handleZoomIn = useCallback(() => {
     setZoomLevel((prev) => Math.max(10, Math.round(prev * 0.84)));
@@ -1573,13 +1902,13 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   }, []);
 
   const handleResetZoom = useCallback(() => {
-    setZoomLevel(48);
+    setZoomLevel(80);
     setPanOffset(0);
     setYScaleFactor(1);
     setYPanOffset(0);
   }, []);
 
-  // Global mousemove / mouseup listeners for 2D Panning (PAN_XY), Y-Axis Scaling (SCALE_Y), and X-Axis Scaling (SCALE_X)
+  // Global mousemove / mouseup listeners for unrestricted 2D Panning (PAN_XY), Time-Axis Panning (PAN_X), Y-Axis Scaling (SCALE_Y), and X-Axis Scaling (SCALE_X)
   useEffect(() => {
     if (activeDragMode === 'NONE') return;
 
@@ -1591,23 +1920,26 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       const dy = e.clientY - st.startY;
 
       if (st.mode === 'PAN_XY') {
-        // Horizontal drag -> shift panOffset (dragging right looks back in history)
-        const pxPerCandle = Math.max(4, st.plotWidthPx / Math.max(1, st.startZoomLevel));
-        const deltaCandles = Math.round(dx / pxPerCandle);
-        const maxPan = Math.max(0, enhancedCandles.length - Math.min(enhancedCandles.length, Math.max(5, Math.floor(st.startZoomLevel * 0.3))));
-        const nextPan = Math.max(0, Math.min(maxPan, st.startPanOffset + deltaCandles));
-        setPanOffset(nextPan);
+        // Unrestricted smooth horizontal drag (-x future right-margin & +x historical space, no clamping or snap-back)
+        const pxPerCandle = Math.max(2, st.plotWidthPx / Math.max(10, st.startZoomLevel));
+        const deltaCandles = dx / pxPerCandle;
+        setPanOffset(st.startPanOffset + deltaCandles);
 
         // Vertical drag -> shift yPanOffset in price units (dragging down moves viewport up in price)
         const pricePerPx = st.priceRangeAtStart / Math.max(60, st.plotHeightPx);
         setYPanOffset(st.startYPanOffset + dy * pricePerPx);
+      } else if (st.mode === 'PAN_X') {
+        // Unrestricted smooth horizontal drag on the time axis (-x future & +x history)
+        const pxPerCandle = Math.max(2, st.plotWidthPx / Math.max(10, st.startZoomLevel));
+        const deltaCandles = dx / pxPerCandle;
+        setPanOffset(st.startPanOffset + deltaCandles);
       } else if (st.mode === 'SCALE_Y') {
         // Dragging UP on price axis expands candles (smaller yScaleFactor); dragging DOWN compresses candles (larger yScaleFactor)
         const scaleMultiplier = Math.exp(dy * 0.0065);
         const nextScale = Math.max(0.12, Math.min(8.0, st.startYScaleFactor * scaleMultiplier));
         setYScaleFactor(nextScale);
       } else if (st.mode === 'SCALE_X') {
-        // Dragging LEFT on time axis compresses more candles; dragging RIGHT expands fewer candles
+        // Shift+Drag on time axis: dragging LEFT compresses more candles; dragging RIGHT expands fewer candles
         const scaleMultiplier = Math.exp(-dx * 0.0055);
         const nextZoom = Math.max(10, Math.min(120, Math.round(st.startZoomLevel * scaleMultiplier)));
         setZoomLevel(nextZoom);
@@ -1625,9 +1957,9 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       window.removeEventListener('mousemove', handleWindowMouseMove);
       window.removeEventListener('mouseup', handleWindowMouseUp);
     };
-  }, [activeDragMode, enhancedCandles.length]);
+  }, [activeDragMode]);
 
-  // Native non-passive wheel & touch event listeners for comprehensive mouse scrolling and pinch-to-zoom
+  // Native non-passive wheel & touch event listeners for comprehensive mouse scrolling, unrestricted touch panning, and pinch-to-zoom
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -1635,15 +1967,23 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
     let initialPinchDist = 0;
     let initialZoom = zoomLevel;
     let initialYScale = yScaleFactor;
+    let singleTouchStartX = 0;
+    let singleTouchStartPan = panOffset;
+    let isSingleTouchPanning = false;
 
     const onTouchStart = (e: TouchEvent) => {
       if (e.touches.length === 2) {
+        isSingleTouchPanning = false;
         initialPinchDist = Math.hypot(
           e.touches[0].clientX - e.touches[1].clientX,
           e.touches[0].clientY - e.touches[1].clientY
         );
         initialZoom = zoomLevel;
         initialYScale = yScaleFactor;
+      } else if (e.touches.length === 1) {
+        isSingleTouchPanning = true;
+        singleTouchStartX = e.touches[0].clientX;
+        singleTouchStartPan = panOffset;
       }
     };
 
@@ -1657,11 +1997,19 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
         const factor = initialPinchDist / Math.max(10, currentDist);
         setZoomLevel(Math.max(10, Math.min(120, Math.round(initialZoom * factor))));
         setYScaleFactor(Math.max(0.12, Math.min(8.0, initialYScale * factor)));
+      } else if (e.touches.length === 1 && isSingleTouchPanning) {
+        e.preventDefault();
+        const rect = el.getBoundingClientRect();
+        const usableWidth = rect.width * ((chartWidth - paddingRight) / chartWidth);
+        const pxPerCandle = Math.max(2, usableWidth / Math.max(10, zoomLevel));
+        const dx = e.touches[0].clientX - singleTouchStartX;
+        setPanOffset(singleTouchStartPan + dx / pxPerCandle);
       }
     };
 
     const onTouchEnd = () => {
       initialPinchDist = 0;
+      isSingleTouchPanning = false;
     };
 
     const onWheelNative = (e: WheelEvent) => {
@@ -1673,18 +2021,18 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       const zoomIn = e.deltaY < 0;
 
       // 1. Pinch-to-zoom / Ctrl+Meta trackpad pinch or Ctrl+Wheel -> zoom both X (time) and Y (price) axes
-      if (e.ctrlKey || e.metaKey || e.deltaMode === 0 && Math.abs(e.deltaX) > 0 && Math.abs(e.deltaY) > 0) {
+      if (e.ctrlKey || e.metaKey || (e.deltaMode === 0 && Math.abs(e.deltaX) > 0 && Math.abs(e.deltaY) > 0)) {
         const factor = zoomIn ? 0.92 : 1.09;
         setYScaleFactor((prev) => Math.max(0.12, Math.min(8.0, prev * factor)));
         setZoomLevel((prev) => Math.max(10, Math.min(120, Math.round(prev * factor))));
         return;
       }
 
-      // 2. Horizontal trackpad scroll (deltaX) -> pan timeline X-axis
+      // 2. Horizontal trackpad scroll (deltaX) -> unrestricted smooth horizontal pan (-x future & +x history)
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-        const deltaCandles = e.deltaX > 0 ? 1 : -1;
-        const maxPan = Math.max(0, enhancedCandles.length - Math.min(enhancedCandles.length, 5));
-        setPanOffset((prev) => Math.max(0, Math.min(maxPan, prev + deltaCandles)));
+        const pxPerCandle = Math.max(3, usableWidth / Math.max(10, zoomLevel));
+        const deltaCandles = -e.deltaX / pxPerCandle;
+        setPanOffset((prev) => prev + deltaCandles);
         return;
       }
 
@@ -1715,7 +2063,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       el.removeEventListener('touchend', onTouchEnd);
       el.removeEventListener('wheel', onWheelNative);
     };
-  }, [chartWidth, paddingRight, enhancedCandles.length, zoomLevel, yScaleFactor]);
+  }, [chartWidth, paddingRight, zoomLevel, yScaleFactor, panOffset]);
 
   // Fullscreen toggle
   const toggleFullscreen = () => {
@@ -1749,46 +2097,95 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
         isFullscreen ? 'fixed inset-0 z-50 rounded-none bg-[#0B111E]' : ''
       }`}
     >
-      {/* ════════════════ TRADINGVIEW COMPACT 2-ROW CHART HEADER TOOLBAR ════════════════ */}
+      {/* ════════════════ TRADINGVIEW SINGLE COMPACT CHART HEADER BAR ════════════════ */}
       <div className="bg-[#080E1A] border-b border-slate-800/80 shrink-0 select-none">
-        {/* ROW 1: Pair & TF badge, inline timeframe switcher, style, indicators, overlay toggles, labels, settings, single/split */}
-        <div className="flex items-center justify-between gap-1.5 py-1.5 px-3 border-b border-slate-800/60 text-[11px] min-w-0">
-          {/* Left Control Cluster */}
-          <div className="flex items-center gap-1.5 min-w-0 flex-wrap xl:flex-nowrap">
-            {/* Pair & TF Badge */}
-            <div
-              className="h-7 px-2 inline-flex items-center gap-1 rounded-md bg-[#0C1322] border border-slate-800/90 font-mono text-[11px] font-bold text-slate-100 whitespace-nowrap shrink-0"
+        <div className="flex items-center justify-between gap-2 py-1.5 px-2.5 text-[11px] min-w-0">
+          {/* Left: Single Symbol + Timeframe Dropdown + Delta OHLCV + Collapsible Indicator Pill */}
+          <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-x-auto no-scrollbar whitespace-nowrap font-mono-numbers">
+            <span
+              className="font-bold text-slate-100 shrink-0"
               title={chartTitleLabel ? `${symbol} · ${timeframe.toUpperCase()} · ${chartTitleLabel}` : `${symbol} · ${timeframe.toUpperCase()}`}
             >
-              <span>{symbol}</span>
-              <span className="text-slate-600">·</span>
-              <span className={chartRole === 'MACRO_4H' ? 'text-violet-300' : 'text-cyan-300'}>
-                {timeframe.toUpperCase()}
-              </span>
-            </div>
+              {symbol}
+            </span>
+            <span className="text-slate-600 shrink-0">·</span>
 
-            {/* Compact Inline Timeframe Switcher (1m 3m 5m 15m 1h 4h 1D) */}
-            <div
-              className="h-7 px-0.5 inline-flex items-center gap-0.5 rounded-md bg-[#060B14] border border-slate-800/90 shrink-0"
-              role="group"
+            {/* Compact Timeframe Dropdown (<select>) */}
+            <select
               aria-label="Chart Timeframe"
+              value={timeframe}
+              onChange={(e) => setTimeframe(e.target.value)}
+              className={`h-6 px-1.5 rounded-md bg-[#0C1322] hover:bg-slate-800/90 border border-slate-700/90 font-mono text-[11px] font-bold cursor-pointer outline-none focus:border-cyan-400/70 transition shrink-0 ${
+                chartRole === 'MACRO_4H' ? 'text-violet-300' : 'text-cyan-300'
+              }`}
+              title="Select Chart Timeframe"
             >
               {['1m', '3m', '5m', '15m', '1h', '4h', '1D'].map((tf) => (
-                <button
-                  key={tf}
-                  type="button"
-                  onClick={() => setTimeframe(tf)}
-                  className={`h-6 px-1.5 rounded text-[11px] font-mono leading-none transition whitespace-nowrap cursor-pointer ${
-                    timeframe === tf
-                      ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/50 font-bold'
-                      : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/70 border border-transparent'
-                  }`}
-                >
+                <option key={tf} value={tf} className="bg-[#0B111E] text-slate-100">
                   {tf}
-                </button>
+                </option>
               ))}
-            </div>
+            </select>
 
+            {/* Collapsible Indicator Counter Pill [▾ 9] */}
+            <div className="inline-flex items-center gap-1.5 shrink-0 ml-1">
+              <button
+                type="button"
+                onClick={() => setIsIndicatorPillExpanded(!isIndicatorPillExpanded)}
+                className="px-1.5 py-0.5 rounded bg-[#101726] hover:bg-[#182238] border border-slate-800 text-cyan-300 font-mono text-[10px] font-bold inline-flex items-center gap-0.5 transition cursor-pointer select-none shrink-0"
+                title="Click to expand/collapse active indicator overlays & pattern legend"
+              >
+                <span>[</span>
+                <span>{isIndicatorPillExpanded ? '▴' : '▾'}</span>
+                <span>9</span>
+                <span>]</span>
+              </button>
+
+              {isIndicatorPillExpanded && activeCandle && (
+                <div className="inline-flex items-center gap-1.5 text-[10px] font-mono text-slate-300 whitespace-nowrap">
+                  {showEma9 && activeCandle.ema9 !== undefined && (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-950/60 border border-emerald-500/40 text-emerald-300">
+                      EMA9: ${activeCandle.ema9.toFixed(markPrice >= 100 ? 1 : 3)}
+                    </span>
+                  )}
+                  {showEma21 && activeCandle.ema21 !== undefined && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-500/40 text-amber-300">
+                      EMA21: ${activeCandle.ema21.toFixed(markPrice >= 100 ? 1 : 3)}
+                    </span>
+                  )}
+                  {showVwap && activeCandle.vwap !== undefined && (
+                    <span className="px-1.5 py-0.5 rounded bg-cyan-950/60 border border-cyan-500/40 text-cyan-300">
+                      VWAP: ${activeCandle.vwap.toFixed(markPrice >= 100 ? 1 : 3)}
+                    </span>
+                  )}
+                  {showCpr && cprData && (
+                    <span className="px-1.5 py-0.5 rounded bg-indigo-950/60 border border-indigo-500/40 text-indigo-300">
+                      CPR: ${cprData.pivot.toFixed(2)} ({cprData.regime})
+                    </span>
+                  )}
+                  <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300">
+                    R1–R4 / S1–S4
+                  </span>
+                  {showPatterns && (
+                    <span className="px-1.5 py-0.5 rounded bg-slate-900/90 border border-slate-700/90 inline-flex items-center gap-1.5">
+                      <span className="text-slate-200 font-semibold">Patterns ({detectedPatterns.length})</span>
+                      <span className="text-emerald-400">▲ Bull</span>
+                      <span className="text-rose-400">▼ Bear</span>
+                      <span className="text-amber-300">◆ Doji</span>
+                    </span>
+                  )}
+                  {showVpvr && vpvrData && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-950/50 border border-amber-500/40 text-amber-300">
+                      POC {formatAxisPrice(vpvrData.pocPrice)}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right: Compact Style, Indicators, Overlay Toggles, Labels, Settings, Single/Split */}
+          <div className="flex items-center gap-1 shrink-0">
             {/* Chart Style Selector Dropdown */}
             <div className="relative shrink-0">
               <button
@@ -1798,10 +2195,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                   setShowIndicatorMenu(false);
                   setShowChartSettingsMenu(false);
                 }}
-                className="h-7 px-2 inline-flex items-center gap-1.5 rounded-md bg-[#0C1322] hover:bg-slate-800/90 border border-slate-800 text-slate-200 text-[11px] font-medium transition whitespace-nowrap cursor-pointer"
+                className="h-6 px-2 inline-flex items-center gap-1 rounded-md bg-[#0C1322] hover:bg-slate-800/90 border border-slate-800 text-slate-200 text-[11px] font-medium transition whitespace-nowrap cursor-pointer shrink-0"
                 title="Chart Style"
               >
-                <Layers className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                <Layers className="w-3 h-3 text-cyan-400 shrink-0" />
                 <span className={compactProDesk && !isExpandedPane ? 'hidden 2xl:inline' : ''}>
                   {chartType === 'CANDLES'
                     ? 'Candles'
@@ -1816,7 +2213,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
               </button>
 
               {showChartTypeMenu && (
-                <div className="absolute top-full left-0 mt-1 w-36 panel-delta py-1 z-40">
+                <div className="absolute top-full right-0 mt-1 w-36 panel-delta py-1 z-40">
                   {(['CANDLES', 'HOLLOW', 'HEIKIN_ASHI', 'LINE', 'AREA'] as ChartType[]).map((type) => (
                     <button
                       key={type}
@@ -1846,17 +2243,17 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                   setShowChartTypeMenu(false);
                   setShowChartSettingsMenu(false);
                 }}
-                className="h-7 px-2 inline-flex items-center gap-1.5 rounded-md bg-[#0C1322] hover:bg-slate-800/90 border border-slate-800 text-slate-200 text-[11px] font-medium transition whitespace-nowrap cursor-pointer"
+                className="h-6 px-2 inline-flex items-center gap-1 rounded-md bg-[#0C1322] hover:bg-slate-800/90 border border-slate-800 text-slate-200 text-[11px] font-medium transition whitespace-nowrap cursor-pointer"
                 title="Chart Indicators & Studies"
               >
-                <Sliders className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                <Sliders className="w-3 h-3 text-cyan-400 shrink-0" />
                 <span className={compactProDesk && !isExpandedPane ? 'hidden 2xl:inline' : ''}>
                   Indicators
                 </span>
               </button>
 
               {showIndicatorMenu && (
-                <div className="absolute left-0 top-full mt-1 w-56 bg-[#1e222d] border border-[#2a2e39] rounded-lg shadow-2xl p-2 z-40 space-y-1">
+                <div className="absolute right-0 top-full mt-1 w-56 bg-[#1e222d] border border-[#2a2e39] rounded-lg shadow-2xl p-2 z-40 space-y-1">
                   <div className="flex items-center justify-between px-1 mb-1">
                     <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
                       Chart Studies
@@ -1926,6 +2323,15 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                       checked={showVwap}
                       onChange={(e) => setShowVwap(e.target.checked)}
                       className="accent-blue-500 rounded"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between px-2 py-1 rounded hover:bg-[#2a2e39] cursor-pointer text-slate-300">
+                    <span className="flex items-center gap-1.5 text-cyan-300 font-medium">Camarilla (H4/L4)</span>
+                    <input
+                      type="checkbox"
+                      checked={showCamarilla}
+                      onChange={(e) => setShowCamarilla(e.target.checked)}
+                      className="accent-cyan-500 rounded"
                     />
                   </label>
                   <label className="flex items-center justify-between px-2 py-1 rounded hover:bg-[#2a2e39] cursor-pointer text-slate-300">
@@ -2014,60 +2420,12 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
               )}
             </div>
 
-            {/* Overlay Toggles: [H4/L4] [CPR] [Fib] [VPVR] */}
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => setShowCamarilla(!showCamarilla)}
-                className={`h-7 px-2 rounded-md border text-[11px] font-mono font-semibold transition whitespace-nowrap cursor-pointer ${
-                  showCamarilla
-                    ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200'
-                    : 'bg-[#0C1322] border-slate-800 text-slate-400 hover:text-slate-200'
-                }`}
-                title="Toggle Camarilla H3/H4/L3/L4 Breakout Levels"
-              >
-                H4/L4
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowCpr(!showCpr)}
-                className={`h-7 px-2 rounded-md border text-[11px] font-mono font-semibold transition whitespace-nowrap cursor-pointer ${
-                  showCpr
-                    ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200'
-                    : 'bg-[#0C1322] border-slate-800 text-slate-400 hover:text-slate-200'
-                }`}
-                title="Toggle Central Pivot Range (CPR)"
-              >
-                CPR
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowFib(!showFib)}
-                className={`h-7 px-2 rounded-md border text-[11px] font-mono font-semibold transition whitespace-nowrap cursor-pointer ${
-                  showFib
-                    ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200'
-                    : 'bg-[#0C1322] border-slate-800 text-slate-400 hover:text-slate-200'
-                }`}
-                title="Toggle Fibonacci Swing Levels"
-              >
-                Fib
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowVpvr(!showVpvr)}
-                className={`h-7 px-2 rounded-md border text-[11px] font-mono font-semibold transition whitespace-nowrap cursor-pointer ${
-                  showVpvr
-                    ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200'
-                    : 'bg-[#0C1322] border-slate-800 text-slate-400 hover:text-slate-200'
-                }`}
-                title="Toggle Institutional Volume-at-Price (VAP / VPVR) Profile"
-              >
-                VAP
-              </button>
+            {/* Quick Pattern Detection & Custom Fib Reset Controls (H4/L4, CPR, Fib, VAP live inside Settings / Overlay popovers) */}
+            <div className="hidden md:flex items-center gap-1 shrink-0">
               <button
                 type="button"
                 onClick={() => setShowPatterns(!showPatterns)}
-                className={`h-7 px-2 rounded-md border text-[11px] font-mono font-semibold transition whitespace-nowrap cursor-pointer ${
+                className={`h-6 px-1.5 rounded-md border text-[10.5px] font-mono font-semibold transition whitespace-nowrap cursor-pointer ${
                   showPatterns
                     ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200'
                     : 'bg-[#0C1322] border-slate-800 text-slate-400 hover:text-slate-200'
@@ -2083,21 +2441,18 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     setCustomSwingHigh(null);
                     setCustomSwingLow(null);
                   }}
-                  className="h-7 px-2 rounded-md bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/40 text-violet-300 text-[11px] font-mono whitespace-nowrap cursor-pointer"
+                  className="h-6 px-1.5 rounded-md bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/40 text-violet-300 text-[10.5px] font-mono whitespace-nowrap cursor-pointer"
                   title="Reset manual Fibonacci anchor override"
                 >
                   ↺ Fib
                 </button>
               )}
             </div>
-          </div>
 
-          {/* Right Icon Control Cluster: [Labels], [⚙], [⤢ Single/Split] */}
-          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={() => setShowIndicatorLabels((prev) => !prev)}
-              className={`h-7 px-2 inline-flex items-center gap-1 rounded-md border text-[11px] font-mono font-semibold transition whitespace-nowrap cursor-pointer ${
+              className={`h-6 px-1.5 inline-flex items-center gap-1 rounded-md border text-[10.5px] font-mono font-semibold transition whitespace-nowrap cursor-pointer shrink-0 ${
                 showIndicatorLabels
                   ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200'
                   : 'bg-[#0C1322] border-slate-800 text-slate-400 hover:text-slate-200'
@@ -2105,13 +2460,11 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
               title={showIndicatorLabels ? 'Hide Canvas Level Labels & Price Badges' : 'Show Canvas Level Labels & Price Badges'}
             >
               {showIndicatorLabels ? (
-                <Eye className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                <Eye className="w-3 h-3 text-cyan-300 shrink-0" />
               ) : (
-                <EyeOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <EyeOff className="w-3 h-3 text-slate-400 shrink-0" />
               )}
-              <span className={compactProDesk && !isExpandedPane ? 'hidden 2xl:inline' : ''}>
-                Labels
-              </span>
+              <span className="hidden xl:inline">Labels</span>
             </button>
 
             {/* [⚙] Chart Settings Popover Icon Button */}
@@ -2124,14 +2477,14 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                   setShowChartTypeMenu(false);
                 }}
                 aria-label="Chart Settings"
-                className={`h-7 w-7 inline-flex items-center justify-center rounded-md border transition cursor-pointer ${
+                className={`h-6 w-6 inline-flex items-center justify-center rounded-md border transition cursor-pointer ${
                   showChartSettingsMenu
                     ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-200'
                     : 'bg-[#0C1322] border-slate-800 text-slate-300 hover:text-white hover:bg-slate-800/90'
                 }`}
                 title="Chart Settings (Colors, Gridlines, Crosshair, Zoom & Auto-Fit)"
               >
-                <Settings className="w-3.5 h-3.5" />
+                <Settings className="w-3 h-3" />
               </button>
 
               {showChartSettingsMenu && (
@@ -2319,7 +2672,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
               <button
                 type="button"
                 onClick={onToggleExpandPane}
-                className={`h-7 px-2 inline-flex items-center gap-1 rounded-md border text-[11px] font-mono font-semibold transition whitespace-nowrap cursor-pointer ${
+                className={`h-6 px-1.5 inline-flex items-center gap-1 rounded-md border text-[10.5px] font-mono font-semibold transition whitespace-nowrap cursor-pointer ${
                   isExpandedPane
                     ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200'
                     : 'bg-[#0C1322] border-slate-800 text-slate-300 hover:text-white hover:bg-slate-800/90'
@@ -2327,9 +2680,9 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 title={isExpandedPane ? 'Switch to 2-Split Chart View' : 'Expand This Chart to Single Full-Width View'}
               >
                 {isExpandedPane ? (
-                  <Minimize2 className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                  <Minimize2 className="w-3 h-3 text-cyan-300 shrink-0" />
                 ) : (
-                  <Maximize2 className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                  <Maximize2 className="w-3 h-3 text-cyan-300 shrink-0" />
                 )}
                 <span className={compactProDesk && !isExpandedPane ? 'hidden 2xl:inline' : ''}>
                   {isExpandedPane ? 'Split' : 'Single'}
@@ -2340,138 +2693,12 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 type="button"
                 onClick={toggleFullscreen}
                 aria-label={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
-                className="h-7 w-7 inline-flex items-center justify-center rounded-md bg-[#0C1322] hover:bg-slate-800/90 border border-slate-800 text-slate-300 hover:text-white transition cursor-pointer"
+                className="h-6 w-6 inline-flex items-center justify-center rounded-md bg-[#0C1322] hover:bg-slate-800/90 border border-slate-800 text-slate-300 hover:text-white transition cursor-pointer"
                 title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
               >
-                {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                {isFullscreen ? <Minimize2 className="w-3 h-3" /> : <Maximize2 className="w-3 h-3" />}
               </button>
             )}
-          </div>
-        </div>
-
-        {/* ROW 2: Compact inline OHLCV + EMA9/EMA20/VWAP telemetry left | Sleek [BUY] [SELL] + countdown right */}
-        <div className="flex items-center justify-between gap-2 py-1.5 px-3 bg-[#060B14]/95 text-[11px] font-mono-numbers min-w-0">
-          {/* Left: Inline OHLCV + Active Moving Average / VWAP Telemetry */}
-          <div className="flex items-center gap-2.5 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden whitespace-nowrap">
-            {activeCandle ? (
-              <>
-                <div className="flex items-center gap-2">
-                  <span className="text-slate-500">
-                    O{' '}
-                    <span className={activeCandle.close >= activeCandle.open ? 'text-[#089981]' : 'text-[#f23645]'}>
-                      {(activeCandle.open * exchangeRate).toFixed(markPrice >= 100 ? 2 : 4)}
-                    </span>
-                  </span>
-                  <span className="text-slate-500">
-                    H{' '}
-                    <span className={activeCandle.close >= activeCandle.open ? 'text-[#089981]' : 'text-[#f23645]'}>
-                      {(activeCandle.high * exchangeRate).toFixed(markPrice >= 100 ? 2 : 4)}
-                    </span>
-                  </span>
-                  <span className="text-slate-500">
-                    L{' '}
-                    <span className={activeCandle.close >= activeCandle.open ? 'text-[#089981]' : 'text-[#f23645]'}>
-                      {(activeCandle.low * exchangeRate).toFixed(markPrice >= 100 ? 2 : 4)}
-                    </span>
-                  </span>
-                  <span className="text-slate-500">
-                    C{' '}
-                    <span className={`font-semibold ${activeCandle.close >= activeCandle.open ? 'text-[#089981]' : 'text-[#f23645]'}`}>
-                      {(activeCandle.close * exchangeRate).toFixed(markPrice >= 100 ? 2 : 4)}
-                    </span>
-                  </span>
-                  <span className={`font-semibold ${candleDelta >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}`}>
-                    {candleDeltaPct >= 0 ? '+' : ''}
-                    {candleDeltaPct.toFixed(2)}%
-                  </span>
-                  <span className="text-slate-500">
-                    V <span className="text-slate-300">{formatCompactVolume(activeCandle.volume || 0)}</span>
-                  </span>
-                </div>
-
-                {(showEma9 || showEma21 || showVwap || showEma50 || showEma200) && (
-                  <>
-                    <span className="text-slate-800">|</span>
-                    <div className="flex items-center gap-2 text-[10.5px]">
-                      {showEma9 && activeCandle.ema9 !== undefined && (
-                        <span className="text-slate-500">
-                          EMA9 <span className="text-[#3b82f6] font-medium">{(activeCandle.ema9 * exchangeRate).toFixed(markPrice >= 100 ? 1 : 3)}</span>
-                        </span>
-                      )}
-                      {showEma21 && activeCandle.ema21 !== undefined && (
-                        <span className="text-slate-500">
-                          EMA21 <span className="text-[#f97316] font-medium">{(activeCandle.ema21 * exchangeRate).toFixed(markPrice >= 100 ? 1 : 3)}</span>
-                        </span>
-                      )}
-                      {showVwap && activeCandle.vwap !== undefined && (
-                        <span className="text-slate-500">
-                          VWAP <span className="text-[#3b82f6] font-medium">{(activeCandle.vwap * exchangeRate).toFixed(markPrice >= 100 ? 1 : 3)}</span>
-                        </span>
-                      )}
-                      {showEma50 && activeCandle.ema50 !== undefined && (
-                        <span className="text-slate-500">
-                          EMA50 <span className="text-[#a855f7] font-medium">{(activeCandle.ema50 * exchangeRate).toFixed(markPrice >= 100 ? 1 : 3)}</span>
-                        </span>
-                      )}
-                      {showEma200 && activeCandle.ema200 !== undefined && (
-                        <span className="text-slate-500">
-                          EMA200 <span className="text-[#f97316] font-medium">{(activeCandle.ema200 * exchangeRate).toFixed(markPrice >= 100 ? 1 : 3)}</span>
-                        </span>
-                      )}
-                    </div>
-                  </>
-                )}
-
-                {showPatterns && activePattern && (
-                  <>
-                    <span className="text-slate-800">|</span>
-                    <span
-                      className={`text-[10.5px] font-semibold ${
-                        activePattern.sentiment === 'BULLISH'
-                          ? 'text-emerald-400'
-                          : activePattern.sentiment === 'BEARISH'
-                          ? 'text-rose-400'
-                          : 'text-amber-300'
-                      }`}
-                      title={activePattern.description}
-                    >
-                      {activePattern.label} · {activePattern.confidence}%
-                    </span>
-                  </>
-                )}
-              </>
-            ) : (
-              <span className="text-slate-500">Streaming {symbol} K-lines...</span>
-            )}
-          </div>
-
-          {/* Right: Sleek [BUY] [SELL] Quick-Order Buttons + Candle Countdown Clock */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            {onQuickTrade && (
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => onQuickTrade('LONG')}
-                  className="h-6 px-2.5 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white text-[11px] font-bold tracking-wide transition whitespace-nowrap cursor-pointer"
-                >
-                  BUY
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onQuickTrade('SHORT')}
-                  className="h-6 px-2.5 rounded bg-rose-600/90 hover:bg-rose-500 text-white text-[11px] font-bold tracking-wide transition whitespace-nowrap cursor-pointer"
-                >
-                  SELL
-                </button>
-              </div>
-            )}
-            <span
-              className="h-6 px-2 inline-flex items-center gap-1 rounded bg-[#0C1322] border border-slate-800/90 text-slate-200 text-[11px] font-semibold tabular-nums whitespace-nowrap"
-              title="Time remaining until active candle closes"
-            >
-              <Clock className="w-3 h-3 text-cyan-400 shrink-0" />
-              <span>{candleCountdown}</span>
-            </span>
           </div>
         </div>
       </div>
@@ -2485,8 +2712,8 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             <span className={backtestTrade.side === 'LONG' ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
               {backtestTrade.side} @ ${(backtestTrade.entryPrice * exchangeRate).toLocaleString()} → ${(backtestTrade.exitPrice * exchangeRate).toLocaleString()}
             </span>
-            <span className={backtestTrade.realisedPnlUsd >= 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
-              ({backtestTrade.realisedPnlUsd >= 0 ? `+$${backtestTrade.realisedPnlUsd}` : `-$${Math.abs(backtestTrade.realisedPnlUsd)}`} · {backtestTrade.realisedR >= 0 ? `+${backtestTrade.realisedR}R` : `${backtestTrade.realisedR}R`})
+            <span className={backtestTrade.realisedPnlUsd > 0 ? 'text-emerald-400 font-bold' : backtestTrade.realisedPnlUsd < 0 ? 'text-rose-400 font-bold' : 'text-slate-300 font-bold'}>
+              ({backtestTrade.realisedPnlUsd > 0 ? `+$${backtestTrade.realisedPnlUsd}` : backtestTrade.realisedPnlUsd < 0 ? `-$${Math.abs(backtestTrade.realisedPnlUsd)}` : `$0.00`} · {backtestTrade.realisedR > 0 ? `+${backtestTrade.realisedR}R` : backtestTrade.realisedR < 0 ? `${backtestTrade.realisedR}R` : `0R`})
             </span>
           </div>
           {onClearBacktestTrade && (
@@ -2504,16 +2731,19 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       <div
         ref={containerRef}
         className={`relative flex-1 ${compactProDesk ? 'min-h-[190px]' : 'min-h-[420px]'} w-full select-none bg-[#060B14] ${
-          activeDragMode === 'PAN_XY'
+          activeDragMode === 'PAN_XY' || activeDragMode === 'PAN_X'
             ? 'cursor-grabbing'
             : activeDragMode === 'SCALE_Y' || hoverZone === 'PRICE_AXIS'
             ? 'cursor-ns-resize'
-            : activeDragMode === 'SCALE_X' || hoverZone === 'TIME_AXIS'
+            : activeDragMode === 'SCALE_X'
             ? 'cursor-ew-resize'
+            : hoverZone === 'TIME_AXIS'
+            ? 'cursor-grab'
             : 'cursor-crosshair'
         }`}
         onMouseLeave={() => {
           setHoverIndex(null);
+          setHoverGlobalIndex(null);
           setHoverY(null);
           setHoverZone('PLOT');
         }}
@@ -2525,11 +2755,13 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
           const usableWidth = rect.width * ((chartWidth - paddingRight) / chartWidth);
           const timeAxisTopPx = rect.height * ((chartHeight - 20) / chartHeight);
 
-          const mode: 'PAN_XY' | 'SCALE_Y' | 'SCALE_X' =
+          const mode: 'PAN_XY' | 'PAN_X' | 'SCALE_Y' | 'SCALE_X' =
             relX >= usableWidth
               ? 'SCALE_Y'
               : relY >= timeAxisTopPx
-              ? 'SCALE_X'
+              ? e.shiftKey
+                ? 'SCALE_X'
+                : 'PAN_X'
               : 'PAN_XY';
 
           dragStateRef.current = {
@@ -2560,7 +2792,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             setYPanOffset(0);
           } else if (relY >= timeAxisTopPx) {
             // Double-click bottom time scale -> reset X-axis
-            setZoomLevel(48);
+            setZoomLevel(80);
             setPanOffset(0);
           } else {
             // Double-click main plot -> full auto-fit X & Y
@@ -2583,15 +2815,115 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             setHoverZone('PLOT');
           }
 
-          const ratio = Math.max(0, Math.min(0.9999, relX / Math.max(1, usableWidth)));
-          const idx = Math.floor(ratio * visibleCandles.length);
-          if (idx >= 0 && idx < visibleCandles.length) {
-            setHoverIndex(idx);
+          const clampedRelX = Math.max(0, Math.min(usableWidth - 0.001, relX));
+          const slotFloat = (clampedRelX / Math.max(1, usableWidth)) * slotCount;
+          const gIdx = Math.floor(leftGlobalIndex + slotFloat);
+          setHoverGlobalIndex(gIdx);
+          const localIdx = gIdx - visibleStartIndex;
+          if (localIdx >= 0 && localIdx < visibleCandles.length) {
+            setHoverIndex(localIdx);
+          } else {
+            setHoverIndex(null);
           }
           const svgY = Math.max(0, Math.min(pricePlotHeight, (relY / Math.max(1, rect.height)) * chartHeight));
           setHoverY(svgY);
         }}
       >
+        {/* Top-Left Canvas OHLC, Change & Volume Overlay HUD (crisp, compact, non-blocking) */}
+        <div
+          className="pointer-events-none select-none absolute top-2 left-2.5 z-20 inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 px-2 py-0.5 rounded-md bg-[#060B14]/82 border border-slate-800/75 backdrop-blur-sm text-[10.5px] font-mono font-mono-numbers tabular-nums shadow-sm"
+          aria-label="Live OHLC and Volume HUD"
+        >
+          {activeCandle ? (
+            <>
+              <span className="text-slate-400">
+                O{' '}
+                <span className={activeCandle.close >= activeCandle.open ? 'text-[#089981]' : 'text-[#f23645]'}>
+                  ${activeCandle.open.toLocaleString('en-US', { minimumFractionDigits: markPrice >= 100 ? 2 : 4, maximumFractionDigits: markPrice >= 100 ? 2 : 4 })}
+                </span>
+              </span>
+              <span className="text-slate-400">
+                H{' '}
+                <span className={activeCandle.close >= activeCandle.open ? 'text-[#089981]' : 'text-[#f23645]'}>
+                  ${activeCandle.high.toLocaleString('en-US', { minimumFractionDigits: markPrice >= 100 ? 2 : 4, maximumFractionDigits: markPrice >= 100 ? 2 : 4 })}
+                </span>
+              </span>
+              <span className="text-slate-400">
+                L{' '}
+                <span className={activeCandle.close >= activeCandle.open ? 'text-[#089981]' : 'text-[#f23645]'}>
+                  ${activeCandle.low.toLocaleString('en-US', { minimumFractionDigits: markPrice >= 100 ? 2 : 4, maximumFractionDigits: markPrice >= 100 ? 2 : 4 })}
+                </span>
+              </span>
+              <span className="text-slate-400">
+                C{' '}
+                <span className={`font-semibold ${activeCandle.close >= activeCandle.open ? 'text-[#089981]' : 'text-[#f23645]'}`}>
+                  ${activeCandle.close.toLocaleString('en-US', { minimumFractionDigits: markPrice >= 100 ? 2 : 4, maximumFractionDigits: markPrice >= 100 ? 2 : 4 })}
+                </span>
+              </span>
+              <span className={`font-semibold ${candleDelta >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}`}>
+                {candleDelta >= 0 ? '+$' : '-$'}
+                {Math.abs(candleDelta).toFixed(1)} ({candleDeltaPct >= 0 ? '+' : ''}
+                {candleDeltaPct.toFixed(2)}%)
+              </span>
+              <span className="text-slate-400">
+                Vol <span className="text-slate-200">{formatCompactVolume(activeCandle.volume || 0)}</span>
+              </span>
+            </>
+          ) : (
+            <span className="text-slate-500">Streaming K-lines...</span>
+          )}
+        </div>
+
+        {/* Interactive Floating Live Open Position Tags at Exact Entry Price Level */}
+        {chartOpenPositions.map((pos, idx) => {
+          const rawEntryY = getY(pos.entryPrice);
+          const clampedEntryY = Math.max(26, Math.min(pricePlotHeight - 16, rawEntryY));
+          const topPct = (clampedEntryY / chartHeight) * 100;
+          const isLong = pos.side === 'LONG';
+          return (
+            <div
+              key={`pos-tag-${pos.id}-${idx}`}
+              style={{
+                top: `${topPct}%`,
+                left: '10px',
+                transform: 'translateY(-50%)',
+              }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              className={`pointer-events-auto select-none absolute z-25 inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#070D19]/95 border shadow-lg backdrop-blur-md text-[10.5px] font-mono font-mono-numbers tabular-nums ${
+                isLong ? 'border-emerald-500/60' : 'border-rose-500/60'
+              }`}
+            >
+              <span className="text-slate-500 font-bold">[</span>
+              <span className={`font-extrabold ${isLong ? 'text-emerald-400' : 'text-rose-400'}`}>
+                {pos.side} {pos.contracts} cts
+              </span>
+              <span className="text-slate-600">|</span>
+              <span className="text-slate-200 font-semibold">
+                Entry ${pos.entryPrice.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              </span>
+              <span className="text-slate-600">|</span>
+              <span className={`font-extrabold ${pos.pnlColorClass}`}>
+                uPnL {pos.usdText} ({pos.inrText})
+              </span>
+              <span className="text-slate-500 font-bold">]</span>
+              <button
+                type="button"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleCloseChartPosition(pos.id || pos.symbol);
+                }}
+                title={`Close ${pos.symbol} ${pos.side} position`}
+                aria-label={`Close ${pos.symbol} ${pos.side} position`}
+                className="ml-0.5 w-4 h-4 rounded inline-flex items-center justify-center bg-rose-500/20 hover:bg-rose-500/40 border border-rose-500/40 text-rose-200 hover:text-white text-[11px] font-bold leading-none transition cursor-pointer"
+              >
+                ×
+              </button>
+            </div>
+          );
+        })}
+
         {/* Floating Volatility Threshold & Trend Smoothing Intensity HUD */}
         {showShortTermTrend && shortTermTrendOverlay && (
           <div
@@ -2665,52 +2997,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
           </div>
         )}
 
-        {/* Dynamically Positioned Overlay Legend (avoids VAP right-hand bars, Trend HUD, V-CPR pills & active pattern markers) */}
-        {((showVpvr && vpvrData) || (showPatterns && detectedPatterns.length > 0)) && (
-          <div
-            onMouseMove={(e) => e.stopPropagation()}
-            style={
-              dynamicOverlayLayout.legendSide === 'TOP_RIGHT'
-                ? { top: '10px', right: `${dynamicOverlayLayout.plotRightClearPct}%` }
-                : dynamicOverlayLayout.legendSide === 'TOP_LEFT'
-                ? { top: dynamicOverlayLayout.legendTopOffset, left: '12px' }
-                : { bottom: showVolume ? '64px' : '28px', left: '12px' }
-            }
-            className="pointer-events-none absolute z-10 flex flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1 rounded-md bg-[#070D19]/88 border border-slate-800/90 backdrop-blur-sm text-[10px] font-mono-numbers text-slate-300 shadow-lg max-w-[68%]"
-          >
-            {showVpvr && vpvrData && (
-              <div className="flex items-center gap-2 whitespace-nowrap">
-                <span className="text-amber-300 font-semibold">
-                  VAP {vpvrData.historicalBlendActive ? 'Session+Live' : 'Range'}
-                </span>
-                <span className="text-slate-400">
-                  POC <span className="text-amber-400 font-semibold">{formatAxisPrice(vpvrData.pocPrice)}</span>
-                </span>
-                <span className="text-slate-400">
-                  VA70 <span className="text-sky-300">{formatAxisPrice(vpvrData.val)}–{formatAxisPrice(vpvrData.vah)}</span>
-                </span>
-                {vpvrData.hvnClusters.length > 0 && (
-                  <span className="text-amber-200/90">
-                    HVN {vpvrData.hvnClusters.length}
-                  </span>
-                )}
-              </div>
-            )}
-
-            {showVpvr && vpvrData && showPatterns && detectedPatterns.length > 0 && (
-              <span className="text-slate-700" aria-hidden="true">|</span>
-            )}
-
-            {showPatterns && detectedPatterns.length > 0 && (
-              <div className="flex items-center gap-2 whitespace-nowrap">
-                <span className="text-slate-200 font-semibold">Patterns ({detectedPatterns.length})</span>
-                <span className="text-emerald-400">▲ Bull</span>
-                <span className="text-rose-400">▼ Bear</span>
-                <span className="text-amber-300">◆ Doji</span>
-              </div>
-            )}
-          </div>
-        )}
+        {/* Patterns legend moved inside the collapsible [▾ 9] indicator menu in Row 2 so nothing floats over the candlesticks */}
 
         {/* Dynamic Pattern Hover Tooltip (positioned cleanly clear of hovered candle & right VAP histogram) */}
         {showPatterns && hoveredPattern && hoverIndex !== null && visibleCandles[hoverIndex] && (
@@ -2718,9 +3005,9 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             onMouseMove={(e) => e.stopPropagation()}
             style={{
               left:
-                hoverIndex > visibleCandles.length * 0.56
-                  ? `${Math.max(2, ((hoverIndex * candleWidth + candleWidth / 2) / chartWidth) * 100 - 30)}%`
-                  : `${Math.min(dynamicOverlayLayout.vapActive ? 54 : 66, ((hoverIndex * candleWidth + candleWidth / 2) / chartWidth) * 100 + 2)}%`,
+                getCandleCenterX(hoverIndex) > (chartWidth - paddingRight) * 0.56
+                  ? `${Math.max(2, (getCandleCenterX(hoverIndex) / chartWidth) * 100 - 30)}%`
+                  : `${Math.min(dynamicOverlayLayout.vapActive ? 54 : 66, (getCandleCenterX(hoverIndex) / chartWidth) * 100 + 2)}%`,
               top:
                 getY(visibleCandles[hoverIndex].high) > pricePlotHeight * 0.45
                   ? `${Math.max(10, ((getY(visibleCandles[hoverIndex].high) - 74) / chartHeight) * 100)}%`
@@ -2759,6 +3046,9 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             {/* Chart Area Clipping Path to strictly constrain indicators, overlays and curves inside the price plot */}
             <clipPath id="chartPlotClip">
               <rect x="0" y="0" width={Math.max(0, chartWidth - paddingRight)} height={pricePlotHeight} />
+            </clipPath>
+            <clipPath id="chartRsiClip">
+              <rect x="0" y={rsiPlotTop} width={Math.max(0, chartWidth - paddingRight)} height={Math.max(0, rsiPlotHeight + 8)} />
             </clipPath>
             {/* Bullish / Bearish Volume Gradients (TradingView subtle overlay opacity) */}
             <linearGradient id="volGradBullTv" x1="0" y1="0" x2="0" y2="1">
@@ -2876,55 +3166,81 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             strokeWidth="0.9"
           />
 
-          {/* 2. Multi-Tier Vertical Grid lines & Time Labels */}
-          {visibleCandles.map((c, i) => {
-            const step = Math.max(6, Math.floor(visibleCandles.length / 6));
+          {/* 2. Multi-Tier Vertical Grid lines & Time Labels (continuous across past, present, and future panned space) */}
+          {enhancedCandles.length > 0 && (() => {
+            const plotRight = chartWidth - paddingRight;
+            const step = Math.max(6, Math.floor(slotCount / 6));
             const halfStep = Math.max(3, Math.floor(step / 2));
-            const isMajor = i % step === 0 || i === visibleCandles.length - 1;
-            const isMinor = !isMajor && i % halfStep === 0;
-            if (!isMajor && !isMinor) return null;
-            const x = i * candleWidth + candleWidth / 2;
-            if (isMinor) {
-              return (
-                <line
-                  key={`grid-v-minor-${c.time}-${i}`}
-                  x1={x}
-                  y1="0"
-                  x2={x}
-                  y2={chartHeight - 18}
-                  stroke="#121b2d"
-                  strokeOpacity={showGridlines ? '0.55' : '0'}
-                  strokeWidth="0.6"
-                  strokeDasharray="2 4"
-                />
-              );
+            const firstSlot = Math.floor(leftGlobalIndex);
+            const lastSlot = Math.ceil(rightGlobalIndex);
+            const intervalMs = getIntervalMs(timeframe);
+            const firstCandleTime = enhancedCandles[0].time;
+            const lastCandleIdx = enhancedCandles.length - 1;
+            const lastCandleTime = enhancedCandles[lastCandleIdx].time;
+            const gridNodes: React.ReactNode[] = [];
+
+            for (let g = firstSlot; g <= lastSlot; g++) {
+              const modStep = ((g % step) + step) % step;
+              const modHalf = ((g % halfStep) + halfStep) % halfStep;
+              const isMajor = modStep === 0;
+              const isMinor = !isMajor && modHalf === 0;
+              if (!isMajor && !isMinor) continue;
+              const x = getGlobalX(g);
+              if (x < 0 || x > plotRight) continue;
+
+              const tickTime =
+                g >= 0 && g <= lastCandleIdx
+                  ? enhancedCandles[g].time
+                  : g > lastCandleIdx
+                  ? lastCandleTime + (g - lastCandleIdx) * intervalMs
+                  : firstCandleTime + g * intervalMs;
+
+              if (isMinor) {
+                gridNodes.push(
+                  <line
+                    key={`grid-v-minor-${g}`}
+                    x1={x}
+                    y1="0"
+                    x2={x}
+                    y2={chartHeight - 18}
+                    stroke="#121b2d"
+                    strokeOpacity={showGridlines ? '0.55' : '0'}
+                    strokeWidth="0.6"
+                    strokeDasharray="2 4"
+                  />
+                );
+              } else {
+                gridNodes.push(
+                  <g key={`grid-v-${g}`}>
+                    <line
+                      x1={x}
+                      y1="0"
+                      x2={x}
+                      y2={chartHeight - 18}
+                      stroke="#1b263a"
+                      strokeOpacity={showGridlines ? '0.88' : '0'}
+                      strokeWidth="0.8"
+                    />
+                    {x >= 20 && x <= plotRight - 20 && (
+                      <text
+                        x={x}
+                        y={chartHeight - 4}
+                        textAnchor="middle"
+                        fill="#94a3b8"
+                        fontSize="8.6"
+                        fontWeight="600"
+                        fontFamily="JetBrains Mono, monospace"
+                        className="font-mono-numbers"
+                      >
+                        {new Date(tickTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      </text>
+                    )}
+                  </g>
+                );
+              }
             }
-            return (
-              <g key={`grid-v-${c.time}-${i}`}>
-                <line
-                  x1={x}
-                  y1="0"
-                  x2={x}
-                  y2={chartHeight - 18}
-                  stroke="#1b263a"
-                  strokeOpacity={showGridlines ? '0.88' : '0'}
-                  strokeWidth="0.8"
-                />
-                <text
-                  x={x}
-                  y={chartHeight - 4}
-                  textAnchor="middle"
-                  fill="#94a3b8"
-                  fontSize="8.6"
-                  fontWeight="600"
-                  fontFamily="JetBrains Mono, monospace"
-                  className="font-mono-numbers"
-                >
-                  {new Date(c.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                </text>
-              </g>
-            );
-          })}
+            return gridNodes;
+          })()}
 
           {/* 2b. CPR (Central Pivot Range) Corridor & 3 Subtle Guide Lines */}
           {showCpr && cprData && (
@@ -3038,43 +3354,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 );
               })}
 
-              {/* Compact Off-screen Directional Magnet Tag dynamically anchored to avoid overlapping HUDs */}
-              {showIndicatorLabels &&
-                nearestVirginCpr &&
-                (nearestVirginCpr.cprLow > maxPrice || nearestVirginCpr.cprHigh < minPrice) && (() => {
-                  const isAbove = nearestVirginCpr.cprLow > maxPrice;
-                  const midFmt = formatAxisPrice(nearestVirginCpr.pivot);
-                  const pillW = 152;
-                  const pillX = dynamicOverlayLayout.vcprPillX;
-                  const pillY = dynamicOverlayLayout.vcprPillY;
-                  return (
-                    <g key={`offscreen-${nearestVirginCpr.id}`}>
-                      <rect
-                        x={pillX}
-                        y={pillY}
-                        width={pillW}
-                        height="15"
-                        fill="#1e1b4b"
-                        fillOpacity="0.92"
-                        stroke="#a855f7"
-                        strokeOpacity="0.7"
-                        strokeWidth="0.85"
-                        rx="2"
-                      />
-                      <text
-                        x={pillX + pillW / 2}
-                        y={pillY + 10.5}
-                        textAnchor="middle"
-                        fill="#f3e8ff"
-                        fontSize="8"
-                        fontWeight="600"
-                        fontFamily="JetBrains Mono, monospace"
-                      >
-                        {`${isAbove ? '▲' : '▼'} V-CPR ${midFmt} (${isAbove ? '+' : '-'}${nearestVirginCpr.distancePct.toFixed(1)}%)`}
-                      </text>
-                    </g>
-                  );
-                })()}
+              {/* Distant off-screen V-CPR tags stay hidden until zoomed out into range */}
             </g>
           )}
 
@@ -3265,8 +3545,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 strokeWidth="1"
                 strokeOpacity="0.6"
                 points={visibleCandles
-                  .filter((c) => c.bbUpper !== undefined)
-                  .map((c, i) => `${i * candleWidth + candleWidth / 2},${getY(c.bbUpper!)}`)
+                  .reduce<string[]>((pts, c, i) => {
+                    if (c.bbUpper !== undefined) pts.push(`${getCandleCenterX(i)},${getY(c.bbUpper)}`);
+                    return pts;
+                  }, [])
                   .join(' ')}
               />
               {/* Middle band (20 SMA) */}
@@ -3276,8 +3558,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 strokeWidth="1"
                 strokeDasharray="3 2"
                 points={visibleCandles
-                  .filter((c) => c.bbMiddle !== undefined)
-                  .map((c, i) => `${i * candleWidth + candleWidth / 2},${getY(c.bbMiddle!)}`)
+                  .reduce<string[]>((pts, c, i) => {
+                    if (c.bbMiddle !== undefined) pts.push(`${getCandleCenterX(i)},${getY(c.bbMiddle)}`);
+                    return pts;
+                  }, [])
                   .join(' ')}
               />
               {/* Lower band */}
@@ -3287,8 +3571,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 strokeWidth="1"
                 strokeOpacity="0.6"
                 points={visibleCandles
-                  .filter((c) => c.bbLower !== undefined)
-                  .map((c, i) => `${i * candleWidth + candleWidth / 2},${getY(c.bbLower!)}`)
+                  .reduce<string[]>((pts, c, i) => {
+                    if (c.bbLower !== undefined) pts.push(`${getCandleCenterX(i)},${getY(c.bbLower)}`);
+                    return pts;
+                  }, [])
                   .join(' ')}
               />
             </g>
@@ -3298,13 +3584,13 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
           {showVolume && (
             <g clipPath="url(#chartPlotClip)">
               {visibleCandles.map((c, i) => {
-                const x = i * candleWidth;
+                const x = getCandleLeftX(i);
                 const isBull = c.close >= c.open;
                 const y = getVolY(c.volume || 1);
                 const height = Math.max(2, volumePlotTop + volumePlotHeight - y);
                 return (
                   <rect
-                    key={`vol-bar-${i}`}
+                    key={`vol-bar-${c.time}-${i}`}
                     x={x + candleWidth * 0.16}
                     y={y}
                     width={candleWidth * 0.68}
@@ -3440,12 +3726,12 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
 
           {/* 5. Chart Bodies: Candlestick / Hollow / Heikin-Ashi / Line / Area */}
           <g clipPath="url(#chartPlotClip)">
-            {chartType === 'AREA' && (
+            {chartType === 'AREA' && visibleCandles.length > 0 && (
               <g>
                 <polygon
-                  points={`0,${pricePlotHeight} ${visibleCandles
-                    .map((c, i) => `${i * candleWidth + candleWidth / 2},${getY(c.close)}`)
-                    .join(' ')} ${(visibleCandles.length - 1) * candleWidth + candleWidth / 2},${pricePlotHeight}`}
+                  points={`${getCandleCenterX(0)},${pricePlotHeight} ${visibleCandles
+                    .map((c, i) => `${getCandleCenterX(i)},${getY(c.close)}`)
+                    .join(' ')} ${getCandleCenterX(visibleCandles.length - 1)},${pricePlotHeight}`}
                   fill="url(#areaFillGrad)"
                 />
                 <polyline
@@ -3453,19 +3739,19 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                   stroke="#2962ff"
                   strokeWidth="1.8"
                   points={visibleCandles
-                    .map((c, i) => `${i * candleWidth + candleWidth / 2},${getY(c.close)}`)
+                    .map((c, i) => `${getCandleCenterX(i)},${getY(c.close)}`)
                     .join(' ')}
                 />
               </g>
             )}
 
-            {chartType === 'LINE' && (
+            {chartType === 'LINE' && visibleCandles.length > 0 && (
               <polyline
                 fill="none"
                 stroke="#2962ff"
                 strokeWidth="2"
                 points={visibleCandles
-                  .map((c, i) => `${i * candleWidth + candleWidth / 2},${getY(c.close)}`)
+                  .map((c, i) => `${getCandleCenterX(i)},${getY(c.close)}`)
                   .join(' ')}
               />
             )}
@@ -3480,7 +3766,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                   const lowVal = isHeikin ? (c.haLow ?? c.low) : c.low;
 
                   const isBull = closeVal >= openVal;
-                  const x = i * candleWidth;
+                  const x = getCandleLeftX(i);
                   const centerX = x + candleWidth / 2;
                   const openY = getY(openVal);
                   const closeY = getY(closeVal);
@@ -3525,11 +3811,13 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             {showEma9 && (
               <polyline
                 fill="none"
-                stroke="#3b82f6"
-                strokeWidth="1.5"
+                stroke="#10b981"
+                strokeWidth="1.6"
                 points={visibleCandles
-                  .filter((c) => c.ema9)
-                  .map((c, i) => `${i * candleWidth + candleWidth / 2},${getY(c.ema9!)}`)
+                  .reduce<string[]>((pts, c, i) => {
+                    if (c.ema9) pts.push(`${getCandleCenterX(i)},${getY(c.ema9)}`);
+                    return pts;
+                  }, [])
                   .join(' ')}
               />
             )}
@@ -3538,13 +3826,45 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             {showEma21 && (
               <polyline
                 fill="none"
-                stroke="#f97316"
-                strokeWidth="1.5"
+                stroke="#f59e0b"
+                strokeWidth="1.6"
                 points={visibleCandles
-                  .filter((c) => c.ema21)
-                  .map((c, i) => `${i * candleWidth + candleWidth / 2},${getY(c.ema21!)}`)
+                  .reduce<string[]>((pts, c, i) => {
+                    if (c.ema21) pts.push(`${getCandleCenterX(i)},${getY(c.ema21)}`);
+                    return pts;
+                  }, [])
                   .join(' ')}
               />
+            )}
+
+            {/* EMA 9 / EMA 21 Crossover + Symbol Markers */}
+            {showEma9 && showEma21 && (
+              <g id="ema-crossover-plus-markers">
+                {detectEma921Crossovers(visibleCandles).map((cross, i) => {
+                  const x = getCandleCenterX(cross.index);
+                  const y = getY(cross.price);
+                  if (y < 0 || y > pricePlotHeight) return null;
+                  const isBull = cross.type === 'BULL';
+                  return (
+                    <g key={`cross-${i}`} transform={`translate(${x}, ${y})`} className="cursor-pointer group">
+                      <circle r="8" fill={isBull ? '#10b981' : '#f43f5e'} fillOpacity="0.3" className="animate-ping" />
+                      <circle r="7" fill="#080e1a" stroke={isBull ? '#10b981' : '#f43f5e'} strokeWidth="2" />
+                      <text
+                        x="0"
+                        y="4"
+                        textAnchor="middle"
+                        fill={isBull ? '#34d399' : '#fb7185'}
+                        fontSize="12"
+                        fontWeight="900"
+                        fontFamily="JetBrains Mono, monospace"
+                      >
+                        +
+                      </text>
+                      <title>{`${isBull ? 'Bullish' : 'Bearish'} EMA 9/21 Cross + @ $${cross.price.toFixed(2)} · ${new Date(cross.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`}</title>
+                    </g>
+                  );
+                })}
+              </g>
             )}
 
             {/* EMA 50 */}
@@ -3554,8 +3874,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 stroke="#a855f7"
                 strokeWidth="1.6"
                 points={visibleCandles
-                  .filter((c) => c.ema50)
-                  .map((c, i) => `${i * candleWidth + candleWidth / 2},${getY(c.ema50!)}`)
+                  .reduce<string[]>((pts, c, i) => {
+                    if (c.ema50) pts.push(`${getCandleCenterX(i)},${getY(c.ema50)}`);
+                    return pts;
+                  }, [])
                   .join(' ')}
               />
             )}
@@ -3567,8 +3889,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 stroke="#f97316"
                 strokeWidth="1.8"
                 points={visibleCandles
-                  .filter((c) => c.ema200)
-                  .map((c, i) => `${i * candleWidth + candleWidth / 2},${getY(c.ema200!)}`)
+                  .reduce<string[]>((pts, c, i) => {
+                    if (c.ema200) pts.push(`${getCandleCenterX(i)},${getY(c.ema200)}`);
+                    return pts;
+                  }, [])
                   .join(' ')}
               />
             )}
@@ -3581,8 +3905,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 strokeWidth="1.8"
                 strokeDasharray="4 2"
                 points={visibleCandles
-                  .filter((c) => c.vwap)
-                  .map((c, i) => `${i * candleWidth + candleWidth / 2},${getY(c.vwap!)}`)
+                  .reduce<string[]>((pts, c, i) => {
+                    if (c.vwap) pts.push(`${getCandleCenterX(i)},${getY(c.vwap)}`);
+                    return pts;
+                  }, [])
                   .join(' ')}
               />
             )}
@@ -3595,7 +3921,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 const candle = visibleCandles[pat.candleIndex];
                 if (!candle) return null;
 
-                const cx = pat.candleIndex * candleWidth + candleWidth / 2;
+                const cx = getCandleCenterX(pat.candleIndex);
                 const isBear = pat.sentiment === 'BEARISH';
                 const isBull = pat.sentiment === 'BULLISH';
                 const accent = isBull ? '#10b981' : isBear ? '#f43f5e' : '#fbbf24';
@@ -3655,11 +3981,11 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
 
           {/* 6a. SHORT-TERM TREND LINE VISUALIZER OVERLAY */}
           {showShortTermTrend && shortTermTrendOverlay && (() => {
-            const x1 = shortTermTrendOverlay.startIdx * candleWidth + candleWidth / 2;
+            const x1 = getCandleCenterX(shortTermTrendOverlay.startIdx);
             const y1 = getY(shortTermTrendOverlay.startPrice);
-            const x2 = shortTermTrendOverlay.endIdx * candleWidth + candleWidth / 2;
+            const x2 = getCandleCenterX(shortTermTrendOverlay.endIdx);
             const y2 = getY(shortTermTrendOverlay.endPrice);
-            const xProj = Math.min(chartWidth - paddingRight - 4, shortTermTrendOverlay.projIdx * candleWidth + candleWidth / 2);
+            const xProj = Math.min(chartWidth - paddingRight - 4, getCandleCenterX(shortTermTrendOverlay.projIdx));
             const yProj = getY(shortTermTrendOverlay.projPrice);
             const y1Upper = getY(shortTermTrendOverlay.startPrice + shortTermTrendOverlay.stdDev);
             const y1Lower = getY(shortTermTrendOverlay.startPrice - shortTermTrendOverlay.stdDev);
@@ -3668,7 +3994,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             const trendStroke = shortTermTrendOverlay.isBullish ? '#34d399' : '#fb7185';
             const slopeText = `${shortTermTrendOverlay.slopePct >= 0 ? '+' : ''}${shortTermTrendOverlay.slopePct.toFixed(2)}%`;
             const smoothedPolylinePoints = shortTermTrendOverlay.smoothedPoints
-              .map((pt) => `${pt.candleIdx * candleWidth + candleWidth / 2},${getY(pt.price)}`)
+              .map((pt) => `${getCandleCenterX(pt.candleIdx)},${getY(pt.price)}`)
               .join(' ');
             const labelRightSafe = chartWidth - paddingRight - (dynamicOverlayLayout.vapActive ? 124 : 8);
 
@@ -3810,43 +4136,47 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
               </text>
 
               {/* Shaded Area between Sentiment Line and Zero Baseline */}
-              <polygon
-                fill="url(#sentimentAreaGrad)"
-                points={[
-                  `${0 * candleWidth + candleWidth / 2},${getSentimentY(0)}`,
-                  ...sentimentCandlePoints.map(
-                    (p) => `${p.candleIndex * candleWidth + candleWidth / 2},${getSentimentY(p.score)}`
-                  ),
-                  `${(sentimentCandlePoints.length - 1) * candleWidth + candleWidth / 2},${getSentimentY(0)}`,
-                ].join(' ')}
-              />
+              {sentimentCandlePoints.length > 0 && (
+                <>
+                  <polygon
+                    fill="url(#sentimentAreaGrad)"
+                    points={[
+                      `${getCandleCenterX(0)},${getSentimentY(0)}`,
+                      ...sentimentCandlePoints.map(
+                        (p) => `${getCandleCenterX(p.candleIndex)},${getSentimentY(p.score)}`
+                      ),
+                      `${getCandleCenterX(sentimentCandlePoints.length - 1)},${getSentimentY(0)}`,
+                    ].join(' ')}
+                  />
 
-              {/* Glowing Sentiment Polyline */}
-              <polyline
-                fill="none"
-                stroke="#38bdf8"
-                strokeWidth="3.2"
-                strokeOpacity="0.25"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                points={sentimentCandlePoints
-                  .map((p) => `${p.candleIndex * candleWidth + candleWidth / 2},${getSentimentY(p.score)}`)
-                  .join(' ')}
-              />
-              <polyline
-                fill="none"
-                stroke="url(#sentimentGlowGrad)"
-                strokeWidth="1.8"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                points={sentimentCandlePoints
-                  .map((p) => `${p.candleIndex * candleWidth + candleWidth / 2},${getSentimentY(p.score)}`)
-                  .join(' ')}
-              />
+                  {/* Glowing Sentiment Polyline */}
+                  <polyline
+                    fill="none"
+                    stroke="#38bdf8"
+                    strokeWidth="3.2"
+                    strokeOpacity="0.25"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    points={sentimentCandlePoints
+                      .map((p) => `${getCandleCenterX(p.candleIndex)},${getSentimentY(p.score)}`)
+                      .join(' ')}
+                  />
+                  <polyline
+                    fill="none"
+                    stroke="url(#sentimentGlowGrad)"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    points={sentimentCandlePoints
+                      .map((p) => `${getCandleCenterX(p.candleIndex)},${getSentimentY(p.score)}`)
+                      .join(' ')}
+                  />
+                </>
+              )}
 
               {/* Event Catalyst Flags & Volatility Spike Pins */}
               {sentimentCandlePoints.map((p) => {
-                const x = p.candleIndex * candleWidth + candleWidth / 2;
+                const x = getCandleCenterX(p.candleIndex);
                 const sentY = getSentimentY(p.score);
                 const candleLowY = getY(p.candle.low);
                 const candleHighY = getY(p.candle.high);
@@ -4035,15 +4365,19 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 30
               </text>
               {/* RSI Curve */}
-              <polyline
-                fill="none"
-                stroke="#818cf8"
-                strokeWidth="1.6"
-                points={visibleCandles
-                  .filter((c) => c.rsi !== undefined)
-                  .map((c, i) => `${i * candleWidth + candleWidth / 2},${getRsiY(c.rsi!)}`)
-                  .join(' ')}
-              />
+              <g clipPath="url(#chartRsiClip)">
+                <polyline
+                  fill="none"
+                  stroke="#818cf8"
+                  strokeWidth="1.6"
+                  points={visibleCandles
+                    .reduce<string[]>((pts, c, i) => {
+                      if (c.rsi !== undefined) pts.push(`${getCandleCenterX(i)},${getRsiY(c.rsi)}`);
+                      return pts;
+                    }, [])
+                    .join(' ')}
+                />
+              </g>
               <text
                 x="8"
                 y={rsiPlotTop + 14}
@@ -4072,14 +4406,15 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 exitCandleIdx = Math.min(visibleCandles.length - 2, entryCandleIdx + Math.max(4, Math.floor(visibleCandles.length * 0.52)));
               }
 
-              const xEntry = entryCandleIdx * candleWidth + candleWidth / 2;
+              const xEntry = getCandleCenterX(entryCandleIdx);
               const yEntry = getY(backtestTrade.entryPrice);
-              const xExit = exitCandleIdx * candleWidth + candleWidth / 2;
+              const xExit = getCandleCenterX(exitCandleIdx);
               const yExit = getY(backtestTrade.exitPrice);
 
               const isLong = backtestTrade.side === 'LONG';
-              const isProfitable = backtestTrade.realisedPnlUsd >= 0;
-              const themeColor = isProfitable ? '#10b981' : '#f43f5e';
+              const isProfitable = backtestTrade.realisedPnlUsd > 0;
+              const isLossTrade = backtestTrade.realisedPnlUsd < 0;
+              const themeColor = isProfitable ? '#10b981' : isLossTrade ? '#f43f5e' : '#94a3b8';
 
               return (
                 <g id="backtest-simulation-overlay" clipPath="url(#chartPlotClip)" className="font-mono-numbers select-none">
@@ -4325,7 +4660,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                       fontWeight="bold"
                       fontFamily="JetBrains Mono"
                     >
-                      {isProfitable ? `+${backtestTrade.realisedR}R` : `${backtestTrade.realisedR}R`} ({isProfitable ? `+$${backtestTrade.realisedPnlUsd}` : `-$${Math.abs(backtestTrade.realisedPnlUsd)}`})
+                      {backtestTrade.realisedR > 0 ? `+${backtestTrade.realisedR}R` : backtestTrade.realisedR < 0 ? `${backtestTrade.realisedR}R` : `0R`} ({isProfitable ? `+$${backtestTrade.realisedPnlUsd}` : isLossTrade ? `-$${Math.abs(backtestTrade.realisedPnlUsd)}` : `$${Math.abs(backtestTrade.realisedPnlUsd)}`})
                     </text>
                   </g>
                 </g>
@@ -4375,7 +4710,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             </g>
           )}
 
-          {/* 7c. LOCKED AI COMMAND SIGNAL PRICE RAYS (Entry, Stop Loss, TP1, TP2) */}
+          {/* 7c. LOCKED AI COMMAND SIGNAL PRICE RAYS (Entry, Stop Loss, TP1, TP2, TP3) */}
           {activeLockedChartSignal && (
             <g
               id="locked-signal-overlays"
@@ -4388,6 +4723,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 { key: 'ENTRY', price: activeLockedChartSignal.entryPrice, stroke: '#22D3EE' },
                 { key: 'TP1', price: activeLockedChartSignal.tp1, stroke: '#10B981' },
                 { key: 'TP2', price: activeLockedChartSignal.tp2 || 0, stroke: '#A78BFA' },
+                { key: 'TP3', price: activeLockedChartSignal.tp3 || 0, stroke: '#14B8A6' },
               ].map((lvl) => {
                 if (!(lvl.price > 0) || lvl.price < minPrice || lvl.price > maxPrice) return null;
                 const y = getY(lvl.price);
@@ -4408,6 +4744,145 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             </g>
           )}
 
+          {/* 7d. LIVE OPEN POSITIONS ON-CANVAS OVERLAY (Entry Line + Linked Dashed SL & TP Lines + Inline Price Tags) */}
+          {chartOpenPositions.length > 0 && (
+            <g id="live-open-positions-overlay" clipPath="url(#chartPlotClip)" className="font-mono-numbers select-none">
+              {chartOpenPositions.map((pos, idx) => {
+                const plotRight = chartWidth - paddingRight;
+                const entryY = getY(pos.entryPrice);
+                const entryInView = pos.entryPrice >= minPrice && pos.entryPrice <= maxPrice;
+                const slInView = pos.stopLoss > 0 && pos.stopLoss >= minPrice && pos.stopLoss <= maxPrice;
+                const tpInView = pos.takeProfit > 0 && pos.takeProfit >= minPrice && pos.takeProfit <= maxPrice;
+                const slY = pos.stopLoss > 0 ? Math.max(8, Math.min(pricePlotHeight - 8, getY(pos.stopLoss))) : null;
+                const tpY = pos.takeProfit > 0 ? Math.max(8, Math.min(pricePlotHeight - 8, getY(pos.takeProfit))) : null;
+                const clampedEntryY = Math.max(8, Math.min(pricePlotHeight - 8, entryY));
+                const connectorX = Math.max(40, plotRight - 135);
+                const entryColor = pos.side === 'LONG' ? '#10B981' : '#F43F5E';
+
+                return (
+                  <g key={`svg-pos-${pos.id}-${idx}`}>
+                    {/* Vertical dashed connector linking Entry to active SL */}
+                    {slY !== null && (entryInView || slInView) && (
+                      <line
+                        x1={connectorX}
+                        y1={clampedEntryY}
+                        x2={connectorX}
+                        y2={slY}
+                        stroke="#F43F5E"
+                        strokeWidth="1"
+                        strokeDasharray="2 3"
+                        strokeOpacity="0.65"
+                      />
+                    )}
+
+                    {/* Vertical dashed connector linking Entry to active TP */}
+                    {tpY !== null && (entryInView || tpInView) && (
+                      <line
+                        x1={connectorX}
+                        y1={clampedEntryY}
+                        x2={connectorX}
+                        y2={tpY}
+                        stroke="#10B981"
+                        strokeWidth="1"
+                        strokeDasharray="2 3"
+                        strokeOpacity="0.65"
+                      />
+                    )}
+
+                    {/* Active Stop-Loss Linked Dashed Horizontal Line + Price Tag */}
+                    {slInView && slY !== null && (
+                      <g>
+                        <line
+                          x1="0"
+                          y1={slY}
+                          x2={plotRight}
+                          y2={slY}
+                          stroke="#F43F5E"
+                          strokeWidth="1.35"
+                          strokeDasharray="5 3"
+                          strokeOpacity="0.95"
+                        />
+                        <rect
+                          x={Math.max(8, plotRight - 118)}
+                          y={slY - 7.5}
+                          width="112"
+                          height="15"
+                          rx="2.5"
+                          fill="#1F0910"
+                          fillOpacity="0.94"
+                          stroke="#F43F5E"
+                          strokeWidth="0.9"
+                        />
+                        <text
+                          x={Math.max(8, plotRight - 118) + 56}
+                          y={slY + 3.2}
+                          textAnchor="middle"
+                          fill="#FDA4AF"
+                          fontSize="8.5"
+                          fontWeight="700"
+                          fontFamily="JetBrains Mono, monospace"
+                        >
+                          SL ${pos.stopLoss.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </text>
+                      </g>
+                    )}
+
+                    {/* Active Take-Profit Linked Dashed Horizontal Line + Price Tag */}
+                    {tpInView && tpY !== null && (
+                      <g>
+                        <line
+                          x1="0"
+                          y1={tpY}
+                          x2={plotRight}
+                          y2={tpY}
+                          stroke="#10B981"
+                          strokeWidth="1.35"
+                          strokeDasharray="5 3"
+                          strokeOpacity="0.95"
+                        />
+                        <rect
+                          x={Math.max(8, plotRight - 118)}
+                          y={tpY - 7.5}
+                          width="112"
+                          height="15"
+                          rx="2.5"
+                          fill="#061E16"
+                          fillOpacity="0.94"
+                          stroke="#10B981"
+                          strokeWidth="0.9"
+                        />
+                        <text
+                          x={Math.max(8, plotRight - 118) + 56}
+                          y={tpY + 3.2}
+                          textAnchor="middle"
+                          fill="#6EE7B7"
+                          fontSize="8.5"
+                          fontWeight="700"
+                          fontFamily="JetBrains Mono, monospace"
+                        >
+                          TP ${pos.takeProfit.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </text>
+                      </g>
+                    )}
+
+                    {/* Exact Entry Price Horizontal Position Line */}
+                    {entryInView && (
+                      <line
+                        x1="0"
+                        y1={entryY}
+                        x2={plotRight}
+                        y2={entryY}
+                        stroke={entryColor}
+                        strokeWidth="1.65"
+                        strokeOpacity="0.95"
+                      />
+                    )}
+                  </g>
+                );
+              })}
+            </g>
+          )}
+
           {/* 8. LIVE TICK MARK PRICE LINE */}
           {markPrice >= minPrice && markPrice <= maxPrice && (
             <line
@@ -4420,6 +4895,53 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
               strokeDasharray="4 3"
             />
           )}
+
+          {/* 05:30 IST (00:00 UTC) Session Anchor as a Subtle Bottom Axis Tick */}
+          {(() => {
+            if (visibleCandles.length === 0) return null;
+            const anchorIdx = visibleCandles.findIndex((c) => {
+              const d = new Date(c.time);
+              return d.getUTCHours() === 0 && d.getUTCMinutes() === 0;
+            });
+            if (anchorIdx < 0) return null;
+            const x = getCandleCenterX(anchorIdx);
+            if (x < 0 || x > chartWidth - paddingRight) return null;
+            const clampedX = Math.max(28, Math.min(chartWidth - paddingRight - 28, x));
+            return (
+              <g id="session-anchor-bottom-tick">
+                <line
+                  x1={x}
+                  y1="0"
+                  x2={x}
+                  y2={chartHeight - 18}
+                  stroke="#f59e0b"
+                  strokeWidth="0.75"
+                  strokeDasharray="2 4"
+                  strokeOpacity="0.28"
+                />
+                <line
+                  x1={x}
+                  y1={chartHeight - 18}
+                  x2={x}
+                  y2={chartHeight - 13}
+                  stroke="#f59e0b"
+                  strokeWidth="1.2"
+                  strokeOpacity="0.75"
+                />
+                <text
+                  x={clampedX}
+                  y={chartHeight - 4}
+                  textAnchor="middle"
+                  fill="#fbbf24"
+                  fontSize="8"
+                  fontWeight="700"
+                  fontFamily="JetBrains Mono, monospace"
+                >
+                  05:30 IST
+                </text>
+              </g>
+            );
+          })()}
 
           {/* 8b. UNIFIED ANTI-COLLISION LAYER: Concise Canvas Level Titles + Right Y-Axis Gutter Price Badges */}
           <g id="anti-collision-labels-layer" className="font-mono-numbers select-none">
@@ -4481,11 +5003,13 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 );
               })}
 
-            {/* Right Y-Axis Gutter High-Contrast Price Badges (16px min separation + viewport clamping) */}
+            {/* Right Y-Axis Gutter High-Contrast Price Badges (TradingView-style two-line Live Price + Countdown Tag) */}
             {resolvedGutterBadges.map((item) => {
               const plotRight = chartWidth - paddingRight;
-              const badgeHeight = item.isMark ? 16.5 : 15;
-              const y = item.resolvedY;
+              const badgeHeight = item.isMark ? 27 : 15;
+              const y = item.isMark
+                ? Math.max(15, Math.min(pricePlotHeight - 15, item.resolvedY))
+                : item.resolvedY;
               const isOffset = Math.abs(y - item.rawY) > 2;
               return (
                 <g key={`gutter-${item.id}`} opacity={item.opacity ?? 1}>
@@ -4521,46 +5045,93 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     strokeWidth={item.isMark ? '1.1' : '0.75'}
                     rx="2"
                   />
-                  <text
-                    x={plotRight + paddingRight / 2}
-                    y={y + 3.1}
-                    textAnchor="middle"
-                    fill={item.isMark ? '#ffffff' : item.textColor}
-                    fontSize={item.isMark ? '8.9' : '8.3'}
-                    fontWeight="700"
-                    fontFamily="JetBrains Mono, monospace"
-                    className="font-mono-numbers"
-                  >
-                    {formatAxisPrice(item.price)}
-                  </text>
+                  {item.isMark ? (
+                    <>
+                      <text
+                        x={plotRight + paddingRight / 2}
+                        y={y - 2.2}
+                        textAnchor="middle"
+                        fill="#ffffff"
+                        fontSize="8.8"
+                        fontWeight="700"
+                        fontFamily="JetBrains Mono, monospace"
+                        className="font-mono-numbers"
+                      >
+                        {formatAxisPrice(item.price)}
+                      </text>
+                      <text
+                        x={plotRight + paddingRight / 2}
+                        y={y + 9.2}
+                        textAnchor="middle"
+                        fill="#f8fafc"
+                        fillOpacity="0.92"
+                        fontSize="7.8"
+                        fontWeight="600"
+                        fontFamily="JetBrains Mono, monospace"
+                        className="font-mono-numbers"
+                      >
+                        {candleCountdown}
+                      </text>
+                    </>
+                  ) : (
+                    <text
+                      x={plotRight + paddingRight / 2}
+                      y={y + 3.1}
+                      textAnchor="middle"
+                      fill={item.textColor}
+                      fontSize="8.3"
+                      fontWeight="700"
+                      fontFamily="JetBrains Mono, monospace"
+                      className="font-mono-numbers"
+                    >
+                      {formatAxisPrice(item.price)}
+                    </text>
+                  )}
                 </g>
               );
             })}
           </g>
 
-          {/* 9. INTERACTIVE 2D TRADINGVIEW CROSSHAIR */}
-          {crosshairMode !== 'OFF' && hoverIndex !== null && activeCandle && (
+          {/* 9. INTERACTIVE 2D TRADINGVIEW CROSSHAIR (works seamlessly across candles, past space, and future right-margin space) */}
+          {crosshairMode !== 'OFF' && hoverGlobalIndex !== null && enhancedCandles.length > 0 && (
             <g>
               {(() => {
+                const plotRight = chartWidth - paddingRight;
+                const crosshairX = Math.max(0, Math.min(plotRight, getGlobalX(hoverGlobalIndex)));
+                const hoveredCandle =
+                  hoverIndex !== null && visibleCandles[hoverIndex]
+                    ? visibleCandles[hoverIndex]
+                    : null;
+                const fallbackClose = hoveredCandle?.close ?? activeCandle?.close ?? markPrice;
                 const cursorY =
-                  crosshairMode === 'MAGNET'
-                    ? getY(activeCandle.close)
+                  crosshairMode === 'MAGNET' && hoveredCandle
+                    ? getY(hoveredCandle.close)
                     : hoverY !== null
                     ? Math.max(8, Math.min(pricePlotHeight - 8, hoverY))
-                    : getY(activeCandle.close);
+                    : getY(fallbackClose);
                 const cursorPrice =
-                  crosshairMode === 'MAGNET'
-                    ? activeCandle.close
+                  crosshairMode === 'MAGNET' && hoveredCandle
+                    ? hoveredCandle.close
                     : hoverY !== null
                     ? getPriceFromY(cursorY)
-                    : activeCandle.close;
+                    : fallbackClose;
+                const intervalMs = getIntervalMs(timeframe);
+                const lastIdx = enhancedCandles.length - 1;
+                const hoverTimeMs =
+                  hoverGlobalIndex >= 0 && hoverGlobalIndex <= lastIdx
+                    ? enhancedCandles[hoverGlobalIndex].time
+                    : hoverGlobalIndex > lastIdx
+                    ? enhancedCandles[lastIdx].time + (hoverGlobalIndex - lastIdx) * intervalMs
+                    : enhancedCandles[0].time + hoverGlobalIndex * intervalMs;
+                const tagCenterX = Math.max(28, Math.min(plotRight - 28, crosshairX));
+
                 return (
                   <>
                     {/* Vertical line */}
                     <line
-                      x1={hoverIndex * candleWidth + candleWidth / 2}
+                      x1={crosshairX}
                       y1="0"
-                      x2={hoverIndex * candleWidth + candleWidth / 2}
+                      x2={crosshairX}
                       y2={chartHeight - 16}
                       stroke="#cbd5e1"
                       strokeOpacity="0.65"
@@ -4571,7 +5142,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <line
                       x1="0"
                       y1={cursorY}
-                      x2={chartWidth - paddingRight}
+                      x2={plotRight}
                       y2={cursorY}
                       stroke="#cbd5e1"
                       strokeOpacity="0.65"
@@ -4580,7 +5151,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     />
                     {/* High-Contrast Hover Price Tag on right axis */}
                     <rect
-                      x={chartWidth - paddingRight + 1.5}
+                      x={plotRight + 1.5}
                       y={cursorY - 8.5}
                       width={paddingRight - 3}
                       height={17}
@@ -4590,7 +5161,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                       rx="2"
                     />
                     <text
-                      x={chartWidth - paddingRight + paddingRight / 2}
+                      x={plotRight + paddingRight / 2}
                       y={cursorY + 3.2}
                       textAnchor="middle"
                       fill="#ffffff"
@@ -4601,32 +5172,32 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     >
                       {formatAxisPrice(cursorPrice)}
                     </text>
+                    {/* Hover Time Tag on bottom axis */}
+                    <rect
+                      x={tagCenterX - 28}
+                      y={chartHeight - 15.5}
+                      width="56"
+                      height="15"
+                      fill="#0b1528"
+                      stroke="#38bdf8"
+                      strokeWidth="0.85"
+                      rx="2"
+                    />
+                    <text
+                      x={tagCenterX}
+                      y={chartHeight - 4.5}
+                      textAnchor="middle"
+                      fill="#ffffff"
+                      fontSize="8.5"
+                      fontWeight="700"
+                      fontFamily="JetBrains Mono"
+                      className="font-mono-numbers"
+                    >
+                      {new Date(hoverTimeMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </text>
                   </>
                 );
               })()}
-              {/* Hover Time Tag on bottom axis */}
-              <rect
-                x={hoverIndex * candleWidth + candleWidth / 2 - 28}
-                y={chartHeight - 15.5}
-                width="56"
-                height="15"
-                fill="#0b1528"
-                stroke="#38bdf8"
-                strokeWidth="0.85"
-                rx="2"
-              />
-              <text
-                x={hoverIndex * candleWidth + candleWidth / 2}
-                y={chartHeight - 4.5}
-                textAnchor="middle"
-                fill="#ffffff"
-                fontSize="8.5"
-                fontWeight="700"
-                fontFamily="JetBrains Mono"
-                className="font-mono-numbers"
-              >
-                {new Date(activeCandle.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-              </text>
             </g>
           )}
 
@@ -4641,14 +5212,14 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
               fillOpacity={activeDragMode === 'SCALE_Y' ? '0.12' : '0.06'}
             />
           )}
-          {(hoverZone === 'TIME_AXIS' || activeDragMode === 'SCALE_X') && (
+          {(hoverZone === 'TIME_AXIS' || activeDragMode === 'PAN_X' || activeDragMode === 'SCALE_X') && (
             <rect
               x="0"
               y={chartHeight - 18}
               width={chartWidth - paddingRight}
               height="18"
               fill="#2962ff"
-              fillOpacity={activeDragMode === 'SCALE_X' ? '0.12' : '0.06'}
+              fillOpacity={activeDragMode === 'PAN_X' || activeDragMode === 'SCALE_X' ? '0.12' : '0.06'}
             />
           )}
           <line
@@ -4661,24 +5232,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
           />
         </svg>
 
-        {/* Floating TradingView "Reset Chart View" Pill when panned or manually scaled */}
-        {isViewModified && (
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              handleResetZoom();
-            }}
-            onMouseDown={(e) => e.stopPropagation()}
-            className="btn-delta-sm btn-secondary absolute bottom-7 right-24 z-20 shadow-lg font-mono-numbers"
-            title="Reset X & Y axes to live auto-fit (or double-click chart)"
-          >
-            <RotateCcw className="w-3 h-3 text-cyan-400" />
-            <span>Reset Chart View</span>
-          </button>
-        )}
+        {/* [Reset Chart View] moved cleanly to bottom-right status toolbar next to [Auto] */}
 
         {/* Loading overlay */}
-        {isLoadingCandles && (
+        {isLoadingCandles && rawCandles.length === 0 && (
           <div className="absolute inset-0 bg-[#131722]/80 backdrop-blur-xs flex items-center justify-center">
             <div className="flex items-center gap-2 px-3 py-1.5 rounded bg-[#1e222d] border border-[#2a2e39] text-xs text-cyan-400 font-mono-numbers">
               <Radio className="w-3.5 h-3.5 animate-spin" />
@@ -4815,46 +5372,57 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       </div>
 
       {/* ════════════════ TRADINGVIEW BOTTOM STATUS BAR ════════════════ */}
-      <div className="flex items-center justify-between text-[10px] text-slate-400 bg-[#0B111E] border-t border-slate-800/80 px-3 py-1.5 font-mono-numbers select-none">
-        <div className="flex items-center gap-2.5">
-          <span className="inline-flex items-center gap-1.5 text-slate-200 font-medium">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            Delta Exchange India
-          </span>
-          <span className="text-slate-700">|</span>
-          <span>Range: {currencyPrefix}{(minPrice * exchangeRate).toFixed(2)} – {currencyPrefix}{(maxPrice * exchangeRate).toFixed(2)}</span>
+      <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400 bg-[#0B111E] border-t border-slate-800/80 px-3 py-1.5 font-mono-numbers select-none whitespace-nowrap overflow-hidden">
+        <div className="flex items-center gap-2 min-w-0 truncate">
+          <span className="truncate">Range: ${minPrice.toFixed(2)} – ${maxPrice.toFixed(2)}</span>
           {virginCprZones.length > 0 && (
             <>
-              <span className="text-slate-700">|</span>
-              <span className="text-purple-400">
+              <span className="text-slate-700 shrink-0">|</span>
+              <span className="text-purple-400 shrink-0">
                 V-CPR: {virginCprZones.length} active
               </span>
             </>
           )}
         </div>
-        <div className="flex items-center gap-2.5">
-          <span className="hidden sm:inline text-slate-500">
-            Drag Canvas: Pan X/Y · Drag Price/Time Axis: Scale Y/X · Wheel: Zoom
+        <div className="flex items-center gap-2.5 shrink-0">
+          <span className="hidden lg:inline text-slate-500 whitespace-nowrap">
+            Drag Canvas/Time: Pan · Drag Price: Scale Y · Wheel: Zoom
           </span>
-          <span className="hidden sm:inline text-slate-700">|</span>
-          <span className="text-slate-300">
+          <span className="hidden lg:inline text-slate-700">|</span>
+          <span className="text-slate-300 whitespace-nowrap">
             {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })} UTC
           </span>
           <span className="text-slate-700">|</span>
-          <button
-            onClick={() => {
-              setYScaleFactor(1);
-              setYPanOffset(0);
-            }}
-            className={`btn-delta-sm ${
-              isAutoScaleY
-                ? 'btn-toggle-active'
-                : 'btn-secondary text-slate-400'
-            }`}
-            title="Toggle Auto Price Scale (or double-click right price axis)"
-          >
-            Auto
-          </button>
+          <div className="inline-flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleResetZoom}
+              className={`btn-delta-sm inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                isViewModified
+                  ? 'btn-secondary text-cyan-300 border-cyan-500/40'
+                  : 'btn-secondary text-slate-400'
+              }`}
+              title="Reset X & Y axes to live auto-fit (last 80 bars)"
+            >
+              <RotateCcw className="w-3 h-3 text-cyan-400 shrink-0" />
+              <span>Reset</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setYScaleFactor(1);
+                setYPanOffset(0);
+              }}
+              className={`btn-delta-sm whitespace-nowrap shrink-0 ${
+                isAutoScaleY
+                  ? 'btn-toggle-active'
+                  : 'btn-secondary text-slate-400'
+              }`}
+              title="Toggle Auto Price Scale (or double-click right price axis)"
+            >
+              Auto
+            </button>
+          </div>
         </div>
       </div>
     </div>

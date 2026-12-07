@@ -154,122 +154,88 @@ export function computeContinuousProfitPalette(
   const clamped = Number.isFinite(signedRatio)
     ? Math.max(-1, Math.min(1, signedRatio))
     : 0;
-  const isNeutralFlat = Boolean(options?.isNeutralFlat);
   const isActive = Boolean(options?.isActive);
   const isAchieved = Boolean(options?.isAchieved);
+  const isNegative = clamped < 0;
+  const isPositive = !isNegative && (clamped > 0 || isAchieved) && !options?.isNeutralFlat;
+  const isNeutral = !isPositive && !isNegative;
 
-  let rgb: RgbTuple = ELECTRIC_CYAN;
-  let midRgb: RgbTuple = ELECTRIC_CYAN;
-  let hue = 198;
-
-  if (clamped >= 0) {
-    const r = isAchieved ? 1 : clamped;
-    if (r <= 0.5) {
-      const t = r / 0.5;
-      rgb = lerpRgb(ELECTRIC_CYAN, VIBRANT_TEAL, t);
-      midRgb = lerpRgb(ELECTRIC_CYAN, rgb, 0.5);
-      hue = 198 - t * (198 - 173);
-    } else {
-      const t = (r - 0.5) / 0.5;
-      rgb = lerpRgb(VIBRANT_TEAL, NEON_MINT, t);
-      midRgb = VIBRANT_TEAL;
-      hue = 173 - t * (173 - 160);
-    }
-  } else {
-    const d = Math.abs(clamped);
-    if (d <= 0.5) {
-      const t = d / 0.5;
-      rgb = lerpRgb(COOL_INDIGO, WARM_ROSE, t);
-      midRgb = lerpRgb(COOL_INDIGO, rgb, 0.5);
-      hue = 234 + t * (351 - 234);
-    } else {
-      const t = (d - 0.5) / 0.5;
-      rgb = lerpRgb(WARM_ROSE, DEEP_CRIMSON, t);
-      midRgb = WARM_ROSE;
-      hue = 351 - t * (351 - 347);
-    }
+  if (isNeutral) {
+    return {
+      hue: 215,
+      signedRatio: 0,
+      solid: '#94A3B8',
+      text: '#CBD5E1',
+      profitText: '#94A3B8',
+      border: isActive ? 'rgba(148, 163, 184, 0.35)' : 'rgba(255, 255, 255, 0.10)',
+      bg: '#0c1220',
+      badgeBg: 'rgba(148, 163, 184, 0.12)',
+      badgeBorder: 'rgba(148, 163, 184, 0.30)',
+      glow: 'none',
+      barGradient: 'linear-gradient(90deg, #475569 0%, #64748B 100%)',
+      barGradientRtl: 'linear-gradient(270deg, #475569 0%, #64748B 100%)',
+      ringStart: '#64748B',
+      ringMid: '#94A3B8',
+      ringEnd: '#CBD5E1',
+      ringGlow: 'none',
+    };
   }
 
-  const h = +hue.toFixed(1);
-  const solid = rgbToHex(rgb);
-  const midHex = rgbToHex(midRgb);
-  // Crisp Neon Mint text contrast on obsidian surfaces when 100% achieved
-  const text = isAchieved ? '#10B981' : solid;
-  const profitText = isNeutralFlat ? '#94A3B8' : text;
-
-  // Clean Dark Obsidian card surfaces (mint glass tint reserved exclusively for 100% achieved)
-  const bg = isAchieved ? '#081c18' : '#0c1220';
-  const border = isAchieved
-    ? 'rgba(16, 185, 129, 0.45)'
-    : isActive
-    ? 'rgba(56, 189, 248, 0.50)'
-    : 'rgba(255, 255, 255, 0.10)';
-  const glow = isAchieved
-    ? '0 0 18px rgba(16, 185, 129, 0.16)'
-    : isActive
-    ? '0 0 20px rgba(56, 189, 248, 0.12)'
-    : 'none';
-
-  const badgeBg = rgbToRgba(rgb, isAchieved ? 0.16 : 0.12);
-  const badgeBorder = rgbToRgba(rgb, isAchieved ? 0.48 : 0.42);
-
-  let barGradient: string;
-  let barGradientRtl: string;
-
-  if (clamped < 0) {
-    barGradient = `linear-gradient(90deg, #fda4af 0%, #f43f5e 50%, #be123c 100%)`;
-    barGradientRtl = `linear-gradient(270deg, #fda4af 0%, #f43f5e 50%, #be123c 100%)`;
-  } else {
-    const r = isAchieved ? 1 : clamped;
-    barGradient =
-      r > 0.5 || isAchieved
-        ? `linear-gradient(90deg, #38BDF8 0%, #14B8A6 50%, ${solid} 100%)`
-        : `linear-gradient(90deg, #38BDF8 0%, ${solid} 100%)`;
-    barGradientRtl =
-      r > 0.5 || isAchieved
-        ? `linear-gradient(270deg, #38BDF8 0%, #14B8A6 50%, ${solid} 100%)`
-        : `linear-gradient(270deg, #38BDF8 0%, ${solid} 100%)`;
+  if (isNegative) {
+    return {
+      hue: 350,
+      signedRatio: clamped,
+      solid: '#F43F5E',
+      text: '#FB7185',
+      profitText: '#FB7185',
+      border: isAchieved
+        ? 'rgba(244, 63, 94, 0.50)'
+        : isActive
+        ? 'rgba(244, 63, 94, 0.45)'
+        : 'rgba(255, 255, 255, 0.10)',
+      bg: isAchieved ? '#1c0a10' : '#0c1220',
+      badgeBg: isAchieved ? 'rgba(244, 63, 94, 0.20)' : 'rgba(244, 63, 94, 0.14)',
+      badgeBorder: isAchieved ? 'rgba(244, 63, 94, 0.55)' : 'rgba(244, 63, 94, 0.45)',
+      glow: isAchieved
+        ? '0 0 18px rgba(244, 63, 94, 0.22)'
+        : isActive
+        ? '0 0 20px rgba(244, 63, 94, 0.18)'
+        : 'none',
+      barGradient: 'linear-gradient(90deg, #fda4af 0%, #f43f5e 50%, #be123c 100%)',
+      barGradientRtl: 'linear-gradient(270deg, #fda4af 0%, #f43f5e 50%, #be123c 100%)',
+      ringStart: '#fda4af',
+      ringMid: '#f43f5e',
+      ringEnd: '#be123c',
+      ringGlow: 'drop-shadow(0 0 7px rgba(244, 63, 94, 0.55))',
+    };
   }
 
-  const borderFinal = clamped < 0
-    ? (isAchieved ? 'rgba(244, 63, 94, 0.50)' : isActive ? 'rgba(244, 63, 94, 0.45)' : 'rgba(255, 255, 255, 0.10)')
-    : border;
-
-  const bgFinal = clamped < 0
-    ? (isAchieved ? '#1c0a10' : '#0c1220')
-    : bg;
-
-  const glowFinal = clamped < 0
-    ? (isAchieved ? '0 0 18px rgba(244, 63, 94, 0.22)' : isActive ? '0 0 20px rgba(244, 63, 94, 0.18)' : 'none')
-    : glow;
-
-  const badgeBgFinal = clamped < 0
-    ? (isAchieved ? 'rgba(244, 63, 94, 0.20)' : 'rgba(244, 63, 94, 0.14)')
-    : badgeBg;
-
-  const badgeBorderFinal = clamped < 0
-    ? (isAchieved ? 'rgba(244, 63, 94, 0.55)' : 'rgba(244, 63, 94, 0.45)')
-    : badgeBorder;
-
+  // Strictly Positive (> 0.0): Emerald Green
   return {
-    hue: h,
+    hue: 160,
     signedRatio: clamped,
-    solid: clamped < 0 ? '#f43f5e' : solid,
-    text: clamped < 0 ? '#fb7185' : text,
-    profitText: isNeutralFlat ? '#94A3B8' : clamped < 0 ? '#fb7185' : text,
-    border: borderFinal,
-    bg: bgFinal,
-    badgeBg: badgeBgFinal,
-    badgeBorder: badgeBorderFinal,
-    glow: glowFinal,
-    barGradient,
-    barGradientRtl,
-    ringStart: clamped < 0 ? '#fda4af' : '#38BDF8',
-    ringMid: clamped < 0 ? '#f43f5e' : midHex,
-    ringEnd: clamped < 0 ? '#be123c' : solid,
-    ringGlow: clamped < 0
-      ? 'drop-shadow(0 0 7px rgba(244, 63, 94, 0.55))'
-      : `drop-shadow(0 0 6px ${rgbToRgba(rgb, 0.48)})`,
+    solid: '#10B981',
+    text: '#34D399',
+    profitText: '#34D399',
+    border: isAchieved
+      ? 'rgba(16, 185, 129, 0.48)'
+      : isActive
+      ? 'rgba(16, 185, 129, 0.45)'
+      : 'rgba(255, 255, 255, 0.10)',
+    bg: isAchieved ? '#081c18' : '#0c1220',
+    badgeBg: isAchieved ? 'rgba(16, 185, 129, 0.18)' : 'rgba(16, 185, 129, 0.12)',
+    badgeBorder: isAchieved ? 'rgba(16, 185, 129, 0.50)' : 'rgba(16, 185, 129, 0.42)',
+    glow: isAchieved
+      ? '0 0 18px rgba(16, 185, 129, 0.18)'
+      : isActive
+      ? '0 0 20px rgba(16, 185, 129, 0.14)'
+      : 'none',
+    barGradient: 'linear-gradient(90deg, #059669 0%, #10B981 55%, #34D399 100%)',
+    barGradientRtl: 'linear-gradient(270deg, #059669 0%, #10B981 55%, #34D399 100%)',
+    ringStart: '#059669',
+    ringMid: '#10B981',
+    ringEnd: '#34D399',
+    ringGlow: 'drop-shadow(0 0 6px rgba(16, 185, 129, 0.48))',
   };
 }
 
@@ -317,83 +283,42 @@ export function computeSequentialLadderSteps(
   }
 
   // ─────────────────────────────────────────────────────────────
-  // NEGATIVE PROFIT / DRAWDOWN (ANTICLOCKWISE SEQUENTIAL REVERSAL)
+  // NEGATIVE PROFIT / DRAWDOWN (STEP 01 ANTICLOCKWISE ONLY; STEPS 02–04 LOCKED)
   // ─────────────────────────────────────────────────────────────
   if (isNegative) {
     const maxLoss = Math.max(0.01, negativeMaxThreshold);
     const dd = Math.max(0, currentNegativeValue);
-
-    // Quartile thresholds: Step 1 = [0, 25%], Step 2 = [25%, 50%], Step 3 = [50%, 75%], Step 4 = [75%, 100%]
-    const quarterLen = maxLoss * 0.25;
-
-    let priorStepsCompleted = true;
+    const drawdownPct = Math.min(100, Math.max(1, Math.round((dd / maxLoss) * 100)));
 
     return [0, 1, 2, 3].map((idx) => {
-      const segStart = idx * quarterLen;
-      const segEnd = (idx + 1) * quarterLen;
-
-      let status: SequentialRungStatus = 'LOCKED / PENDING';
-      let progressPct = 0;
-      let displayLabel = '0%';
-      let signedRatio = 0;
-      let isCompleted = false;
-      let isActive = false;
-      let isLocked = true;
-
-      if (dd >= segEnd) {
-        // Quartile fully traversed
-        progressPct = 100;
-        displayLabel = '-100%';
-        status = 'COMPLETED';
-        signedRatio = -1.0;
-        isCompleted = true;
-        isActive = false;
-        isLocked = false;
-      } else if (priorStepsCompleted && dd > segStart) {
-        // Actively filling in reverse 1% -> 99%
-        const fill = Math.min(99, Math.max(1, Math.round(((dd - segStart) / quarterLen) * 100)));
-        progressPct = fill;
-        displayLabel = `-${fill}%`;
-        status = 'ACTIVE';
-        signedRatio = -(fill / 100);
-        isCompleted = false;
-        isActive = true;
-        isLocked = false;
-        priorStepsCompleted = false;
-      } else if (priorStepsCompleted && idx === 0 && dd <= segStart) {
-        // Trade negative but right at inception / initial friction
-        progressPct = 0;
-        displayLabel = '-0%';
-        status = 'ACTIVE';
-        signedRatio = -0.01;
-        isCompleted = false;
-        isActive = true;
-        isLocked = false;
-        priorStepsCompleted = false;
-      } else {
-        // Locked at 0% until previous quartile completes -100%
-        progressPct = 0;
-        displayLabel = '0%';
-        status = 'LOCKED / PENDING';
-        signedRatio = 0;
-        isCompleted = false;
-        isActive = false;
-        isLocked = true;
-        priorStepsCompleted = false;
+      if (idx === 0) {
+        return {
+          stepIndex: 0,
+          stepNumber: 1,
+          status: 'ACTIVE',
+          progressPct: drawdownPct,
+          displayLabel: `-${drawdownPct}%`,
+          signedRatio: -(drawdownPct / 100),
+          isReversing: true,
+          isCompleted: false,
+          isActive: true,
+          isLocked: false,
+          badgeLabel: 'ACTIVE',
+        };
       }
 
       return {
         stepIndex: idx,
         stepNumber: (idx + 1) as 1 | 2 | 3 | 4,
-        status,
-        progressPct,
-        displayLabel,
-        signedRatio,
-        isReversing: true,
-        isCompleted,
-        isActive,
-        isLocked,
-        badgeLabel: status,
+        status: 'LOCKED / PENDING',
+        progressPct: 0,
+        displayLabel: '0%',
+        signedRatio: 0,
+        isReversing: false,
+        isCompleted: false,
+        isActive: false,
+        isLocked: true,
+        badgeLabel: 'LOCKED / PENDING',
       };
     });
   }
@@ -488,7 +413,7 @@ export function formatLadderPrice(price: number): string {
 }
 
 export function formatProfitCounterUsd(val: number, currencyPrefix = '$'): string {
-  if (!Number.isFinite(val) || Math.abs(val) < 0.005) {
+  if (!Number.isFinite(val) || val === 0 || Object.is(val, -0)) {
     return `${currencyPrefix}0.00`;
   }
   const sign = val > 0 ? '+' : '-';
@@ -496,7 +421,7 @@ export function formatProfitCounterUsd(val: number, currencyPrefix = '$'): strin
 }
 
 export function formatProfitCounterInr(val: number): string {
-  if (!Number.isFinite(val) || Math.abs(val) < 0.005) {
+  if (!Number.isFinite(val) || val === 0 || Object.is(val, -0)) {
     return '₹0.00';
   }
   const sign = val > 0 ? '+' : '-';
@@ -513,7 +438,7 @@ export function getProfitSentimentTextClass(sentiment: ProfitSentiment): string 
     case 'NEUTRAL':
       return 'text-slate-300';
     case 'IN_PROGRESS':
-      return 'text-cyan-300';
+      return 'text-emerald-400';
     case 'ACHIEVED':
       return 'text-emerald-400';
   }
@@ -616,12 +541,18 @@ export function buildOptionsProfitLadder(
       ? maxRiskUsd
       : Math.max(25, safeMaxProfitUsd);
 
-  const isDebitSpread =
-    strategyName === 'Bull Call Spread' || strategyName === 'Bear Put Spread';
-  const netDebitPaidUsd = Math.max(0.5, Math.abs(netPremTotal) > 0.05 ? Math.abs(netPremTotal) : safeMaxRiskUsd);
+  const optionLots = Math.max(
+    1,
+    Math.round(
+      legs.reduce((maxC, l) => Math.max(maxC, Math.abs(Number(l.contracts || 0))), 0) ||
+        position.lotSize ||
+        1
+    )
+  );
+  const unitLabel = (n: number) => (n === 1 ? 'ct' : 'cts');
+  const isSmallLot = optionLots < 3;
 
-  const step3TargetPct = Math.min(85, Math.max(55, Math.round(maxProfitTargetPercent || 65)));
-
+  // Unified Options Lab 4-Stage scaling across 25% / 50% / 70% / 85% of target max profit
   const rawDefs: Array<{
     stepNumber: 1 | 2 | 3 | 4;
     stepLabel: string;
@@ -629,71 +560,44 @@ export function buildOptionsProfitLadder(
     targetPct: number;
     targetDebitMultiple?: number;
     actionDescription: string;
-  }> = isDebitSpread
-    ? [
-        {
-          stepNumber: 1,
-          stepLabel: 'Step 01',
-          shortTitle: '1.5x Debit (+50% ROI)',
-          targetPct: 50,
-          targetDebitMultiple: 1.5,
-          actionDescription: '1.5x Net Debit · Trim 25% & Lock Breakeven',
-        },
-        {
-          stepNumber: 2,
-          stepLabel: 'Step 02',
-          shortTitle: '1.75x Debit (+75% ROI)',
-          targetPct: 75,
-          targetDebitMultiple: 1.75,
-          actionDescription: '1.75x Net Debit · Trail Spread Protection',
-        },
-        {
-          stepNumber: 3,
-          stepLabel: 'Step 03',
-          shortTitle: '2.0x Debit (+100% ROI)',
-          targetPct: 100,
-          targetDebitMultiple: 2.0,
-          actionDescription: '2.0x Net Debit · Primary Defined-Risk Harvest',
-        },
-        {
-          stepNumber: 4,
-          stepLabel: 'Step 04',
-          shortTitle: '2.2x Debit (+120% ROI)',
-          targetPct: 120,
-          targetDebitMultiple: 2.2,
-          actionDescription: '2.2x Net Debit · Full Pre-Expiry Target Exit',
-        },
-      ]
-    : [
-        {
-          stepNumber: 1,
-          stepLabel: 'Step 01',
-          shortTitle: '25% Profit Milestone',
-          targetPct: 25,
-          actionDescription: 'Initial Partial Profit · Monitor Greeks Stability',
-        },
-        {
-          stepNumber: 2,
-          stepLabel: 'Step 02',
-          shortTitle: '50% Profit Lock',
-          targetPct: 50,
-          actionDescription: 'Lock Gains · Risk-Free Protection Cushion',
-        },
-        {
-          stepNumber: 3,
-          stepLabel: 'Step 03',
-          shortTitle: `${step3TargetPct}% Strategy Target`,
-          targetPct: step3TargetPct,
-          actionDescription: 'Primary Strategy Exit Zone · Avoid Tail Risk',
-        },
-        {
-          stepNumber: 4,
-          stepLabel: 'Step 04',
-          shortTitle: '90% Full Exit',
-          targetPct: 90,
-          actionDescription: 'Terminal Premium Harvest · Full Strategy Exit',
-        },
-      ];
+  }> = [
+    {
+      stepNumber: 1,
+      stepLabel: 'Step 01',
+      shortTitle: '25% Max Profit',
+      targetPct: 25,
+      actionDescription: isSmallLot
+        ? `Auto-Trail SL → Breakeven · Hold ${optionLots} ${unitLabel(optionLots)}`
+        : `Close 40% (${Math.max(1, Math.round(optionLots * 0.4))} ${unitLabel(Math.max(1, Math.round(optionLots * 0.4)))}) · SL → Breakeven`,
+    },
+    {
+      stepNumber: 2,
+      stepLabel: 'Step 02',
+      shortTitle: '50% Max Profit',
+      targetPct: 50,
+      actionDescription: isSmallLot
+        ? `Auto-Trail SL → TP1 · Hold ${optionLots} ${unitLabel(optionLots)}`
+        : `Close 30% (${Math.max(1, Math.round(optionLots * 0.3))} ${unitLabel(Math.max(1, Math.round(optionLots * 0.3)))}) · SL → TP1`,
+    },
+    {
+      stepNumber: 3,
+      stepLabel: 'Step 03',
+      shortTitle: '70% Max Profit',
+      targetPct: 70,
+      actionDescription: isSmallLot
+        ? `Auto-Trail SL → TP2 · Hold ${optionLots} ${unitLabel(optionLots)}`
+        : `Close 20% (${Math.max(0, Math.round(optionLots * 0.2))} ${unitLabel(Math.max(0, Math.round(optionLots * 0.2)))}) · SL → TP2`,
+    },
+    {
+      stepNumber: 4,
+      stepLabel: 'Step 04',
+      shortTitle: '85% Max Profit',
+      targetPct: 85,
+      actionDescription: isSmallLot
+        ? `100% Exit · Close ${optionLots} ${unitLabel(optionLots)}`
+        : `Close 10% Runner · Full Pre-Expiry Exit`,
+    },
+  ];
 
   // Live profit starts strictly at $0.00 when inactive / awaiting fill
   const liveProfitUsd =
@@ -701,12 +605,10 @@ export function buildOptionsProfitLadder(
   const liveProfitInr = +(liveProfitUsd * rate).toFixed(2);
 
   const liveProfitPct = isPositionActive
-    ? isDebitSpread
-      ? +((liveProfitUsd / netDebitPaidUsd) * 100).toFixed(2)
+    ? safeMaxProfitUsd > 0
+      ? +((liveProfitUsd / safeMaxProfitUsd) * 100).toFixed(2)
       : Number.isFinite(currentProfitPercent)
       ? currentProfitPercent
-      : safeMaxProfitUsd > 0
-      ? (liveProfitUsd / safeMaxProfitUsd) * 100
       : 0
     : 0;
 
@@ -725,14 +627,12 @@ export function buildOptionsProfitLadder(
   const bearishTerminalSpot =
     minStrike < safeEntrySpot * 0.995 ? minStrike : +(safeEntrySpot * 0.965).toFixed(2);
 
-  const isFlat = !isPositionActive || Math.abs(liveProfitUsd) < 0.005;
+  const isFlat = !isPositionActive || liveProfitUsd === 0 || Object.is(liveProfitUsd, -0);
   const isNegative = isPositionActive && liveProfitUsd < 0;
 
   const rawTargetUsds = rawDefs.map((def) => {
     const frac = def.targetPct / 100;
-    return isDebitSpread && def.targetDebitMultiple
-      ? +(netDebitPaidUsd * (def.targetDebitMultiple - 1)).toFixed(2)
-      : +(safeMaxProfitUsd * frac).toFixed(2);
+    return +(safeMaxProfitUsd * frac).toFixed(2);
   }) as [number, number, number, number];
 
   const sequentialSteps = computeSequentialLadderSteps({
@@ -795,7 +695,12 @@ export function buildOptionsProfitLadder(
           Math.max(entryUnitPremium * 0.25 * frac, (targetUsd / Math.max(1, baseContracts)) * 0.1)
         ).toFixed(2);
 
-    const palette = computeContinuousProfitPalette(seq.signedRatio, {
+    const paletteSignedRatio = isNegative
+      ? seq.signedRatio
+      : liveProfitUsd > 0
+      ? Math.max(0.01, seq.signedRatio)
+      : 0;
+    const palette = computeContinuousProfitPalette(paletteSignedRatio, {
       isNeutralFlat: isFlat,
       isActive: seq.isActive,
       isAchieved: seq.isCompleted,

@@ -1,5 +1,12 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Position, ClosedTrade, TradeSentimentTag } from '../types';
+import type {
+  WalletAssetBalanceRow,
+  TradeJournalMetadata,
+  PortfolioTelemetryState,
+  PortfolioContextType,
+  HistoricalPnlData,
+} from '../types/trading';
 import {
   AUTHENTIC_DELTA_POSITIONS,
   DeltaWalletDiagnosticError,
@@ -7,9 +14,12 @@ import {
   DeltaLivePositionsResponse,
   fetchDeltaAuthoritativeResync,
   fetchDeltaLiveWalletAndPositions,
+  fetchDeltaTradeHistory,
   getStoredDeltaCredentials,
 } from '../services/deltaExchangeService';
 import { parseOptionSymbolExpiryUtcMs } from '../utils/optionsExpiryUtils';
+
+export type { WalletAssetBalanceRow, TradeJournalMetadata, PortfolioTelemetryState, PortfolioContextType };
 
 function isExpiredOptionPosition(p: any): boolean {
   if (!p) return false;
@@ -24,195 +34,112 @@ function isExpiredOptionPosition(p: any): boolean {
   return expiryMs !== null && Date.now() >= expiryMs;
 }
 
-export interface WalletAssetBalanceRow {
-  assetSymbol: string;
-  balance: number;
-  availableBalance: number;
-  balanceUsd: number;
-  availableMarginUsd: number;
-  marginUsedUsd: number;
-}
 
-export interface TradeJournalMetadata {
-  notes?: string;
-  sentimentTag?: TradeSentimentTag;
-  tags?: string[];
-  lessonLearned?: string;
-  journalUpdatedAt?: number;
-}
-
-export interface PortfolioTelemetryState {
-  // Sniper Scalping Engine PnL
-  sniperUnrealizedPnlUsd: number;
-  sniperUnrealizedPnlInr: number;
-  sniperRealizedPnlUsd: number;
-  sniperRealizedPnlInr: number;
-
-  // Options Strategy Lab PnL
-  optionsUnrealizedPnlUsd: number;
-  optionsUnrealizedPnlInr: number;
-  optionsRealizedPnlUsd: number;
-  optionsRealizedPnlInr: number;
-
-  // Base Positions PnL (from perpetual positions table & base balance)
-  basePositionsPnlUsd: number;
-  basePositionsPnlInr: number;
-  baseRealizedPnlUsd: number;
-  baseRealizedPnlInr: number;
-
-  // Unified Computed Totals
-  totalPortfolioUnrealizedPnlUsd: number;
-  totalPortfolioUnrealizedPnlInr: number;
-  totalFeesAndCashflowsUsd: number;
-  totalFeesAndCashflowsInr: number;
-  totalPortfolioRealizedPnlUsd: number;
-  totalPortfolioRealizedPnlInr: number;
-  totalPortfolioNetPnlUsd: number;
-  totalPortfolioNetPnlInr: number;
-
-  // Synchronized Margin & Equity Balances
-  totalEquity: number;
-  walletBalance: number;
-  availableMargin: number;
-  availableBalance: number;
-  marginUsed: number;
-  openPositionValueUsd: number;
-  walletBalances: WalletAssetBalanceRow[];
-  walletLastUpdated: number | null;
-  walletDiagnosticError: DeltaWalletDiagnosticError | null;
-
-  // Active Positions & Orders State (Strict clean empty default, no mock phantom positions)
-  positions: Position[];
-  openOrders: any[];
-  activeOpenPositionsCount: number;
-  totalUnrealizedPnl: number;
-
-  // Closed Trade History with Journal Metadata
-  history: ClosedTrade[];
-  tradeJournalMap: Record<string, TradeJournalMetadata>;
-
-  // Active Delta India USD/INR Exchange Rate (defaults to ₹85)
-  usdInrRate: number;
-}
-
-export interface PortfolioContextType extends PortfolioTelemetryState {
-  setSniperPnl: (unrealizedUsd: number, realizedUsd?: number) => void;
-  setOptionsPnl: (unrealizedUsd: number, realizedUsd?: number) => void;
-  setBasePositionsPnl: (unrealizedUsd: number, realizedUsd?: number) => void;
-  setPositions: (positions: Position[] | ((prev: Position[]) => Position[])) => void;
-  setOpenOrders: (orders: any[] | ((prev: any[]) => any[])) => void;
-  setHistory: (history: ClosedTrade[] | ((prev: ClosedTrade[]) => ClosedTrade[])) => void;
-  setPortfolioBalances: (balances: {
-    totalEquity: number;
-    walletBalance?: number;
-    availableMargin: number;
-    availableBalance?: number;
-    marginUsed?: number;
-    openPositionValueUsd?: number;
-    diagnosticError?: DeltaWalletDiagnosticError | null;
-  }) => void;
-  refreshLiveWalletAndPositions: (
-    creds?: { apiKey?: string; apiSecret?: string; environment?: 'PROD' | 'TESTNET' } | null
-  ) => Promise<{
-    walletResponse: DeltaLiveWalletResponse;
-    positionsResponse: DeltaLivePositionsResponse;
-  } | null>;
-  refreshPositions: (
-    creds?: { apiKey?: string; apiSecret?: string; environment?: 'PROD' | 'TESTNET' } | null
-  ) => Promise<Position[]>;
-  refreshWallet: (
-    creds?: { apiKey?: string; apiSecret?: string; environment?: 'PROD' | 'TESTNET' } | null
-  ) => Promise<DeltaLiveWalletResponse | null>;
-  syncNow: () => Promise<void>;
-  isSyncingLive: boolean;
-  updateTradeJournal: (
-    tradeId: string,
-    metadata: {
-      notes?: string;
-      sentimentTag?: TradeSentimentTag;
-      tags?: string[];
-      lessonLearned?: string;
-    }
-  ) => void;
-  getTradeJournal: (tradeId: string) => TradeJournalMetadata | undefined;
-  resetSniperPnl: () => void;
-  resetOptionsPnl: () => void;
-  setUsdInrRate: (rate: number) => void;
-  updatePositionStopLoss: (posIdOrSymbol: string, newStopLoss: number) => void;
-  positionMismatchWarning: string | null;
-  clearPositionMismatchWarning: () => void;
-}
 
 const DEFAULT_USD_INR_RATE = 85.0;
 
-const defaultState: PortfolioContextType = {
-  sniperUnrealizedPnlUsd: 0,
-  sniperUnrealizedPnlInr: 0,
-  sniperRealizedPnlUsd: 0,
-  sniperRealizedPnlInr: 0,
+function getDefaultPortfolioState(): PortfolioContextType {
+  return {
+    sniperUnrealizedPnlUsd: 0,
+    sniperUnrealizedPnlInr: 0,
+    sniperRealizedPnlUsd: 0,
+    sniperRealizedPnlInr: 0,
 
-  optionsUnrealizedPnlUsd: 0,
-  optionsUnrealizedPnlInr: 0,
-  optionsRealizedPnlUsd: 0,
-  optionsRealizedPnlInr: 0,
+    optionsUnrealizedPnlUsd: 0,
+    optionsUnrealizedPnlInr: 0,
+    optionsRealizedPnlUsd: 0,
+    optionsRealizedPnlInr: 0,
 
-  basePositionsPnlUsd: 0,
-  basePositionsPnlInr: 0,
-  baseRealizedPnlUsd: 0,
-  baseRealizedPnlInr: 0,
+    basePositionsPnlUsd: 0,
+    basePositionsPnlInr: 0,
+    baseRealizedPnlUsd: 0,
+    baseRealizedPnlInr: 0,
 
-  totalPortfolioUnrealizedPnlUsd: 0,
-  totalPortfolioUnrealizedPnlInr: 0,
-  totalFeesAndCashflowsUsd: 0,
-  totalFeesAndCashflowsInr: 0,
-  totalPortfolioRealizedPnlUsd: 0,
-  totalPortfolioRealizedPnlInr: 0,
-  totalPortfolioNetPnlUsd: 0,
-  totalPortfolioNetPnlInr: 0,
+    totalPortfolioUnrealizedPnlUsd: 0,
+    totalPortfolioUnrealizedPnlInr: 0,
+    totalFeesAndCashflowsUsd: 0,
+    totalFeesAndCashflowsInr: 0,
+    totalPortfolioRealizedPnlUsd: 0,
+    totalPortfolioRealizedPnlInr: 0,
+    totalPortfolioNetPnlUsd: 0,
+    totalPortfolioNetPnlInr: 0,
 
-  totalEquity: 1000.0,
-  walletBalance: 1000.0,
-  availableMargin: 1000.0,
-  availableBalance: 1000.0,
-  marginUsed: 0.0,
-  openPositionValueUsd: 0.0,
-  walletBalances: [],
-  walletLastUpdated: null,
-  walletDiagnosticError: null,
+    totalEquity: 1000.0,
+    walletBalance: 1000.0,
+    availableMargin: 1000.0,
+    availableBalance: 1000.0,
+    marginUsed: 0.0,
+    openPositionValueUsd: 0.0,
+    walletBalances: [],
+    walletLastUpdated: null,
+    walletDiagnosticError: null,
 
-  positions: [],
-  openOrders: [],
-  activeOpenPositionsCount: 0,
-  totalUnrealizedPnl: 0.00,
+    positions: [],
+    openOrders: [],
+    activeOpenPositionsCount: 0,
+    totalUnrealizedPnl: 0.00,
 
-  history: [],
-  tradeJournalMap: {},
+    history: [],
+    tradeJournalMap: {},
 
-  usdInrRate: DEFAULT_USD_INR_RATE,
+    usdInrRate: DEFAULT_USD_INR_RATE,
+    netPnl30dUsd: 0,
+    netPnl30dInr: 0,
+    grossRealizedPnlUsd: 0,
+    totalFeesUsd: 0,
+    totalFills30d: 0,
+    winRatePct: 0,
+    historicalPnl: {
+      ok: false,
+      days: 30,
+      summary: {
+        totalRealizedPnlUsd: 0,
+        totalFeesUsd: 0,
+        totalFundingUsd: 0,
+        netPnlUsd: 0,
+        netPnlInr: 0,
+        totalTrades: 0,
+        wins: 0,
+        losses: 0,
+        winRatePct: 0,
+        daysCount: 30,
+        updatedAt: 0,
+      },
+      dailyBuckets: {},
+      dailyBucketsIST: {},
+      dailyBucketsUTC: {},
+      closedTrades: [],
+      updatedAt: 0,
+      isLoading: false,
+      error: null,
+    },
+    refreshPnl30d: async () => {},
+    refreshHistoricalPnl: async () => {},
 
-  setSniperPnl: () => {},
-  setOptionsPnl: () => {},
-  setBasePositionsPnl: () => {},
-  setPositions: () => {},
-  setOpenOrders: () => {},
-  setHistory: () => {},
-  setPortfolioBalances: () => {},
-  refreshLiveWalletAndPositions: async () => null,
-  refreshPositions: async () => [],
-  refreshWallet: async () => null,
-  syncNow: async () => {},
-  isSyncingLive: false,
-  updateTradeJournal: () => {},
-  getTradeJournal: () => undefined,
-  resetSniperPnl: () => {},
-  resetOptionsPnl: () => {},
-  setUsdInrRate: () => {},
-  updatePositionStopLoss: () => {},
-  positionMismatchWarning: null,
-  clearPositionMismatchWarning: () => {},
-};
+    setSniperPnl: () => {},
+    setOptionsPnl: () => {},
+    setBasePositionsPnl: () => {},
+    setPositions: () => {},
+    setOpenOrders: () => {},
+    setHistory: () => {},
+    setPortfolioBalances: () => {},
+    refreshLiveWalletAndPositions: async () => null,
+    refreshPositions: async () => [],
+    refreshWallet: async () => null,
+    syncNow: async () => {},
+    isSyncingLive: false,
+    updateTradeJournal: () => {},
+    getTradeJournal: () => undefined,
+    resetSniperPnl: () => {},
+    resetOptionsPnl: () => {},
+    setUsdInrRate: () => {},
+    updatePositionStopLoss: () => {},
+    positionMismatchWarning: null,
+    clearPositionMismatchWarning: () => {},
+  };
+}
 
-export const PortfolioContext = createContext<PortfolioContextType>(defaultState);
+export const PortfolioContext = createContext<PortfolioContextType>(getDefaultPortfolioState());
 
 export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRate?: number }> = ({
   children,
@@ -241,9 +168,143 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
   const [walletLastUpdated, setWalletLastUpdated] = useState<number | null>(null);
   const [walletDiagnosticError, setWalletDiagnosticError] = useState<DeltaWalletDiagnosticError | null>(null);
 
+  const [netPnl30dUsd, setNetPnl30dUsd] = useState<number>(0);
+  const [netPnl30dInr, setNetPnl30dInr] = useState<number>(0);
+  const [grossRealizedPnlUsd, setGrossRealizedPnlUsd] = useState<number>(0);
+  const [totalFeesUsd, setTotalFeesUsd] = useState<number>(0);
+  const [totalFills30d, setTotalFills30d] = useState<number>(0);
+  const [winRatePct, setWinRatePct] = useState<number>(0);
+
+  const [historicalPnl, setHistoricalPnl] = useState<HistoricalPnlData>({
+    ok: false,
+    days: 30,
+    summary: {
+      totalRealizedPnlUsd: 0,
+      totalFeesUsd: 0,
+      totalFundingUsd: 0,
+      netPnlUsd: 0,
+      netPnlInr: 0,
+      totalTrades: 0,
+      wins: 0,
+      losses: 0,
+      winRatePct: 0,
+      daysCount: 30,
+      updatedAt: 0,
+    },
+    dailyBuckets: {},
+    dailyBucketsIST: {},
+    dailyBucketsUTC: {},
+    closedTrades: [],
+    updatedAt: 0,
+    isLoading: false,
+    error: null,
+  });
+
+  const refreshHistoricalPnl = useCallback(async (force = false) => {
+    queueMicrotask(() => {
+      setHistoricalPnl((prev) => ({ ...prev, isLoading: true, error: null }));
+    });
+    try {
+      const creds = getStoredDeltaCredentials();
+      const headers: Record<string, string> = {};
+      if (creds?.apiKey && creds?.apiSecret) {
+        headers['x-delta-api-key'] = creds.apiKey;
+        headers['x-delta-api-secret'] = creds.apiSecret;
+      }
+      const res = await fetch(`/api/delta/pnl-30d?days=30${force ? '&force=true' : ''}`, {
+        cache: 'no-store',
+        headers,
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (json && json.ok) {
+          const canonicalRate =
+            Number.isFinite(Number(json.usdInrRate)) && Number(json.usdInrRate) > 50
+              ? Number(json.usdInrRate)
+              : DEFAULT_USD_INR_RATE;
+          const resolvedNetUsd = Number(
+            json.cumulativeNetPnl30dUsd ?? json.netPnl30dUsd ?? json.summary?.netPnlUsd ?? 0
+          );
+          const resolvedNetInr = Number(
+            json.cumulativeNetPnl30dInr ??
+              json.netPnl30dInr ??
+              json.summary?.netPnlInr ??
+              +(resolvedNetUsd * canonicalRate).toFixed(2)
+          );
+
+          queueMicrotask(() => {
+            setUsdInrRateState(canonicalRate);
+            setHistoricalPnl({
+              ok: true,
+              days: json.days || 30,
+              summary: {
+                ...(json.summary || {}),
+                netPnlUsd: resolvedNetUsd,
+                netPnlInr: resolvedNetInr,
+              },
+              dailyBuckets: json.dailyBuckets || json.dailyBucketsIST || {},
+              dailyBucketsIST: json.dailyBucketsIST || json.dailyBuckets || {},
+              dailyBucketsUTC: json.dailyBucketsUTC || json.dailyBuckets || {},
+              closedTrades: Array.isArray(json.closedTrades) ? json.closedTrades : [],
+              updatedAt: json.updatedAt || Date.now(),
+              isLoading: false,
+              error: null,
+            });
+            setNetPnl30dUsd(resolvedNetUsd);
+            setNetPnl30dInr(resolvedNetInr);
+            if (json.summary) {
+              const sum = json.summary;
+              setGrossRealizedPnlUsd(Number(sum.totalRealizedPnlUsd || 0));
+              setTotalFeesUsd(Number(sum.totalFeesUsd || 0));
+              setTotalFills30d(Number(sum.totalTrades || json.totalFills || 0));
+              setWinRatePct(Number(sum.winRatePct || 0));
+            }
+            if (Array.isArray(json.closedTrades) && json.closedTrades.length > 0) {
+              setHistoryState(json.closedTrades as ClosedTrade[]);
+            }
+          });
+        } else {
+          queueMicrotask(() => {
+            setHistoricalPnl((prev) => ({ ...prev, isLoading: false, error: json?.error || 'Failed to fetch 30D PnL' }));
+          });
+        }
+      } else {
+        queueMicrotask(() => {
+          setHistoricalPnl((prev) => ({ ...prev, isLoading: false, error: `HTTP ${res.status}` }));
+        });
+      }
+    } catch (err: any) {
+      queueMicrotask(() => {
+        setHistoricalPnl((prev) => ({ ...prev, isLoading: false, error: err?.message || 'Network error' }));
+      });
+    }
+  }, []);
+
+  const refreshPnl30d = useCallback(async () => {
+    await refreshHistoricalPnl(false);
+  }, [refreshHistoricalPnl]);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      refreshHistoricalPnl(false);
+    }, 0);
+    const interval = setInterval(() => refreshHistoricalPnl(false), 45000);
+    const handleSync = () => refreshHistoricalPnl(true);
+    window.addEventListener('delta:full-history-synced', handleSync);
+    window.addEventListener('delta:positions-reconciled', handleSync);
+    return () => {
+      clearTimeout(t);
+      clearInterval(interval);
+      window.removeEventListener('delta:full-history-synced', handleSync);
+      window.removeEventListener('delta:positions-reconciled', handleSync);
+    };
+  }, [refreshHistoricalPnl]);
+
   const setUsdInrRate = useCallback((rate: number) => {
     if (rate > 0 && !isNaN(rate)) {
-      setUsdInrRateState(rate);
+      setTimeout(() => {
+        setUsdInrRateState(rate);
+      }, 0);
     }
   }, []);
 
@@ -273,53 +334,66 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
       const nextPosVal = Number.isFinite(balances.openPositionValueUsd)
         ? +(balances.openPositionValueUsd as number).toFixed(2)
         : 0;
+      const nextDiag = balances.diagnosticError;
 
-      setAvailableMargin(nextAvail);
-      setAvailableBalance(nextBal);
-      setTotalEquity(nextEq);
-      setWalletBalance(nextWalletBal);
-      setMarginUsed(nextMargin);
-      setOpenPositionValueUsd(nextPosVal);
-      if (balances.diagnosticError !== undefined) {
-        setWalletDiagnosticError(balances.diagnosticError);
-      }
+      setTimeout(() => {
+        setAvailableMargin((prev) => (Math.abs(prev - nextAvail) < 0.001 ? prev : nextAvail));
+        setAvailableBalance((prev) => (Math.abs(prev - nextBal) < 0.001 ? prev : nextBal));
+        setTotalEquity((prev) => (Math.abs(prev - nextEq) < 0.001 ? prev : nextEq));
+        setWalletBalance((prev) => (Math.abs(prev - nextWalletBal) < 0.001 ? prev : nextWalletBal));
+        setMarginUsed((prev) => (Math.abs(prev - nextMargin) < 0.001 ? prev : nextMargin));
+        setOpenPositionValueUsd((prev) => (Math.abs(prev - nextPosVal) < 0.001 ? prev : nextPosVal));
+        if (nextDiag !== undefined) {
+          setWalletDiagnosticError(nextDiag);
+        }
+      }, 0);
     },
     []
   );
 
   const setSniperPnl = useCallback((unrealizedUsd: number, realizedUsd?: number) => {
-    const cleanUnrealized = isNaN(unrealizedUsd) ? 0 : +unrealizedUsd.toFixed(2);
-    setSniperUnrealizedUsd((prev) => (Math.abs(prev - cleanUnrealized) < 0.0001 ? prev : cleanUnrealized));
-    if (realizedUsd !== undefined && !isNaN(realizedUsd)) {
-      const cleanRealized = +realizedUsd.toFixed(2);
-      setSniperRealizedUsd((prev) => (Math.abs(prev - cleanRealized) < 0.0001 ? prev : cleanRealized));
-    }
+    setTimeout(() => {
+      const cleanUnrealized = isNaN(unrealizedUsd) ? 0 : +unrealizedUsd.toFixed(2);
+      setSniperUnrealizedUsd((prev) => (Math.abs(prev - cleanUnrealized) < 0.0001 ? prev : cleanUnrealized));
+      if (realizedUsd !== undefined && !isNaN(realizedUsd)) {
+        const cleanRealized = +realizedUsd.toFixed(2);
+        setSniperRealizedUsd((prev) => (Math.abs(prev - cleanRealized) < 0.0001 ? prev : cleanRealized));
+      }
+    }, 0);
   }, []);
 
   const setOptionsPnl = useCallback((unrealizedUsd: number, realizedUsd?: number) => {
-    const cleanUnrealized = isNaN(unrealizedUsd) ? 0 : +unrealizedUsd.toFixed(4);
-    setOptionsUnrealizedUsd((prev) => (Math.abs(prev - cleanUnrealized) < 0.0001 ? prev : cleanUnrealized));
-    if (realizedUsd !== undefined && !isNaN(realizedUsd)) {
-      const cleanRealized = +realizedUsd.toFixed(2);
-      setOptionsRealizedUsd((prev) => (Math.abs(prev - cleanRealized) < 0.0001 ? prev : cleanRealized));
-    }
+    setTimeout(() => {
+      const cleanUnrealized = isNaN(unrealizedUsd) ? 0 : +unrealizedUsd.toFixed(4);
+      setOptionsUnrealizedUsd((prev) => (Math.abs(prev - cleanUnrealized) < 0.0001 ? prev : cleanUnrealized));
+      if (realizedUsd !== undefined && !isNaN(realizedUsd)) {
+        const cleanRealized = +realizedUsd.toFixed(2);
+        setOptionsRealizedUsd((prev) => (Math.abs(prev - cleanRealized) < 0.0001 ? prev : cleanRealized));
+      }
+    }, 0);
   }, []);
 
   const setBasePositionsPnl = useCallback((unrealizedUsd: number, realizedUsd?: number) => {
-    const cleanUnrealized = isNaN(unrealizedUsd) ? 0 : +unrealizedUsd.toFixed(2);
-    setBasePositionsUsd((prev) => (Math.abs(prev - cleanUnrealized) < 0.0001 ? prev : cleanUnrealized));
-    if (realizedUsd !== undefined && !isNaN(realizedUsd)) {
-      const cleanRealized = +realizedUsd.toFixed(2);
-      setBaseRealizedUsd((prev) => (Math.abs(prev - cleanRealized) < 0.0001 ? prev : cleanRealized));
-    }
+    setTimeout(() => {
+      const cleanUnrealized = isNaN(unrealizedUsd) ? 0 : +unrealizedUsd.toFixed(2);
+      setBasePositionsUsd((prev) => (Math.abs(prev - cleanUnrealized) < 0.0001 ? prev : cleanUnrealized));
+      if (realizedUsd !== undefined && !isNaN(realizedUsd)) {
+        const cleanRealized = +realizedUsd.toFixed(2);
+        setBaseRealizedUsd((prev) => (Math.abs(prev - cleanRealized) < 0.0001 ? prev : cleanRealized));
+      }
+    }, 0);
   }, []);
 
   const resetSniperPnl = useCallback(() => {
-    setSniperUnrealizedUsd((prev) => (prev === 0 ? prev : 0));
+    setTimeout(() => {
+      setSniperUnrealizedUsd((prev) => (prev === 0 ? prev : 0));
+    }, 0);
   }, []);
 
   const resetOptionsPnl = useCallback(() => {
-    setOptionsUnrealizedUsd((prev) => (prev === 0 ? prev : 0));
+    setTimeout(() => {
+      setOptionsUnrealizedUsd((prev) => (prev === 0 ? prev : 0));
+    }, 0);
   }, []);
 
   // Strict rule: NEVER hydrate active positions from cache or localStorage without live exchange validation
@@ -334,6 +408,16 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
 
   const [openOrders, setOpenOrdersState] = useState<any[]>([]);
   const [history, setHistoryState] = useState<ClosedTrade[]>([]);
+  const positionsRef = useRef<Position[]>(positions);
+  const historyRef = useRef<ClosedTrade[]>(history);
+
+  useEffect(() => {
+    positionsRef.current = positions;
+  }, [positions]);
+
+  useEffect(() => {
+    historyRef.current = history;
+  }, [history]);
 
   // In-memory Trade Journal metadata mapping (never persisted to localStorage)
   const [tradeJournalMap, setTradeJournalMap] = useState<Record<string, TradeJournalMetadata>>({});
@@ -457,19 +541,34 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
 
   const updatePositionStopLoss = useCallback((posIdOrSymbol: string, newStopLoss: number) => {
     const cleanSym = String(posIdOrSymbol || '').trim().toUpperCase();
+    const baseSym = cleanSym.replace(/USDT$/, 'USD');
     setPositionsState((prev) =>
       prev.map((p) => {
+        const pSym = String(p.symbol || '').trim().toUpperCase();
+        const pRaw = String(p.rawSymbol || p.product_symbol || '').trim().toUpperCase();
         const matches =
           p.id === posIdOrSymbol ||
-          p.symbol?.toUpperCase() === cleanSym ||
-          p.rawSymbol?.toUpperCase() === cleanSym ||
+          pSym === cleanSym ||
+          pRaw === cleanSym ||
+          pSym.replace(/USDT$/, 'USD') === baseSym ||
+          pRaw.replace(/USDT$/, 'USD') === baseSym ||
           (p.product_id && String(p.product_id) === posIdOrSymbol);
-        return matches ? { ...p, stopLoss: newStopLoss } : p;
+        if (!matches) return p;
+        const prevSl = Number(p.stopLoss || 0);
+        const monotonicSl =
+          prevSl > 0
+            ? p.side === 'SHORT'
+              ? Math.min(prevSl, newStopLoss)
+              : Math.max(prevSl, newStopLoss)
+            : newStopLoss;
+        return { ...p, stopLoss: +monotonicSl.toFixed(2), exchangeStopLoss: +monotonicSl.toFixed(2) };
       })
     );
   }, []);
 
   const [isSyncingLive, setIsSyncingLive] = useState<boolean>(false);
+  const hasCachedLiveWalletRef = useRef(false);
+  const consecutiveFailuresRef = useRef(0);
 
   const refreshLiveWalletAndPositions = useCallback(
     async (
@@ -488,20 +587,34 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
 
         if (walletResponse.status === 'success' && walletResponse.wallet) {
           const w = walletResponse.wallet as any;
-          setAvailableMargin(w.availableMarginUsd ?? w.availableMargin);
-          setAvailableBalance(w.availableBalance ?? w.availableMargin);
-          setTotalEquity(w.netEquityUsd ?? w.totalEquity);
-          setWalletBalance(w.walletBalanceUsd ?? w.walletBalance ?? w.totalEquity);
-          setMarginUsed(w.marginUsed);
-          setOpenPositionValueUsd(w.openPositionValueUsd ?? 0);
-          setWalletBalances(Array.isArray(w.balances) ? w.balances : []);
-          setWalletLastUpdated(w.timestamp || Date.now());
+          const nextEq = Number(w.netEquityUsd ?? w.totalEquity ?? 0);
+          const nextAvail = Number(w.availableMarginUsd ?? w.availableMargin ?? 0);
+          const nextBal = Number(w.walletBalanceUsd ?? w.walletBalance ?? nextEq);
+          const hasRows = Array.isArray(w.balances) && w.balances.length > 0;
+
+          if (hasRows || nextEq > 0 || nextAvail > 0) {
+            hasCachedLiveWalletRef.current = true;
+            setAvailableMargin(nextAvail);
+            setAvailableBalance(Number(w.availableBalance ?? nextAvail));
+            setTotalEquity(nextEq);
+            setWalletBalance(nextBal);
+            setMarginUsed(Number(w.marginUsed ?? 0));
+            setOpenPositionValueUsd(Number(w.openPositionValueUsd ?? 0));
+            if (hasRows) {
+              setWalletBalances(w.balances);
+            }
+            setWalletLastUpdated(w.timestamp || Date.now());
+          }
+          consecutiveFailuresRef.current = 0;
           setWalletDiagnosticError(null);
           if (typeof w.usdInrRate === 'number' && w.usdInrRate > 0) {
             setUsdInrRateState(w.usdInrRate);
           }
         } else if (walletResponse.diagnosticError && walletResponse.diagnosticError.code !== 'MISSING_API_CREDENTIALS') {
-          setWalletDiagnosticError(walletResponse.diagnosticError);
+          consecutiveFailuresRef.current += 1;
+          if (!hasCachedLiveWalletRef.current || consecutiveFailuresRef.current >= 3) {
+            setWalletDiagnosticError(walletResponse.diagnosticError);
+          }
         }
 
         if (positionsResponse.status === 'success' && Array.isArray(positionsResponse.positions)) {
@@ -509,122 +622,125 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
             (p) => !isExpiredOptionPosition(p) && Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
           );
 
-          setPositionsState((prevPositions) => {
-            const normSym = (s?: string) => String(s || '').toUpperCase().trim();
-            const closedPositions = prevPositions.filter((prevPos) => {
-              const prevSym = normSym(prevPos.product_symbol || prevPos.rawSymbol || prevPos.symbol);
-              const match = activeOnly.find((active) => {
-                const activeSym = normSym(active.product_symbol || active.rawSymbol || active.symbol);
-                return (
-                  (active.id && prevPos.id && active.id === prevPos.id) ||
-                  (activeSym && prevSym && activeSym === prevSym)
-                );
-              });
-              return !match || Math.abs(Number(match.size || (match as any).contracts || 0)) === 0;
+          const prevPositions = positionsRef.current;
+          const normSym = (s?: string) => String(s || '').toUpperCase().trim();
+          const closedPositions = prevPositions.filter((prevPos) => {
+            const prevSym = normSym(prevPos.product_symbol || prevPos.rawSymbol || prevPos.symbol);
+            const match = activeOnly.find((active) => {
+              const activeSym = normSym(active.product_symbol || active.rawSymbol || active.symbol);
+              return (
+                (active.id && prevPos.id && active.id === prevPos.id) ||
+                (activeSym && prevSym && activeSym === prevSym)
+              );
+            });
+            return !match || Math.abs(Number(match.size || (match as any).contracts || 0)) === 0;
+          });
+
+          positionsRef.current = activeOnly;
+          setPositionsState(activeOnly);
+
+          if (closedPositions.length > 0) {
+            const closedSyms = closedPositions.map((p) => p.rawSymbol || p.symbol).join(', ');
+            const mismatchAlertText =
+              `Position mismatch resolved: Delta Exchange India reported [${closedSyms}] closed (size === 0). Purged from in-memory state.`;
+            console.warn(`[Delta Reconciliation Mismatch] ${mismatchAlertText}`);
+            setPositionMismatchWarning(mismatchAlertText);
+            if (mismatchTimerRef.current) clearTimeout(mismatchTimerRef.current);
+            mismatchTimerRef.current = setTimeout(() => {
+              setPositionMismatchWarning(null);
+            }, 10000);
+
+            if (activeOnly.length === 0) {
+              setSniperUnrealizedUsd(0);
+              setOptionsUnrealizedUsd(0);
+            }
+
+            closedPositions.forEach((pos) => {
+              const sym = pos.rawSymbol || pos.symbol;
+              fetch('/api/delta/purge-stale-positions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ symbol: sym }),
+              }).catch(() => {});
             });
 
-            if (closedPositions.length > 0) {
-              const closedSyms = closedPositions.map((p) => p.rawSymbol || p.symbol).join(', ');
-              const mismatchAlertText =
-                `Position mismatch resolved: Delta Exchange India reported [${closedSyms}] closed (size === 0). Purged from in-memory state.`;
-              console.warn(`[Delta Reconciliation Mismatch] ${mismatchAlertText}`);
-              setPositionMismatchWarning(mismatchAlertText);
-              if (mismatchTimerRef.current) clearTimeout(mismatchTimerRef.current);
-              mismatchTimerRef.current = setTimeout(() => {
-                setPositionMismatchWarning(null);
-              }, 10000);
-
-              if (activeOnly.length === 0) {
-                setSniperUnrealizedUsd(0);
-                setOptionsUnrealizedUsd(0);
-              }
-
-              closedPositions.forEach((pos) => {
-                const sym = pos.rawSymbol || pos.symbol;
-                fetch('/api/delta/purge-stale-positions', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ symbol: sym }),
-                }).catch(() => {});
-              });
-
-              if (typeof window !== 'undefined') {
-                window.dispatchEvent(
-                  new CustomEvent('delta:position-mismatch-detected', {
-                    detail: {
-                      closedPositions,
-                      message: mismatchAlertText,
-                    },
-                  })
-                );
-              }
-
-              // Reconcile each closed position via /api/delta/reconcile-closed-position to cancel lingering brackets & fetch exact /v2/fills PnL
-              closedPositions.forEach((pos) => {
-                const reqHeaders: Record<string, string> = {
-                  'Content-Type': 'application/json',
-                  'x-admin-email': 'dhanrajk69@gmail.com',
-                };
-                if (effectiveCreds?.apiKey && effectiveCreds?.apiSecret) {
-                  reqHeaders['x-delta-api-key'] = effectiveCreds.apiKey;
-                  reqHeaders['x-delta-api-secret'] = effectiveCreds.apiSecret;
-                }
-                fetch('/api/delta/reconcile-closed-position', {
-                  method: 'POST',
-                  headers: reqHeaders,
-                  body: JSON.stringify({
-                    symbol: pos.rawSymbol || pos.symbol,
-                    productId: pos.product_id,
-                    entryPrice: pos.entryPrice,
-                    openedAt: pos.openedAt,
-                    fallbackPnlUsd: pos.unrealisedPnl || 0,
-                    side: pos.side,
-                    size: pos.size,
-                    cancelOpenBrackets: true,
-                  }),
-                  cache: 'no-store',
-                })
-                  .then((r) => (r.ok ? r.json() : null))
-                  .then((rec) => {
-                    if (rec?.success && rec?.closedTrade) {
-                      setHistoryState((prev) => {
-                        const targetId = rec.closedTrade.id;
-                        const without = prev.filter((t) => t.id !== targetId);
-                        const nextList = [rec.closedTrade, ...without];
-                        const realizedSum = +nextList.reduce((s, item) => s + Number(item.realisedPnl || 0), 0).toFixed(2);
-                        setBaseRealizedUsd(realizedSum);
-                        return nextList;
-                      });
-                    }
-                  })
-                  .catch(() => {});
-              });
-            }
-
             if (typeof window !== 'undefined') {
-              try {
-                window.dispatchEvent(
-                  new CustomEvent('delta:positions-reconciled', {
-                    detail: {
-                      activePositions: activeOnly,
-                      closedPositions,
-                    },
-                  })
-                );
-              } catch {}
+              window.dispatchEvent(
+                new CustomEvent('delta:position-mismatch-detected', {
+                  detail: {
+                    closedPositions,
+                    message: mismatchAlertText,
+                  },
+                })
+              );
             }
-            return activeOnly;
-          });
+
+            // Reconcile each closed position via /api/delta/reconcile-closed-position to cancel lingering brackets & fetch exact /v2/fills PnL
+            closedPositions.forEach((pos) => {
+              const reqHeaders: Record<string, string> = {
+                'Content-Type': 'application/json',
+                'x-admin-email': 'dhanrajk69@gmail.com',
+              };
+              if (effectiveCreds?.apiKey && effectiveCreds?.apiSecret) {
+                reqHeaders['x-delta-api-key'] = effectiveCreds.apiKey;
+                reqHeaders['x-delta-api-secret'] = effectiveCreds.apiSecret;
+              }
+              fetch('/api/delta/reconcile-closed-position', {
+                method: 'POST',
+                headers: reqHeaders,
+                body: JSON.stringify({
+                  symbol: pos.rawSymbol || pos.symbol,
+                  productId: pos.product_id,
+                  entryPrice: pos.entryPrice,
+                  openedAt: pos.openedAt,
+                  fallbackPnlUsd: pos.unrealisedPnl || 0,
+                  side: pos.side,
+                  size: pos.size,
+                  cancelOpenBrackets: true,
+                }),
+                cache: 'no-store',
+              })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((rec) => {
+                  if (rec?.success && rec?.closedTrade) {
+                    const targetId = rec.closedTrade.id;
+                    const without = historyRef.current.filter((t) => t.id !== targetId);
+                    const nextList = [rec.closedTrade, ...without];
+                    const realizedSum = +nextList.reduce((s, item) => s + Number(item.realisedPnl || 0), 0).toFixed(2);
+                    historyRef.current = nextList;
+                    setHistoryState(nextList);
+                    setBaseRealizedUsd(realizedSum);
+                  }
+                })
+                .catch(() => {});
+            });
+          }
+
+          if (typeof window !== 'undefined') {
+            try {
+              window.dispatchEvent(
+                new CustomEvent('delta:positions-reconciled', {
+                  detail: {
+                    activePositions: activeOnly,
+                    closedPositions,
+                  },
+                })
+              );
+            } catch {}
+          }
         }
 
         return result;
       } catch (err: any) {
-        const diag: DeltaWalletDiagnosticError = {
-          code: 'NETWORK_ERROR',
-          message: err?.message || 'Failed to reach /api/delta/wallet',
-          timestamp: Date.now(),
-        };
-        setWalletDiagnosticError(diag);
+        consecutiveFailuresRef.current += 1;
+        if (!hasCachedLiveWalletRef.current || consecutiveFailuresRef.current >= 3) {
+          const diag: DeltaWalletDiagnosticError = {
+            code: 'NETWORK_ERROR',
+            message: err?.message || 'Failed to reach /api/delta/wallet',
+            timestamp: Date.now(),
+          };
+          setWalletDiagnosticError(diag);
+        }
         return null;
       } finally {
         setIsSyncingLive(false);
@@ -633,32 +749,55 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
     []
   );
 
+  const isSyncingInFlightRef = useRef(false);
+  const optionConsecutiveZeroChecksRef = useRef<Map<string, number>>(new Map());
+
   // Full Authoritative REST Resync (/v2/positions/margined, /v2/orders?state=open, /v2/fills, /v2/wallet/balances)
   // Overwrites in-memory positions, openOrders, fills history, realized PnL, and wallet cleanly on mount & WS reconnect
   const resyncAuthoritativeState = useCallback(async () => {
+    if (isSyncingInFlightRef.current) return;
+    isSyncingInFlightRef.current = true;
     const creds = getStoredDeltaCredentials();
     setIsSyncingLive(true);
     try {
       const snapshot = await fetchDeltaAuthoritativeResync(creds);
-      if (!snapshot || !snapshot.authenticated) {
-        // Fall back to standard wallet+positions check if unauthenticated
-        await refreshLiveWalletAndPositions(creds);
+      if (!snapshot || !snapshot.authenticated || !snapshot.success) {
+        consecutiveFailuresRef.current += 1;
+        if (consecutiveFailuresRef.current >= 3) {
+          await refreshLiveWalletAndPositions(creds);
+        }
         return;
       }
+      consecutiveFailuresRef.current = 0;
 
       if (snapshot.wallet) {
         const w = snapshot.wallet;
-        setAvailableMargin(w.availableMarginUsd ?? w.availableMargin ?? 0);
-        setAvailableBalance(w.availableBalance ?? w.availableMargin ?? 0);
-        setTotalEquity(w.netEquityUsd ?? w.totalEquity ?? 0);
-        setWalletBalance(w.walletBalanceUsd ?? w.walletBalance ?? w.totalEquity ?? 0);
-        setMarginUsed(w.marginUsed ?? 0);
-        setOpenPositionValueUsd(w.openPositionValueUsd ?? 0);
-        setWalletBalances(Array.isArray(w.balances) ? w.balances : []);
-        setWalletLastUpdated(Date.now());
+        const nextEq = Number(w.netEquityUsd ?? w.totalEquity ?? 0);
+        const nextAvail = Number(w.availableMarginUsd ?? w.availableMargin ?? 0);
+        const nextBal = Number(w.walletBalanceUsd ?? w.walletBalance ?? nextEq);
+        const hasRows = Array.isArray(w.balances) && w.balances.length > 0;
+
+        if (hasRows || nextEq > 0 || nextAvail > 0) {
+          hasCachedLiveWalletRef.current = true;
+          setAvailableMargin(nextAvail);
+          setAvailableBalance(Number(w.availableBalance ?? nextAvail));
+          setTotalEquity(nextEq);
+          setWalletBalance(nextBal);
+          setMarginUsed(Number(w.marginUsed ?? 0));
+          setOpenPositionValueUsd(Number(w.openPositionValueUsd ?? 0));
+          if (hasRows) {
+            setWalletBalances(w.balances);
+          }
+          setWalletLastUpdated(Date.now());
+        }
+      }
+      if (snapshot.diagnosticError && snapshot.diagnosticError.code !== 'MISSING_API_CREDENTIALS') {
+        consecutiveFailuresRef.current += 1;
+        if (!hasCachedLiveWalletRef.current || consecutiveFailuresRef.current >= 3) {
+          setWalletDiagnosticError(snapshot.diagnosticError);
+        }
+      } else if (snapshot.wallet) {
         setWalletDiagnosticError(null);
-      } else if (snapshot.diagnosticError && snapshot.diagnosticError.code !== 'MISSING_API_CREDENTIALS') {
-        setWalletDiagnosticError(snapshot.diagnosticError);
       }
 
       if (typeof snapshot.usdInrRate === 'number' && snapshot.usdInrRate > 0) {
@@ -684,9 +823,17 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
         return freshOpenOrders;
       });
 
-      // Overwrite fills & Booked Profit (Realized P&L) cleanly from Delta Exchange /v2/fills
-      if (Array.isArray(snapshot.fills)) {
-        const mappedFills = snapshot.fills as ClosedTrade[];
+      // Overwrite fills & Booked Profit (Realized P&L) cleanly from Delta Exchange /v2/fills + /v2/orders/history
+      let mappedFills: ClosedTrade[] = Array.isArray(snapshot.fills)
+        ? (snapshot.fills as ClosedTrade[])
+        : [];
+      if (mappedFills.length === 0) {
+        const directHistory = await fetchDeltaTradeHistory(creds).catch(() => null);
+        if (directHistory && directHistory.success && Array.isArray(directHistory.tradeHistory) && directHistory.tradeHistory.length > 0) {
+          mappedFills = directHistory.tradeHistory as ClosedTrade[];
+        }
+      }
+      if (mappedFills.length > 0) {
         setHistoryState(mappedFills);
         const totalBookedUsd = +mappedFills
           .reduce((sum, f) => sum + Number(f.realisedPnl || 0), 0)
@@ -705,67 +852,110 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
         }
       }
 
-      // Reconcile & overwrite open positions cleanly
-      setPositionsState((prevPositions) => {
-        const normSym = (s?: string) => String(s || '').toUpperCase().trim();
-        const closedPositions = prevPositions.filter((prevPos) => {
-          const prevSym = normSym(prevPos.product_symbol || prevPos.rawSymbol || prevPos.symbol);
-          const match = activeOnly.find((active) => {
-            const activeSym = normSym(active.product_symbol || active.rawSymbol || active.symbol);
-            return (
-              (active.id && prevPos.id && active.id === prevPos.id) ||
-              (activeSym && prevSym && activeSym === prevSym)
-            );
-          });
-          return !match || Math.abs(Number(match.size || (match as any).contracts || 0)) === 0;
+      // Reconcile & overwrite open positions cleanly (outside state updater to prevent setState-in-render)
+      // For option symbols (P-BTC-..., C-BTC-..., P-ETH-..., C-ETH-...), enforce 20-second post-fill grace period
+      // and require 3 consecutive confirmed 0-size checks before marking an option leg closed.
+      const OPTION_SYM_RE = /^(?:C|P)-[A-Z0-9]+-/i;
+      const OPTION_GRACE_MS = 20_000;
+      const OPTION_CONSECUTIVE_ZEROS = 3;
+      const nowReconcileMs = Date.now();
+      const prevPositions = positionsRef.current;
+      const normSym = (s?: string) => String(s || '').toUpperCase().trim();
+      const retainedGraceOptions: Position[] = [];
+
+      const closedPositions = prevPositions.filter((prevPos) => {
+        const prevSym = normSym(prevPos.product_symbol || prevPos.rawSymbol || prevPos.symbol);
+        const match = activeOnly.find((active) => {
+          const activeSym = normSym(active.product_symbol || active.rawSymbol || active.symbol);
+          return (
+            (active.id && prevPos.id && active.id === prevPos.id) ||
+            (activeSym && prevSym && activeSym === prevSym)
+          );
         });
+        const isStillOpen = Boolean(match && Math.abs(Number(match.size || (match as any).contracts || 0)) > 0);
+        if (isStillOpen) {
+          if (prevSym) optionConsecutiveZeroChecksRef.current.delete(prevSym);
+          return false;
+        }
 
-        if (closedPositions.length > 0) {
-          const closedSyms = closedPositions.map((p) => p.rawSymbol || p.symbol).join(', ');
-          const mismatchMsg = `Position mismatch resolved: Delta Exchange India reported [${closedSyms}] closed/omitted. Purged immediately.`;
-          console.warn(`[Delta Reconciliation Mismatch] ${mismatchMsg}`);
-          setPositionMismatchWarning(mismatchMsg);
-          if (mismatchTimerRef.current) clearTimeout(mismatchTimerRef.current);
-          mismatchTimerRef.current = setTimeout(() => setPositionMismatchWarning(null), 10000);
-
-          if (activeOnly.length === 0) {
-            setSniperUnrealizedUsd(0);
-            setOptionsUnrealizedUsd(0);
+        const isOptionPos =
+          OPTION_SYM_RE.test(prevSym) ||
+          String((prevPos as any).contract_type || '').toLowerCase().includes('option');
+        if (isOptionPos && prevSym) {
+          const openedAtMs = Number(prevPos.openedAt || 0);
+          if (openedAtMs > 0 && nowReconcileMs - openedAtMs < OPTION_GRACE_MS) {
+            optionConsecutiveZeroChecksRef.current.delete(prevSym);
+            retainedGraceOptions.push(prevPos);
+            return false;
           }
-
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(
-              new CustomEvent('delta:position-mismatch-detected', {
-                detail: { closedPositions, message: mismatchMsg },
-              })
-            );
+          const nextMissingCount = (optionConsecutiveZeroChecksRef.current.get(prevSym) || 0) + 1;
+          if (nextMissingCount < OPTION_CONSECUTIVE_ZEROS) {
+            optionConsecutiveZeroChecksRef.current.set(prevSym, nextMissingCount);
+            retainedGraceOptions.push(prevPos);
+            return false;
           }
-        } else if (activeOnly.length === 0) {
+          optionConsecutiveZeroChecksRef.current.delete(prevSym);
+        }
+        return true;
+      });
+
+      const mergedActiveOnly =
+        retainedGraceOptions.length > 0 ? [...activeOnly, ...retainedGraceOptions] : activeOnly;
+      positionsRef.current = mergedActiveOnly;
+      setPositionsState(mergedActiveOnly);
+
+      if (closedPositions.length > 0) {
+        const closedSyms = closedPositions.map((p) => p.rawSymbol || p.symbol).join(', ');
+        const mismatchMsg = `Position mismatch resolved: Delta Exchange India reported [${closedSyms}] closed/omitted. Purged immediately.`;
+        console.warn(`[Delta Reconciliation Mismatch] ${mismatchMsg}`);
+        setPositionMismatchWarning(mismatchMsg);
+        if (mismatchTimerRef.current) clearTimeout(mismatchTimerRef.current);
+        mismatchTimerRef.current = setTimeout(() => setPositionMismatchWarning(null), 10000);
+
+        if (activeOnly.length === 0) {
           setSniperUnrealizedUsd(0);
           setOptionsUnrealizedUsd(0);
         }
 
         if (typeof window !== 'undefined') {
           window.dispatchEvent(
-            new CustomEvent('delta:positions-reconciled', {
-              detail: { activePositions: activeOnly, closedPositions },
+            new CustomEvent('delta:position-mismatch-detected', {
+              detail: { closedPositions, message: mismatchMsg },
             })
           );
         }
-        return activeOnly;
-      });
+      } else if (activeOnly.length === 0) {
+        setSniperUnrealizedUsd(0);
+        setOptionsUnrealizedUsd(0);
+      }
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('delta:positions-reconciled', {
+            detail: { activePositions: activeOnly, closedPositions },
+          })
+        );
+      }
+    } catch (err: any) {
+      consecutiveFailuresRef.current += 1;
     } finally {
+      isSyncingInFlightRef.current = false;
       setIsSyncingLive(false);
     }
   }, [refreshLiveWalletAndPositions]);
 
-  // Lightweight 5-second REST reconciliation check alongside WebSocket feed
+  // WebSocket-first live updates; background REST reconciliation spaced every 15 seconds (manual Sync Now remains instant)
   useEffect(() => {
-    void resyncAuthoritativeState();
+    const t = setTimeout(() => {
+      void resyncAuthoritativeState();
+    }, 0);
     const timer = setInterval(() => {
       void resyncAuthoritativeState();
-    }, 5000);
-    return () => clearInterval(timer);
+    }, 15000);
+    return () => {
+      clearTimeout(t);
+      clearInterval(timer);
+    };
   }, [resyncAuthoritativeState]);
 
   // Real-time WebSocket stream handlers (wss://socket.india.delta.exchange) + full REST resync on WS reconnect
@@ -787,114 +977,115 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
 
       if (items.length === 0) return;
 
-      setPositionsState((prev) => {
-        let next = [...prev];
-        const newlyClosed: Position[] = [];
-        const norm = (s?: string) => String(s || '').toUpperCase().trim();
+      const next = [...positionsRef.current];
+      const newlyClosed: Position[] = [];
+      const norm = (s?: string) => String(s || '').toUpperCase().trim();
 
-        for (const raw of items) {
-          const rawSym = norm(raw.product_symbol || raw.symbol);
-          const prodId = raw.product_id ? Number(raw.product_id) : undefined;
-          const signedContracts = Number(raw.size ?? 0);
+      for (const raw of items) {
+        const rawSym = norm(raw.product_symbol || raw.symbol);
+        const prodId = raw.product_id ? Number(raw.product_id) : undefined;
+        const signedContracts = Number(raw.size ?? 0);
 
-          const matchIdx = next.findIndex((p) => {
-            const pSym = norm(p.product_symbol || p.rawSymbol || p.symbol);
-            return (prodId && p.product_id === prodId) || (rawSym && (pSym === rawSym || pSym === `${rawSym}T`));
-          });
+        const matchIdx = next.findIndex((p) => {
+          const pSym = norm(p.product_symbol || p.rawSymbol || p.symbol);
+          return (prodId && p.product_id === prodId) || (rawSym && (pSym === rawSym || pSym === `${rawSym}T`));
+        });
 
-          if (!Number.isFinite(signedContracts) || Math.abs(signedContracts) === 0 || raw.action === 'delete') {
-            if (matchIdx !== -1) {
-              const removed = next[matchIdx];
-              newlyClosed.push(removed);
-              next.splice(matchIdx, 1);
-              console.warn(
-                `[Delta WS Position Closed] ${rawSym || removed.symbol} reported size === 0 on WebSocket. Purged immediately.`
-              );
-            }
+        if (!Number.isFinite(signedContracts) || Math.abs(signedContracts) === 0 || raw.action === 'delete') {
+          if (matchIdx !== -1) {
+            const removed = next[matchIdx];
+            newlyClosed.push(removed);
+            next.splice(matchIdx, 1);
+            console.warn(
+              `[Delta WS Position Closed] ${rawSym || removed.symbol} reported size === 0 on WebSocket. Purged immediately.`
+            );
+          }
+        } else {
+          const isOpt = rawSym.startsWith('C-') || rawSym.startsWith('P-');
+          const cVal = Number(
+            raw.contract_value ||
+              (rawSym.includes('BTC') ? 0.001 : rawSym.includes('ETH') ? 0.01 : rawSym.includes('DOGE') ? 100 : 1)
+          );
+          const absContracts = Math.abs(signedContracts);
+          const coinSize = isOpt ? absContracts : +(absContracts * cVal).toFixed(6);
+          const side: 'LONG' | 'SHORT' = signedContracts < 0 ? 'SHORT' : 'LONG';
+          const entryPx = Number(raw.entry_price ?? (matchIdx !== -1 ? next[matchIdx].entryPrice : 0));
+          const markPx = Number(raw.mark_price ?? (matchIdx !== -1 ? next[matchIdx].markPrice : entryPx));
+          const sideDiff = side === 'SHORT' ? entryPx - markPx : markPx - entryPx;
+          const absQty = isOpt ? absContracts * cVal : Math.abs(coinSize);
+          const uPnl =
+            raw.unrealized_pnl !== undefined && Number.isFinite(Number(raw.unrealized_pnl))
+              ? Number(raw.unrealized_pnl)
+              : entryPx > 0 && markPx > 0
+              ? +(sideDiff * absQty).toFixed(4)
+              : 0;
+
+          const updatedPos: Position = {
+            ...(matchIdx !== -1 ? next[matchIdx] : ({} as Position)),
+            id: prodId ? String(prodId) : rawSym,
+            product_id: prodId,
+            symbol: isOpt ? rawSym : rawSym.endsWith('USD') ? `${rawSym}T` : rawSym,
+            rawSymbol: rawSym,
+            product_symbol: rawSym,
+            contract_type: isOpt
+              ? rawSym.startsWith('C-')
+                ? 'call_options'
+                : 'put_options'
+              : 'perpetual_futures',
+            side,
+            size: coinSize,
+            signedSize: signedContracts,
+            contracts: absContracts,
+            contractValue: cVal,
+            entryPrice: entryPx,
+            entry_price: entryPx,
+            markPrice: markPx,
+            mark_price: markPx,
+            liquidationPrice: Number(raw.liquidation_price ?? (matchIdx !== -1 ? next[matchIdx].liquidationPrice : 0)),
+            leverage: Number(raw.leverage ?? (matchIdx !== -1 ? next[matchIdx].leverage : 10)),
+            margin: Number(raw.margin ?? (matchIdx !== -1 ? next[matchIdx].margin : 0)),
+            unrealisedPnl: +uPnl.toFixed(4),
+            unrealized_pnl: +uPnl.toFixed(4),
+            unrealisedPnlPercent:
+              Number(raw.margin || 0) > 0 ? +((uPnl / Number(raw.margin)) * 100).toFixed(2) : 0,
+            openedAt: matchIdx !== -1 ? next[matchIdx].openedAt : Date.now(),
+            strategy: matchIdx !== -1 ? next[matchIdx].strategy : 'Delta Exchange Live',
+            mode: 'LIVE',
+          };
+
+          if (matchIdx !== -1) {
+            next[matchIdx] = updatedPos;
           } else {
-            const isOpt = rawSym.startsWith('C-') || rawSym.startsWith('P-');
-            const cVal = Number(
-              raw.contract_value ||
-                (rawSym.includes('BTC') ? 0.001 : rawSym.includes('ETH') ? 0.01 : rawSym.includes('DOGE') ? 100 : 1)
-            );
-            const absContracts = Math.abs(signedContracts);
-            const coinSize = isOpt ? absContracts : +(absContracts * cVal).toFixed(6);
-            const side: 'LONG' | 'SHORT' = signedContracts < 0 ? 'SHORT' : 'LONG';
-            const entryPx = Number(raw.entry_price ?? (matchIdx !== -1 ? next[matchIdx].entryPrice : 0));
-            const markPx = Number(raw.mark_price ?? (matchIdx !== -1 ? next[matchIdx].markPrice : entryPx));
-            const signedCoin = isOpt ? signedContracts * cVal : side === 'SHORT' ? -coinSize : coinSize;
-            const uPnl =
-              raw.unrealized_pnl !== undefined && Number.isFinite(Number(raw.unrealized_pnl))
-                ? Number(raw.unrealized_pnl)
-                : entryPx > 0 && markPx > 0
-                ? +((markPx - entryPx) * signedCoin).toFixed(4)
-                : 0;
-
-            const updatedPos: Position = {
-              ...(matchIdx !== -1 ? next[matchIdx] : ({} as Position)),
-              id: prodId ? String(prodId) : rawSym,
-              product_id: prodId,
-              symbol: isOpt ? rawSym : rawSym.endsWith('USD') ? `${rawSym}T` : rawSym,
-              rawSymbol: rawSym,
-              product_symbol: rawSym,
-              contract_type: isOpt
-                ? rawSym.startsWith('C-')
-                  ? 'call_options'
-                  : 'put_options'
-                : 'perpetual_futures',
-              side,
-              size: coinSize,
-              signedSize: signedContracts,
-              contracts: absContracts,
-              contractValue: cVal,
-              entryPrice: entryPx,
-              entry_price: entryPx,
-              markPrice: markPx,
-              mark_price: markPx,
-              liquidationPrice: Number(raw.liquidation_price ?? (matchIdx !== -1 ? next[matchIdx].liquidationPrice : 0)),
-              leverage: Number(raw.leverage ?? (matchIdx !== -1 ? next[matchIdx].leverage : 10)),
-              margin: Number(raw.margin ?? (matchIdx !== -1 ? next[matchIdx].margin : 0)),
-              unrealisedPnl: +uPnl.toFixed(4),
-              unrealized_pnl: +uPnl.toFixed(4),
-              unrealisedPnlPercent:
-                Number(raw.margin || 0) > 0 ? +((uPnl / Number(raw.margin)) * 100).toFixed(2) : 0,
-              openedAt: matchIdx !== -1 ? next[matchIdx].openedAt : Date.now(),
-              strategy: matchIdx !== -1 ? next[matchIdx].strategy : 'Delta Exchange Live',
-              mode: 'LIVE',
-            };
-
-            if (matchIdx !== -1) {
-              next[matchIdx] = updatedPos;
-            } else {
-              next.push(updatedPos);
-            }
+            next.push(updatedPos);
           }
         }
+      }
 
-        if (newlyClosed.length > 0) {
-          if (next.length === 0) {
-            setSniperUnrealizedUsd(0);
-            setOptionsUnrealizedUsd(0);
-          }
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(
-              new CustomEvent('delta:position-mismatch-detected', {
-                detail: {
-                  closedPositions: newlyClosed,
-                  message: 'Position closed on Delta Exchange India (WebSocket size === 0).',
-                },
-              })
-            );
-            window.dispatchEvent(
-              new CustomEvent('delta:positions-reconciled', {
-                detail: { activePositions: next, closedPositions: newlyClosed },
-              })
-            );
-          }
-          void resyncAuthoritativeState();
+      positionsRef.current = next;
+      setPositionsState(next);
+
+      if (newlyClosed.length > 0) {
+        if (next.length === 0) {
+          setSniperUnrealizedUsd(0);
+          setOptionsUnrealizedUsd(0);
         }
-        return next;
-      });
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('delta:position-mismatch-detected', {
+              detail: {
+                closedPositions: newlyClosed,
+                message: 'Position closed on Delta Exchange India (WebSocket size === 0).',
+              },
+            })
+          );
+          window.dispatchEvent(
+            new CustomEvent('delta:positions-reconciled', {
+              detail: { activePositions: next, closedPositions: newlyClosed },
+            })
+          );
+        }
+        void resyncAuthoritativeState();
+      }
     };
 
     const handleWsOrders = (e: any) => {
@@ -977,16 +1168,13 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
           const cVal = Number(p.contractValue || (pSym.includes('BTC') ? 0.001 : pSym.includes('ETH') ? 0.01 : 1));
           let nextUpnl = p.unrealisedPnl || 0;
           if (entryPx > 0) {
+            const sideDiff = p.side === 'SHORT' ? entryPx - tickMark : tickMark - entryPx;
             if (isOpt) {
               const contractsCount = Math.abs(Number(p.contracts || p.size || 0));
-              const signedCoin = (p.side === 'SHORT' ? -contractsCount : contractsCount) * cVal;
-              nextUpnl = +((tickMark - entryPx) * signedCoin).toFixed(4);
+              nextUpnl = +(sideDiff * contractsCount * cVal).toFixed(4);
             } else {
               const absCoinSize = Math.abs(Number(p.size || 0));
-              nextUpnl =
-                p.side === 'LONG'
-                  ? +((tickMark - entryPx) * absCoinSize).toFixed(4)
-                  : +((entryPx - tickMark) * absCoinSize).toFixed(4);
+              nextUpnl = +(sideDiff * absCoinSize).toFixed(4);
             }
           }
           const nextUpnlPct = p.margin > 0 ? +((nextUpnl / p.margin) * 100).toFixed(2) : p.unrealisedPnlPercent;
@@ -1022,17 +1210,21 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
     };
   }, [resyncAuthoritativeState]);
 
-  // Immediate Ratchet Breakeven Stop-Loss update listener
+  // Immediate Ratchet Breakeven / Exchange-Confirmed Stop-Loss update listener
   useEffect(() => {
     const handleSlUpdate = (e: any) => {
       const sym = e?.detail?.symbol;
-      const newSl = e?.detail?.newStopLoss;
+      const newSl = e?.detail?.confirmedStopLoss ?? e?.detail?.newStopLoss ?? e?.detail?.lockedStopLoss;
       if (sym && typeof newSl === 'number' && Number.isFinite(newSl) && newSl > 0) {
         updatePositionStopLoss(sym, newSl);
       }
     };
     window.addEventListener('delta:update-position-sl', handleSlUpdate);
-    return () => window.removeEventListener('delta:update-position-sl', handleSlUpdate);
+    window.addEventListener('delta:sl-ratchet-synced', handleSlUpdate);
+    return () => {
+      window.removeEventListener('delta:update-position-sl', handleSlUpdate);
+      window.removeEventListener('delta:sl-ratchet-synced', handleSlUpdate);
+    };
   }, [updatePositionStopLoss]);
 
   const syncNow = useCallback(async () => {
@@ -1164,19 +1356,14 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
     optionsRealizedPnlUsd
   ).toFixed(2);
 
-  const totalPortfolioRealizedPnlInr = +(
-    baseRealizedPnlInr +
-    sniperRealizedPnlInr +
-    optionsRealizedPnlInr
-  ).toFixed(2);
+  // Derive INR strictly from ONE signed USD float so INR & USD signs never diverge
+  const totalPortfolioRealizedPnlInr = +(totalPortfolioRealizedPnlUsd * usdInrRate).toFixed(2);
 
   const totalPortfolioNetPnlUsd = +(
     totalPortfolioUnrealizedPnlUsd + totalPortfolioRealizedPnlUsd
   ).toFixed(2);
 
-  const totalPortfolioNetPnlInr = +(
-    totalPortfolioUnrealizedPnlInr + totalPortfolioRealizedPnlInr
-  ).toFixed(2);
+  const totalPortfolioNetPnlInr = +(totalPortfolioNetPnlUsd * usdInrRate).toFixed(2);
 
   const value = useMemo<PortfolioContextType>(
     () => ({
@@ -1223,6 +1410,15 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
       tradeJournalMap,
 
       usdInrRate,
+      netPnl30dUsd,
+      netPnl30dInr,
+      grossRealizedPnlUsd,
+      totalFeesUsd,
+      totalFills30d,
+      winRatePct,
+      historicalPnl,
+      refreshPnl30d,
+      refreshHistoricalPnl,
 
       setSniperPnl,
       setOptionsPnl,
@@ -1300,6 +1496,8 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
       updatePositionStopLoss,
       positionMismatchWarning,
       clearPositionMismatchWarning,
+      historicalPnl,
+      refreshHistoricalPnl,
     ]
   );
 
@@ -1308,5 +1506,5 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
 
 export const usePortfolio = (): PortfolioContextType => {
   const context = useContext(PortfolioContext);
-  return context || defaultState;
+  return context || getDefaultPortfolioState();
 };

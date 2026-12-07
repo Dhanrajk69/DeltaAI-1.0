@@ -28,8 +28,9 @@ import {
 type HistoricalSymbol = 'BTCUSD' | 'ETHUSD' | 'SOLUSD' | 'XRPUSD' | 'DOGEUSD' | 'AVAXUSD';
 type HistoricalTimeframe = '5m' | '15m' | '1h' | '4h';
 type StrategyMode =
-  | 'CAMARILLA_CPR_SNIPER'
-  | 'AI_MATRIX_CONSENSUS'
+  | 'AI_AUTO_REGIME_ROUTER'
+  | 'UNIFIED_MTF_PULLBACK'
+  | 'CAMARILLA_SNAPBACK_25'
   | 'EMA_9_21_MOMENTUM_5M'
   | 'WAREHOUSE_SIGNALS_REPLAY';
 
@@ -45,7 +46,8 @@ interface BacktestTradeRow {
   id: string;
   symbol: string;
   side: 'LONG' | 'SHORT';
-  strategyMode: StrategyMode;
+  strategyMode: StrategyMode | string;
+  executedStrategyLabel?: string;
   entryTime: number;
   exitTime: number;
   entryTimeIso: string;
@@ -144,19 +146,24 @@ const DATE_RANGES: Array<{ days: number; label: string }> = [
 
 const STRATEGY_MODES: Array<{ value: StrategyMode; label: string; desc: string }> = [
   {
-    value: 'CAMARILLA_CPR_SNIPER',
-    label: 'Camarilla CPR Sniper',
-    desc: 'H4/L4 breakout + CPR width regime + VWAP & EMA9/20 alignment',
+    value: 'AI_AUTO_REGIME_ROUTER',
+    label: 'AI Auto-Regime Router (All 3 Strategies)',
+    desc: 'Dynamically routes each historical bar to the highest-scoring strategy ($50 MTF, $25 Camarilla, or $15 EMA) using exact live suitability scores & 10% hysteresis rule',
+  },
+  {
+    value: 'UNIFIED_MTF_PULLBACK',
+    label: '$50 Target · 15m MTF Pullback',
+    desc: '15m EMA50 + VWAP trend alignment + 5m EMA9/21 pullback entries · Max(2.2 * atr5m, price * 0.0085) SL · 4-Stage Profit Ladder with BE ratchet at +0.75R',
+  },
+  {
+    value: 'CAMARILLA_SNAPBACK_25',
+    label: '$25 Target · Camarilla Snapback',
+    desc: 'Range/wide-CPR mean-reversion (ADX < 20 or 1D CPR > 0.75%) · Fades L3/L4/PDL (RSI <= 32) & H3/H4/PDH/Virgin CPR (RSI >= 68) · 0.5 * atr5m SL, TP1 @ VWAP/EMA21 (BE+Fees), TP2 @ Central Pivot P',
   },
   {
     value: 'EMA_9_21_MOMENTUM_5M',
-    label: 'EMA 9/21 Momentum Cross (5m Sniper)',
-    desc: '5m bar-close EMA 9/21 cross + EMA21 slope + VWAP & 15m EMA50 + ADX>=20 · 1.2x ATR SL, 60% @ +100pt (0.0236% maker incl. GST), Entry±$35 BE, 40% EMA21 -> +220pt',
-  },
-  {
-    value: 'AI_MATRIX_CONSENSUS',
-    label: 'AI Matrix Consensus',
-    desc: 'EMA 9/20/50 trend stack + VWAP pullback reclaim + RSI & ATR risk sizing',
+    label: '$15 Target · 5m EMA 9/21 Cross',
+    desc: 'Closed 5m bar EMA 9/21 crossover entries (ADX >= 20, 1.3x volume, 1D CPR <= 0.45%) · 1.2 * atr5m SL, 60% @ +100pt (BE+Fees), 40% -> +220pt',
   },
   {
     value: 'WAREHOUSE_SIGNALS_REPLAY',
@@ -177,9 +184,9 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
   exchangeRate,
 }) => {
   const [symbol, setSymbol] = useState<HistoricalSymbol>('BTCUSD');
-  const [timeframe, setTimeframe] = useState<HistoricalTimeframe>('15m');
+  const [timeframe, setTimeframe] = useState<HistoricalTimeframe>('5m');
   const [days, setDays] = useState<number>(14);
-  const [strategyMode, setStrategyMode] = useState<StrategyMode>('CAMARILLA_CPR_SNIPER');
+  const [strategyMode, setStrategyMode] = useState<StrategyMode>('AI_AUTO_REGIME_ROUTER');
   const [initialCapitalUsd, setInitialCapitalUsd] = useState<number>(1000);
   const [leverage, setLeverage] = useState<number>(10);
 
@@ -432,8 +439,14 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
             onChange={(e) => {
               const nextMode = e.target.value as StrategyMode;
               setStrategyMode(nextMode);
-              if (nextMode === 'EMA_9_21_MOMENTUM_5M') {
+              if (
+                nextMode === 'EMA_9_21_MOMENTUM_5M' ||
+                nextMode === 'CAMARILLA_SNAPBACK_25' ||
+                nextMode === 'AI_AUTO_REGIME_ROUTER'
+              ) {
                 setTimeframe('5m');
+              } else if (nextMode === 'UNIFIED_MTF_PULLBACK') {
+                setTimeframe('15m');
               }
             }}
             className="w-full bg-slate-900 border border-slate-700 rounded-md px-2.5 py-1.5 text-xs font-semibold text-slate-100 focus:outline-none focus:border-cyan-500"
@@ -785,6 +798,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                   <thead className="sticky top-0 bg-slate-900/95 text-[10px] font-semibold uppercase tracking-wider text-slate-400 border-b border-slate-800">
                     <tr>
                       <th className="py-2 px-2.5">Entry / Exit (UTC)</th>
+                      <th className="py-2 px-2.5">Strategy</th>
                       <th className="py-2 px-2.5">Side</th>
                       <th className="py-2 px-2.5 text-right">Entry</th>
                       <th className="py-2 px-2.5 text-right">Exit</th>
@@ -802,6 +816,23 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                       .slice(0, 120)
                       .map((tr) => {
                         const isWin = tr.netPnlUsd > 0;
+                        const stratLabel =
+                          tr.executedStrategyLabel ||
+                          (tr.strategyMode === 'CAMARILLA_SNAPBACK_25'
+                            ? '$25 Target · Camarilla'
+                            : tr.strategyMode === 'EMA_9_21_MOMENTUM_5M'
+                            ? '$15 Target · 5m EMA'
+                            : tr.strategyMode === 'WAREHOUSE_SIGNALS_REPLAY'
+                            ? 'Warehouse Signal'
+                            : '$50 Target · 15m MTF');
+                        const stratBadgeStyle = stratLabel.includes('$50')
+                          ? 'bg-cyan-950/80 text-cyan-300 border-cyan-500/50'
+                          : stratLabel.includes('$25')
+                          ? 'bg-violet-950/80 text-violet-300 border-violet-500/50'
+                          : stratLabel.includes('$15')
+                          ? 'bg-amber-950/80 text-amber-300 border-amber-500/50'
+                          : 'bg-slate-800 text-slate-300 border-slate-700';
+
                         return (
                           <tr key={tr.id} className="hover:bg-slate-900/70 transition-colors">
                             <td className="py-1.5 px-2.5 text-slate-300 whitespace-nowrap">
@@ -809,6 +840,13 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                               <div className="text-[10px] text-slate-500">
                                 → {formatCompactUtc(tr.exitTimeIso)}
                               </div>
+                            </td>
+                            <td className="py-1.5 px-2.5 whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold border ${stratBadgeStyle}`}
+                              >
+                                {stratLabel}
+                              </span>
                             </td>
                             <td className="py-1.5 px-2.5">
                               <span

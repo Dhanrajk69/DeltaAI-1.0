@@ -10,6 +10,7 @@ export function getMarketTicker(
   symbol: string | undefined
 ): MarketTicker {
   const sym = symbol || 'BTCUSDT';
+
   if (markets) {
     // 1. Direct match
     if (markets[sym] && typeof markets[sym].markPrice === 'number' && markets[sym].markPrice > 0) {
@@ -34,7 +35,8 @@ export function getMarketTicker(
   // Baseline institutional fallback if markets dictionary has not arrived yet
   const isEth = sym.includes('ETH');
   const isSol = sym.includes('SOL');
-  const defaultMark = isEth ? 2405.50 : isSol ? 102.50 : 64620.00;
+  const isPaxg = sym.includes('PAXG');
+  const defaultMark = isPaxg ? 3656.50 : isEth ? 2405.50 : isSol ? 102.50 : 64620.00;
 
   return {
     symbol: sym,
@@ -147,7 +149,10 @@ export function formatInrFirstPnl(
   usdText: string;
   combined: string;
   isPositive: boolean;
+  isNegative: boolean;
   isZero: boolean;
+  sentimentClass: string;
+  badgeClass: string;
   inrAmount: number;
 } {
   const showPlus = options?.showPlusSign ?? true;
@@ -156,8 +161,9 @@ export function formatInrFirstPnl(
   const safeRate = Number.isFinite(usdInrRate) && usdInrRate > 0 ? usdInrRate : 85.0;
   const inrAmount = +(safeUsd * safeRate).toFixed(2);
 
-  const isZero = Math.abs(inrAmount) < 0.01 && Math.abs(safeUsd) < 0.0001;
-  const isPositive = safeUsd >= 0;
+  const isZero = safeUsd === 0 || Object.is(safeUsd, -0);
+  const isPositive = safeUsd > 0;
+  const isNegative = safeUsd < 0;
   const sign = isZero ? '' : isPositive ? (showPlus ? '+' : '') : '-';
 
   const absInrFormatted = Math.abs(inrAmount).toLocaleString('en-IN', {
@@ -175,12 +181,27 @@ export function formatInrFirstPnl(
   const approxPrefix = showApprox ? '≈ ' : '';
   const usdText = `${approxPrefix}${usdSign}$${absUsdFormatted}`;
 
+  const sentimentClass = isPositive
+    ? 'text-emerald-400'
+    : isNegative
+    ? 'text-rose-400'
+    : 'text-slate-300';
+
+  const badgeClass = isPositive
+    ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+    : isNegative
+    ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+    : 'bg-slate-800/80 text-slate-300 border-slate-700/60';
+
   return {
     inrText,
     usdText,
     combined: `${inrText} (${usdText})`,
     isPositive,
+    isNegative,
     isZero,
+    sentimentClass,
+    badgeClass,
     inrAmount,
   };
 }

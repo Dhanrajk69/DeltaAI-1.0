@@ -9,7 +9,10 @@ import {
   PositionAdjustment,
 } from '../types';
 import { useAiMatrixCorrelation } from '../context/AiMatrixCorrelationContext';
+import { useGlobalTrading } from '../context/GlobalTradingContext';
+import { getSideColorClasses } from '../utils/themeColors';
 import { formatEnumLabel } from '../utils/enumFormatters';
+import { decodeHtmlEntities } from '../utils/formatters';
 import {
   Pause,
   Play,
@@ -22,6 +25,9 @@ import {
   Newspaper,
   BarChart3,
   ShieldAlert,
+  ChevronDown,
+  Activity,
+  Cpu,
 } from 'lucide-react';
 
 export interface SynthesizedBulletin {
@@ -154,8 +160,9 @@ const MarqueeItemRow: React.FC<MarqueeItemRowProps> = React.memo(
   }
 );
 
-const MARQUEE_PX_PER_SEC = 55;
-const MARQUEE_MIN_DURATION_SEC = 25;
+const MARQUEE_MIN_DURATION_SEC = 22;
+const MARQUEE_MAX_DURATION_SEC = 28;
+const MARQUEE_DEFAULT_DURATION_SEC = 26;
 const MARQUEE_WIDTH_DEADBAND_PX = 48;
 
 export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
@@ -183,6 +190,24 @@ export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
       isCircuitBreakerTripped,
       circuitBreakerReason,
     } = useAiMatrixCorrelation();
+    const {
+      autoPilotByPair,
+      lastEngineTickAt,
+      headlessEngineActive,
+      serverEngineArmedPairs,
+    } = useGlobalTrading();
+
+    const [heartbeatNowMs, setHeartbeatNowMs] = useState<number>(() => Date.now());
+    useEffect(() => {
+      const timer = setInterval(() => setHeartbeatNowMs(Date.now()), 5000);
+      return () => clearInterval(timer);
+    }, []);
+
+    const heartbeatAgeSec = lastEngineTickAt
+      ? Math.max(0, Math.floor((heartbeatNowMs - lastEngineTickAt) / 1000))
+      : null;
+    const isServerHeartbeatFresh =
+      headlessEngineActive && (heartbeatAgeSec === null || heartbeatAgeSec <= 45);
 
     const [isManuallyPaused, setIsManuallyPaused] = useState<boolean>(false);
     const [isAllDrawerOpen, setIsAllDrawerOpen] = useState<boolean>(false);
@@ -195,7 +220,7 @@ export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
     const marqueeTrackRef = useRef<HTMLDivElement | null>(null);
     const firstSegmentRef = useRef<HTMLDivElement | null>(null);
     const lastMeasuredWidthRef = useRef<number>(0);
-    const lastDurationSecRef = useRef<number>(45);
+    const lastDurationSecRef = useRef<number>(MARQUEE_DEFAULT_DURATION_SEC);
 
     useEffect(() => {
       return () => {
@@ -222,7 +247,7 @@ export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
       };
     }, [isAllDrawerOpen]);
 
-    // Constant ~55px/sec broadcast speed via ResizeObserver on the half-track segment,
+    // Smooth readable 55s-65s marquee speed via ResizeObserver on the half-track segment,
     // preserving exact animation progress via Web Animations API so adding/removing headlines never jumps
     useEffect(() => {
       const segmentEl = firstSegmentRef.current;
@@ -240,7 +265,7 @@ export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
 
         const nextDurationSec = Math.max(
           MARQUEE_MIN_DURATION_SEC,
-          Math.round(measuredHalfWidth / MARQUEE_PX_PER_SEC)
+          Math.min(MARQUEE_MAX_DURATION_SEC, MARQUEE_DEFAULT_DURATION_SEC)
         );
         const prevDurationSec = lastDurationSecRef.current;
         lastMeasuredWidthRef.current = measuredHalfWidth;
@@ -362,14 +387,16 @@ export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
       return liveHeadlines
         .filter((item) => Boolean(item?.title))
         .map((item, idx) => {
+          const decodedTitle = decodeHtmlEntities(item.title);
+          const decodedSource = decodeHtmlEntities(item.source);
           const isBullH = item.sentiment === 'BULLISH';
           const isBearH = item.sentiment === 'BEARISH';
           const impactPrefix = item.impact === 'HIGH' ? '🔥 ' : '';
-          const stableHeadlineId = item.id || `hl-${idx}-${item.title.slice(0, 24)}`;
+          const stableHeadlineId = item.id || `hl-${idx}-${decodedTitle.slice(0, 24)}`;
           return {
             id: `news-headline-${stableHeadlineId}`,
             category: 'HEADLINE' as const,
-            tag: `📰 HEADLINE${item.source ? ` · ${item.source}` : ''}`,
+            tag: `📰 HEADLINE${decodedSource ? ` · ${decodedSource}` : ''}`,
             badgeBg: isBullH
               ? 'bg-emerald-950/80 border-emerald-600/65'
               : isBearH
@@ -380,12 +407,12 @@ export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
               : isBearH
               ? 'text-rose-300 font-semibold'
               : 'text-cyan-300 font-semibold',
-            headline: `${impactPrefix}${item.title}`,
+            headline: `${impactPrefix}${decodedTitle}`,
             timestamp: item.timestamp || fallbackTs,
             symbol: selectedSymbol,
             side: isBearH ? ('SHORT' as const) : ('LONG' as const),
             newsLink: item.link,
-            newsSource: item.source,
+            newsSource: decodedSource,
             newsImpact: item.impact,
           };
         });
@@ -406,11 +433,12 @@ export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
         : Math.round(newsRadarData?.neutralScore ?? 50);
       const biasShort = isBearishSent ? 'Bear' : isBullishSent ? 'Bull' : 'Neutral';
       const signedScore = sentScore > 0 ? `+${sentScore}` : `${sentScore}`;
+      const decodedCatalyst = decodeHtmlEntities(newsRadarData?.macroCatalyst);
       const regimeNote =
         Math.abs(sentScore) >= 25
           ? 'Regime Shift'
-          : newsRadarData?.macroCatalyst
-          ? newsRadarData.macroCatalyst.slice(0, 64)
+          : decodedCatalyst
+          ? decodedCatalyst.slice(0, 64)
           : Math.abs(change24h) > 2
           ? 'Volatility Expansion'
           : 'Balanced Flow';
@@ -430,8 +458,8 @@ export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
           ? 'text-emerald-300 font-bold'
           : 'text-amber-300 font-bold',
         headline: `${regimeNote}${
-          newsRadarData?.macroCatalyst && Math.abs(sentScore) >= 25
-            ? ` · ${newsRadarData.macroCatalyst}`
+          decodedCatalyst && Math.abs(sentScore) >= 25
+            ? ` · ${decodedCatalyst}`
             : ''
         }`,
         timestamp: newsRadarData?.lastUpdated || 0,
@@ -533,7 +561,7 @@ export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
               tag: `🛡️ SL Defense @ ${fmtPrice(slPrice)}`,
               badgeBg: 'bg-rose-950/90 border-rose-500/75',
               badgeColor: 'text-rose-300 font-bold',
-              headline: `${posSymShort} ${pos.side} (${pos.unrealisedPnl >= 0 ? '+' : '-'}${currencyPrefix}${Math.abs((pos.unrealisedPnl || 0) * exchangeRate).toFixed(2)} / ${uPnlPct.toFixed(1)}%) · Invalidation guard active`,
+              headline: `${posSymShort} ${pos.side} (${pos.unrealisedPnl > 0 ? '+' : pos.unrealisedPnl < 0 ? '-' : ''}${currencyPrefix}${Math.abs((pos.unrealisedPnl || 0) * exchangeRate).toFixed(2)} / ${uPnlPct.toFixed(1)}%) · Invalidation guard active`,
               timestamp: 0,
               isPriority: uPnlPct <= -4,
               targetPrice: pos.entryPrice,
@@ -567,7 +595,7 @@ export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
               tag: `🛡️ SL Defense @ ${fmtPrice(slPrice)}`,
               badgeBg: 'bg-cyan-950/85 border-cyan-500/70',
               badgeColor: 'text-cyan-300 font-bold',
-              headline: `${posSymShort} ${pos.side} (${pos.leverage}x) · UPNL ${pos.unrealisedPnl >= 0 ? '+' : '-'}${currencyPrefix}${Math.abs((pos.unrealisedPnl || 0) * exchangeRate).toFixed(2)} (${uPnlPct.toFixed(1)}%)`,
+              headline: `${posSymShort} ${pos.side} (${pos.leverage}x) · UPNL ${pos.unrealisedPnl > 0 ? '+' : pos.unrealisedPnl < 0 ? '-' : ''}${currencyPrefix}${Math.abs((pos.unrealisedPnl || 0) * exchangeRate).toFixed(2)} (${uPnlPct.toFixed(1)}%)`,
               timestamp: 0,
               targetPrice: pos.entryPrice,
               stopLoss: slPrice,
@@ -878,94 +906,389 @@ export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
       ]
     );
 
+    const [imminentCatalysts, setImminentCatalysts] = useState<
+      Array<{ id: string; title: string; timestampMs: number; category: string; pairs: string[] }>
+    >([]);
+
+    useEffect(() => {
+      let mounted = true;
+      const pollCatalysts = async () => {
+        try {
+          const res = await fetch('/api/market/events', { cache: 'no-store' });
+          if (!res.ok) return;
+          const data = await res.json();
+          if (mounted && data?.success && Array.isArray(data.highImpactWithin2h)) {
+            setImminentCatalysts(data.highImpactWithin2h);
+          }
+        } catch {
+          // Non-fatal background catalyst poll
+        }
+      };
+      void pollCatalysts();
+      const timer = setInterval(() => void pollCatalysts(), 3 * 60 * 1000);
+      return () => {
+        mounted = false;
+        clearInterval(timer);
+      };
+    }, []);
+
+    const marqueeNewsItems = useMemo<SynthesizedBulletin[]>(() => {
+      const items: SynthesizedBulletin[] = [];
+
+      // -1. Imminent HIGH IMPACT Market Catalysts within next 2 hours
+      const nowMs = Date.now();
+      for (const cat of imminentCatalysts) {
+        const diffMs = cat.timestampMs - nowMs;
+        if (diffMs > 2 * 60 * 60 * 1000 || diffMs < -15 * 60 * 1000) continue;
+        const totalMins = Math.max(0, Math.round(diffMs / 60000));
+        const hrs = Math.floor(totalMins / 60);
+        const mins = totalMins % 60;
+        const etaLabel = diffMs <= 0 ? 'LIVE NOW' : hrs > 0 ? `${hrs}h ${mins}m` : `${mins}m`;
+        items.push({
+          id: `live-pulse-catalyst-${cat.id}`,
+          category: 'HEADLINE',
+          tag: '⚠️ CATALYST ALERT',
+          badgeBg: 'bg-rose-600/90 border-rose-400',
+          badgeColor: 'text-white font-extrabold',
+          headline: `⚠️ CATALYST ALERT: ${cat.title} in ${etaLabel}${cat.pairs?.length ? ` (${cat.pairs.slice(0, 3).join(', ')})` : ''}`,
+          timestamp: cat.timestampMs,
+          symbol: cat.pairs?.[0] || selectedSymbol,
+          side: 'SHORT',
+        });
+      }
+
+      // 0. 24/7 Headless Server Engine Live Heartbeat
+      const armedFromServer =
+        serverEngineArmedPairs.length > 0
+          ? serverEngineArmedPairs
+          : Object.entries(autoPilotByPair || {})
+              .filter(([_, armed]) => armed)
+              .map(([p]) => p);
+      const tickLabel =
+        heartbeatAgeSec !== null ? `Tick ${heartbeatAgeSec}s ago` : '5s VM Worker Synced';
+      items.push({
+        id: 'live-pulse-headless-server-engine',
+        category: 'POSITION_AUDIT',
+        tag: isServerHeartbeatFresh
+          ? 'SERVER ENGINE: 24/7 HEADLESS ACTIVE'
+          : 'SERVER ENGINE: SYNCING',
+        badgeBg: isServerHeartbeatFresh
+          ? 'bg-emerald-950/90 border-emerald-500/75'
+          : 'bg-amber-950/90 border-amber-500/75',
+        badgeColor: isServerHeartbeatFresh
+          ? 'text-emerald-300 font-bold'
+          : 'text-amber-300 font-bold',
+        headline:
+          armedFromServer.length > 0
+            ? `Armed: ${armedFromServer.join(', ')} · Runs 24/7 With Browser Closed (${tickLabel})`
+            : `Standby · 4-Stage Ladder & Auto-Hedge Guard Active 24/7 (${tickLabel})`,
+        timestamp: lastEngineTickAt || 0,
+        symbol: selectedSymbol,
+        side: 'LONG',
+      });
+
+      // 1. AI Pulse & Market Regime
+      const sentScore = Math.round(newsRadarData?.aggregateScore ?? 0);
+      const sentOverall =
+        newsRadarData?.overallSentiment ??
+        (sentScore > 10 ? 'BULLISH' : sentScore < -10 ? 'BEARISH' : 'NEUTRAL');
+      const isBearishSent = sentOverall === 'BEARISH' || sentScore < 0;
+      const isBullishSent = sentOverall === 'BULLISH' || sentScore > 0;
+      const dominantPct = isBearishSent
+        ? Math.round(newsRadarData?.bearishScore ?? Math.min(99, Math.max(50, Math.abs(sentScore) + 33)))
+        : isBullishSent
+        ? Math.round(newsRadarData?.bullishScore ?? Math.min(99, Math.max(50, Math.abs(sentScore) + 33)))
+        : Math.round(newsRadarData?.neutralScore ?? 50);
+      const biasShort = isBearishSent ? 'Bear' : isBullishSent ? 'Bull' : 'Neutral';
+      const signedScore = sentScore > 0 ? `+${sentScore}` : `${sentScore}`;
+
+      const pivot = (high24h + low24h + markPrice) / 3;
+      const bc = (high24h + low24h) / 2;
+      const tc = pivot - bc + pivot;
+      const cprWidthPct = pivot > 0 ? (Math.abs(tc - bc) / pivot) * 100 : 0.14;
+      const cprRegime = cprWidthPct < 0.2 ? 'Narrow' : cprWidthPct <= 0.45 ? 'Average' : 'Wide';
+      const activeModeRaw = String(sniperEngine?.strategyMode || sniperEngine?.activeStrategy || '').toUpperCase();
+      const targetTierLabel = activeModeRaw.includes('15')
+        ? '$15 Micro'
+        : activeModeRaw.includes('25')
+        ? '$25 Camarilla'
+        : activeModeRaw.includes('50')
+        ? '$50 MTF'
+        : cprRegime === 'Narrow'
+        ? '$15 Micro'
+        : cprRegime === 'Average'
+        ? '$25 Camarilla'
+        : '$50 MTF';
+
+      const pulseTone = getSideColorClasses(sentOverall);
+      items.push({
+        id: 'live-pulse-ai-regime',
+        category: 'SENTIMENT',
+        tag: `AI PULSE · ${dominantPct}% ${biasShort} (${signedScore})`,
+        badgeBg: `${pulseTone.bg} ${pulseTone.border}`,
+        badgeColor: `${pulseTone.text} font-bold`,
+        headline: `5M ${cprRegime} CPR ${cprWidthPct.toFixed(2)}% -> ${targetTierLabel}`,
+        timestamp: newsRadarData?.lastUpdated || 0,
+        symbol: selectedSymbol,
+        side: isBearishSent ? 'SHORT' : 'LONG',
+      });
+
+      // 2. Active Position Status
+      if (positions.length > 0) {
+        const primaryPos = positions[0];
+        const rawSym = (primaryPos as any).rawSymbol || primaryPos.symbol || selectedSymbol;
+        const posContracts =
+          Number((primaryPos as any).contracts) > 0
+            ? Math.round(Number((primaryPos as any).contracts))
+            : Math.max(1, Math.round(Math.abs(Number(primaryPos.size || 0)) / 0.001));
+        const totalUpnlUsd = positions.reduce((sum, p) => sum + (Number(p.unrealisedPnl) || 0), 0);
+        const upnlSign = totalUpnlUsd > 0 ? '+' : totalUpnlUsd < 0 ? '-' : '';
+        const posSummary =
+          positions.length === 1
+            ? `${rawSym} ${primaryPos.side} ${posContracts} cts | uPnL ${upnlSign}$${Math.abs(totalUpnlUsd).toFixed(2)}`
+            : `${positions.length} Open Positions (${rawSym} ${primaryPos.side} ${posContracts} cts) | uPnL ${upnlSign}$${Math.abs(totalUpnlUsd).toFixed(2)}`;
+
+        items.push({
+          id: 'live-pulse-position-status',
+          category: 'POSITION_AUDIT',
+          tag: totalUpnlUsd >= 0 ? 'ACTIVE POSITION' : 'POSITION GUARD',
+          badgeBg:
+            totalUpnlUsd > 0
+              ? 'bg-emerald-950/90 border-emerald-500/75'
+              : totalUpnlUsd < 0
+              ? 'bg-rose-950/90 border-rose-500/75'
+              : 'bg-cyan-950/90 border-cyan-500/75',
+          badgeColor:
+            totalUpnlUsd > 0
+              ? 'text-emerald-300 font-bold'
+              : totalUpnlUsd < 0
+              ? 'text-rose-300 font-bold'
+              : 'text-cyan-300 font-bold',
+          headline: posSummary,
+          timestamp: 0,
+          targetPrice: primaryPos.entryPrice,
+          stopLoss: primaryPos.stopLoss,
+          symbol: primaryPos.symbol,
+          side: primaryPos.side,
+          levelType: 'ENTRY',
+        });
+      } else {
+        const armedPairsList = Object.entries(autoPilotByPair || {})
+          .filter(([_, armed]) => armed)
+          .map(([p]) => p);
+        const isAutoArmed = armedPairsList.length > 0;
+        items.push({
+          id: 'live-pulse-position-standby',
+          category: 'POSITION_AUDIT',
+          tag: isAutoArmed ? `AUTO ARMED (${armedPairsList.length})` : 'STANDBY',
+          badgeBg: isAutoArmed ? 'bg-emerald-950/90 border-emerald-500/75' : 'bg-slate-900/90 border-slate-700/80',
+          badgeColor: isAutoArmed ? 'text-emerald-300 font-bold' : 'text-slate-300 font-bold',
+          headline: isAutoArmed
+            ? `24/7 AUTO ARMED: ${armedPairsList.join(', ')} · Scanning 5M Setup`
+            : `0 Open Positions · Scanning ${selectedSymbol.replace('USDT', 'USD')} 5M Setup`,
+          timestamp: 0,
+          targetPrice: markPrice,
+          symbol: selectedSymbol,
+          side: 'LONG',
+        });
+      }
+
+      // 3. Latest AI Signal & Gates
+      const activeSniper = sniperEngine?.activeTrade || sniperEngine?.currentSignal;
+      const dynamicSide: 'LONG' | 'SHORT' =
+        activeSniper?.side ||
+        (activeSniper?.signal
+          ? activeSniper.signal === 'SHORT'
+            ? 'SHORT'
+            : 'LONG'
+          : correlatedSignal.side) ||
+        'LONG';
+      const dynamicEntry =
+        activeSniper?.entryPrice && activeSniper.entryPrice > 0
+          ? activeSniper.entryPrice
+          : correlatedSignal.entryPrice || markPrice;
+      const gatesPassed = Number(
+        sniperEngine?.gatesPassedCount ??
+          (correlatedSignal.isApproved ? 7 : Math.max(4, Math.min(6, Math.round((aiMatrixScore.total / 180) * 7))))
+      );
+
+      const matrixTone = getSideColorClasses(dynamicSide);
+      items.push({
+        id: 'live-pulse-ai-signal-gates',
+        category: 'CAMARILLA',
+        tag: `AI MATRIX ${aiMatrixScore.total}/180 · ${dynamicSide} (${aiMatrixScore.grade})`,
+        badgeBg: `${matrixTone.bg} ${matrixTone.border}`,
+        badgeColor: `${matrixTone.text} font-bold`,
+        headline: `${dynamicSide} @ $${Number(dynamicEntry).toLocaleString('en-US', {
+          minimumFractionDigits: 1,
+          maximumFractionDigits: 1,
+        })} | Gates ${gatesPassed}/7`,
+        timestamp: 0,
+        targetPrice: dynamicEntry,
+        stopLoss: correlatedSignal.stopLoss,
+        tp1: correlatedSignal.tp1,
+        symbol: selectedSymbol,
+        side: dynamicSide,
+        levelType: 'ENTRY',
+      });
+
+      // 4. Live Market Update (BTC/ETH Price & Volatility Shift)
+      const btcMarket = markets['BTCUSD'] || markets['BTCUSDT'] || curMarket;
+      const ethMarket = markets['ETHUSD'] || markets['ETHUSDT'];
+      const btcChg = Number(btcMarket?.change24h ?? change24h ?? 0);
+      const ethText = ethMarket?.markPrice
+        ? ` | ETH $${Number(ethMarket.markPrice).toLocaleString('en-US', { maximumFractionDigits: 1 })} (${(ethMarket.change24h ?? 0) >= 0 ? '+' : ''}${Number(ethMarket.change24h ?? 0).toFixed(2)}%)`
+        : '';
+
+      items.push({
+        id: 'live-pulse-market-shift',
+        category: 'MICROSTRUCTURE',
+        tag: 'MARKET UPDATE',
+        badgeBg: btcChg >= 0 ? 'bg-emerald-950/85 border-emerald-600/70' : 'bg-rose-950/85 border-rose-600/70',
+        badgeColor: btcChg >= 0 ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold',
+        headline: `BTC $${Number(btcMarket?.markPrice || markPrice).toLocaleString('en-US', {
+          minimumFractionDigits: 1,
+          maximumFractionDigits: 1,
+        })} (${btcChg >= 0 ? '+' : ''}${btcChg.toFixed(2)}%)${ethText} · Latency ${bucketedLatencyMs}ms`,
+        timestamp: 0,
+        targetPrice: markPrice,
+        symbol: selectedSymbol,
+        side: btcChg >= 0 ? 'LONG' : 'SHORT',
+      });
+
+      // 5. Breaking Crypto Headlines from Decrypt / Cointelegraph (HTML entities decoded)
+      if (headlineBulletins.length > 0) {
+        items.push(...headlineBulletins.slice(0, 6));
+      }
+
+      return items;
+    }, [
+      newsRadarData,
+      high24h,
+      low24h,
+      markPrice,
+      sniperEngine,
+      selectedSymbol,
+      positions,
+      correlatedSignal,
+      aiMatrixScore,
+      markets,
+      curMarket,
+      change24h,
+      bucketedLatencyMs,
+      headlineBulletins,
+      autoPilotByPair,
+      serverEngineArmedPairs,
+      lastEngineTickAt,
+      heartbeatAgeSec,
+      isServerHeartbeatFresh,
+      imminentCatalysts,
+    ]);
+
+    // Smooth readable 2x faster scrolling cycle duration (26s linear within 22s-28s range)
+    const marqueeDurationSec = MARQUEE_DEFAULT_DURATION_SEC;
+
     return (
       <div ref={containerRef} className="relative w-full z-40">
-        <div className="panel-delta w-full rounded-lg px-2 py-1 flex items-center justify-between gap-2 text-xs font-mono-numbers select-none transition-all hover:border-slate-700/90">
-          {/* Left Segment: Compact LIVE Pulsing Beacon */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            <div className="badge-delta badge-delta-live !py-0.5 !px-2">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-              <span className="text-[10px] font-extrabold tracking-wider">LIVE</span>
+        <div className="panel-delta w-full rounded-lg px-3 py-1.5 flex items-center justify-between gap-3 text-xs font-mono-numbers select-none bg-[#0D121F] border border-slate-800 min-w-0">
+          {/* Left: LIVE PULSE Beacon + 24/7 Headless Server Heartbeat Badge */}
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shadow-[0_0_8px_rgba(52,211,153,0.75)]" />
+              <span className="font-extrabold text-white text-[11px] tracking-wider uppercase whitespace-nowrap">
+                LIVE PULSE
+              </span>
             </div>
-          </div>
-
-          {/* Center Segment: 60fps GPU-Accelerated Seamless Horizontal Marquee Ticker */}
-          <div className="live-bulletin-marquee-viewport flex-1 min-w-0">
-            <div
-              ref={marqueeTrackRef}
-              className={`live-bulletin-marquee-track ${
-                isManuallyPaused || isAllDrawerOpen ? 'live-bulletin-marquee-paused' : ''
+            <span
+              title={
+                lastEngineTickAt
+                  ? `Node.js 24/7 headless worker last ticked ${heartbeatAgeSec ?? 0}s ago (${new Date(lastEngineTickAt).toLocaleTimeString()}). Auto-Pilot, Profit Ladder & Auto-Hedge continue even when this browser tab is closed.`
+                  : 'Node.js 24/7 headless worker runs continuously on the server independent of browser tabs.'
+              }
+              className={`hidden md:inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[9.5px] font-bold tracking-wide whitespace-nowrap shrink-0 ${
+                isServerHeartbeatFresh
+                  ? 'bg-emerald-950/75 border-emerald-500/45 text-emerald-300'
+                  : 'bg-amber-950/75 border-amber-500/45 text-amber-300'
               }`}
             >
-              {/* Primary Track Half (observed by ResizeObserver for exact ~55px/s constant speed) */}
-              <div ref={firstSegmentRef} className="inline-flex items-center shrink-0">
-                {activeStream.map((item) => (
-                  <MarqueeItemRow
-                    key={`track-a-${item.id}`}
-                    item={item}
-                    isDuplicate={false}
-                    lastTickTimestamp={lastTickTimestamp}
-                    onSelect={handleClickBulletin}
-                  />
-                ))}
-              </div>
-              {/* Duplicate Track Half for Seamless -50% Loop */}
-              <div className="inline-flex items-center shrink-0" aria-hidden="true">
-                {activeStream.map((item) => (
-                  <MarqueeItemRow
-                    key={`track-b-${item.id}`}
-                    item={item}
-                    isDuplicate={true}
-                    lastTickTimestamp={lastTickTimestamp}
-                    onSelect={handleClickBulletin}
-                  />
-                ))}
-              </div>
-            </div>
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  isServerHeartbeatFresh ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+                }`}
+              />
+              {isServerHeartbeatFresh
+                ? 'SERVER ENGINE: 24/7 HEADLESS ACTIVE'
+                : 'SERVER ENGINE: RECONNECTING'}
+              {heartbeatAgeSec !== null && isServerHeartbeatFresh ? (
+                <span className="text-emerald-400/80 font-normal">· {heartbeatAgeSec}s</span>
+              ) : null}
+            </span>
+            {imminentCatalysts.length > 0 && (
+              <span
+                title={`HIGH IMPACT catalyst within 2 hours: ${imminentCatalysts[0].title}`}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[9.5px] font-extrabold tracking-wide bg-rose-600/90 border-rose-400 text-white animate-pulse whitespace-nowrap shrink-0"
+              >
+                ⚠️ CATALYST &lt;2H
+              </span>
+            )}
           </div>
 
-          {/* Right Segment: Subtle [Pause / All] Quick-View Pill + Sound Toggle */}
-          <div className="flex items-center gap-1 shrink-0">
-            <div className="inline-flex items-center rounded-md bg-slate-900/90 border border-slate-700/80 overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setIsManuallyPaused((prev) => !prev)}
-                className={`inline-flex items-center gap-1 h-6 px-2 text-[10px] font-semibold transition-colors cursor-pointer ${
-                  isManuallyPaused
-                    ? 'bg-amber-500/20 text-amber-300'
-                    : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
-                }`}
-                title={isManuallyPaused ? 'Resume live ticker scroll' : 'Pause live ticker scroll'}
-                aria-pressed={isManuallyPaused}
+          {/* Right: Continuous Horizontal Scrolling Live AI Pulse & Crypto News Marquee + Sound Toggle */}
+          <div className="flex items-center gap-2 flex-1 min-w-0 justify-end">
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => {
+                setAllFeedFilter('ALL');
+                setIsAllDrawerOpen((prev) => !prev);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setAllFeedFilter('ALL');
+                  setIsAllDrawerOpen((prev) => !prev);
+                }
+              }}
+              title="Hover to pause · Click to open full AI Pulse & crypto news feed"
+              className="live-bulletin-marquee-viewport flex-1 min-w-[140px] h-7 rounded-md bg-[#070C17]/90 border border-slate-800/90 hover:border-cyan-500/45 flex items-center cursor-pointer transition-colors group"
+            >
+              <div
+                ref={marqueeTrackRef}
+                className="live-bulletin-marquee-track text-[11px] hover:[animation-play-state:paused] group-hover:[animation-play-state:paused]"
+                style={{ ['--marquee-duration' as any]: `${marqueeDurationSec}s` }}
               >
-                {isManuallyPaused ? (
-                  <>
-                    <Play className="w-2.5 h-2.5 fill-current" />
-                    <span>Play</span>
-                  </>
-                ) : (
-                  <>
-                    <Pause className="w-2.5 h-2.5" />
-                    <span>Pause</span>
-                  </>
-                )}
-              </button>
-              <span className="w-[1px] h-3.5 bg-slate-700/80" aria-hidden="true" />
-              <button
-                type="button"
-                onClick={() => setIsAllDrawerOpen((prev) => !prev)}
-                className={`inline-flex items-center gap-1 h-6 px-2 text-[10px] font-semibold transition-colors cursor-pointer ${
-                  isAllDrawerOpen
-                    ? 'bg-cyan-500/20 text-cyan-300'
-                    : 'text-cyan-300/90 hover:text-cyan-200 hover:bg-slate-800/80'
-                }`}
-                aria-expanded={isAllDrawerOpen}
-                title="View all live sentiment updates, headlines, CPR & SL alerts"
-              >
-                <List className="w-2.5 h-2.5" />
-                <span>All</span>
-                <span className="text-[9px] text-slate-400 tabular-nums">({activeStream.length})</span>
-              </button>
+                {[0, 1].map((loopIdx) => (
+                  <div
+                    key={loopIdx}
+                    ref={loopIdx === 0 ? firstSegmentRef : undefined}
+                    className="inline-flex items-center gap-6 pr-6 shrink-0"
+                  >
+                    {marqueeNewsItems.map((item) => (
+                      <span
+                        key={`marquee-${loopIdx}-${item.id}`}
+                        className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                      >
+                        {item.category === 'HEADLINE' ? (
+                          <Newspaper className="w-3 h-3 text-cyan-400/80 shrink-0" />
+                        ) : item.category === 'CAMARILLA' ? (
+                          <Cpu className="w-3 h-3 text-cyan-400/80 shrink-0" />
+                        ) : (
+                          <Activity className="w-3 h-3 text-emerald-400/80 shrink-0" />
+                        )}
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[9.5px] leading-none ${item.badgeBg} ${item.badgeColor}`}
+                        >
+                          {item.tag}
+                        </span>
+                        <span className="text-slate-200 hover:text-cyan-200 font-medium transition-colors">
+                          {item.headline}
+                        </span>
+                        <span className="text-slate-700 pl-2">•</span>
+                      </span>
+                    ))}
+                  </div>
+                ))}
+              </div>
             </div>
 
             {onToggleSound && (
@@ -975,13 +1298,13 @@ export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
                   e.stopPropagation();
                   onToggleSound();
                 }}
-                className="btn-delta-sm btn-secondary !h-6 !w-6 !px-0"
+                className="btn-delta btn-secondary !h-7 !w-7 !px-0 cursor-pointer shrink-0"
                 title={soundAlertsEnabled ? 'Mute flash alerts' : 'Enable flash audio alerts'}
               >
                 {soundAlertsEnabled ? (
-                  <Volume2 className="w-3 h-3 text-emerald-400" />
+                  <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
                 ) : (
-                  <VolumeX className="w-3 h-3 text-slate-500" />
+                  <VolumeX className="w-3.5 h-3.5 text-slate-500" />
                 )}
               </button>
             )}

@@ -97,14 +97,18 @@ function normalizeInstrumentSymbol(rawSymbol: string): string {
     .toUpperCase();
 }
 
-function inferClosedPositionSide(fill: RawDeltaFill): 'LONG' | 'SHORT' {
+function inferFillPositionSide(fill: RawDeltaFill, isClosingFill: boolean): 'LONG' | 'SHORT' {
   const explicitPosSide = String(fill.meta_data?.position_side || '').toUpperCase();
   if (explicitPosSide === 'LONG' || explicitPosSide === 'BUY') return 'LONG';
   if (explicitPosSide === 'SHORT' || explicitPosSide === 'SELL') return 'SHORT';
 
-  // On Delta Exchange, closing a LONG position is a 'sell' fill, closing a SHORT is a 'buy' fill.
   const fillSide = String(fill.side || '').toLowerCase();
-  return fillSide === 'buy' ? 'SHORT' : 'LONG';
+  // On Delta Exchange, closing a LONG is a 'sell' fill (closing SHORT is 'buy').
+  // Opening a LONG is a 'buy' fill (opening SHORT is 'sell').
+  if (isClosingFill) {
+    return fillSide === 'buy' ? 'SHORT' : 'LONG';
+  }
+  return fillSide === 'sell' ? 'SHORT' : 'LONG';
 }
 
 /**
@@ -137,31 +141,18 @@ export function normalizeDeltaExchangeFills(rawFills: RawDeltaFill[]): ClosedTra
       toFiniteNumber(fill.settled_pnl);
 
     const fillType = String(fill.fill_type || 'normal').toLowerCase();
-    const hasExplicitCloseSignal =
-      fillType === 'settlement' ||
-      fillType === 'liquidation' ||
-      fillType === 'adl' ||
-      fillType === 'close' ||
-      fill.meta_data?.reduce_only === true ||
-      fill.meta_data?.is_closing === true ||
-      toFiniteNumber(fill.meta_data?.entry_price) !== null ||
-      toFiniteNumber(fill.meta_data?.avg_entry_price) !== null;
-
-    // Exclude pure opening fills that carry no realized PnL and no closing metadata
-    const hasNonZeroRealizedPnl = rawRealizedPnl !== null && Math.abs(rawRealizedPnl) > 1e-8;
-    if (!hasNonZeroRealizedPnl && !hasExplicitCloseSignal) {
+    const exitPrice = toFiniteNumber(fill.price) ?? 0;
+    const explicitEntryPrice =
+      toFiniteNumber(fill.meta_data?.entry_price) ??
+      toFiniteNumber(fill.meta_data?.avg_entry_price);
+    const entryPrice = explicitEntryPrice ?? exitPrice;
+    const size = Math.abs(toFiniteNumber(fill.size) ?? 0);
+    if (size <= 0 && exitPrice <= 0) {
       continue;
     }
 
-    const exitPrice = toFiniteNumber(fill.price) ?? 0;
-    const entryPrice =
-      toFiniteNumber(fill.meta_data?.entry_price) ??
-      toFiniteNumber(fill.meta_data?.avg_entry_price) ??
-      exitPrice;
-    const size = Math.abs(toFiniteNumber(fill.size) ?? 0);
     const commission = Math.abs(toFiniteNumber(fill.commission) ?? 0);
     const realisedPnl = Number((rawRealizedPnl ?? 0).toFixed(4));
-    const side = inferClosedPositionSide(fill);
     const contractType = detectContractType(symbol, fill.product?.contract_type);
 
     const contractValue =
@@ -180,14 +171,35 @@ export function normalizeDeltaExchangeFills(rawFills: RawDeltaFill[]): ClosedTra
       : `delta-fill-${symbol}-${ts.ms}-${size}`;
 
     const isOption = contractType === 'call_options' || contractType === 'put_options';
+    const hasDistinctEntryAndExit =
+      explicitEntryPrice !== null &&
+      explicitEntryPrice > 0 &&
+      exitPrice > 0 &&
+      Math.abs(explicitEntryPrice - exitPrice) > 1e-8;
+    const isReduceOnly = fill.meta_data?.reduce_only === true || fill.meta_data?.is_closing === true;
+    const hasExplicitCloseSignal =
+      fillType === 'settlement' ||
+      fillType === 'liquidation' ||
+      fillType === 'adl' ||
+      fillType === 'close' ||
+      isReduceOnly ||
+      hasDistinctEntryAndExit ||
+      (rawRealizedPnl !== null && Math.abs(rawRealizedPnl) > 1e-8);
+    const isClosingFill = hasExplicitCloseSignal;
+    const isOpeningFill = !isClosingFill;
+    const side = inferFillPositionSide(fill, isClosingFill);
     const reasonLabel =
       fillType === 'liquidation'
         ? 'Delta Exchange Liquidation Fill'
         : fillType === 'settlement'
         ? 'Delta Exchange Option Settlement'
         : isOption
-        ? 'Delta Exchange Option Close Fill'
-        : 'Delta Exchange Perpetual Close Fill';
+        ? isClosingFill
+          ? 'Delta Exchange Option Close Fill'
+          : 'Delta Exchange Option Entry Fill'
+        : isClosingFill
+        ? 'Delta Exchange Perpetual Close Fill'
+        : `Delta Exchange ${String(fill.side || '').toUpperCase() || 'ORDER'} Entry Open Fill`;
 
     normalized.push({
       id,
@@ -208,6 +220,104 @@ export function normalizeDeltaExchangeFills(rawFills: RawDeltaFill[]): ClosedTra
       source: 'DELTA_FILL',
       reason: reasonLabel,
       mode: 'LIVE',
+      isOpeningFill,
+      isClosingFill,
+      reduceOnly: isReduceOnly,
+    });
+  }
+
+  return normalized.sort((a, b) => b.closedAt - a.closedAt);
+}
+
+/**
+ * Normalizes filled/closed orders from Delta Exchange India `/v2/orders/history`
+ * into canonical `ClosedTrade` records so trade history stays complete even when
+ * fills lack explicit closing metadata.
+ */
+export function normalizeDeltaOrderHistory(rawOrders: any[]): ClosedTrade[] {
+  if (!Array.isArray(rawOrders) || rawOrders.length === 0) return [];
+
+  const normalized: ClosedTrade[] = [];
+  for (const ord of rawOrders) {
+    if (!ord || typeof ord !== 'object') continue;
+    const state = String(ord.state || '').toLowerCase();
+    const totalSize = Math.abs(toFiniteNumber(ord.size) ?? 0);
+    const unfilledSize = Math.abs(toFiniteNumber(ord.unfilled_size) ?? 0);
+    const filledSize = Math.max(0, totalSize - unfilledSize);
+    const avgFillPx =
+      toFiniteNumber(ord.average_fill_price) ??
+      toFiniteNumber(ord.limit_price) ??
+      toFiniteNumber(ord.stop_price) ??
+      0;
+
+    // Only include executed/filled closed orders (ignore purely cancelled orders with 0 fills)
+    if (filledSize <= 0 || (state !== 'closed' && state !== 'filled')) continue;
+
+    const rawSymbol = String(ord.product_symbol || ord.product?.symbol || ord.symbol || '').trim();
+    if (!rawSymbol) continue;
+    const symbol = normalizeInstrumentSymbol(rawSymbol);
+
+    const ts =
+      parseExchangeTimestamp(ord.updated_at) ||
+      parseExchangeTimestamp(ord.created_at) ||
+      parseExchangeTimestamp(ord.timestamp);
+    if (!ts) continue;
+
+    const orderId = ord.id !== undefined && ord.id !== null ? String(ord.id).trim() : undefined;
+    const sideRaw = String(ord.side || '').toLowerCase();
+    const side: 'LONG' | 'SHORT' = ord.reduce_only
+      ? sideRaw === 'buy'
+        ? 'SHORT'
+        : 'LONG'
+      : sideRaw === 'sell'
+      ? 'SHORT'
+      : 'LONG';
+    const contractType = detectContractType(symbol, ord.product?.contract_type);
+    const commission = Math.abs(toFiniteNumber(ord.paid_commission) ?? toFiniteNumber(ord.commission) ?? 0);
+    const rawOrderPnl = toFiniteNumber(ord.meta_data?.pnl) ?? toFiniteNumber(ord.realized_pnl);
+    const realisedPnl = Number((rawOrderPnl ?? 0).toFixed(2));
+    const explicitOrderEntry = toFiniteNumber(ord.meta_data?.entry_price);
+    const entryPrice = explicitOrderEntry ?? avgFillPx;
+    const hasDistinctOrderEntryExit =
+      explicitOrderEntry !== null &&
+      explicitOrderEntry > 0 &&
+      avgFillPx > 0 &&
+      Math.abs(explicitOrderEntry - avgFillPx) > 1e-8;
+    const isReduceOnlyOrder = Boolean(ord.reduce_only);
+    const isClosingOrder =
+      isReduceOnlyOrder ||
+      hasDistinctOrderEntryExit ||
+      (rawOrderPnl !== null && Math.abs(rawOrderPnl) > 1e-8);
+    const isOpeningOrder = !isClosingOrder;
+    const contractValue =
+      toFiniteNumber(ord.product?.contract_value) ??
+      (symbol.startsWith('BTC') ? 0.001 : symbol.startsWith('ETH') ? 0.01 : 1);
+    const notionalUsd = Math.max(1, entryPrice * Math.max(1, filledSize) * contractValue);
+    const pnlPercent = Number(((realisedPnl / notionalUsd) * 100).toFixed(2));
+
+    normalized.push({
+      id: orderId ? `delta-order-${orderId}` : `delta-order-${symbol}-${ts.ms}-${filledSize}`,
+      orderId,
+      symbol,
+      side,
+      size: filledSize,
+      entryPrice,
+      exitPrice: avgFillPx,
+      realisedPnl,
+      pnlPercent,
+      openedAt: parseExchangeTimestamp(ord.created_at)?.ms ?? ts.ms,
+      closedAt: ts.ms,
+      created_at: ts.iso,
+      commission: Number(commission.toFixed(4)),
+      contractType,
+      source: 'DELTA_FILL',
+      reason: isClosingOrder
+        ? `Delta Exchange Close Order (${String(ord.order_type || 'market').toUpperCase()})`
+        : `Delta Exchange Entry Open Order (${String(ord.order_type || 'market').toUpperCase()})`,
+      mode: 'LIVE',
+      isOpeningFill: isOpeningOrder,
+      isClosingFill: isClosingOrder,
+      reduceOnly: isReduceOnlyOrder,
     });
   }
 

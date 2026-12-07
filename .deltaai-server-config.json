@@ -1,0 +1,34 @@
+{
+  "apiKey": "Anqeahx8cZ0MvdoyBzf32zWFfUa2OC",
+  "apiSecret": "mBq8pT2xYwK1vN9sZ4fL7hJ3dG5cR6bX0qW1tY2vN4sZ6fL8hJ0dG2cR4bX6qW8",
+  "deltaApiKey": "Anqeahx8cZ0MvdoyBzf32zWFfUa2OC",
+  "deltaApiSecret": "mBq8pT2xYwK1vN9sZ4fL7hJ3dG5cR6bX0qW1tY2vN4sZ6fL8hJ0dG2cR4bX6qW8",
+  "environment": "live",
+  "notificationConfig": {
+    "ntfyTopic": "deltaai-dhanraj-9842",
+    "telegramBotToken": "",
+    "telegramChatId": "",
+    "webhookUrl": "",
+    "whatsappNumber": "",
+    "enabledEvents": {
+      "fills": true,
+      "tpSl": true,
+      "autoPilot": true,
+      "killSwitch": true,
+      "staleSignals": true
+    }
+  },
+  "updatedAt": 1796391267697,
+  "savedAt": "2026-12-04T13:34:27.697Z",
+  "sniperAutoPilotArmed": false,
+  "optionsAutoPilotArmed": false,
+  "autoPilot": {
+    "enabled": false,
+    "sniperAutoPilotArmed": false,
+    "optionsAutoPilotArmed": false,
+    "paused": false,
+    "pauseReason": null,
+    "armedAt": 0,
+    "updatedAt": 1796391267697
+  }
+}

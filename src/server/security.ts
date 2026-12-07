@@ -16,6 +16,8 @@ export const ALLOWED_SYMBOLS = [
   'DOGEUSDT',
   'AVAXUSD',
   'AVAXUSDT',
+  'PAXGUSD',
+  'PAXGUSDT',
 ] as const;
 
 export const SENSITIVE_KEY_PATTERNS = [

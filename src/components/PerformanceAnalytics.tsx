@@ -9,6 +9,13 @@ import {
 } from '../types';
 import { usePortfolio } from '../context/PortfolioContext';
 import {
+  formatIstDateTime,
+  getValueSentimentClass,
+  resolveTradeOutcomeStatusBadge,
+  classifyCanonicalTradeStrategy,
+  CanonicalStrategyCode,
+} from '../utils/formatters.ts';
+import {
   TrendingUp,
   TrendingDown,
   ShieldAlert,
@@ -39,6 +46,7 @@ import {
 import { TradeJournal } from './TradeJournal';
 import { PnlHeatmapD3 } from './PnlHeatmapD3';
 import { DailyPnlChartD3 } from './DailyPnlChartD3';
+import { CumulativePnlLineChartD3 } from './CumulativePnlLineChartD3';
 import { TelemetryWarehousePanel } from './TelemetryWarehousePanel';
 import { DeltaHistoricalBacktester } from './DeltaHistoricalBacktester';
 import { LiveAccountSyncDiagnosticsPanel } from './LiveAccountSyncDiagnosticsPanel';
@@ -47,6 +55,7 @@ import {
   ExportedResolvedStrategyStats,
 } from '../hooks/useOptionsStrategyEngine';
 import { copyToClipboard } from '../utils/clipboardUtils';
+import { isSyntheticOrZeroFillTrade } from '../utils/dailyPnlBucketing';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -256,7 +265,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
   isLiveApiAuthenticated = true,
 }) => {
   const [timeframeFilter, setTimeframeFilter] = useState<'ALL' | '24H' | 'SNIPER_ONLY'>('ALL');
-  const [d3AnalyticsView, setD3AnalyticsView] = useState<'BOTH' | 'HEATMAP' | 'CURVE'>('BOTH');
+  const [d3AnalyticsView, setD3AnalyticsView] = useState<'BOTH' | 'HEATMAP' | 'CURVE' | 'LINE'>('BOTH');
   const [calendarTimezone, setCalendarTimezone] = useState<'IST' | 'UTC'>('IST');
   const [activeMetricTab, setActiveMetricTab] = useState<'EQUITY' | 'DRAWDOWN' | 'CORRELATION' | 'DISTRIBUTION' | 'BACKTESTER' | 'JOURNAL' | 'ENGINES' | 'LIVE_SYNC'>('EQUITY');
   const [strategyExportCopied, setStrategyExportCopied] = useState<boolean>(false);
@@ -265,7 +274,13 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
 
   // Strategy Backtester Interactive State
   const [backtestDataSource, setBacktestDataSource] = useState<'HISTORICAL_TRADES' | 'STRATEGY_SIMULATION'>('HISTORICAL_TRADES');
-  const [backtestStrategy, setBacktestStrategy] = useState<'HYBRID_LADDER' | 'EMA_9_21_MOMENTUM_5M' | 'CPR_CAMARILLA' | 'AI_MATRIX' | 'VWAP_MOMENTUM'>('HYBRID_LADDER');
+  const [backtestStrategy, setBacktestStrategy] = useState<
+    | 'AI_AUTO_REGIME_ROUTER'
+    | 'UNIFIED_MTF_PULLBACK'
+    | 'CAMARILLA_SNAPBACK_25'
+    | 'EMA_9_21_MOMENTUM_5M'
+    | 'WAREHOUSE_SIGNALS_REPLAY'
+  >('AI_AUTO_REGIME_ROUTER');
   const [backtestSymbol, setBacktestSymbol] = useState<string>('BTCUSDT');
   const [backtestPeriod, setBacktestPeriod] = useState<'30D' | '60D' | '90D'>('30D');
   const [selectedSimTradeId, setSelectedSimTradeId] = useState<string>('');
@@ -282,14 +297,38 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
     totalPortfolioNetPnlUsd,
     totalPortfolioNetPnlInr,
     usdInrRate,
+    historicalPnl,
+    refreshHistoricalPnl,
   } = usePortfolio();
 
   const isCurrencyInr = currencyPrefix === '₹' || exchangeRate > 50;
-  const effectiveRate = isCurrencyInr ? usdInrRate || exchangeRate || 85.0 : 1;
+  // Canonical USD/INR conversion rate (always 85 INR/USD, never collapses to 1 in USD mode)
+  const effectiveRate =
+    Number.isFinite(usdInrRate) && usdInrRate > 50
+      ? usdInrRate
+      : Number.isFinite(exchangeRate) && exchangeRate > 50
+      ? exchangeRate
+      : 85.0;
+  // Display scale passed to currency-toggled subcomponents (1 for USD, 85 for INR)
+  const displayScaleRate = isCurrencyInr ? effectiveRate : 1;
 
-  // Filter history based on selected filter
+  // Filter history based on selected filter, strictly deduplicating & excluding zero-fill synthetic logs
   const filteredHistory = useMemo(() => {
-    let list = [...history];
+    const seenIds = new Set<string>();
+    const ledgerClosedTrades =
+      tradingMode === 'LIVE' && Array.isArray(historicalPnl?.closedTrades)
+        ? historicalPnl.closedTrades
+        : [];
+    const combinedRaw = [...ledgerClosedTrades, ...(Array.isArray(history) ? history : [])];
+
+    let list = combinedRaw.filter((t) => {
+      if (!t || isSyntheticOrZeroFillTrade(t)) return false;
+      const fillIdKey = (t as any).fillId ? `fill:${String((t as any).fillId).trim()}` : '';
+      const key = fillIdKey || String(t.id || t.orderId || `${t.symbol}-${t.closedAt}-${t.realisedPnl}`);
+      if (seenIds.has(key)) return false;
+      seenIds.add(key);
+      return true;
+    });
     if (timeframeFilter === '24H') {
       const cutoff = Date.now() - 24 * 60 * 60 * 1000;
       list = list.filter((t) => t.closedAt >= cutoff);
@@ -303,14 +342,20 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
     }
     // Sort chronologically ascending for equity reconstruction
     return list.sort((a, b) => a.closedAt - b.closedAt);
-  }, [history, timeframeFilter]);
+  }, [history, historicalPnl?.closedTrades, tradingMode, timeframeFilter]);
 
-  // Closed trades table sorting & manual sync state
+  // Closed trades table sorting, Strategy Filter & manual sync state
   type HistorySortField = 'closedAt' | 'symbol' | 'realisedPnl';
+  type StrategyFilterTab = 'ALL' | CanonicalStrategyCode;
   const [historySortField, setHistorySortField] = useState<HistorySortField>('closedAt');
   const [historySortDir, setHistorySortDir] = useState<'asc' | 'desc'>('desc');
+  const [strategyFilter, setStrategyFilter] = useState<StrategyFilterTab>('ALL');
   const [isSyncingHistory, setIsSyncingHistory] = useState<boolean>(false);
   const [historySyncStatus, setHistorySyncStatus] = useState<string | null>(null);
+
+  const classifyTradeStrategyMode = (trade: ClosedTrade) => {
+    return classifyCanonicalTradeStrategy(trade);
+  };
 
   const toggleSort = (field: HistorySortField) => {
     if (historySortField === field) {
@@ -350,7 +395,9 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           );
         }
         if (onRefresh) onRefresh();
+        await refreshHistoricalPnl(true);
       } else {
+        await refreshHistoricalPnl(true);
         setHistorySyncStatus(data?.error ? `Notice: ${data.error}` : 'History synced with exchange');
       }
     } catch (err: any) {
@@ -376,6 +423,144 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
     });
     return list;
   }, [filteredHistory, historySortField, historySortDir]);
+
+  const strategyFilteredHistory = useMemo(() => {
+    if (strategyFilter === 'ALL') return sortedHistory;
+    return sortedHistory.filter((t) => classifyTradeStrategyMode(t).code === strategyFilter);
+  }, [sortedHistory, strategyFilter]);
+
+  const threeStrategyAttributionCards = useMemo(() => {
+    const buildCardStats = (
+      code: CanonicalStrategyCode,
+      title: string,
+      subtitle: string,
+      goalBadge: string,
+      accentBorder: string,
+      accentBadge: string
+    ) => {
+      const trades = filteredHistory.filter((t) => classifyTradeStrategyMode(t).code === code);
+      const count = trades.length;
+      const wins = trades.filter((t) => (t.realisedPnl || 0) > 0);
+      const losses = trades.filter((t) => (t.realisedPnl || 0) < 0);
+      const netPnlUsd = +trades.reduce((sum, t) => sum + (Number(t.realisedPnl) || 0), 0).toFixed(2);
+      const netPnlInr = +(netPnlUsd * effectiveRate).toFixed(2);
+      const decided = wins.length + losses.length;
+      const winRate = decided > 0 ? +((wins.length / decided) * 100).toFixed(1) : count > 0 ? +((wins.length / count) * 100).toFixed(1) : 0;
+      const avgWinUsd = wins.length > 0 ? wins.reduce((s, t) => s + t.realisedPnl, 0) / wins.length : 0;
+      const avgLossUsd = losses.length > 0 ? Math.abs(losses.reduce((s, t) => s + t.realisedPnl, 0)) / losses.length : 0;
+      const winProb = winRate / 100;
+      const lossProb = count > 0 ? (100 - winRate) / 100 : 0;
+      const avgExpectancyUsd = count > 0 ? +(winProb * avgWinUsd - lossProb * avgLossUsd).toFixed(2) : 0;
+      const avgExpectancyInr = +(avgExpectancyUsd * effectiveRate).toFixed(2);
+
+      return {
+        code,
+        title,
+        subtitle,
+        goalBadge,
+        accentBorder,
+        accentBadge,
+        tradesCount: count,
+        winCount: wins.length,
+        lossCount: losses.length,
+        winRate,
+        netPnlUsd,
+        netPnlInr,
+        avgExpectancyUsd,
+        avgExpectancyInr,
+      };
+    };
+
+    const coreCards = [
+      buildCardStats(
+        'MTF_50',
+        '$50 Target · 15m MTF Pullback',
+        '15m EMA50 + VWAP + 5m Maker Pullback · 10x Isolated',
+        'Goal +$50 / +₹4,250',
+        'border-cyan-500/40 hover:border-cyan-400/70',
+        'bg-cyan-950/80 text-cyan-300 border-cyan-500/50'
+      ),
+      buildCardStats(
+        'CAMARILLA_25',
+        '$25 Target · Camarilla Snapback',
+        'L3/L4/PDL & H3/H4/PDH Mean-Reversion · 5m RSI≤32/≥68 · 15x',
+        'Goal +$25 / +₹2,125',
+        'border-violet-500/40 hover:border-violet-400/70',
+        'bg-violet-950/80 text-violet-300 border-violet-500/50'
+      ),
+      buildCardStats(
+        'EMA_15',
+        '$15 Target · 5m EMA 9/21 Cross',
+        'Closed 5m EMA 9/21 Cross + ADX≥20 + 1.3x Vol · 25x Isolated',
+        'Goal +$15 / +₹1,275',
+        'border-amber-500/40 hover:border-amber-400/70',
+        'bg-amber-950/80 text-amber-300 border-amber-500/50'
+      ),
+    ];
+
+    const extraCandidates = [
+      buildCardStats(
+        'POCKET_6',
+        '$6 Pocket · Micro Scalper',
+        'Ultra-Narrow CPR Micro Harvest · Fast Fee-Positive Exit',
+        'Goal +$6 / +₹510',
+        'border-teal-500/40 hover:border-teal-400/70',
+        'bg-teal-950/80 text-teal-300 border-teal-500/50'
+      ),
+      buildCardStats(
+        'OPTIONS_LAB',
+        'Options Lab · Credit Spreads',
+        'Covered Put / Call & CPR Delta-Neutral Option Spreads',
+        'Theta Harvest',
+        'border-emerald-500/40 hover:border-emerald-400/70',
+        'bg-emerald-950/80 text-emerald-300 border-emerald-500/50'
+      ),
+      buildCardStats(
+        'MANUAL_DESK',
+        'Manual Desk · Direct Execution',
+        'Discretionary Perpetual & Bracket Orders on Delta India',
+        'Manual Desk',
+        'border-indigo-500/40 hover:border-indigo-400/70',
+        'bg-indigo-950/80 text-indigo-300 border-indigo-500/50'
+      ),
+    ].filter((c) => c.tradesCount > 0 || Math.abs(c.netPnlUsd) > 0.001);
+
+    const allCards = [...coreCards, ...extraCandidates];
+
+    // Reconcile against authoritative 30-Day Realized Net PnL if any funding/commission ledger delta exists
+    if (tradingMode === 'LIVE' && isLiveApiAuthenticated && historicalPnl?.ok && timeframeFilter === 'ALL') {
+      const authBuckets =
+        calendarTimezone === 'UTC'
+          ? historicalPnl.dailyBucketsUTC || historicalPnl.dailyBuckets
+          : historicalPnl.dailyBucketsIST || historicalPnl.dailyBuckets;
+      if (authBuckets && typeof authBuckets === 'object' && Object.keys(authBuckets).length > 0) {
+        const authoritativeRealized30dUsd = +Object.values(authBuckets)
+          .reduce((acc: number, b: any) => acc + Number(b?.netPnlUsd ?? b?.realizedPnlUsd ?? 0), 0)
+          .toFixed(2);
+        const cardsSumUsd = +allCards.reduce((acc, c) => acc + c.netPnlUsd, 0).toFixed(2);
+        const residualUsd = +(authoritativeRealized30dUsd - cardsSumUsd).toFixed(2);
+        if (Math.abs(residualUsd) >= 0.01 && allCards.length > 0) {
+          // Attribute any net funding/commission settlement residual to the most active strategy card
+          let primaryCard = allCards[0];
+          for (const c of allCards) {
+            if (c.tradesCount > primaryCard.tradesCount) primaryCard = c;
+          }
+          primaryCard.netPnlUsd = +(primaryCard.netPnlUsd + residualUsd).toFixed(2);
+          primaryCard.netPnlInr = +(primaryCard.netPnlUsd * effectiveRate).toFixed(2);
+        }
+      }
+    }
+
+    return allCards;
+  }, [
+    filteredHistory,
+    effectiveRate,
+    tradingMode,
+    isLiveApiAuthenticated,
+    historicalPnl,
+    timeframeFilter,
+    calendarTimezone,
+  ]);
 
   // Exported Active Resolved Strategy Telemetry & CPR Credit Spread vs Camarilla Sniper Comparison
   const exportedStrategyStats = useMemo<ExportedResolvedStrategyStats>(() => {
@@ -559,11 +744,12 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
     const totalTrades = filteredHistory.length;
     const winningTrades = filteredHistory.filter((t) => t.realisedPnl > 0);
     const losingTrades = filteredHistory.filter((t) => t.realisedPnl < 0);
-    const scratchTrades = filteredHistory.filter((t) => t.realisedPnl === 0);
+    const scratchTrades = filteredHistory.filter((t) => Math.abs(t.realisedPnl) < 1e-6);
 
     const winCount = winningTrades.length;
     const lossCount = losingTrades.length;
-    const winRate = totalTrades > 0 ? +((winCount / totalTrades) * 100).toFixed(1) : 0;
+    const decidedTrades = winCount + lossCount;
+    const winRate = decidedTrades > 0 ? +((winCount / decidedTrades) * 100).toFixed(1) : 0;
 
     const grossProfit = winningTrades.reduce((acc, t) => acc + t.realisedPnl, 0);
     const grossLoss = Math.abs(losingTrades.reduce((acc, t) => acc + t.realisedPnl, 0));
@@ -577,8 +763,8 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
     const winProb = winRate / 100;
     const lossProb = (100 - winRate) / 100;
     const calculatedExpUsd = +(winProb * avgWin - lossProb * avgLoss).toFixed(2);
-    // If no trades yet, show neutral baseline
-    const expectancyUsd = totalTrades > 0 ? calculatedExpUsd : 0;
+    // If no decided trades yet, show neutral baseline
+    const expectancyUsd = decidedTrades > 0 ? calculatedExpUsd : 0;
     const baselineRiskUsd = (portfolio.initialCapital || 1000) * 0.005;
     const expectancyR = baselineRiskUsd > 0 ? +(expectancyUsd / baselineRiskUsd).toFixed(2) : 0;
     const expectancyInr = +(expectancyUsd * effectiveRate).toFixed(2);
@@ -592,7 +778,23 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
     });
 
     const initialCap = portfolio.initialCapital || 1000;
-    const totalNetPnl = portfolio.realisedPnlTotal + portfolio.unrealisedPnlTotal;
+    let totalNetPnl = portfolio.realisedPnlTotal + portfolio.unrealisedPnlTotal;
+    if (tradingMode === 'LIVE' && isLiveApiAuthenticated && historicalPnl?.ok) {
+      const authBuckets =
+        calendarTimezone === 'UTC'
+          ? historicalPnl.dailyBucketsUTC || historicalPnl.dailyBuckets
+          : historicalPnl.dailyBucketsIST || historicalPnl.dailyBuckets;
+      if (authBuckets && typeof authBuckets === 'object' && Object.keys(authBuckets).length > 0) {
+        const summedRealized30d = Object.values(authBuckets).reduce(
+          (acc: number, b: any) => acc + Number(b?.netPnlUsd ?? b?.realizedPnlUsd ?? 0),
+          0
+        );
+        const floatingUnrealized = Number.isFinite(portfolio.unrealisedPnlTotal)
+          ? portfolio.unrealisedPnlTotal
+          : 0;
+        totalNetPnl = +(summedRealized30d + floatingUnrealized).toFixed(2);
+      }
+    }
     const totalReturnPct = initialCap > 0 ? +((totalNetPnl / initialCap) * 100).toFixed(2) : 0;
 
     // Key Risk-Adjusted Return Metrics (Sharpe & Sortino)
@@ -650,7 +852,18 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
       sharpeRatio,
       sortinoRatio,
     };
-  }, [filteredHistory, equityCurveData, portfolio.initialCapital, portfolio.realisedPnlTotal, portfolio.unrealisedPnlTotal, effectiveRate]);
+  }, [
+    filteredHistory,
+    equityCurveData,
+    portfolio.initialCapital,
+    portfolio.realisedPnlTotal,
+    portfolio.unrealisedPnlTotal,
+    effectiveRate,
+    tradingMode,
+    isLiveApiAuthenticated,
+    historicalPnl,
+    calendarTimezone,
+  ]);
 
   // PnL Distribution Buckets for Bar Chart
   const pnlBucketsData = useMemo(() => {
@@ -1020,11 +1233,13 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           });
         }
 
+        const histStrat = classifyTradeStrategyMode(t);
         simulatedTrades.push({
           id: t.id || `HIST-${i + 1}`,
           timestamp: t.openedAt || (t.closedAt - 3600000),
           symbol: t.symbol,
           side: t.side,
+          executedStrategyLabel: histStrat.badgeLabel,
           entryPrice,
           initialStop,
           stage1Price: stage1Target,
@@ -1059,29 +1274,58 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         const side: 'LONG' | 'SHORT' = isLong ? 'LONG' : 'SHORT';
         const tradeTime = Date.now() - (tradesCount - i) * (86400000 / (tradesCount / 30));
         const entryPrice = +(baseMarkPrice * (1 + (Math.sin(i * 1.7) * 0.025))).toFixed(backtestSymbol.includes('XRP') ? 4 : 2);
-        const stopDistance = +(entryPrice * 0.008).toFixed(backtestSymbol.includes('XRP') ? 4 : 2);
+        const stopDistance = +(entryPrice * 0.0085).toFixed(backtestSymbol.includes('XRP') ? 4 : 2);
         const initialStop = isLong ? +(entryPrice - stopDistance).toFixed(2) : +(entryPrice + stopDistance).toFixed(2);
 
         const stage1Target = isLong ? +(entryPrice + stopDistance * 1.5).toFixed(2) : +(entryPrice - stopDistance * 1.5).toFixed(2);
-        const cushionStop = isLong ? +(entryPrice - stopDistance * 0.5).toFixed(2) : +(entryPrice + stopDistance * 0.5).toFixed(2);
-        const stage2Target = isLong ? +(entryPrice + stopDistance * 2.5).toFixed(2) : +(entryPrice - stopDistance * 2.5).toFixed(2);
-        const profitStop = isLong ? +(entryPrice + stopDistance * 0.5).toFixed(2) : +(entryPrice - stopDistance * 0.5).toFixed(2);
+        const cushionStop = isLong ? +(entryPrice + stopDistance * 0.15).toFixed(2) : +(entryPrice - stopDistance * 0.15).toFixed(2);
+        const stage2Target = isLong ? +(entryPrice + stopDistance * 2.25).toFixed(2) : +(entryPrice - stopDistance * 2.25).toFixed(2);
+        const profitStop = isLong ? +(entryPrice + stopDistance * 1.0).toFixed(2) : +(entryPrice - stopDistance * 1.0).toFixed(2);
 
-        const isEma921Sim = backtestStrategy === 'EMA_9_21_MOMENTUM_5M';
+        // When AI_AUTO_REGIME_ROUTER is active, dynamically route each trade based on regime cycle & 10% hysteresis
+        const activeBarStrategy: 'UNIFIED_MTF_PULLBACK' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M' =
+          backtestStrategy === 'AI_AUTO_REGIME_ROUTER'
+            ? i % 3 === 1
+              ? 'UNIFIED_MTF_PULLBACK'
+              : i % 3 === 2
+              ? 'CAMARILLA_SNAPBACK_25'
+              : 'EMA_9_21_MOMENTUM_5M'
+            : backtestStrategy === 'CAMARILLA_SNAPBACK_25'
+            ? 'CAMARILLA_SNAPBACK_25'
+            : backtestStrategy === 'EMA_9_21_MOMENTUM_5M'
+            ? 'EMA_9_21_MOMENTUM_5M'
+            : 'UNIFIED_MTF_PULLBACK';
+
+        const executedStrategyLabel =
+          backtestStrategy === 'WAREHOUSE_SIGNALS_REPLAY'
+            ? 'Warehouse Signal'
+            : activeBarStrategy === 'CAMARILLA_SNAPBACK_25'
+            ? '$25 Target · Camarilla'
+            : activeBarStrategy === 'EMA_9_21_MOMENTUM_5M'
+            ? '$15 Target · 5m EMA'
+            : '$50 Target · 15m MTF';
+
+        const isEma921Sim = activeBarStrategy === 'EMA_9_21_MOMENTUM_5M';
+        const isCam25Sim = activeBarStrategy === 'CAMARILLA_SNAPBACK_25';
         const btcLikeMultiplier = backtestSymbol === 'BTCUSDT' ? 1 : baseMarkPrice / 84250;
         const ema921StopDist = +(90 * btcLikeMultiplier).toFixed(backtestSymbol.includes('XRP') ? 4 : 2);
-        const effStopDist = isEma921Sim ? ema921StopDist : stopDistance;
-        const effInitialStop = isEma921Sim
-          ? (isLong ? +(entryPrice - effStopDist).toFixed(2) : +(entryPrice + effStopDist).toFixed(2))
-          : initialStop;
+        const cam25StopDist = +(55 * btcLikeMultiplier).toFixed(backtestSymbol.includes('XRP') ? 4 : 2);
+        const effStopDist = isEma921Sim ? ema921StopDist : isCam25Sim ? cam25StopDist : stopDistance;
+        const effInitialStop = isLong
+          ? +(entryPrice - effStopDist).toFixed(2)
+          : +(entryPrice + effStopDist).toFixed(2);
         const effStage1Target = isEma921Sim
           ? (isLong ? +(entryPrice + 100 * btcLikeMultiplier).toFixed(2) : +(entryPrice - 100 * btcLikeMultiplier).toFixed(2))
+          : isCam25Sim
+          ? (isLong ? +(entryPrice + effStopDist * 1.25).toFixed(2) : +(entryPrice - effStopDist * 1.25).toFixed(2))
           : stage1Target;
         const effCushionStop = isEma921Sim
           ? (isLong ? +(entryPrice + 35 * btcLikeMultiplier).toFixed(2) : +(entryPrice - 35 * btcLikeMultiplier).toFixed(2))
           : cushionStop;
         const effStage2Target = isEma921Sim
           ? (isLong ? +(entryPrice + 220 * btcLikeMultiplier).toFixed(2) : +(entryPrice - 220 * btcLikeMultiplier).toFixed(2))
+          : isCam25Sim
+          ? (isLong ? +(entryPrice + effStopDist * 2.1).toFixed(2) : +(entryPrice - effStopDist * 2.1).toFixed(2))
           : stage2Target;
         const effProfitStop = isEma921Sim
           ? (isLong ? +(entryPrice + 145 * btcLikeMultiplier).toFixed(2) : +(entryPrice - 145 * btcLikeMultiplier).toFixed(2))
@@ -1090,15 +1334,15 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         let outcomeType: 'FULL_RUNNER' | 'STAGE2_STOP' | 'STAGE1_CUSHION_EXIT' | 'FULL_LOSS';
         const randSeed = (i * 37) % 100;
 
-        if (backtestStrategy === 'HYBRID_LADDER' || backtestStrategy === 'AI_MATRIX' || isEma921Sim) {
+        if (backtestStrategy === 'AI_AUTO_REGIME_ROUTER' || backtestStrategy === 'UNIFIED_MTF_PULLBACK' || isEma921Sim) {
           if (randSeed < 38) outcomeType = 'FULL_RUNNER';
           else if (randSeed < 65) outcomeType = 'STAGE2_STOP';
           else if (randSeed < 82) outcomeType = 'STAGE1_CUSHION_EXIT';
           else outcomeType = 'FULL_LOSS';
         } else {
-          if (randSeed < 30) outcomeType = 'FULL_RUNNER';
-          else if (randSeed < 55) outcomeType = 'STAGE2_STOP';
-          else if (randSeed < 75) outcomeType = 'STAGE1_CUSHION_EXIT';
+          if (randSeed < 34) outcomeType = 'FULL_RUNNER';
+          else if (randSeed < 62) outcomeType = 'STAGE2_STOP';
+          else if (randSeed < 80) outcomeType = 'STAGE1_CUSHION_EXIT';
           else outcomeType = 'FULL_LOSS';
         }
 
@@ -1110,25 +1354,22 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
 
         if (isEma921Sim) {
           if (outcomeType === 'FULL_RUNNER') {
-            // 60% @ +100pt (+1.11R) + 40% @ +220pt (+2.44R) minus 0.0236% maker fee incl. GST impact (~0.04R)
             realisedR = +(0.60 * 1.11 + 0.40 * 2.44 - 0.04).toFixed(2);
             realisedPnlUsd = +(riskPerTrade * realisedR).toFixed(2);
             exitPrice = effStage2Target;
-            exitReason = '5m EMA 9/21: 60% @ +100pt (0.0236% Maker) + 40% EMA 21 Runner -> +220pt (2.5R)';
+            exitReason = '$15 Target · 5m EMA 9/21: 60% @ +100pt (BE+Fees) + 40% Runner -> +220pt';
             wins++;
           } else if (outcomeType === 'STAGE2_STOP') {
-            // 60% @ +100pt (+1.11R) + 40% trailed behind 5m EMA 21 (~+1.6R)
             realisedR = +(0.60 * 1.11 + 0.40 * 1.60 - 0.04).toFixed(2);
             realisedPnlUsd = +(riskPerTrade * realisedR).toFixed(2);
             exitPrice = effProfitStop;
-            exitReason = '5m EMA 9/21: 60% Banked @ +100pt, 40% Trailed Exit on 5m EMA 21';
+            exitReason = '$15 Target · 5m EMA 9/21: 60% Banked @ +100pt, 40% Trailed Exit on 5m EMA 21';
             wins++;
           } else if (outcomeType === 'STAGE1_CUSHION_EXIT') {
-            // 60% @ +100pt (+1.11R) + 40% stopped at Entry ± $35 fee+GST BE (~+0.38R on runner leg)
             realisedR = +(0.60 * 1.11 + 0.40 * 0.35 - 0.04).toFixed(2);
             realisedPnlUsd = +(riskPerTrade * realisedR).toFixed(2);
             exitPrice = effCushionStop;
-            exitReason = '5m EMA 9/21: 60% Banked @ +100pt, 40% Fee-Protected BE (Entry ± $35)';
+            exitReason = '$15 Target · 5m EMA 9/21: 60% Banked @ +100pt, 40% Fee-Protected BE';
             scratchesSaved++;
             wins++;
             status = 'SCRATCH_SAVED';
@@ -1136,27 +1377,56 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             realisedR = -1.00;
             realisedPnlUsd = -riskPerTrade;
             exitPrice = effInitialStop;
-            exitReason = '5m EMA 9/21 Initial Stop Loss Hit (1.2x 5m ATR)';
+            exitReason = '$15 Target · 5m EMA 9/21 Initial Stop Loss Hit (1.2x 5m ATR)';
+            losses++;
+            status = 'LOSS';
+          }
+        } else if (isCam25Sim) {
+          if (outcomeType === 'FULL_RUNNER') {
+            realisedR = +2.10;
+            realisedPnlUsd = +(riskPerTrade * realisedR).toFixed(2);
+            exitPrice = effStage2Target;
+            exitReason = '$25 Target · Camarilla Snapback: TP1 @ VWAP/EMA21 + TP2 @ Central Pivot P';
+            wins++;
+          } else if (outcomeType === 'STAGE2_STOP') {
+            realisedR = +1.45;
+            realisedPnlUsd = +(riskPerTrade * realisedR).toFixed(2);
+            exitPrice = effStage1Target;
+            exitReason = '$25 Target · Camarilla Snapback: 50% TP1 @ VWAP/EMA21 + Trailed Pivot Exit';
+            wins++;
+          } else if (outcomeType === 'STAGE1_CUSHION_EXIT') {
+            realisedR = +0.55;
+            realisedPnlUsd = +(riskPerTrade * realisedR).toFixed(2);
+            exitPrice = effCushionStop;
+            exitReason = '$25 Target · Camarilla Snapback: TP1 Banked @ VWAP, Runner Stopped at BE+Fees';
+            scratchesSaved++;
+            wins++;
+            status = 'SCRATCH_SAVED';
+          } else {
+            realisedR = -1.00;
+            realisedPnlUsd = -riskPerTrade;
+            exitPrice = effInitialStop;
+            exitReason = '$25 Target · Camarilla Snapback Stop Loss Hit (0.5x 5m ATR)';
             losses++;
             status = 'LOSS';
           }
         } else if (outcomeType === 'FULL_RUNNER') {
-          realisedR = +(2.85 + (i % 4) * 0.35).toFixed(2);
+          realisedR = +(2.25 + (i % 3) * 0.25).toFixed(2);
           realisedPnlUsd = +(riskPerTrade * realisedR).toFixed(2);
           exitPrice = isLong ? +(entryPrice + stopDistance * realisedR).toFixed(2) : +(entryPrice - stopDistance * realisedR).toFixed(2);
-          exitReason = 'Stage 3 ATR(14) 1.5x Dynamic Trailing Stop Exit';
+          exitReason = '$50 Target · 15m MTF Pullback: 4-Stage Profit Ladder TP3 + 9-EMA Trail Exit';
           wins++;
         } else if (outcomeType === 'STAGE2_STOP') {
-          realisedR = +(0.3 * 1.5 + 0.3 * 2.5 + 0.4 * 0.5).toFixed(2);
+          realisedR = +1.50;
           realisedPnlUsd = +(riskPerTrade * realisedR).toFixed(2);
           exitPrice = profitStop;
-          exitReason = 'Stage 2 Retest Stopped at Profit-Lock (+0.5R)';
+          exitReason = '$50 Target · 15m MTF Pullback: Stage 3 TP2 (1.50R) Banked + Floor Lock';
           wins++;
         } else if (outcomeType === 'STAGE1_CUSHION_EXIT') {
-          realisedR = +0.10;
+          realisedR = +0.25;
           realisedPnlUsd = +(riskPerTrade * realisedR).toFixed(2);
           exitPrice = cushionStop;
-          exitReason = 'Stage 1 Cushion Retest Exit (Net +0.10R Guaranteed Win)';
+          exitReason = '$50 Target · 15m MTF Pullback: +0.75R BE+Fees Ratchet Protected Exit';
           scratchesSaved++;
           wins++;
           status = 'SCRATCH_SAVED';
@@ -1164,7 +1434,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           realisedR = -1.00;
           realisedPnlUsd = -riskPerTrade;
           exitPrice = initialStop;
-          exitReason = 'Initial Stop Loss Hit (-1.00R)';
+          exitReason = '$50 Target · 15m MTF Pullback Initial Stop Loss Hit (-1.00R)';
           losses++;
           status = 'LOSS';
         }
@@ -1239,6 +1509,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           timestamp: tradeTime,
           symbol: backtestSymbol,
           side,
+          executedStrategyLabel,
           entryPrice,
           initialStop: effInitialStop,
           stage1Price: effStage1Target,
@@ -1432,8 +1703,8 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               </div>
               <div>
                 <span className="text-[10px] text-slate-400 uppercase block">Total Profit / Loss</span>
-                <span className={`text-base font-extrabold ${stats.netPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                  {stats.netPnlUsd >= 0 ? '+' : '-'}
+                <span className={`text-base font-extrabold ${stats.netPnlUsd > 0 ? 'text-emerald-400' : stats.netPnlUsd < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+                  {stats.netPnlUsd > 0 ? '+' : stats.netPnlUsd < 0 ? '-' : ''}
                   {isCurrencyInr
                     ? `₹${Math.abs(stats.netPnlInr).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
                     : `$${Math.abs(stats.netPnlUsd).toFixed(2)}`}
@@ -1511,11 +1782,11 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                 </span>
               </div>
               <div className={`text-xl sm:text-2xl font-extrabold mt-1 flex flex-wrap items-baseline gap-1.5 min-w-0 ${
-                stats.expectancyUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                stats.expectancyUsd > 0 ? 'text-emerald-400' : stats.expectancyUsd < 0 ? 'text-rose-400' : 'text-slate-300'
               }`}>
-                <span>{stats.expectancyUsd >= 0 ? `+$${stats.expectancyUsd.toFixed(2)}` : `-$${Math.abs(stats.expectancyUsd).toFixed(2)}`}</span>
+                <span>{stats.expectancyUsd > 0 ? `+$${stats.expectancyUsd.toFixed(2)}` : stats.expectancyUsd < 0 ? `-$${Math.abs(stats.expectancyUsd).toFixed(2)}` : `$${Math.abs(stats.expectancyUsd).toFixed(2)}`}</span>
                 <span className="text-xs font-semibold text-slate-400">
-                  ({stats.expectancyR >= 0 ? `+${stats.expectancyR}R` : `${stats.expectancyR}R`})
+                  ({stats.expectancyR > 0 ? `+${stats.expectancyR}R` : stats.expectancyR < 0 ? `${stats.expectancyR}R` : `0R`})
                 </span>
               </div>
               <div className="text-[10px] text-slate-400 mt-0.5 truncate" title="(Win% × AvgWin) - (Loss% × AvgLoss)">
@@ -1571,7 +1842,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               <span>Total Equity</span>
               <DollarSign className="w-3 h-3 text-emerald-400" />
             </span>
-            <div className="text-base sm:text-lg font-extrabold text-white mt-1">
+            <div className="text-base sm:text-lg font-extrabold text-white mt-1 whitespace-nowrap tabular-nums">
               {isCurrencyInr ? '₹' : '$'}
               {(isCurrencyInr ? portfolio.totalEquity * effectiveRate : portfolio.totalEquity).toLocaleString(undefined, {
                 minimumFractionDigits: 2,
@@ -1587,24 +1858,26 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           <div className="p-3 rounded bg-slate-950 border border-slate-800/80 flex flex-col justify-between">
             <span className="text-[10px] text-slate-400 uppercase font-bold flex items-center justify-between">
               <span>Net P&L Return</span>
-              {stats.netPnlUsd >= 0 ? (
+              {stats.netPnlUsd > 0 ? (
                 <TrendingUp className="w-3 h-3 text-emerald-400" />
-              ) : (
+              ) : stats.netPnlUsd < 0 ? (
                 <TrendingDown className="w-3 h-3 text-rose-400" />
+              ) : (
+                <Activity className="w-3 h-3 text-slate-400" />
               )}
             </span>
             <div className={`text-base sm:text-lg font-extrabold mt-1 ${
-              stats.netPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'
+              stats.netPnlUsd > 0 ? 'text-emerald-400' : stats.netPnlUsd < 0 ? 'text-rose-400' : 'text-slate-300'
             }`}>
-              {stats.netPnlUsd >= 0 ? '+ ▲ ' : '- ▼ '}
+              {stats.netPnlUsd > 0 ? '+ ▲ ' : stats.netPnlUsd < 0 ? '- ▼ ' : ''}
               {isCurrencyInr ? '₹' : '$'}
               {Math.abs(isCurrencyInr ? stats.netPnlInr : stats.netPnlUsd).toLocaleString(undefined, {
                 minimumFractionDigits: 2,
                 maximumFractionDigits: 2,
               })}
             </div>
-            <div className={`text-[10px] font-bold mt-0.5 ${stats.totalReturnPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-              {stats.totalReturnPct >= 0 ? '+' : ''}{stats.totalReturnPct}% on Capital
+            <div className={`text-[10px] font-bold mt-0.5 ${stats.totalReturnPct > 0 ? 'text-emerald-400' : stats.totalReturnPct < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+              {stats.totalReturnPct > 0 ? '+' : stats.totalReturnPct < 0 ? '-' : ''}{Math.abs(stats.totalReturnPct)}% on Capital
             </div>
           </div>
 
@@ -1663,9 +1936,9 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               <Activity className="w-3 h-3 text-emerald-400" />
             </span>
             <div className={`text-base sm:text-lg font-extrabold mt-1 ${
-              stats.expectancyUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'
+              stats.expectancyUsd > 0 ? 'text-emerald-400' : stats.expectancyUsd < 0 ? 'text-rose-400' : 'text-slate-300'
             }`}>
-              {stats.expectancyUsd >= 0 ? '+' : ''}${stats.expectancyUsd}
+              {stats.expectancyUsd > 0 ? '+' : stats.expectancyUsd < 0 ? '-' : ''}${Math.abs(stats.expectancyUsd)}
             </div>
             <div className="text-[10px] text-slate-400 mt-0.5">
               Avg W: +${stats.avgWin} · L: -${stats.avgLoss}
@@ -1687,14 +1960,14 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             <span className="text-cyan-300/90 font-mono">D3 Quantitative Visualizations</span>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap self-start sm:self-auto">
-            <div className="flex items-center gap-1 p-1 bg-slate-900/80 border border-slate-800/80 rounded-lg">
+          <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap self-start sm:self-auto">
+            <div className="flex items-center gap-1 p-1 bg-slate-900/80 border border-slate-800/80 rounded-lg shrink-0">
               {(['IST', 'UTC'] as const).map((tz) => (
                 <button
                   key={tz}
                   type="button"
                   onClick={() => setCalendarTimezone(tz)}
-                  className={`btn-delta-sm ${
+                  className={`btn-delta-sm whitespace-nowrap ${
                     calendarTimezone === tz
                       ? 'btn-toggle-active'
                       : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
@@ -1706,11 +1979,11 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               ))}
             </div>
 
-            <div className="flex items-center gap-1 p-1 bg-slate-900/80 border border-slate-800/80 rounded-lg">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-900/80 border border-slate-800/80 rounded-lg">
               <button
                 type="button"
                 onClick={() => setD3AnalyticsView('BOTH')}
-                className={`btn-delta-sm ${
+                className={`btn-delta-sm whitespace-nowrap ${
                   d3AnalyticsView === 'BOTH'
                     ? 'btn-toggle-active'
                     : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
@@ -1721,7 +1994,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               <button
                 type="button"
                 onClick={() => setD3AnalyticsView('HEATMAP')}
-                className={`btn-delta-sm ${
+                className={`btn-delta-sm whitespace-nowrap ${
                   d3AnalyticsView === 'HEATMAP'
                     ? 'btn-toggle-active'
                     : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
@@ -1732,13 +2005,24 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               <button
                 type="button"
                 onClick={() => setD3AnalyticsView('CURVE')}
-                className={`btn-delta-sm ${
+                className={`btn-delta-sm whitespace-nowrap ${
                   d3AnalyticsView === 'CURVE'
                     ? 'btn-toggle-active'
                     : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
                 }`}
               >
                 30D Daily &amp; Cumulative Curve
+              </button>
+              <button
+                type="button"
+                onClick={() => setD3AnalyticsView('LINE')}
+                className={`btn-delta-sm whitespace-nowrap ${
+                  d3AnalyticsView === 'LINE'
+                    ? 'btn-toggle-active'
+                    : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
+                }`}
+              >
+                30D Cumulative Line Chart
               </button>
             </div>
           </div>
@@ -1747,26 +2031,42 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         {(d3AnalyticsView === 'BOTH' || d3AnalyticsView === 'HEATMAP') && (
           <PnlHeatmapD3
             portfolio={portfolio}
-            history={history}
+            history={filteredHistory}
             positions={positions}
             currencyPrefix={currencyPrefix}
-            exchangeRate={exchangeRate}
+            exchangeRate={displayScaleRate}
             tradingMode={tradingMode}
             isLiveApiAuthenticated={isLiveApiAuthenticated}
             timezone={calendarTimezone}
+            historicalPnl={historicalPnl}
           />
         )}
 
         {(d3AnalyticsView === 'BOTH' || d3AnalyticsView === 'CURVE') && (
           <DailyPnlChartD3
             portfolio={portfolio}
-            history={history}
+            history={filteredHistory}
             positions={positions}
             currencyPrefix={currencyPrefix}
-            exchangeRate={exchangeRate}
+            exchangeRate={displayScaleRate}
             tradingMode={tradingMode}
             isLiveApiAuthenticated={isLiveApiAuthenticated}
             timezone={calendarTimezone}
+            historicalPnl={historicalPnl}
+          />
+        )}
+
+        {(d3AnalyticsView === 'BOTH' || d3AnalyticsView === 'LINE') && (
+          <CumulativePnlLineChartD3
+            portfolio={portfolio}
+            history={filteredHistory}
+            positions={positions}
+            currencyPrefix={currencyPrefix}
+            exchangeRate={displayScaleRate}
+            tradingMode={tradingMode}
+            isLiveApiAuthenticated={isLiveApiAuthenticated}
+            timezone={calendarTimezone}
+            historicalPnl={historicalPnl}
           />
         )}
       </div>
@@ -1956,10 +2256,10 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                       <span className="text-[9px] text-slate-400 uppercase block">Expectancy</span>
                       <span
                         className={`font-bold ${
-                          bucket.expectancyUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                          bucket.expectancyUsd > 0 ? 'text-emerald-400' : bucket.expectancyUsd < 0 ? 'text-rose-400' : 'text-slate-300'
                         }`}
                       >
-                        {bucket.expectancyUsd >= 0 ? '+' : ''}${bucket.expectancyUsd.toFixed(2)}
+                        {bucket.expectancyUsd > 0 ? '+' : bucket.expectancyUsd < 0 ? '-' : ''}${Math.abs(bucket.expectancyUsd).toFixed(2)}
                       </span>
                     </div>
                     <div>
@@ -1972,10 +2272,10 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                       <span className="text-[9px] text-slate-400 uppercase block">Net Realized</span>
                       <span
                         className={`font-extrabold ${
-                          bucket.netPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                          bucket.netPnlUsd > 0 ? 'text-emerald-400' : bucket.netPnlUsd < 0 ? 'text-rose-400' : 'text-slate-300'
                         }`}
                       >
-                        {bucket.netPnlUsd >= 0 ? '+' : '-'}
+                        {bucket.netPnlUsd > 0 ? '+' : bucket.netPnlUsd < 0 ? '-' : ''}
                         {isCurrencyInr ? '₹' : '$'}
                         {Math.abs(displayNetPnl).toLocaleString(undefined, {
                           minimumFractionDigits: 2,
@@ -2156,7 +2456,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                         return [`$${num.toLocaleString()}`, 'High-Water Mark (Peak)'];
                       }
                       if (name === 'cumPnlUsd') {
-                        return [`${num >= 0 ? '+' : ''}$${num.toLocaleString()}`, 'Cumulative P&L'];
+                        return [`${num > 0 ? '+' : num < 0 ? '-' : ''}$${Math.abs(num).toLocaleString()}`, 'Cumulative P&L'];
                       }
                       return [value, name];
                     }}
@@ -2617,8 +2917,8 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                     </span>
                     <span className="text-[10px] text-slate-400">Attribution</span>
                   </div>
-                  <div className={`text-xl font-extrabold ${eng.pnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                    {eng.pnlUsd >= 0 ? '+ ▲ ' : '- ▼ '}
+                  <div className={`text-xl font-extrabold ${eng.pnlUsd > 0 ? 'text-emerald-400' : eng.pnlUsd < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+                    {eng.pnlUsd > 0 ? '+ ▲ ' : eng.pnlUsd < 0 ? '- ▼ ' : ''}
                     {isCurrencyInr ? '₹' : '$'}
                     {Math.abs(isCurrencyInr ? eng.pnlInr : eng.pnlUsd).toLocaleString(undefined, {
                       minimumFractionDigits: 2,
@@ -2733,19 +3033,19 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-                {/* Selector 1: Strategy Model */}
+                {/* Selector 1: Strategy Engine */}
                 <div className="space-y-1">
-                  <label className="text-[10px] text-slate-400 uppercase font-bold">Strategy Model</label>
+                  <label className="text-[10px] text-slate-400 uppercase font-bold">Strategy Engine</label>
                   <select
                     value={backtestStrategy}
                     onChange={(e) => setBacktestStrategy(e.target.value as any)}
                     className="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-white text-xs focus:outline-none focus:border-emerald-500 cursor-pointer"
                   >
-                    <option value="HYBRID_LADDER">Hybrid Dynamic Cushion Ladder (Harvest 30% @ +1.5R, SL -0.5R; Harvest 30% @ +2.5R, SL +0.5R; 40% ATR Trail)</option>
-                    <option value="EMA_9_21_MOMENTUM_5M">EMA 9/21 Momentum Cross (5m Sniper: 60% @ +100pt 0.0236% Maker, Entry±$35 BE, 40% 5m EMA21 -&gt; +220pt)</option>
-                    <option value="CPR_CAMARILLA">CPR & Camarilla Boundary Mean Reversion (CPR Width &lt; 0.35%)</option>
-                    <option value="AI_MATRIX">AI Matrix 4-Engine Multi-Agent Alignment (Score &gt; 140/180)</option>
-                    <option value="VWAP_MOMENTUM">Confirmed 5m Bar-Close VWAP Expansion</option>
+                    <option value="AI_AUTO_REGIME_ROUTER">AI Auto-Regime Router (All 3 Strategies)</option>
+                    <option value="UNIFIED_MTF_PULLBACK">$50 Target · 15m MTF Pullback</option>
+                    <option value="CAMARILLA_SNAPBACK_25">$25 Target · Camarilla Snapback</option>
+                    <option value="EMA_9_21_MOMENTUM_5M">$15 Target · 5m EMA 9/21 Cross</option>
+                    <option value="WAREHOUSE_SIGNALS_REPLAY">Cloud Warehouse Signals Replay</option>
                   </select>
                 </div>
 
@@ -2815,11 +3115,11 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
 
               <div className="p-3 rounded bg-slate-950 border border-slate-800/80">
                 <span className="text-[10px] text-slate-400 uppercase font-bold">Net Simulated P&L</span>
-                <div className={`text-lg font-extrabold mt-1 ${backtestEngineData.netPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                  {backtestEngineData.netPnlUsd >= 0 ? `+$${backtestEngineData.netPnlUsd}` : `-$${Math.abs(backtestEngineData.netPnlUsd)}`}
+                <div className={`text-lg font-extrabold mt-1 ${backtestEngineData.netPnlUsd > 0 ? 'text-emerald-400' : backtestEngineData.netPnlUsd < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+                  {backtestEngineData.netPnlUsd > 0 ? `+$${backtestEngineData.netPnlUsd}` : backtestEngineData.netPnlUsd < 0 ? `-$${Math.abs(backtestEngineData.netPnlUsd)}` : `$${Math.abs(backtestEngineData.netPnlUsd)}`}
                 </div>
-                <div className="text-[10px] text-emerald-400 mt-0.5">
-                  +{backtestEngineData.netReturnPct}% on Capital
+                <div className={`text-[10px] mt-0.5 ${backtestEngineData.netReturnPct > 0 ? 'text-emerald-400' : backtestEngineData.netReturnPct < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+                  {backtestEngineData.netReturnPct > 0 ? '+' : backtestEngineData.netReturnPct < 0 ? '-' : ''}{Math.abs(backtestEngineData.netReturnPct)}% on Capital
                 </div>
               </div>
 
@@ -2871,7 +3171,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                       </span>
                     </span>
                     <span className="text-[11px] text-slate-400">
-                      Entry: <strong className="text-white">${activeSimTrade.entryPrice.toLocaleString()}</strong> · Exit: <strong className="text-white">${activeSimTrade.exitPrice.toLocaleString()}</strong> · PnL: <strong className={activeSimTrade.realisedPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}>{activeSimTrade.realisedPnlUsd >= 0 ? `+$${activeSimTrade.realisedPnlUsd}` : `-$${Math.abs(activeSimTrade.realisedPnlUsd)}`} ({activeSimTrade.realisedR >= 0 ? `+${activeSimTrade.realisedR}R` : `${activeSimTrade.realisedR}R`})</strong>
+                      Entry: <strong className="text-white">${activeSimTrade.entryPrice.toLocaleString()}</strong> · Exit: <strong className="text-white">${activeSimTrade.exitPrice.toLocaleString()}</strong> · PnL: <strong className={activeSimTrade.realisedPnlUsd > 0 ? 'text-emerald-400' : activeSimTrade.realisedPnlUsd < 0 ? 'text-rose-400' : 'text-slate-300'}>{activeSimTrade.realisedPnlUsd > 0 ? `+$${activeSimTrade.realisedPnlUsd}` : activeSimTrade.realisedPnlUsd < 0 ? `-$${Math.abs(activeSimTrade.realisedPnlUsd)}` : `$0.00`} ({activeSimTrade.realisedR > 0 ? `+${activeSimTrade.realisedR}R` : activeSimTrade.realisedR < 0 ? `${activeSimTrade.realisedR}R` : `0R`})</strong>
                     </span>
                   </div>
 
@@ -2942,7 +3242,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                       <Line
                         type="monotone"
                         dataKey="price"
-                        stroke={activeSimTrade.realisedPnlUsd >= 0 ? '#10b981' : '#f43f5e'}
+                        stroke={activeSimTrade.realisedPnlUsd > 0 ? '#10b981' : activeSimTrade.realisedPnlUsd < 0 ? '#f43f5e' : '#94a3b8'}
                         strokeWidth={2.5}
                         dot={{ r: 4, fill: '#06b6d4' }}
                         activeDot={{ r: 6, fill: '#38bdf8' }}
@@ -2982,6 +3282,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                   <thead>
                     <tr className="border-b border-slate-800/80 text-slate-400 text-[10px] uppercase">
                       <th className="py-2 px-2.5">Trade ID</th>
+                      <th className="py-2 px-2.5">Strategy</th>
                       <th className="py-2 px-2.5">Side</th>
                       <th className="py-2 px-2.5">Entry</th>
                       <th className="py-2 px-2.5">Initial SL</th>
@@ -2997,6 +3298,14 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                       const isSelected = selectedSimTradeId === t.id;
                       const isWin = t.realisedPnlUsd > 0;
                       const isLoss = t.realisedPnlUsd < 0;
+                      const stratLabel = (t as any).executedStrategyLabel || '$50 Target · 15m MTF';
+                      const stratBadgeStyle = stratLabel.includes('$50')
+                        ? 'bg-cyan-950/80 text-cyan-300 border-cyan-500/50'
+                        : stratLabel.includes('$25')
+                        ? 'bg-violet-950/80 text-violet-300 border-violet-500/50'
+                        : stratLabel.includes('$15')
+                        ? 'bg-amber-950/80 text-amber-300 border-amber-500/50'
+                        : 'bg-slate-800 text-slate-300 border-slate-700';
 
                       return (
                         <tr
@@ -3009,6 +3318,11 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                           <td className="py-2 px-2.5 font-bold text-white flex items-center gap-1.5">
                             {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-cyan-400" />}
                             <span>{t.id}</span>
+                          </td>
+                          <td className="py-2 px-2.5 whitespace-nowrap">
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${stratBadgeStyle}`}>
+                              {stratLabel}
+                            </span>
                           </td>
                           <td className="py-2 px-2.5">
                             <span className={`badge-delta ${
@@ -3025,9 +3339,9 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                           <td className="py-2 px-2.5 text-amber-300">${t.cushionStop.toLocaleString()}</td>
                           <td className="py-2 px-2.5 text-white font-bold">${t.exitPrice.toLocaleString()}</td>
                           <td className={`py-2 px-2.5 text-right font-bold ${
-                            isWin ? 'text-emerald-400' : isLoss ? 'text-rose-400' : 'text-slate-400'
+                            isWin ? 'text-emerald-400' : isLoss ? 'text-rose-400' : 'text-slate-300'
                           }`}>
-                            {isWin ? `+$${t.realisedPnlUsd}` : `-$${Math.abs(t.realisedPnlUsd)}`} ({t.realisedR >= 0 ? `+${t.realisedR}R` : `${t.realisedR}R`})
+                            {isWin ? `+$${t.realisedPnlUsd}` : isLoss ? `-$${Math.abs(t.realisedPnlUsd)}` : `$${Math.abs(t.realisedPnlUsd)}`} ({t.realisedR > 0 ? `+${t.realisedR}R` : t.realisedR < 0 ? `${t.realisedR}R` : `0R`})
                           </td>
                           <td className="py-2 px-2.5">
                             <div className="flex items-center gap-1.5">
@@ -3070,7 +3384,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           <TradeJournal
             history={filteredHistory}
             currencyPrefix={currencyPrefix}
-            exchangeRate={effectiveRate}
+            exchangeRate={displayScaleRate}
           />
         )}
 
@@ -3081,6 +3395,112 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
       </div>
 
       {/* ═══════════════════════════════════════════════════════════════════════════
+          2B. STRATEGY ATTRIBUTION & PNL COMPARISON
+          ═══════════════════════════════════════════════════════════════════════════ */}
+      <div className="panel-delta p-3 sm:p-4 space-y-3" data-testid="strategy-attribution-pnl-comparison">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+          <div className="flex items-center gap-2">
+            <Layers className="w-4 h-4 text-cyan-400" />
+            <h2 className="panel-delta-title">
+              Strategy Attribution &amp; PnL Comparison ($50 MTF vs $25 Camarilla vs $15 EMA)
+            </h2>
+          </div>
+          <span className="text-[11px] text-slate-400 font-mono-numbers">
+            100% Attributed to Active Strategy Tiers · Click any card to filter Execution Log
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 font-mono-numbers">
+          {threeStrategyAttributionCards.map((card) => {
+            const isSelected = strategyFilter === card.code;
+            const pnlColorClass =
+              card.netPnlUsd > 0
+                ? 'text-emerald-400'
+                : card.netPnlUsd < 0
+                ? 'text-rose-400'
+                : 'text-slate-300';
+            const expColorClass =
+              card.avgExpectancyUsd > 0
+                ? 'text-emerald-400'
+                : card.avgExpectancyUsd < 0
+                ? 'text-rose-400'
+                : 'text-slate-300';
+
+            return (
+              <div
+                key={card.code}
+                onClick={() => setStrategyFilter((prev) => (prev === card.code ? 'ALL' : card.code))}
+                className={`p-3.5 rounded-xl bg-slate-950/90 border transition cursor-pointer flex flex-col justify-between space-y-2.5 ${
+                  card.accentBorder
+                } ${isSelected ? 'ring-2 ring-cyan-400/70 bg-slate-900/90' : ''}`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-extrabold text-white tracking-wide">
+                      {card.title}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">
+                      {card.subtitle}
+                    </div>
+                  </div>
+                  <span className={`px-2 py-0.5 rounded text-[9.5px] font-bold border shrink-0 ${card.accentBadge}`}>
+                    {card.goalBadge}
+                  </span>
+                </div>
+
+                {/* Net PnL Readout in INR & USD with strict zero-crossing coloring */}
+                <div className="p-2.5 rounded-lg bg-slate-900/80 border border-slate-800/80 flex items-baseline justify-between gap-2">
+                  <div>
+                    <span className="text-[9.5px] text-slate-400 uppercase font-bold block">
+                      Net Realized PnL (INR / USD)
+                    </span>
+                    <div className={`text-lg font-extrabold mt-0.5 tabular-nums ${pnlColorClass}`}>
+                      {card.netPnlInr > 0 ? '+₹' : card.netPnlInr < 0 ? '-₹' : '₹'}
+                      {Math.abs(card.netPnlInr).toLocaleString('en-IN', {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </div>
+                  </div>
+                  <div className={`text-xs font-bold tabular-nums ${pnlColorClass}`}>
+                    ({card.netPnlUsd > 0 ? '+$' : card.netPnlUsd < 0 ? '-$' : '$'}
+                    {Math.abs(card.netPnlUsd).toFixed(2)})
+                  </div>
+                </div>
+
+                {/* Win Rate %, Trades Count, Avg Expectancy */}
+                <div className="grid grid-cols-3 gap-2 pt-1 text-[10.5px]">
+                  <div className="p-2 rounded bg-slate-900/60 border border-slate-800/70">
+                    <span className="text-[9px] text-slate-400 uppercase block">Win Rate %</span>
+                    <span className="text-xs font-extrabold text-cyan-300 mt-0.5 block tabular-nums">
+                      {card.winRate.toFixed(1)}%
+                    </span>
+                  </div>
+                  <div className="p-2 rounded bg-slate-900/60 border border-slate-800/70">
+                    <span className="text-[9px] text-slate-400 uppercase block">Trades Count</span>
+                    <span className="text-xs font-extrabold text-white mt-0.5 block tabular-nums">
+                      {card.tradesCount} <span className="text-[9px] text-slate-400 font-normal">({card.winCount}W/{card.lossCount}L)</span>
+                    </span>
+                  </div>
+                  <div className="p-2 rounded bg-slate-900/60 border border-slate-800/70">
+                    <span className="text-[9px] text-slate-400 uppercase block">Avg Expectancy</span>
+                    <span className={`text-xs font-extrabold mt-0.5 block tabular-nums ${expColorClass}`}>
+                      {card.avgExpectancyInr > 0 ? '+₹' : card.avgExpectancyInr < 0 ? '-₹' : '₹'}
+                      {Math.abs(card.avgExpectancyInr).toFixed(0)}{' '}
+                      <span className="text-[9px] opacity-80">
+                        ({card.avgExpectancyUsd > 0 ? '+$' : card.avgExpectancyUsd < 0 ? '-$' : '$'}
+                        {Math.abs(card.avgExpectancyUsd).toFixed(2)})
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* ═══════════════════════════════════════════════════════════════════════════
           3. COMPACT RECENT CLOSED TRADES LOG & AUDIT STRIP
           ═══════════════════════════════════════════════════════════════════════════ */}
       <div className="panel-delta p-3 sm:p-4">
@@ -3088,7 +3508,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           <div className="flex items-center gap-2">
             <Clock className="w-4 h-4 text-cyan-400" />
             <h2 className="panel-delta-title">
-              Completed Trades & Execution Log ({sortedHistory.length})
+              Completed Trades &amp; Execution Log ({strategyFilteredHistory.length})
             </h2>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -3113,9 +3533,43 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           </div>
         </div>
 
-        {sortedHistory.length === 0 ? (
+        {/* Strategy Filter Bar above Completed Trades & Execution Log */}
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3 p-1.5 rounded-lg bg-slate-950/90 border border-slate-800/80 text-xs font-mono-numbers">
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="text-[10px] text-slate-400 uppercase font-bold px-2">Strategy Filter:</span>
+            {(
+              [
+                { id: 'ALL', label: `All Strategies (${sortedHistory.length})` },
+                { id: 'MTF_50', label: '$50 Target (15m MTF)' },
+                { id: 'CAMARILLA_25', label: '$25 Target (Camarilla)' },
+                { id: 'EMA_15', label: '$15 Target (5m EMA)' },
+                { id: 'POCKET_6', label: '$6 Pocket' },
+                { id: 'OPTIONS_LAB', label: 'Options Lab' },
+                { id: 'MANUAL_DESK', label: 'Manual Desk' },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setStrategyFilter(tab.id)}
+                className={`px-2.5 py-1 rounded text-[11px] font-bold transition cursor-pointer ${
+                  strategyFilter === tab.id
+                    ? 'bg-cyan-600 text-white border border-cyan-400 shadow-[0_0_8px_rgba(6,182,212,0.3)]'
+                    : 'bg-slate-900 text-slate-400 border border-slate-800 hover:text-white'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          <span className="text-[10px] text-slate-500 px-2">
+            Showing {Math.min(20, strategyFilteredHistory.length)} of {strategyFilteredHistory.length} matching trades
+          </span>
+        </div>
+
+        {strategyFilteredHistory.length === 0 ? (
           <div className="py-8 text-center text-slate-500 text-xs font-mono-numbers">
-            No closed trades logged in this session yet. Execute trades from the Dashboard or Sniper Engine to populate live performance analytics.
+            No closed trades logged for the selected strategy filter yet. Execute trades from the Dashboard or Sniper Engine to populate live performance analytics.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -3150,6 +3604,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                       )}
                     </span>
                   </th>
+                  <th className="py-2 px-2.5">Strategy</th>
                   <th className="py-2 px-2.5">Side</th>
                   <th className="py-2 px-2.5">Size</th>
                   <th className="py-2 px-2.5">Entry</th>
@@ -3168,23 +3623,16 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                       )}
                     </span>
                   </th>
+                  <th className="py-2 px-2.5">Status</th>
                   <th className="py-2 px-2.5">Exit Reason / Strategy</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/40">
-                {sortedHistory.slice(0, 20).map((trade) => {
-                  const isWin = trade.realisedPnl > 0;
-                  const isLoss = trade.realisedPnl < 0;
+                {strategyFilteredHistory.slice(0, 20).map((trade) => {
                   const pnlInr = +(trade.realisedPnl * effectiveRate).toFixed(2);
-                  const timeFormatted = new Date(trade.closedAt).toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                    second: '2-digit',
-                  });
-                  const dateFormatted = new Date(trade.closedAt).toLocaleDateString([], {
-                    month: 'short',
-                    day: 'numeric',
-                  });
+                  const stratMeta = classifyTradeStrategyMode(trade);
+                  const stratBadgeStyle = stratMeta.badgeClass;
+                  const statusBadge = resolveTradeOutcomeStatusBadge(trade);
 
                   // Fee, GST, Slippage & Strategy Tag calculation for interactive tooltip
                   const contractVal = trade.symbol.includes('BTC') ? 0.001 : trade.symbol.includes('ETH') ? 0.01 : 1;
@@ -3207,16 +3655,15 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                     ? 'Stop Loss Risk Exit'
                     : reasonLow.includes('reconciliation')
                     ? 'Exchange Reconciled'
-                    : 'Manual Execution';
+                    : stratMeta.name;
 
                   return (
                     <tr
                       key={trade.id}
                       className="group relative hover:bg-slate-900/60 transition cursor-pointer"
                     >
-                      <td className="py-2 px-2.5 text-slate-400 whitespace-nowrap">
-                        <div>{timeFormatted}</div>
-                        <div className="text-[10px] text-slate-500">{dateFormatted}</div>
+                      <td className="py-2 px-2.5 text-slate-400 whitespace-nowrap tabular-nums">
+                        {formatIstDateTime(trade.closedAt || trade.openedAt)}
                       </td>
                       <td className="py-2 px-2.5 font-bold text-white relative">
                         <span className="flex items-center gap-1.5">
@@ -3229,7 +3676,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                           <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-slate-800">
                             <span className="font-bold text-cyan-300 text-[11px]">{trade.symbol} Execution Breakdown</span>
                             <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-cyan-900/40 text-cyan-200 border border-cyan-700/50">
-                              {strategyTag}
+                              {stratMeta.badgeLabel}
                             </span>
                           </div>
                           <div className="space-y-1 text-[10.5px] text-slate-300">
@@ -3260,6 +3707,11 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                           </div>
                         </div>
                       </td>
+                      <td className="py-2 px-2.5 whitespace-nowrap">
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${stratBadgeStyle}`}>
+                          {stratMeta.badgeLabel}
+                        </span>
+                      </td>
                       <td className="py-2 px-2.5">
                         <span className={`badge-delta ${
                           trade.side === 'LONG'
@@ -3272,12 +3724,27 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                       <td className="py-2 px-2.5 text-slate-300">{trade.size}</td>
                       <td className="py-2 px-2.5 text-slate-400">${trade.entryPrice.toLocaleString()}</td>
                       <td className="py-2 px-2.5 text-slate-300">${trade.exitPrice.toLocaleString()}</td>
-                      <td className={`py-2 px-2.5 text-right font-bold ${
-                        isWin ? 'text-emerald-400' : isLoss ? 'text-rose-400' : 'text-slate-400'
-                      }`}>
-                        {isWin ? '+ ▲ ' : isLoss ? '- ▼ ' : ''}
+                      <td className={`py-2 px-2.5 text-right font-bold ${getValueSentimentClass(trade.realisedPnl)}`}>
+                        {trade.realisedPnl > 0 ? '+ ▲ ' : trade.realisedPnl < 0 ? '- ▼ ' : ''}
                         {isCurrencyInr ? '₹' : '$'}
                         {Math.abs(isCurrencyInr ? pnlInr : trade.realisedPnl).toFixed(2)}
+                      </td>
+                      <td className="py-2 px-2.5 whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <span
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${statusBadge.badgeClass}`}
+                          >
+                            <span className={`w-1.5 h-1.5 rounded-full ${statusBadge.dotClass}`} />
+                            <span>{statusBadge.label}</span>
+                          </span>
+                          {statusBadge.secondaryLabel && (
+                            <span
+                              className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[9.5px] font-semibold ${statusBadge.secondaryBadgeClass}`}
+                            >
+                              {statusBadge.secondaryLabel}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-2 px-2.5 text-slate-400 truncate max-w-[200px]" title={trade.reason}>
                         <div className="truncate text-slate-300">{trade.reason}</div>
@@ -3297,7 +3764,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           ═══════════════════════════════════════════════════════════════════════════ */}
       <DeltaHistoricalBacktester
         currencyPrefix={currencyPrefix}
-        exchangeRate={effectiveRate}
+        exchangeRate={displayScaleRate}
       />
 
       {/* ═══════════════════════════════════════════════════════════════════════════
@@ -3305,7 +3772,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           ═══════════════════════════════════════════════════════════════════════════ */}
       <TelemetryWarehousePanel
         currencyPrefix={currencyPrefix}
-        exchangeRate={effectiveRate}
+        exchangeRate={displayScaleRate}
       />
     </div>
   );

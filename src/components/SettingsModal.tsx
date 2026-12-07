@@ -113,7 +113,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [authError, setAuthError] = useState<string | null>(null);
   const [showUnlockConfirm, setShowUnlockConfirm] = useState<boolean>(false);
   const [togglingLiveGate, setTogglingLiveGate] = useState<boolean>(false);
-  const [routingMode, setRoutingMode] = useState<'DUAL_STACK' | 'IPV4_ONLY' | 'IPV6_ONLY'>('DUAL_STACK');
+  const [routingMode, setRoutingMode] = useState<'DUAL_STACK' | 'IPV4_ONLY' | 'IPV6_ONLY'>('IPV4_ONLY');
   const [publicIpv4, setPublicIpv4] = useState<string>('34.47.205.98');
   const [publicIpv6, setPublicIpv6] = useState<string>('2600:1900:0:3803::700');
   const [diagnosticResult, setDiagnosticResult] = useState<any | null>(null);
@@ -128,7 +128,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setGoogleClientIdDraft(customClientId || '');
-      // Never pre-fill API Secret with a masked token string; keep blank when already configured
       setApiSecret('');
       if (apiCredentials) {
         const keyStr = (apiCredentials.apiKey || '').trim();
@@ -674,6 +673,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
 
     setSaveSuccess(true);
+    onSendTestNotification?.(
+      'Settings Saved',
+      'Trading configuration and notification preferences have been saved.'
+    );
     setTimeout(() => {
       setSaveSuccess(false);
       onClose();

@@ -1,0 +1,1888 @@
+import React, { createContext, useContext, useState, useMemo, useCallback, useRef, useEffect } from 'react';
+import { getStoredDeltaCredentials } from '../services/deltaExchangeService';
+import {
+  PAIR_SPECS,
+  SUPPORTED_PERP_PAIRS,
+  DEFAULT_LOT_SIZE_BY_PAIR,
+  getPairSpec,
+  roundPriceToPairTick,
+  formatPairPrice,
+  computePairCoinQty,
+  getTickDecimals,
+  normalizeContractsInput,
+  normalizeLotSizeByPair,
+  computeAutoRiskMarginContracts,
+  type PairSpec,
+} from '../utils/pairSpecs';
+
+import {
+  getSideColorClasses,
+  getPnlColorClasses,
+  resolveDirectionalTone,
+  type DirectionalTone,
+  type SideColorClasses,
+} from '../utils/themeColors';
+import {
+  seedAnnouncedVoiceEvents,
+  hasAnnouncedVoiceEvent,
+  announceOrderExecuted,
+  announceStopLossHit,
+  announceProfitBooked,
+  announcePartialProfitBooked,
+  announceLadderStageUpdate,
+  announceTestVoice,
+} from '../utils/voiceAlert';
+
+export {
+  PAIR_SPECS,
+  SUPPORTED_PERP_PAIRS,
+  DEFAULT_LOT_SIZE_BY_PAIR,
+  getPairSpec,
+  roundPriceToPairTick,
+  formatPairPrice,
+  computePairCoinQty,
+  getTickDecimals,
+  normalizeContractsInput,
+  normalizeLotSizeByPair,
+  computeAutoRiskMarginContracts,
+  getSideColorClasses,
+  getPnlColorClasses,
+  resolveDirectionalTone,
+};
+export type { PairSpec, DirectionalTone, SideColorClasses };
+
+export type TradingStrategyMode = 'SNIPER_50' | 'SNIPER_25' | 'SNIPER_15' | 'OPTIONS_LAB';
+export type ExecutionMode = 'PAPER' | 'LIVE';
+export type MasterSignalDirection = 'LONG' | 'SHORT' | 'NEUTRAL';
+export type RatchetStage = 'INITIAL' | 'TP1_BE' | 'TP2_LOCK' | 'RUNNER_9EMA';
+export type LadderStepLevel = 0 | 1 | 2 | 3 | 4;
+
+export interface ExchangeSlSyncRecord {
+  oldPrice: number;
+  newPrice: number;
+  updatedAt: number;
+  stage: RatchetStage;
+  symbol?: string;
+  action?: string;
+  orderId?: number | string;
+}
+
+export interface LockedLadderState {
+  positionKey: string;
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  entryPrice: number;
+  highestStepReached: LadderStepLevel;
+  lockedStopLoss: number;
+  confirmedStopLoss?: number;
+  updatedAt: number;
+}
+
+export interface UpdateLockedLadderParams {
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  entryPrice: number;
+  newlyReachedStep: LadderStepLevel;
+  candidateStopLoss: number;
+}
+
+export interface ModifySlOptions {
+  symbol?: string;
+  contracts?: number;
+  productId?: number;
+  positionKey?: string;
+  forceSync?: boolean;
+}
+
+const LOCKED_LADDER_STORAGE_KEY = 'deltaai_locked_ladder_state_v1';
+
+export function normalizeLadderSymbol(symbol: string): string {
+  const clean = String(symbol || 'BTCUSD').trim().toUpperCase();
+  if (clean.startsWith('C-') || clean.startsWith('P-')) return clean;
+  return clean.replace(/USDT$/, 'USD');
+}
+
+export function getDeltaTickSize(symbol?: string, referencePrice?: number): number {
+  if (symbol) {
+    return getPairSpec(symbol).tickSize;
+  }
+  const px = Number(referencePrice || 0);
+  if (px >= 1000) return 0.5;
+  if (px >= 10) return 0.05;
+  if (px >= 1) return 0.001;
+  return 0.0001;
+}
+
+export function roundToDeltaTickSize(price: number, symbol?: string): number {
+  if (!Number.isFinite(price) || price <= 0) return 0;
+  if (symbol) {
+    return roundPriceToPairTick(price, symbol);
+  }
+  const tick = getDeltaTickSize(symbol, price);
+  const decimals = getTickDecimals(tick);
+  return Number((Math.round(price / tick) * tick).toFixed(decimals));
+}
+
+export function buildLadderPositionKey(
+  symbol: string,
+  side: 'LONG' | 'SHORT',
+  entryPrice: number
+): string {
+  const cleanSym = normalizeLadderSymbol(symbol);
+  const cleanSide = side === 'SHORT' ? 'SHORT' : 'LONG';
+  const cleanEntry = Number.isFinite(entryPrice) && entryPrice > 0 ? Number(entryPrice).toFixed(2) : '0.00';
+  return `${cleanSym}_${cleanSide}_${cleanEntry}`;
+}
+
+function loadLockedLadderMap(): Record<string, LockedLadderState> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(LOCKED_LADDER_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const valid: Record<string, LockedLadderState> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (!v || typeof v !== 'object') continue;
+      const item = v as any;
+      const step = Math.max(0, Math.min(4, Math.floor(Number(item.highestStepReached) || 0))) as LadderStepLevel;
+      const sym = normalizeLadderSymbol(String(item.symbol || ''));
+      const sl = roundToDeltaTickSize(Number(item.lockedStopLoss), sym);
+      const confirmed =
+        Number.isFinite(Number(item.confirmedStopLoss)) && Number(item.confirmedStopLoss) > 0
+          ? roundToDeltaTickSize(Number(item.confirmedStopLoss), sym)
+          : undefined;
+      const entry = Number(item.entryPrice);
+      if (Number.isFinite(sl) && sl > 0 && Number.isFinite(entry) && entry > 0) {
+        valid[k] = {
+          positionKey: String(item.positionKey || k),
+          symbol: sym,
+          side: item.side === 'SHORT' ? 'SHORT' : 'LONG',
+          entryPrice: entry,
+          highestStepReached: step,
+          lockedStopLoss: sl,
+          confirmedStopLoss: confirmed,
+          updatedAt: Number(item.updatedAt) || Date.now(),
+        };
+      }
+    }
+    return valid;
+  } catch {
+    return {};
+  }
+}
+
+function persistLockedLadderMap(map: Record<string, LockedLadderState>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LOCKED_LADDER_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function getCurrentSessionDate(): string {
+  // Rolls over at 00:00:00 UTC (which is exactly 05:30:00 AM IST)
+  return new Date().toISOString().slice(0, 10);
+}
+
+export function computeNormalisationCountdown(): { label: string; nextTs: number } {
+  const now = new Date();
+  const nextUtcMidnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0, 0);
+  const diffMs = Math.max(0, nextUtcMidnight - Date.now());
+  const hours = Math.floor(diffMs / 3600000);
+  const mins = Math.floor((diffMs % 3600000) / 60000);
+  return {
+    label: `Auto-Normalises at 05:30 AM IST (in ${hours}h ${mins}m)`,
+    nextTs: nextUtcMidnight,
+  };
+}
+
+export interface GlobalTradingContextType {
+  activeSymbol: string;
+  setActiveSymbol: (sym: string) => void;
+  activeStrategy: TradingStrategyMode;
+  setActiveStrategy: (strat: TradingStrategyMode) => void;
+  executionMode: ExecutionMode;
+  setExecutionMode: (mode: ExecutionMode | ((prev: ExecutionMode) => ExecutionMode)) => void;
+  masterSignal: MasterSignalDirection;
+  setMasterSignal: (sig: MasterSignalDirection) => void;
+  isAutoRegime: boolean;
+  setIsAutoRegime: (val: boolean | ((prev: boolean) => boolean)) => void;
+  globalLeverage: number;
+  setGlobalLeverage: (lev: number) => void;
+  strategyBannerLabel: string;
+
+  // Deterministic Kill Switch & 24h Circuit Breaker Normalisation
+  isKillSwitchActive: boolean;
+  circuitBreakerTripped: boolean;
+  circuitBreakerReason: string | null;
+  consecutiveLosses: number;
+  manualHardLock: boolean;
+  killSwitchSessionDate: string;
+  normalisationCountdownLabel: string;
+  nextNormalisationTimestamp: number;
+  deactivateAndResetKillSwitch: () => Promise<boolean>;
+  triggerKillSwitch: (reason: string, opts?: { manualHardLock?: boolean; isPaperMode?: boolean }) => Promise<boolean>;
+  evaluateKillSwitchThresholds: (params: {
+    intradayLossPct: number;
+    maxDailyLossPct: number;
+    consecutiveSlCount: number;
+    isPaperMode?: boolean;
+    source?: string;
+  }) => boolean;
+
+  // Exchange-confirmed Stop-Loss single source of truth (0.5-rounded for BTCUSD)
+  confirmedStopLoss: number | null;
+  confirmedStopLossBySymbol: Record<string, number>;
+  getConfirmedStopLossForSymbol: (symbol: string) => number | null;
+  syncExchangeConfirmedStopLoss: (symbol: string, exchangeStopLoss: number) => void;
+
+  activeStopLoss: number | null;
+  setActiveStopLoss: (sl: number | null) => void;
+  ratchetStage: RatchetStage;
+  setRatchetStage: (stage: RatchetStage) => void;
+  lastExchangeSlSync: ExchangeSlSyncRecord | null;
+  modifyLiveStopLoss: (
+    newSl: number,
+    stage?: RatchetStage,
+    positionSide?: 'LONG' | 'SHORT',
+    options?: ModifySlOptions
+  ) => Promise<boolean>;
+
+  // Monotonic forward-only 4-Stage Profit Ladder & Locked SL persistence
+  lockedLadderStates: Record<string, LockedLadderState>;
+  getLockedLadderState: (symbol: string, side: 'LONG' | 'SHORT', entryPrice: number) => LockedLadderState | null;
+  getLockedStopLossForSymbol: (symbol: string, side?: 'LONG' | 'SHORT', entryPrice?: number) => number | null;
+  updateLockedLadderState: (params: UpdateLockedLadderParams) => LockedLadderState;
+  clearLockedLadderState: (symbol?: string, positionKey?: string) => void;
+
+  // Per-pair Auto-Pilot state map (single source of truth; no global autoPilotArmed)
+  autoPilotByPair: Record<string, boolean>;
+  toggleAutoPilotForPair: (pair: string, armed: boolean) => Promise<boolean>;
+
+  // Configurable Auto-Hedge Shield drawdown trigger threshold (default -0.35R)
+  autoHedgeTriggerR: number;
+  setAutoHedgeTriggerR: (triggerR: number) => Promise<boolean>;
+
+  // News/Macro Blackout Guard (pause new Auto-Pilot entries ±15m around HIGH IMPACT FOMC/CPI/MACRO events)
+  newsMacroBlackoutGuard: boolean;
+  setNewsMacroBlackoutGuard: (enabled: boolean) => Promise<boolean>;
+
+  // Risk- & Margin-Governed Capital Allocation Mode ('risk_margin' default) + Per-Pair Fixed Lots Map
+  capitalAllocationMode: 'risk_margin' | 'fixed_lots';
+  lotSizeByPair: Record<string, number>;
+
+  // 24/7 Headless Server Engine Live Heartbeat
+  lastEngineTickAt: number | null;
+  headlessEngineActive: boolean;
+  serverEngineArmedPairs: string[];
+  testVoiceAlert: () => boolean;
+}
+
+export const DEFAULT_AUTO_PILOT_BY_PAIR: Record<string, boolean> = {
+  BTCUSD: false,
+  ETHUSD: false,
+  SOLUSD: false,
+  XRPUSD: false,
+  DOGEUSD: false,
+  AVAXUSD: false,
+  PAXGUSD: false,
+};
+
+export const AUTO_HEDGE_TRIGGER_PRESETS: readonly number[] = [-0.25, -0.35, -0.50, -0.65];
+
+export function clampAutoHedgeTriggerR(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return -0.35;
+  const neg = num > 0 ? -num : num;
+  return +Math.max(-0.95, Math.min(-0.1, neg)).toFixed(2);
+}
+
+/**
+ * Canonical Pair Key Normalizer ("BTC/USDT" -> "BTCUSD", "BTCUSDT" -> "BTCUSD", "BTCUSD" -> "BTCUSD").
+ */
+export function normalizePairKey(symbol?: string): string {
+  const clean = String(symbol || 'BTCUSD')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+  if (!clean) return 'BTCUSD';
+  if (clean.endsWith('USDT')) return clean.slice(0, -1);
+  if (clean.endsWith('USD')) return clean;
+  return `${clean}USD`;
+}
+
+export function normalizeCanonicalPair(sym: string): string {
+  return normalizePairKey(sym);
+}
+
+export function normalizeAutoPilotMap(raw: unknown): Record<string, boolean> {
+  const normalized: Record<string, boolean> = { ...DEFAULT_AUTO_PILOT_BY_PAIR };
+  if (raw && typeof raw === 'object') {
+    for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+      const canonical = normalizePairKey(key);
+      if (typeof val === 'boolean') {
+        normalized[canonical] = val;
+      }
+    }
+  }
+  return normalized;
+}
+
+const GlobalTradingContext = createContext<GlobalTradingContextType | undefined>(undefined);
+
+export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [activeSymbol, setActiveSymbolState] = useState<string>('BTCUSD');
+  const [activeStrategy, setActiveStrategyState] = useState<TradingStrategyMode>('SNIPER_50');
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>('LIVE');
+  const [masterSignal, setMasterSignal] = useState<MasterSignalDirection>('NEUTRAL');
+  const [isAutoRegime, setIsAutoRegime] = useState<boolean>(true);
+  const [globalLeverage, setGlobalLeverage] = useState<number>(25);
+
+  const lastAutoPilotToggleTsRef = useRef<number>(0);
+  const lastHedgeTriggerUpdateTsRef = useRef<number>(0);
+  const lastBlackoutGuardUpdateTsRef = useRef<number>(0);
+
+  const [autoPilotByPair, setAutoPilotByPair] = useState<Record<string, boolean>>(() => {
+    if (typeof window === 'undefined') return { ...DEFAULT_AUTO_PILOT_BY_PAIR };
+    try {
+      // Remove legacy global auto-pilot keys so no global boolean can ever override per-pair state
+      localStorage.removeItem('deltaai_perp_auto_mode');
+      localStorage.removeItem('deltaai_sniper_autopilot_armed');
+      localStorage.removeItem('deltaai_auto_command_enabled');
+      localStorage.removeItem('deltaai_autopilot_armed');
+
+      const raw = localStorage.getItem('deltaai_autopilot_by_pair');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          const normalized = normalizeAutoPilotMap(parsed);
+          localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(normalized));
+          return normalized;
+        }
+      }
+    } catch {}
+    return { ...DEFAULT_AUTO_PILOT_BY_PAIR };
+  });
+
+  const [capitalAllocationMode, setCapitalAllocationModeState] = useState<'risk_margin' | 'fixed_lots'>('risk_margin');
+  const [lotSizeByPair, setLotSizeByPairState] = useState<Record<string, number>>(() => ({
+    ...DEFAULT_LOT_SIZE_BY_PAIR,
+  }));
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleAllocChange = (evt: Event) => {
+      const detail = (evt as CustomEvent)?.detail;
+      if (!detail || typeof detail !== 'object') return;
+      if (detail.capitalAllocationMode === 'fixed_lots' || detail.allocationMode === 'fixed_lots') {
+        setCapitalAllocationModeState('fixed_lots');
+      } else if (detail.capitalAllocationMode === 'risk_margin' || detail.allocationMode) {
+        setCapitalAllocationModeState('risk_margin');
+      }
+      if (detail.lotSizeByPair && typeof detail.lotSizeByPair === 'object') {
+        setLotSizeByPairState(normalizeLotSizeByPair(detail.lotSizeByPair));
+      }
+    };
+    window.addEventListener('delta_capital_allocation_change', handleAllocChange as EventListener);
+    return () => {
+      window.removeEventListener('delta_capital_allocation_change', handleAllocChange as EventListener);
+    };
+  }, []);
+
+  const [autoHedgeTriggerR, setAutoHedgeTriggerRState] = useState<number>(() => {
+    if (typeof window === 'undefined') return -0.35;
+    try {
+      const raw = localStorage.getItem('deltaai_auto_hedge_trigger_r');
+      if (raw !== null && raw !== '') {
+        return clampAutoHedgeTriggerR(raw);
+      }
+    } catch {}
+    return -0.35;
+  });
+
+  const [newsMacroBlackoutGuard, setNewsMacroBlackoutGuardState] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return localStorage.getItem('deltaai_news_macro_blackout_guard') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const [lastEngineTickAt, setLastEngineTickAt] = useState<number | null>(null);
+  const [headlessEngineActive, setHeadlessEngineActive] = useState<boolean>(true);
+  const [serverEngineArmedPairs, setServerEngineArmedPairs] = useState<string[]>([]);
+
+  useEffect(() => {
+    fetch('/api/autopilot/state', { cache: 'no-store' })
+      .then((res) => res.json())
+      .then((data) => {
+        if (data?.success && data?.autoPilotByPair) {
+          if (Date.now() - lastAutoPilotToggleTsRef.current < 2500) return;
+          const normalized = normalizeAutoPilotMap(data.autoPilotByPair);
+          setAutoPilotByPair(normalized);
+          try {
+            localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(normalized));
+          } catch {}
+        }
+      })
+      .catch(() => {});
+
+    let mounted = true;
+    const pollServerHeartbeat = async () => {
+      try {
+        const res = await fetch(`/api/server-auto-engine/status?_t=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok || !mounted) return;
+        const data = await res.json();
+        const tick = Number(data?.lastEngineTickAt || data?.lastCheckMs || 0);
+        if (tick > 0) setLastEngineTickAt(tick);
+        if (typeof data?.headlessActive === 'boolean') setHeadlessEngineActive(data.headlessActive);
+        if (Array.isArray(data?.armedPairs)) setServerEngineArmedPairs(data.armedPairs);
+      } catch {}
+    };
+
+    void pollServerHeartbeat();
+    const hbTimer = setInterval(() => {
+      void pollServerHeartbeat();
+    }, 10_000);
+
+    const handleSyncHeartbeat = (evt: Event) => {
+      const detail = (evt as CustomEvent)?.detail;
+      if (!detail || typeof detail !== 'object') return;
+      const tick = Number(detail.lastEngineTickAt || 0);
+      if (tick > 0) setLastEngineTickAt(tick);
+      if (typeof detail.headlessEngineActive === 'boolean') {
+        setHeadlessEngineActive(detail.headlessEngineActive);
+      }
+      if (Array.isArray(detail.armedPairs)) {
+        setServerEngineArmedPairs(detail.armedPairs);
+      }
+    };
+    window.addEventListener('delta:server-engine-heartbeat', handleSyncHeartbeat as EventListener);
+
+    // Real-time deduplicated English Voice Notification engine listening to /api/delta/sync snapshots & audit logs
+    let voiceBaselineSeeded = false;
+    const seenOpenPosKeys = new Set<string>();
+
+    const handleVoiceSyncSnapshot = (evt: Event) => {
+      const detail = (evt as CustomEvent)?.detail;
+      if (!detail || typeof detail !== 'object') return;
+      const incomingPositions: any[] = Array.isArray(detail.positions) ? detail.positions : [];
+      const incomingFills: any[] = Array.isArray(detail.tradeHistory) ? detail.tradeHistory : [];
+      const incomingLogs: any[] = Array.isArray(detail.logs) ? detail.logs : [];
+
+      const activeOpenSymbols = new Set<string>();
+      const currentPosEntries: Array<{ key: string; sym: string; side: 'LONG' | 'SHORT'; qty: number; entryPrice: number }> = [];
+      for (const p of incomingPositions) {
+        const rawSym = String(p?.rawSymbol || p?.product_symbol || p?.symbol || '').toUpperCase();
+        if (!rawSym || rawSym.startsWith('C-') || rawSym.startsWith('P-')) continue;
+        const sym = normalizePairKey(rawSym);
+        const side: 'LONG' | 'SHORT' = String(p?.side || '').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+        const entryPrice = Number(p?.entryPrice || p?.entry_price || 0);
+        const qty = Math.max(1, Math.round(Math.abs(Number(p?.contracts || p?.size || 1))));
+        const key = `pos-open:${sym}:${side}:${entryPrice.toFixed(1)}`;
+        activeOpenSymbols.add(sym);
+        currentPosEntries.push({ key, sym, side, qty, entryPrice });
+      }
+
+      // First snapshot on mount: seed all existing historical IDs so page refreshes NEVER replay old trades
+      if (!voiceBaselineSeeded) {
+        voiceBaselineSeeded = true;
+        const seedIds: string[] = [];
+        for (const pe of currentPosEntries) {
+          seenOpenPosKeys.add(pe.key);
+          seedIds.push(pe.key);
+        }
+        for (const f of incomingFills) {
+          const fid = String(f?.fillId || f?.orderId || f?.id || '').trim();
+          if (fid) seedIds.push(`fill:${fid}`);
+        }
+        for (const l of incomingLogs) {
+          const lid = String(l?.id || '').trim();
+          if (lid) seedIds.push(`log:${lid}`);
+        }
+        seedAnnouncedVoiceEvents(seedIds);
+        return;
+      }
+
+      // 1. Detect newly opened positions (manual or 24/7 headless Auto-Pilot)
+      for (const pe of currentPosEntries) {
+        if (!seenOpenPosKeys.has(pe.key)) {
+          seenOpenPosKeys.add(pe.key);
+          if (!hasAnnouncedVoiceEvent(pe.key)) {
+            announceOrderExecuted({
+              eventId: pe.key,
+              pair: pe.sym,
+              side: pe.side,
+              qty: pe.qty,
+              price: pe.entryPrice,
+            });
+          }
+        }
+      }
+
+      // 2. Detect newly arriving headless server audit events (Order Entry, 4-Stage Profit Ladder, Auto-Hedge Shield)
+      const recentWindowMs = Date.now() - 10 * 60_000;
+      for (const log of incomingLogs.slice(0, 15)) {
+        const lid = String(log?.id || '').trim();
+        if (!lid) continue;
+        const eventId = `log:${lid}`;
+        if (hasAnnouncedVoiceEvent(eventId)) continue;
+        const ts = Number(log?.timestamp || 0);
+        if (ts > 0 && ts < recentWindowMs) {
+          seedAnnouncedVoiceEvents([eventId]);
+          continue;
+        }
+        const logType = String(log?.type || '').toUpperCase();
+        const logCat = String(log?.category || '').toUpperCase();
+        const titleUpper = String(log?.title || '').toUpperCase();
+        const pair = normalizePairKey(String(log?.symbol || 'BTCUSD'));
+
+        if (logType === 'TRADE_ENTRY' || titleUpper.includes('AUTO-PILOT ENTRY')) {
+          const entryPrice = Number(log?.price || log?.entryPrice || 0);
+          const qty = Math.max(1, Math.round(Math.abs(Number(log?.contracts || log?.size || 1))));
+          const side = String(log?.side || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+          const posKey = `pos-open:${pair}:${side}:${entryPrice.toFixed(1)}`;
+          if (!hasAnnouncedVoiceEvent(posKey)) {
+            seenOpenPosKeys.add(posKey);
+            seedAnnouncedVoiceEvents([posKey]);
+            announceOrderExecuted({ eventId, pair, side, qty, price: entryPrice });
+          } else {
+            seedAnnouncedVoiceEvents([eventId]);
+          }
+        } else if (
+          logType === 'SL_RATCHET' ||
+          logCat === 'PROFIT_LADDER' ||
+          logType === 'AUTO_HEDGE' ||
+          titleUpper.includes('LADDER') ||
+          titleUpper.includes('AUTO-HEDGE')
+        ) {
+          const newSl = Number(log?.newStopLoss || log?.stopLoss || 0);
+          const stageNum = Number(log?.stage || 0);
+          const stepLabel = titleUpper.includes('AUTO-HEDGE') || logType === 'AUTO_HEDGE'
+            ? 'Auto-Hedge 50% Shield'
+            : stageNum >= 1 && stageNum <= 4
+            ? `Step 0${stageNum}`
+            : titleUpper.includes('STEP 04') || titleUpper.includes('STEP 4')
+            ? 'Step 04'
+            : titleUpper.includes('STEP 03') || titleUpper.includes('STEP 3')
+            ? 'Step 03'
+            : titleUpper.includes('STEP 02') || titleUpper.includes('STEP 2')
+            ? 'Step 02'
+            : 'Step 01';
+          if (newSl > 0) {
+            announceLadderStageUpdate({ eventId, pair, stepLabel, newStopLoss: newSl });
+          } else {
+            seedAnnouncedVoiceEvents([eventId]);
+          }
+        } else {
+          seedAnnouncedVoiceEvents([eventId]);
+        }
+      }
+
+      // 3. Detect newly arriving closing fills (Stop-Loss Hit, Partial Profit Booked, Full Profit Booked)
+      for (const fill of incomingFills.slice(0, 15)) {
+        const fid = String(fill?.fillId || fill?.orderId || fill?.id || '').trim();
+        if (!fid) continue;
+        const eventId = `fill:${fid}`;
+        if (hasAnnouncedVoiceEvent(eventId)) continue;
+        const closedMs = Number(fill?.closedAt || 0);
+        if (closedMs > 0 && closedMs < recentWindowMs) {
+          seedAnnouncedVoiceEvents([eventId]);
+          continue;
+        }
+        const entryPx = Number(fill?.entryPrice || 0);
+        const exitPx = Number(fill?.exitPrice || 0);
+        const rawPnl = Number(fill?.realisedPnl || 0);
+        const feeUsd = Math.abs(Number(fill?.commission || 0));
+        const netPnl = fill?.source === 'DELTA_FILL' && feeUsd > 0 ? rawPnl - feeUsd : rawPnl;
+        const isOpeningFill =
+          Math.abs(rawPnl) < 1e-6 &&
+          (entryPx <= 0 || exitPx <= 0 || Math.abs(entryPx - exitPx) < 1e-6);
+
+        if (isOpeningFill) {
+          seedAnnouncedVoiceEvents([eventId]);
+          continue;
+        }
+
+        const pair = normalizePairKey(String(fill?.symbol || 'BTCUSD'));
+        const reasonUpper = String(fill?.reason || '').toUpperCase();
+        if (netPnl < -0.05) {
+          announceStopLossHit({ eventId, pair, lossUsd: Math.abs(netPnl) });
+        } else if (netPnl > 0.05) {
+          const isPartial =
+            activeOpenSymbols.has(pair) ||
+            reasonUpper.includes('PARTIAL') ||
+            reasonUpper.includes('TP1') ||
+            reasonUpper.includes('TP2') ||
+            reasonUpper.includes('STEP 01') ||
+            reasonUpper.includes('STEP 02');
+          if (isPartial) {
+            const stage = reasonUpper.includes('TP3') || reasonUpper.includes('STEP 03')
+              ? 'TP3'
+              : reasonUpper.includes('TP2') || reasonUpper.includes('STEP 02')
+              ? 'TP2'
+              : reasonUpper.includes('TP1') || reasonUpper.includes('STEP 01')
+              ? 'TP1'
+              : 'partial target';
+            announcePartialProfitBooked({ eventId, pair, stage, profitUsd: netPnl });
+          } else {
+            announceProfitBooked({ eventId, pair, profitUsd: netPnl });
+          }
+        } else {
+          seedAnnouncedVoiceEvents([eventId]);
+        }
+      }
+    };
+
+    window.addEventListener('delta:sync-voice-snapshot', handleVoiceSyncSnapshot as EventListener);
+
+    return () => {
+      mounted = false;
+      clearInterval(hbTimer);
+      window.removeEventListener('delta:server-engine-heartbeat', handleSyncHeartbeat as EventListener);
+      window.removeEventListener('delta:sync-voice-snapshot', handleVoiceSyncSnapshot as EventListener);
+    };
+  }, []);
+
+  const toggleAutoPilotForPair = useCallback(async (pair: string, armed: boolean): Promise<boolean> => {
+    const cleanPair = normalizePairKey(pair);
+    const nextArmed = Boolean(armed);
+    lastAutoPilotToggleTsRef.current = Date.now();
+    setAutoPilotByPair((prev) => {
+      const nextMap = { ...DEFAULT_AUTO_PILOT_BY_PAIR, ...prev, [cleanPair]: nextArmed };
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(nextMap));
+        } catch {}
+      }
+      return nextMap;
+    });
+    try {
+      const res = await fetch('/api/autopilot/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        body: JSON.stringify({ pair: cleanPair, armed: nextArmed }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && data?.autoPilotByPair) {
+        const serverMap = normalizeAutoPilotMap(data.autoPilotByPair);
+        setAutoPilotByPair(serverMap);
+        if (typeof window !== 'undefined') {
+          try {
+            localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(serverMap));
+          } catch {}
+        }
+        return true;
+      }
+      // If server rejected (e.g. Kill Switch active), revert to authoritative server state
+      const fallbackRes = await fetch('/api/autopilot/state', { cache: 'no-store' }).catch(() => null);
+      const fallbackJson = fallbackRes ? await fallbackRes.json().catch(() => null) : null;
+      if (fallbackJson?.success && fallbackJson?.autoPilotByPair) {
+        const reverted = normalizeAutoPilotMap(fallbackJson.autoPilotByPair);
+        setAutoPilotByPair(reverted);
+        try {
+          localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(reverted));
+        } catch {}
+      }
+      return false;
+    } catch (err) {
+      console.warn('[GlobalTradingContext] Failed to sync autopilot toggle to server:', err);
+      return false;
+    }
+  }, []);
+
+  const setAutoHedgeTriggerR = useCallback(async (triggerR: number): Promise<boolean> => {
+    const clamped = clampAutoHedgeTriggerR(triggerR);
+    lastHedgeTriggerUpdateTsRef.current = Date.now();
+    setAutoHedgeTriggerRState(clamped);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('deltaai_auto_hedge_trigger_r', String(clamped));
+      } catch {}
+    }
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        body: JSON.stringify({ autoHedgeTriggerR: clamped, clientLabel: 'auto-hedge-threshold' }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && data?.settings?.autoHedgeTriggerR !== undefined) {
+        const confirmed = clampAutoHedgeTriggerR(data.settings.autoHedgeTriggerR);
+        setAutoHedgeTriggerRState(confirmed);
+        try {
+          localStorage.setItem('deltaai_auto_hedge_trigger_r', String(confirmed));
+        } catch {}
+      }
+      return res.ok;
+    } catch (err) {
+      console.warn('[GlobalTradingContext] Failed to sync autoHedgeTriggerR to server:', err);
+      return false;
+    }
+  }, []);
+
+  const setNewsMacroBlackoutGuard = useCallback(async (enabled: boolean): Promise<boolean> => {
+    const nextVal = Boolean(enabled);
+    lastBlackoutGuardUpdateTsRef.current = Date.now();
+    setNewsMacroBlackoutGuardState(nextVal);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('deltaai_news_macro_blackout_guard', String(nextVal));
+      } catch {}
+    }
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        body: JSON.stringify({ newsMacroBlackoutGuard: nextVal, clientLabel: 'macro-blackout-guard' }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && data?.settings?.newsMacroBlackoutGuard !== undefined) {
+        const confirmed = Boolean(data.settings.newsMacroBlackoutGuard);
+        setNewsMacroBlackoutGuardState(confirmed);
+        try {
+          localStorage.setItem('deltaai_news_macro_blackout_guard', String(confirmed));
+        } catch {}
+      }
+      return res.ok;
+    } catch (err) {
+      console.warn('[GlobalTradingContext] Failed to sync newsMacroBlackoutGuard to server:', err);
+      return false;
+    }
+  }, []);
+
+  const [isKillSwitchActive, setIsKillSwitchActiveState] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      const curSession = getCurrentSessionDate();
+      const savedSession = localStorage.getItem('deltaai_kill_switch_session_date');
+      const isManual = localStorage.getItem('deltaai_manual_hard_lock') === 'true';
+      if (savedSession && savedSession !== curSession && !isManual) {
+        localStorage.setItem('deltaai_kill_switch_active', 'false');
+        localStorage.setItem('deltaai_circuit_breaker_tripped', 'false');
+        localStorage.setItem('deltaai_consecutive_losses', '0');
+        localStorage.setItem('deltaai_kill_switch_session_date', curSession);
+        return false;
+      }
+      return localStorage.getItem('deltaai_kill_switch_active') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const [circuitBreakerTripped, setCircuitBreakerTrippedState] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      const curSession = getCurrentSessionDate();
+      const savedSession = localStorage.getItem('deltaai_kill_switch_session_date');
+      const isManual = localStorage.getItem('deltaai_manual_hard_lock') === 'true';
+      if (savedSession && savedSession !== curSession && !isManual) return false;
+      return localStorage.getItem('deltaai_circuit_breaker_tripped') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const [circuitBreakerReason, setCircuitBreakerReasonState] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      return localStorage.getItem('deltaai_circuit_breaker_reason');
+    } catch {
+      return null;
+    }
+  });
+
+  const [consecutiveLosses, setConsecutiveLossesState] = useState<number>(() => {
+    if (typeof window === 'undefined') return 0;
+    try {
+      const curSession = getCurrentSessionDate();
+      const savedSession = localStorage.getItem('deltaai_kill_switch_session_date');
+      const isManual = localStorage.getItem('deltaai_manual_hard_lock') === 'true';
+      if (savedSession && savedSession !== curSession && !isManual) return 0;
+      return Number(localStorage.getItem('deltaai_consecutive_losses') || 0);
+    } catch {
+      return 0;
+    }
+  });
+
+  const [manualHardLock, setManualHardLockState] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return localStorage.getItem('deltaai_manual_hard_lock') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const [killSwitchSessionDate, setKillSwitchSessionDateState] = useState<string>(() => {
+    if (typeof window === 'undefined') return getCurrentSessionDate();
+    try {
+      return localStorage.getItem('deltaai_kill_switch_session_date') || getCurrentSessionDate();
+    } catch {
+      return getCurrentSessionDate();
+    }
+  });
+
+  const [normalisationInfo, setNormalisationInfo] = useState<{ label: string; nextTs: number }>(() =>
+    computeNormalisationCountdown()
+  );
+
+  const [confirmedStopLoss, setConfirmedStopLoss] = useState<number | null>(null);
+  const [confirmedStopLossBySymbol, setConfirmedStopLossBySymbol] = useState<Record<string, number>>({});
+  const [activeStopLoss, setActiveStopLoss] = useState<number | null>(null);
+  const [ratchetStage, setRatchetStage] = useState<RatchetStage>('INITIAL');
+  const [lastExchangeSlSync, setLastExchangeSlSync] = useState<ExchangeSlSyncRecord | null>(null);
+  const [lockedLadderStates, setLockedLadderStates] = useState<Record<string, LockedLadderState>>(() =>
+    loadLockedLadderMap()
+  );
+
+  const lockedLadderRef = useRef<Record<string, LockedLadderState>>(lockedLadderStates);
+  lockedLadderRef.current = lockedLadderStates;
+
+  const confirmedBySymRef = useRef<Record<string, number>>(confirmedStopLossBySymbol);
+  confirmedBySymRef.current = confirmedStopLossBySymbol;
+
+  const isModifyingSlRef = useRef(false);
+  const lastSyncedByKeyRef = useRef<Record<string, { price: number; time: number }>>({});
+  const lastRejectedByKeyRef = useRef<Record<string, { signature: string; time: number }>>({});
+
+  const setActiveSymbol = useCallback((sym: string) => {
+    const clean = String(sym || 'BTCUSD').trim().toUpperCase();
+    const resolved = clean.endsWith('USD') || clean.endsWith('USDT') ? clean : `${clean}USD`;
+    const normNew = normalizeLadderSymbol(resolved);
+    setActiveSymbolState(resolved);
+
+    // Immediately re-bind or clear single-symbol SL / ratchet state so previous pair's BTC SL never leaks
+    const nextConfirmed = confirmedBySymRef.current[normNew] ?? null;
+    setConfirmedStopLoss(nextConfirmed);
+    setActiveStopLoss(nextConfirmed);
+
+    const matchingLocked = Object.values(lockedLadderRef.current).find((st) => st.symbol === normNew);
+    if (matchingLocked) {
+      const nextStage: RatchetStage =
+        matchingLocked.highestStepReached >= 3
+          ? 'RUNNER_9EMA'
+          : matchingLocked.highestStepReached === 2
+          ? 'TP2_LOCK'
+          : matchingLocked.highestStepReached === 1
+          ? 'TP1_BE'
+          : 'INITIAL';
+      setRatchetStage(nextStage);
+    } else {
+      setRatchetStage('INITIAL');
+    }
+  }, []);
+
+  const setActiveStrategy = useCallback((strat: TradingStrategyMode) => {
+    setActiveStrategyState(strat);
+  }, []);
+
+  const syncExchangeConfirmedStopLoss = useCallback((symbol: string, exchangeStopLoss: number) => {
+    if (!symbol || !Number.isFinite(exchangeStopLoss) || exchangeStopLoss <= 0) return;
+    const normSym = normalizeLadderSymbol(symbol);
+    const rounded = roundToDeltaTickSize(exchangeStopLoss, normSym);
+    if (rounded <= 0) return;
+
+    const prevConfirmed = confirmedBySymRef.current[normSym];
+    if (prevConfirmed !== undefined && Math.abs(prevConfirmed - rounded) < 1e-6) {
+      return;
+    }
+
+    const nextConfirmedMap = { ...confirmedBySymRef.current, [normSym]: rounded };
+    confirmedBySymRef.current = nextConfirmedMap;
+    setConfirmedStopLossBySymbol(nextConfirmedMap);
+    // Only bind top-level active/confirmed SL if the synced symbol matches the currently selected pair
+    if (normalizeLadderSymbol(activeSymbol) === normSym) {
+      setConfirmedStopLoss(rounded);
+      setActiveStopLoss(rounded);
+    }
+
+    // Keep any locked ladder entry for this symbol reconciled with the exchange-confirmed stop
+    const currentMap = lockedLadderRef.current;
+    let mutatedMap = false;
+    const nextMap: Record<string, LockedLadderState> = { ...currentMap };
+    for (const [k, st] of Object.entries(currentMap)) {
+      if (st.symbol === normSym && st.confirmedStopLoss !== rounded) {
+        nextMap[k] = { ...st, confirmedStopLoss: rounded, updatedAt: Date.now() };
+        mutatedMap = true;
+      }
+    }
+    if (mutatedMap) {
+      lockedLadderRef.current = nextMap;
+      persistLockedLadderMap(nextMap);
+      setLockedLadderStates(nextMap);
+    }
+  }, [activeSymbol, confirmedStopLoss]);
+
+  const getConfirmedStopLossForSymbol = useCallback(
+    (symbol: string): number | null => {
+      if (!symbol) return null;
+      const normSym = normalizeLadderSymbol(symbol);
+      const direct = confirmedStopLossBySymbol[normSym] ?? confirmedBySymRef.current[normSym];
+      if (typeof direct === 'number' && Number.isFinite(direct) && direct > 0) {
+        return direct;
+      }
+      const matches = Object.values(lockedLadderStates).filter(
+        (st) => st.symbol === normSym && typeof st.confirmedStopLoss === 'number' && st.confirmedStopLoss > 0
+      );
+      if (matches.length > 0) {
+        matches.sort((a, b) => b.updatedAt - a.updatedAt);
+        return matches[0].confirmedStopLoss ?? null;
+      }
+      return null;
+    },
+    [confirmedStopLossBySymbol, lockedLadderStates]
+  );
+
+  const getLockedLadderState = useCallback(
+    (symbol: string, side: 'LONG' | 'SHORT', entryPrice: number): LockedLadderState | null => {
+      if (!symbol || !Number.isFinite(entryPrice) || entryPrice <= 0) return null;
+      const key = buildLadderPositionKey(symbol, side, entryPrice);
+      return lockedLadderStates[key] || lockedLadderRef.current[key] || null;
+    },
+    [lockedLadderStates]
+  );
+
+  const getLockedStopLossForSymbol = useCallback(
+    (symbol: string, side?: 'LONG' | 'SHORT', entryPrice?: number): number | null => {
+      if (!symbol) return null;
+      // Always prioritize the exact exchange-confirmed stop-loss when available!
+      const confirmed = getConfirmedStopLossForSymbol(symbol);
+      if (confirmed && confirmed > 0) {
+        return confirmed;
+      }
+      if (side && typeof entryPrice === 'number' && Number.isFinite(entryPrice) && entryPrice > 0) {
+        const exact = lockedLadderStates[buildLadderPositionKey(symbol, side, entryPrice)];
+        if (exact && exact.lockedStopLoss > 0) return exact.lockedStopLoss;
+      }
+      const normSym = normalizeLadderSymbol(symbol);
+      const matches = Object.values(lockedLadderStates).filter(
+        (st) => st.symbol === normSym && (!side || st.side === side)
+      );
+      if (matches.length === 0) return null;
+      matches.sort((a, b) => b.updatedAt - a.updatedAt);
+      return matches[0].lockedStopLoss > 0 ? matches[0].lockedStopLoss : null;
+    },
+    [getConfirmedStopLossForSymbol, lockedLadderStates]
+  );
+
+  const updateLockedLadderState = useCallback((params: UpdateLockedLadderParams): LockedLadderState => {
+    const cleanSym = normalizeLadderSymbol(params.symbol);
+    const cleanSide: 'LONG' | 'SHORT' = params.side === 'SHORT' ? 'SHORT' : 'LONG';
+    const cleanEntry = Number(params.entryPrice);
+    const positionKey = buildLadderPositionKey(cleanSym, cleanSide, cleanEntry);
+    const prev = lockedLadderRef.current[positionKey];
+
+    // Strictly monotonic step locking: NEVER unlock or step backward while position is open
+    const nextHighestStep = Math.max(
+      prev ? prev.highestStepReached : 0,
+      Math.max(0, Math.min(4, Math.floor(Number(params.newlyReachedStep) || 0)))
+    ) as LadderStepLevel;
+
+    // Strictly monotonic SL ratcheting rounded to Delta tick_size (0.5 for BTCUSD)
+    const rawCandidate = Number(params.candidateStopLoss);
+    const roundedCandidate =
+      Number.isFinite(rawCandidate) && rawCandidate > 0
+        ? roundToDeltaTickSize(rawCandidate, cleanSym)
+        : prev?.lockedStopLoss || 0;
+    let nextLockedSl = roundedCandidate;
+    if (prev && prev.lockedStopLoss > 0 && roundedCandidate > 0) {
+      nextLockedSl =
+        cleanSide === 'LONG'
+          ? Math.max(prev.lockedStopLoss, roundedCandidate)
+          : Math.min(prev.lockedStopLoss, roundedCandidate);
+    }
+
+    const stepChanged = !prev || nextHighestStep > prev.highestStepReached;
+    const slTightened =
+      !prev ||
+      (nextLockedSl > 0 &&
+        (cleanSide === 'LONG'
+          ? nextLockedSl > prev.lockedStopLoss + 1e-4
+          : nextLockedSl < prev.lockedStopLoss - 1e-4));
+
+    if (!stepChanged && !slTightened && prev) {
+      return prev;
+    }
+
+    const updatedRecord: LockedLadderState = {
+      positionKey,
+      symbol: cleanSym,
+      side: cleanSide,
+      entryPrice: cleanEntry,
+      highestStepReached: nextHighestStep,
+      lockedStopLoss: nextLockedSl,
+      confirmedStopLoss: prev?.confirmedStopLoss ?? confirmedBySymRef.current[cleanSym],
+      updatedAt: Date.now(),
+    };
+
+    const nextMap = { ...lockedLadderRef.current, [positionKey]: updatedRecord };
+    lockedLadderRef.current = nextMap;
+    persistLockedLadderMap(nextMap);
+    setLockedLadderStates(nextMap);
+
+    const nextStage: RatchetStage =
+      nextHighestStep >= 3
+        ? 'RUNNER_9EMA'
+        : nextHighestStep === 2
+        ? 'TP2_LOCK'
+        : nextHighestStep === 1
+        ? 'TP1_BE'
+        : 'INITIAL';
+    setRatchetStage(nextStage);
+
+    // Only set activeStopLoss optimistically in PAPER mode; in LIVE mode wait for Delta confirmation!
+    if (executionMode === 'PAPER' && nextLockedSl > 0) {
+      setActiveStopLoss(nextLockedSl);
+    }
+
+    return updatedRecord;
+  }, [executionMode]);
+
+  const clearLockedLadderState = useCallback((symbol?: string, positionKey?: string) => {
+    const current = lockedLadderRef.current;
+    if (!symbol && !positionKey) {
+      lockedLadderRef.current = {};
+      persistLockedLadderMap({});
+      setLockedLadderStates({});
+      confirmedBySymRef.current = {};
+      setConfirmedStopLossBySymbol({});
+      setConfirmedStopLoss(null);
+      setActiveStopLoss(null);
+      setRatchetStage('INITIAL');
+      lastSyncedByKeyRef.current = {};
+      lastRejectedByKeyRef.current = {};
+      return;
+    }
+
+    const next: Record<string, LockedLadderState> = {};
+    const normSym = symbol ? normalizeLadderSymbol(symbol) : null;
+    let removedAny = false;
+    for (const [k, v] of Object.entries(current)) {
+      const matchesKey = positionKey && k === positionKey;
+      const matchesSym = normSym && v.symbol === normSym;
+      if (matchesKey || matchesSym) {
+        removedAny = true;
+        delete lastSyncedByKeyRef.current[k];
+        delete lastRejectedByKeyRef.current[k];
+      } else {
+        next[k] = v;
+      }
+    }
+
+    if (normSym && confirmedBySymRef.current[normSym] !== undefined) {
+      const nextConf = { ...confirmedBySymRef.current };
+      delete nextConf[normSym];
+      confirmedBySymRef.current = nextConf;
+      setConfirmedStopLossBySymbol(nextConf);
+      if (normalizeLadderSymbol(activeSymbol) === normSym || Object.keys(nextConf).length === 0) {
+        const remainingVals = Object.values(nextConf);
+        setConfirmedStopLoss(remainingVals.length > 0 ? remainingVals[0] : null);
+      }
+    }
+
+    if (!removedAny) return;
+    lockedLadderRef.current = next;
+    persistLockedLadderMap(next);
+    setLockedLadderStates(next);
+    if (Object.keys(next).length === 0) {
+      setActiveStopLoss(null);
+      setRatchetStage('INITIAL');
+    }
+  }, [activeSymbol]);
+
+  // Automatically reconcile confirmedStopLoss from exchange sync & clear locked entries when size === 0
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleReconciled = (e: any) => {
+      const detail = e?.detail;
+      const activePositions: any[] = Array.isArray(detail?.activePositions) ? detail.activePositions : [];
+      const closedPositions: any[] = Array.isArray(detail?.closedPositions) ? detail.closedPositions : [];
+
+      for (const closed of closedPositions) {
+        const sym = closed?.product_symbol || closed?.rawSymbol || closed?.symbol;
+        if (sym) clearLockedLadderState(sym);
+      }
+
+      if (Array.isArray(detail?.activePositions)) {
+        const openSyms = new Set<string>();
+        for (const p of activePositions) {
+          if (Math.abs(Number(p?.size ?? p?.contracts ?? 0)) <= 0) continue;
+          const pSym = normalizeLadderSymbol(p?.product_symbol || p?.rawSymbol || p?.symbol || '');
+          if (!pSym) continue;
+          openSyms.add(pSym);
+          const exSl = Number(p?.exchangeStopLoss ?? 0);
+          if (Number.isFinite(exSl) && exSl > 0) {
+            syncExchangeConfirmedStopLoss(pSym, exSl);
+          }
+        }
+        const current = lockedLadderRef.current;
+        for (const st of Object.values(current)) {
+          if (!openSyms.has(st.symbol)) {
+            clearLockedLadderState(st.symbol, st.positionKey);
+          }
+        }
+        for (const sym of Object.keys(confirmedBySymRef.current)) {
+          if (!openSyms.has(sym)) {
+            clearLockedLadderState(sym);
+          }
+        }
+      }
+    };
+
+    window.addEventListener('delta:positions-reconciled', handleReconciled);
+    return () => {
+      window.removeEventListener('delta:positions-reconciled', handleReconciled);
+    };
+  }, [clearLockedLadderState, syncExchangeConfirmedStopLoss]);
+
+  const modifyLiveStopLoss = useCallback(
+    async (
+      newSl: number,
+      stage: RatchetStage = 'INITIAL',
+      positionSide: 'LONG' | 'SHORT' = 'LONG',
+      options?: ModifySlOptions
+    ): Promise<boolean> => {
+      const rawSl = Number(newSl);
+      if (!Number.isFinite(rawSl) || rawSl <= 0) return false;
+
+      const targetSymbol = normalizeLadderSymbol(options?.symbol || activeSymbol);
+      const roundedSl = roundToDeltaTickSize(rawSl, targetSymbol);
+      if (roundedSl <= 0) return false;
+
+      const syncKey = options?.positionKey || `${targetSymbol}_${positionSide}`;
+      const prevSync = lastSyncedByKeyRef.current[syncKey];
+      const existingConfirmed = confirmedBySymRef.current[targetSymbol];
+
+      // Strictly enforce monotonic forward-only SL sync per open position
+      const monotonicBaseline = prevSync?.price || existingConfirmed || 0;
+      if (monotonicBaseline > 0 && !options?.forceSync) {
+        const isLooser =
+          positionSide === 'LONG'
+            ? roundedSl < monotonicBaseline - 1e-4
+            : roundedSl > monotonicBaseline + 1e-4;
+        if (isLooser) {
+          return false;
+        }
+      }
+
+      // Minimum price step threshold ($2 for BTC, $0.5 for ETH) to prevent redundant API spam
+      const minStep = targetSymbol.includes('BTC') ? 2 : targetSymbol.includes('ETH') ? 0.5 : 0.05;
+      const now = Date.now();
+      if (
+        isModifyingSlRef.current ||
+        (!options?.forceSync &&
+          prevSync &&
+          Math.abs(roundedSl - prevSync.price) < minStep &&
+          now - prevSync.time < 5000)
+      ) {
+        return false;
+      }
+
+      isModifyingSlRef.current = true;
+      const oldSl = prevSync?.price || existingConfirmed || activeStopLoss || roundedSl;
+
+      try {
+        let syncAction = 'PAPER_SYNCED';
+        let confirmedSl = roundedSl;
+        let confirmedOrderId: number | string | undefined;
+
+        if (executionMode === 'LIVE') {
+          const creds = getStoredDeltaCredentials();
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (creds?.apiKey && creds?.apiSecret) {
+            headers['x-delta-api-key'] = creds.apiKey;
+            headers['x-delta-api-secret'] = creds.apiSecret;
+          }
+
+          const res = await fetch('/api/delta/modify-sl', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              symbol: targetSymbol,
+              newStopPrice: roundedSl,
+              side: positionSide,
+              ...(options?.contracts && options.contracts > 0 ? { contracts: Math.round(options.contracts) } : {}),
+              ...(options?.productId && options.productId > 0 ? { productId: options.productId } : {}),
+            }),
+          });
+          const json = await res.json().catch(() => null);
+
+          if (!res.ok || json?.success !== true) {
+            const reason = String(
+              json?.error || res.statusText || 'Delta Exchange India rejected stop-loss modification'
+            );
+            console.warn('[ModifySL] Delta Exchange India rejected SL update:', reason);
+
+            // Rate-limit identical rejection notifications (15s cooldown per key + price + reason)
+            const rejectSig = `${roundedSl}:${reason}`;
+            const prevRej = lastRejectedByKeyRef.current[syncKey];
+            if (!prevRej || prevRej.signature !== rejectSig || now - prevRej.time > 15000) {
+              lastRejectedByKeyRef.current[syncKey] = { signature: rejectSig, time: now };
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(
+                  new CustomEvent('delta:sl-exchange-rejected', {
+                    detail: {
+                      symbol: targetSymbol,
+                      side: positionSide,
+                      attemptedStopLoss: roundedSl,
+                      error: reason,
+                      stage,
+                      timestamp: now,
+                    },
+                  })
+                );
+                window.dispatchEvent(
+                  new CustomEvent('delta:audit-log', {
+                    detail: {
+                      timestamp: now,
+                      category: 'SL_REJECTED',
+                      type: 'WARNING',
+                      title: 'SL UPDATE REJECTED',
+                      message: `SL UPDATE REJECTED (${targetSymbol} @ $${roundedSl.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}): ${reason}`,
+                      oldPrice: oldSl,
+                      newPrice: roundedSl,
+                      stage,
+                      symbol: targetSymbol,
+                    },
+                  })
+                );
+              }
+            }
+            return false;
+          }
+
+          syncAction = String(json?.action || 'CONFIRMED');
+          confirmedOrderId = json?.orderId;
+          const serverConfirmed = Number(json?.confirmedStopPrice ?? json?.newStopPrice ?? roundedSl);
+          confirmedSl =
+            Number.isFinite(serverConfirmed) && serverConfirmed > 0
+              ? roundToDeltaTickSize(serverConfirmed, targetSymbol)
+              : roundedSl;
+        }
+
+        // ONLY reached after Delta Exchange India confirmed response.success === true (or Paper mode)
+        const wasSamePrice =
+          prevSync && Math.abs(prevSync.price - confirmedSl) < 1e-4 && syncAction === 'ALREADY_SYNCED';
+
+        lastSyncedByKeyRef.current[syncKey] = { price: confirmedSl, time: now };
+        delete lastRejectedByKeyRef.current[syncKey];
+
+        const nextConfirmedMap = { ...confirmedBySymRef.current, [targetSymbol]: confirmedSl };
+        confirmedBySymRef.current = nextConfirmedMap;
+        setConfirmedStopLossBySymbol(nextConfirmedMap);
+        setConfirmedStopLoss(confirmedSl);
+        setActiveStopLoss(confirmedSl);
+        setRatchetStage(stage);
+        setLastExchangeSlSync({
+          oldPrice: oldSl,
+          newPrice: confirmedSl,
+          updatedAt: now,
+          stage,
+          symbol: targetSymbol,
+          action: syncAction,
+          orderId: confirmedOrderId,
+        });
+
+        // Persist confirmedStopLoss onto matching lockedLadderState record
+        const curLadderMap = lockedLadderRef.current;
+        const targetKey = options?.positionKey;
+        let updatedLadder = false;
+        const nextLadderMap: Record<string, LockedLadderState> = { ...curLadderMap };
+        for (const [k, st] of Object.entries(curLadderMap)) {
+          if ((targetKey && k === targetKey) || (!targetKey && st.symbol === targetSymbol && st.side === positionSide)) {
+            nextLadderMap[k] = {
+              ...st,
+              lockedStopLoss: confirmedSl,
+              confirmedStopLoss: confirmedSl,
+              updatedAt: now,
+            };
+            updatedLadder = true;
+          }
+        }
+        if (updatedLadder) {
+          lockedLadderRef.current = nextLadderMap;
+          persistLockedLadderMap(nextLadderMap);
+          setLockedLadderStates(nextLadderMap);
+        }
+
+        if (typeof window !== 'undefined') {
+          const formattedConfirmed = confirmedSl.toLocaleString(undefined, {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+          });
+          const formattedOld = oldSl.toLocaleString(undefined, {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+          });
+
+          // Broadcast unified confirmed SL to PortfolioContext, App, PositionsTable, and ProDeskTerminal
+          window.dispatchEvent(
+            new CustomEvent('delta:sl-ratchet-synced', {
+              detail: {
+                symbol: targetSymbol,
+                side: positionSide,
+                newStopLoss: confirmedSl,
+                confirmedStopLoss: confirmedSl,
+                lockedStopLoss: confirmedSl,
+                stage,
+                action: syncAction,
+                orderId: confirmedOrderId,
+                updatedAt: now,
+              },
+            })
+          );
+
+          // Fire green confirmation toast & Sniper Audit Log entry ONLY on confirmed exchange change
+          if (!wasSamePrice) {
+            const auditTitle =
+              executionMode === 'LIVE'
+                ? `EXCHANGE SL CONFIRMED: $${formattedConfirmed}`
+                : `PAPER SL CONFIRMED: $${formattedConfirmed}`;
+            const auditMsg = `[${executionMode === 'LIVE' ? 'EXCHANGE SL CONFIRMED' : 'PAPER SL CONFIRMED'} · ${syncAction}] ${targetSymbol} $${formattedOld} -> $${formattedConfirmed} (${stage})`;
+
+            window.dispatchEvent(
+              new CustomEvent('delta:sl-exchange-confirmed', {
+                detail: {
+                  symbol: targetSymbol,
+                  side: positionSide,
+                  oldStopLoss: oldSl,
+                  confirmedStopLoss: confirmedSl,
+                  stage,
+                  action: syncAction,
+                  orderId: confirmedOrderId,
+                  mode: executionMode,
+                  timestamp: now,
+                },
+              })
+            );
+
+            window.dispatchEvent(
+              new CustomEvent('delta:audit-log', {
+                detail: {
+                  timestamp: now,
+                  category: 'RATCHET_SL',
+                  type: 'RATCHET_SL',
+                  title: auditTitle,
+                  message: auditMsg,
+                  oldPrice: oldSl,
+                  newPrice: confirmedSl,
+                  stage,
+                  symbol: targetSymbol,
+                },
+              })
+            );
+          }
+        }
+        return true;
+      } catch (err: any) {
+        const reason = err?.message || 'Network error reaching Delta Exchange India /api/delta/modify-sl';
+        console.warn('[ModifySL] Failed to update SL:', reason);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('delta:sl-exchange-rejected', {
+              detail: {
+                symbol: targetSymbol,
+                side: positionSide,
+                attemptedStopLoss: roundedSl,
+                error: reason,
+                stage,
+                timestamp: now,
+              },
+            })
+          );
+        }
+        return false;
+      } finally {
+        isModifyingSlRef.current = false;
+      }
+    },
+    [activeSymbol, executionMode, activeStopLoss]
+  );
+
+  // ═══════════════════════════════════════════════════════════
+  // KILL SWITCH & CIRCUIT BREAKER NORMALISATION & RESET CONTROLS
+  // ═══════════════════════════════════════════════════════════
+
+  // Update live countdown every 10 seconds and perform session rollover check
+  useEffect(() => {
+    const updateCountdownAndCheckSession = () => {
+      const info = computeNormalisationCountdown();
+      setNormalisationInfo(info);
+
+      const curSession = getCurrentSessionDate();
+      if (typeof window !== 'undefined') {
+        const savedSession = localStorage.getItem('deltaai_kill_switch_session_date');
+        const isManual = localStorage.getItem('deltaai_manual_hard_lock') === 'true';
+        if (savedSession && savedSession !== curSession && !isManual) {
+          setIsKillSwitchActiveState(false);
+          setCircuitBreakerTrippedState(false);
+          setCircuitBreakerReasonState(null);
+          setConsecutiveLossesState(0);
+          setManualHardLockState(false);
+          setKillSwitchSessionDateState(curSession);
+          try {
+            localStorage.setItem('deltaai_kill_switch_active', 'false');
+            localStorage.setItem('deltaai_circuit_breaker_tripped', 'false');
+            localStorage.removeItem('deltaai_circuit_breaker_reason');
+            localStorage.setItem('deltaai_consecutive_losses', '0');
+            localStorage.setItem('deltaai_manual_hard_lock', 'false');
+            localStorage.setItem('deltaai_kill_switch_session_date', curSession);
+          } catch {}
+        }
+      }
+    };
+
+    updateCountdownAndCheckSession();
+    const interval = setInterval(updateCountdownAndCheckSession, 10000);
+    return () => clearInterval(interval);
+  }, []);
+
+  // Sync settings periodically from GET /api/settings
+  const syncSettingsFromServer = useCallback(async () => {
+    try {
+      const res = await fetch('/api/settings', { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.success && data?.settings) {
+          const s = data.settings;
+          const curSession = getCurrentSessionDate();
+          if (s.killSwitchSessionDate && s.killSwitchSessionDate !== curSession && !s.manualHardLock) {
+            setIsKillSwitchActiveState(false);
+            setCircuitBreakerTrippedState(false);
+            setCircuitBreakerReasonState(null);
+            setConsecutiveLossesState(0);
+            setManualHardLockState(false);
+            setKillSwitchSessionDateState(curSession);
+          } else {
+            setIsKillSwitchActiveState(Boolean(s.isKillSwitchActive));
+            setCircuitBreakerTrippedState(Boolean(s.circuitBreakerTripped));
+            if (s.circuitBreakerReason) setCircuitBreakerReasonState(s.circuitBreakerReason);
+            if (typeof s.consecutiveLosses === 'number') setConsecutiveLossesState(s.consecutiveLosses);
+            setManualHardLockState(Boolean(s.manualHardLock));
+            if (s.killSwitchSessionDate) setKillSwitchSessionDateState(s.killSwitchSessionDate);
+          }
+          if (s.autoPilotByPair && typeof s.autoPilotByPair === 'object') {
+            if (Date.now() - lastAutoPilotToggleTsRef.current >= 2500) {
+              const normalized = normalizeAutoPilotMap(s.autoPilotByPair);
+              setAutoPilotByPair(normalized);
+              try {
+                localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(normalized));
+              } catch {}
+            }
+          }
+          if (typeof s.autoHedgeTriggerR === 'number' && Number.isFinite(s.autoHedgeTriggerR)) {
+            if (Date.now() - lastHedgeTriggerUpdateTsRef.current >= 2500) {
+              const clamped = clampAutoHedgeTriggerR(s.autoHedgeTriggerR);
+              setAutoHedgeTriggerRState(clamped);
+              try {
+                localStorage.setItem('deltaai_auto_hedge_trigger_r', String(clamped));
+              } catch {}
+            }
+          }
+          if (typeof s.newsMacroBlackoutGuard === 'boolean') {
+            if (Date.now() - lastBlackoutGuardUpdateTsRef.current >= 2500) {
+              setNewsMacroBlackoutGuardState(s.newsMacroBlackoutGuard);
+              try {
+                localStorage.setItem('deltaai_news_macro_blackout_guard', String(s.newsMacroBlackoutGuard));
+              } catch {}
+            }
+          }
+          if (s.capitalAllocationMode === 'fixed_lots' || s.capitalAllocationMode === 'risk_margin') {
+            setCapitalAllocationModeState(s.capitalAllocationMode);
+          }
+          if (s.lotSizeByPair && typeof s.lotSizeByPair === 'object') {
+            setLotSizeByPairState(normalizeLotSizeByPair(s.lotSizeByPair));
+          }
+        }
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    syncSettingsFromServer();
+    const timer = setInterval(syncSettingsFromServer, 10000);
+    return () => clearInterval(timer);
+  }, [syncSettingsFromServer]);
+
+  // Listen for reset or active events across window
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const handleReset = () => {
+        setIsKillSwitchActiveState(false);
+        setCircuitBreakerTrippedState(false);
+        setCircuitBreakerReasonState(null);
+        setConsecutiveLossesState(0);
+        setManualHardLockState(false);
+      };
+      const handleActive = (e: any) => {
+        setIsKillSwitchActiveState(true);
+        setCircuitBreakerTrippedState(true);
+        if (e?.detail?.reason) setCircuitBreakerReasonState(e.detail.reason);
+        if (e?.detail?.manualHardLock !== undefined) setManualHardLockState(Boolean(e.detail.manualHardLock));
+      };
+
+      window.addEventListener('delta:kill-switch-reset', handleReset);
+      window.addEventListener('delta:kill-switch-active', handleActive);
+      return () => {
+        window.removeEventListener('delta:kill-switch-reset', handleReset);
+        window.removeEventListener('delta:kill-switch-active', handleActive);
+      };
+    }
+  }, []);
+
+  const deactivateAndResetKillSwitch = useCallback(async (): Promise<boolean> => {
+    const curSession = getCurrentSessionDate();
+    setIsKillSwitchActiveState(false);
+    setCircuitBreakerTrippedState(false);
+    setCircuitBreakerReasonState(null);
+    setConsecutiveLossesState(0);
+    setManualHardLockState(false);
+    setKillSwitchSessionDateState(curSession);
+
+    try {
+      localStorage.setItem('deltaai_kill_switch_active', 'false');
+      localStorage.setItem('deltaai_circuit_breaker_tripped', 'false');
+      localStorage.removeItem('deltaai_circuit_breaker_reason');
+      localStorage.setItem('deltaai_consecutive_losses', '0');
+      localStorage.setItem('deltaai_manual_hard_lock', 'false');
+      localStorage.setItem('deltaai_kill_switch_session_date', curSession);
+    } catch {}
+
+    // 1. Sync to ~/.deltaai-data/config.json via POST /api/settings
+    try {
+      await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        body: JSON.stringify({
+          resetKillSwitch: true,
+          isKillSwitchActive: false,
+          circuitBreakerTripped: false,
+          circuitBreakerReason: null,
+          manualHardLock: false,
+          consecutiveLosses: 0,
+          killSwitchSessionDate: curSession,
+          clientLabel: 'deactivate-reset-button',
+        }),
+      });
+    } catch (err) {
+      console.warn('[GlobalTradingContext] POST /api/settings error:', err);
+    }
+
+    // 2. Clear backend control-state.json
+    try {
+      await fetch('/api/control-state/reset-kill-switch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        body: JSON.stringify({ clientLabel: 'deactivate-reset-button' }),
+      });
+    } catch {}
+
+    try {
+      await fetch('/api/control-state/reset-3sl', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        body: JSON.stringify({ acknowledge: true, clientLabel: 'deactivate-reset-button' }),
+      });
+    } catch {}
+
+    // 3. Show 10-second confirmation notification across applet
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('delta:notification', {
+          detail: {
+            id: `kill-reset-${Date.now()}`,
+            title: 'KILL SWITCH & CIRCUIT BREAKER RESET',
+            message: 'Kill Switch deactivated. Circuit Breaker cleared and consecutive losses reset to 0.',
+            type: 'SUCCESS',
+            duration: 10000,
+          },
+        })
+      );
+      window.dispatchEvent(
+        new CustomEvent('delta:kill-switch-reset', {
+          detail: {
+            timestamp: Date.now(),
+            sessionDate: curSession,
+          },
+        })
+      );
+      window.dispatchEvent(
+        new CustomEvent('delta:audit-log', {
+          detail: {
+            timestamp: Date.now(),
+            category: 'CIRCUIT_BREAKER',
+            type: 'KILL_SWITCH_RESET',
+            title: 'KILL SWITCH & CIRCUIT BREAKER RESET',
+            message: 'Kill Switch deactivated and reset by user. Consecutive loss counter cleared to 0.',
+          },
+        })
+      );
+    }
+
+    return true;
+  }, []);
+
+  const triggerKillSwitch = useCallback(
+    async (
+      reason: string,
+      opts?: { manualHardLock?: boolean; isPaperMode?: boolean }
+    ): Promise<boolean> => {
+      // NEVER trigger the Kill Switch from paper-mode simulation ticks!
+      if (opts?.isPaperMode || executionMode === 'PAPER') {
+        console.warn('[GlobalTradingContext] Blocked Kill Switch trigger: paper mode simulation tick.');
+        return false;
+      }
+
+      // NEVER trigger the Kill Switch from transient API timeouts or network errors
+      const isTransientError =
+        /timeout|abort|network|failed to fetch|econnrefused|econnreset|socket|504|502|429|stale cache/i.test(
+          reason
+        );
+      if (isTransientError && !opts?.manualHardLock) {
+        console.warn('[GlobalTradingContext] Blocked Kill Switch trigger: transient network/timeout error.');
+        return false;
+      }
+
+      const curSession = getCurrentSessionDate();
+      const isManual = Boolean(opts?.manualHardLock);
+
+      setIsKillSwitchActiveState(true);
+      setCircuitBreakerTrippedState(true);
+      setCircuitBreakerReasonState(reason);
+      setManualHardLockState(isManual);
+
+      try {
+        localStorage.setItem('deltaai_kill_switch_active', 'true');
+        localStorage.setItem('deltaai_circuit_breaker_tripped', 'true');
+        localStorage.setItem('deltaai_circuit_breaker_reason', reason);
+        localStorage.setItem('deltaai_manual_hard_lock', String(isManual));
+        localStorage.setItem('deltaai_kill_switch_session_date', curSession);
+      } catch {}
+
+      try {
+        await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+          body: JSON.stringify({
+            isKillSwitchActive: true,
+            circuitBreakerTripped: true,
+            circuitBreakerReason: reason,
+            manualHardLock: isManual,
+            killSwitchSessionDate: curSession,
+            clientLabel: 'deterministic-trigger',
+          }),
+        });
+      } catch {}
+
+      try {
+        await fetch('/api/control-state/kill-switch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+          body: JSON.stringify({
+            active: true,
+            manualHardLock: isManual,
+            clientLabel: 'deterministic-trigger',
+          }),
+        });
+      } catch {}
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('delta:notification', {
+            detail: {
+              id: `kill-active-${Date.now()}`,
+              title: isManual ? 'EMERGENCY KILL SWITCH ACTIVATED' : 'CIRCUIT BREAKER TRIGGERED',
+              message: reason,
+              type: 'DANGER',
+              duration: 10000,
+            },
+          })
+        );
+        window.dispatchEvent(
+          new CustomEvent('delta:kill-switch-active', {
+            detail: {
+              reason,
+              manualHardLock: isManual,
+              sessionDate: curSession,
+              timestamp: Date.now(),
+            },
+          })
+        );
+      }
+
+      return true;
+    },
+    [executionMode]
+  );
+
+  const evaluateKillSwitchThresholds = useCallback(
+    (params: {
+      intradayLossPct: number;
+      maxDailyLossPct: number;
+      consecutiveSlCount: number;
+      isPaperMode?: boolean;
+      source?: string;
+    }): boolean => {
+      // NEVER trigger from paper mode simulation
+      if (params.isPaperMode || executionMode === 'PAPER') return false;
+
+      const lossPct = Math.abs(Number(params.intradayLossPct || 0));
+      const maxLoss = Number(params.maxDailyLossPct || 0);
+      const slCount = Number(params.consecutiveSlCount || 0);
+
+      // Rule 1: Intraday loss exceeds max daily drawdown %
+      if (maxLoss > 0 && lossPct >= maxLoss) {
+        triggerKillSwitch(
+          `Daily Max Drawdown Breached (${lossPct.toFixed(2)}% >= ${maxLoss.toFixed(2)}% limit)`,
+          { manualHardLock: false, isPaperMode: false }
+        );
+        return true;
+      }
+
+      // Rule 2: Consecutive SL count reaches 3 within same trading session
+      if (slCount >= 3) {
+        triggerKillSwitch(
+          '3 Consecutive Stop-Loss Hits in Current Session (3-SL Lock Active)',
+          { manualHardLock: false, isPaperMode: false }
+        );
+        return true;
+      }
+
+      return false;
+    },
+    [executionMode, triggerKillSwitch]
+  );
+
+  const strategyBannerLabel = useMemo(() => {
+    switch (activeStrategy) {
+      case 'SNIPER_50':
+        return '$50 Target (MTF Trend Scalp)';
+      case 'SNIPER_25':
+        return '$25 Target (Camarilla Snapback)';
+      case 'SNIPER_15':
+        return '$15 Target (Narrow CPR Micro)';
+      case 'OPTIONS_LAB':
+        return 'Options Lab (Covered Straddle & Spread)';
+      default:
+        return 'Active Execution Engine';
+    }
+  }, [activeStrategy]);
+
+  const value = useMemo(
+    () => ({
+      activeSymbol,
+      setActiveSymbol,
+      activeStrategy,
+      setActiveStrategy,
+      executionMode,
+      setExecutionMode,
+      masterSignal,
+      setMasterSignal,
+      isAutoRegime,
+      setIsAutoRegime,
+      globalLeverage,
+      setGlobalLeverage,
+      strategyBannerLabel,
+
+      // Deterministic Kill Switch & 24h Circuit Breaker Normalisation
+      isKillSwitchActive,
+      circuitBreakerTripped,
+      circuitBreakerReason,
+      consecutiveLosses,
+      manualHardLock,
+      killSwitchSessionDate,
+      normalisationCountdownLabel: normalisationInfo.label,
+      nextNormalisationTimestamp: normalisationInfo.nextTs,
+      deactivateAndResetKillSwitch,
+      triggerKillSwitch,
+      evaluateKillSwitchThresholds,
+
+      confirmedStopLoss,
+      confirmedStopLossBySymbol,
+      getConfirmedStopLossForSymbol,
+      syncExchangeConfirmedStopLoss,
+      activeStopLoss,
+      setActiveStopLoss,
+      ratchetStage,
+      setRatchetStage,
+      lastExchangeSlSync,
+      modifyLiveStopLoss,
+      lockedLadderStates,
+      getLockedLadderState,
+      getLockedStopLossForSymbol,
+      updateLockedLadderState,
+      clearLockedLadderState,
+      autoPilotByPair,
+      toggleAutoPilotForPair,
+      autoHedgeTriggerR,
+      setAutoHedgeTriggerR,
+      newsMacroBlackoutGuard,
+      setNewsMacroBlackoutGuard,
+      capitalAllocationMode,
+      lotSizeByPair,
+      lastEngineTickAt,
+      headlessEngineActive,
+      serverEngineArmedPairs,
+      testVoiceAlert: announceTestVoice,
+    }),
+    [
+      activeSymbol,
+      setActiveSymbol,
+      activeStrategy,
+      setActiveStrategy,
+      executionMode,
+      masterSignal,
+      isAutoRegime,
+      globalLeverage,
+      strategyBannerLabel,
+      isKillSwitchActive,
+      circuitBreakerTripped,
+      circuitBreakerReason,
+      consecutiveLosses,
+      manualHardLock,
+      killSwitchSessionDate,
+      normalisationInfo,
+      deactivateAndResetKillSwitch,
+      triggerKillSwitch,
+      evaluateKillSwitchThresholds,
+      confirmedStopLoss,
+      confirmedStopLossBySymbol,
+      getConfirmedStopLossForSymbol,
+      syncExchangeConfirmedStopLoss,
+      activeStopLoss,
+      ratchetStage,
+      lastExchangeSlSync,
+      modifyLiveStopLoss,
+      lockedLadderStates,
+      getLockedLadderState,
+      getLockedStopLossForSymbol,
+      updateLockedLadderState,
+      clearLockedLadderState,
+      autoPilotByPair,
+      toggleAutoPilotForPair,
+      autoHedgeTriggerR,
+      setAutoHedgeTriggerR,
+      newsMacroBlackoutGuard,
+      setNewsMacroBlackoutGuard,
+      capitalAllocationMode,
+      lotSizeByPair,
+      lastEngineTickAt,
+      headlessEngineActive,
+      serverEngineArmedPairs,
+    ]
+  );
+
+  return <GlobalTradingContext.Provider value={value}>{children}</GlobalTradingContext.Provider>;
+};
+
+export const useGlobalTrading = (): GlobalTradingContextType => {
+  const context = useContext(GlobalTradingContext);
+  if (!context) {
+    throw new Error('useGlobalTrading must be used within a GlobalTradingProvider');
+  }
+  return context;
+};

@@ -4,6 +4,7 @@ export const AI_VOICE_URI_STORAGE_KEY = 'delta_ai_voice_uri';
 export const VOICE_ENABLED_STORAGE_KEY = 'delta_voice_assistant_enabled';
 export const VOICE_SETTINGS_EVENT = 'delta-voice-settings-changed';
 export const VOICE_ACTIVATED_PHRASE = 'DeltaAI voice alerts activated';
+export const ANNOUNCED_VOICE_EVENTS_STORAGE_KEY = 'deltaai_announced_voice_events_v1';
 
 export const VOICE_DEDUPE_COOLDOWN_MS = 45_000;
 
@@ -18,9 +19,15 @@ export interface VoiceAlertOptions {
   pitch?: number;
   volume?: number;
   force?: boolean;
+  urgent?: boolean;
   eventKey?: string;
   bypassCooldown?: boolean;
   onEnd?: () => void;
+}
+
+interface QueuedVoiceItem {
+  text: string;
+  options: VoiceAlertOptions;
 }
 
 /**
@@ -29,7 +36,92 @@ export interface VoiceAlertOptions {
  */
 export const recentlySpokenMap = new Map<string, number>();
 
-const NATURAL_ENGLISH_TOKENS = ['natural', 'female', 'woman', 'aria', 'jenny', 'samantha', 'zira', 'heera', 'neerja', 'raveena', 'google'];
+/**
+ * SessionStorage-backed deduplication set so refreshing the browser NEVER replays
+ * historical fills or audit-log events.
+ */
+const announcedEventIds = new Set<string>();
+let announcedIdsHydrated = false;
+
+function hydrateAnnouncedEventIds(): void {
+  if (announcedIdsHydrated || typeof window === 'undefined') return;
+  announcedIdsHydrated = true;
+  try {
+    const raw = window.sessionStorage.getItem(ANNOUNCED_VOICE_EVENTS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      for (const id of parsed) {
+        if (typeof id === 'string' && id.trim()) {
+          announcedEventIds.add(id.trim());
+        }
+      }
+    }
+  } catch {
+    // Ignore storage access errors in private browsing
+  }
+}
+
+function persistAnnouncedEventIds(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const latest = Array.from(announcedEventIds).slice(-600);
+    window.sessionStorage.setItem(ANNOUNCED_VOICE_EVENTS_STORAGE_KEY, JSON.stringify(latest));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function hasAnnouncedVoiceEvent(eventId: string): boolean {
+  hydrateAnnouncedEventIds();
+  const key = String(eventId || '').trim();
+  if (!key) return false;
+  return announcedEventIds.has(key) || recentlySpokenMap.has(`event:${key}`);
+}
+
+export function markVoiceEventAnnounced(eventId: string): void {
+  hydrateAnnouncedEventIds();
+  const key = String(eventId || '').trim();
+  if (!key) return;
+  announcedEventIds.add(key);
+  recentlySpokenMap.set(`event:${key}`, Date.now());
+  persistAnnouncedEventIds();
+}
+
+/**
+ * Seeds existing historical audit-log and fill IDs on first mount so page reloads
+ * never replay past trades.
+ */
+export function seedAnnouncedVoiceEvents(eventIds: string[]): void {
+  hydrateAnnouncedEventIds();
+  let mutated = false;
+  for (const rawId of eventIds) {
+    const key = String(rawId || '').trim();
+    if (!key) continue;
+    if (!announcedEventIds.has(key)) {
+      announcedEventIds.add(key);
+      recentlySpokenMap.set(`event:${key}`, Date.now());
+      mutated = true;
+    }
+  }
+  if (mutated) {
+    persistAnnouncedEventIds();
+  }
+}
+
+const NATURAL_ENGLISH_TOKENS = [
+  'natural',
+  'female',
+  'woman',
+  'aria',
+  'jenny',
+  'samantha',
+  'zira',
+  'heera',
+  'neerja',
+  'raveena',
+  'google',
+];
 
 /**
  * Strong references to active SpeechSynthesisUtterance instances until onend/onerror
@@ -37,6 +129,8 @@ const NATURAL_ENGLISH_TOKENS = ['natural', 'female', 'woman', 'aria', 'jenny', '
  */
 export const activeUtterances = new Set<SpeechSynthesisUtterance>();
 
+const speechQueue: QueuedVoiceItem[] = [];
+let isProcessingQueue = false;
 let cachedResolvedVoice: SpeechSynthesisVoice | null = null;
 let voicesChangedBound = false;
 let autoplayUnlockBound = false;
@@ -80,7 +174,7 @@ export function persistSelectedVoiceUri(voice: SpeechSynthesisVoice | null): voi
 }
 
 /**
- * Resolves an explicit English voice (`en-IN` or `en-US` prioritized, natural voices first).
+ * Resolves an explicit English-only voice (`en-IN` or `en-US` prioritized, natural voices first).
  */
 export function resolvePreferredEnglishVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
   if (!Array.isArray(voices) || voices.length === 0) return null;
@@ -190,7 +284,6 @@ export function ensureVoiceAutoplayUnlock(): void {
       const synth = window.speechSynthesis;
       bindVoicesChangedListener();
 
-      // Silently unlock browser audio once without calling speechSynthesis.resume() on clicks
       if (!synth.speaking && !synth.pending) {
         const warmup = new SpeechSynthesisUtterance('');
         const voice = cachedResolvedVoice || resolvePreferredEnglishVoice(synth.getVoices());
@@ -223,11 +316,14 @@ export function ensureVoiceAutoplayUnlock(): void {
 }
 
 if (typeof window !== 'undefined') {
+  hydrateAnnouncedEventIds();
   ensureVoiceAutoplayUnlock();
 }
 
 export function clearVoiceAlertQueue(): void {
   activeUtteranceToken += 1;
+  speechQueue.length = 0;
+  isProcessingQueue = false;
   activeUtterances.clear();
   if (typeof window !== 'undefined' && 'speechSynthesis' in window && window.speechSynthesis) {
     try {
@@ -236,72 +332,31 @@ export function clearVoiceAlertQueue(): void {
   }
 }
 
-/**
- * Chrome-safe Web Speech API broadcaster with single-shot eventKey + 45s text cooldown:
- * - Ignores duplicate `eventKey` calls permanently within session
- * - Ignores identical normalized `text` spoken within the last 45 seconds (unless `bypassCooldown`)
- * - Calls `speechSynthesis.cancel()` and `speechSynthesis.resume()` before `speak()`
- * - Resolves an explicit `en-IN` / `en-US` English voice
- * - Uses `volume = 1`, `rate = 1.02`, `pitch = 1.0`
- * - Retains the `SpeechSynthesisUtterance` instance until `onend`/`onerror` against Chrome GC
- */
-export function speakVoiceAlert(
-  text: string,
-  eventKeyOrOptions?: string | VoiceAlertOptions,
-  maybeOptions?: VoiceAlertOptions
-): boolean {
+function pumpVoiceQueue(): void {
   if (typeof window === 'undefined' || !('speechSynthesis' in window) || !window.speechSynthesis) {
-    return false;
+    speechQueue.length = 0;
+    isProcessingQueue = false;
+    return;
   }
 
-  const options: VoiceAlertOptions =
-    typeof eventKeyOrOptions === 'string'
-      ? { ...(maybeOptions || {}), eventKey: eventKeyOrOptions }
-      : (eventKeyOrOptions || maybeOptions || {});
+  if (isProcessingQueue) return;
+  const nextItem = speechQueue.shift();
+  if (!nextItem) return;
 
-  const cleanText = String(text || '').replace(/\s+/g, ' ').trim();
-  if (!cleanText) return false;
-  if (!options.force && !isVoiceAlertsEnabled()) return false;
-
-  const now = Date.now();
-  const normalizedTextKey = `text:${cleanText.toLowerCase()}`;
-  const rawEventKey = options.eventKey ? String(options.eventKey).trim() : '';
-  const eventMapKey = rawEventKey ? `event:${rawEventKey}` : '';
-
-  if (!options.bypassCooldown) {
-    if (eventMapKey && recentlySpokenMap.has(eventMapKey)) {
-      return false;
-    }
-    const lastSpokenAt = recentlySpokenMap.get(normalizedTextKey);
-    if (lastSpokenAt !== undefined && now - lastSpokenAt < VOICE_DEDUPE_COOLDOWN_MS) {
-      return false;
-    }
-  }
-
-  // Prune expired text cooldown entries while preserving eventKey records
-  for (const [k, ts] of recentlySpokenMap.entries()) {
-    if (k.startsWith('text:') && now - ts >= VOICE_DEDUPE_COOLDOWN_MS) {
-      recentlySpokenMap.delete(k);
-    }
-  }
-
-  recentlySpokenMap.set(normalizedTextKey, now);
-  if (eventMapKey) {
-    recentlySpokenMap.set(eventMapKey, now);
-  }
+  isProcessingQueue = true;
+  const { text, options } = nextItem;
 
   try {
     ensureVoiceAutoplayUnlock();
     const synth = window.speechSynthesis;
+    const myToken = ++activeUtteranceToken;
 
-    activeUtteranceToken += 1;
-    const myToken = activeUtteranceToken;
-
-    // Reset any stuck Chromium queue before dispatching the new utterance
-    synth.cancel();
+    if (options.urgent) {
+      synth.cancel();
+    }
     synth.resume();
 
-    const utterance = new SpeechSynthesisUtterance(cleanText);
+    const utterance = new SpeechSynthesisUtterance(text);
     const voices = synth.getVoices();
     const voice = resolvePreferredEnglishVoice(voices) || cachedResolvedVoice || bindVoicesChangedListener();
 
@@ -321,14 +376,27 @@ export function speakVoiceAlert(
     activeUtterances.add(utterance);
 
     let finished = false;
+    let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+
     const handleDone = (invokeCallback: boolean) => {
+      if (safetyTimer) {
+        clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
       activeUtterances.delete(utterance);
-      if (finished || myToken !== activeUtteranceToken) return;
+      if (finished) return;
       finished = true;
-      if (invokeCallback) {
+      isProcessingQueue = false;
+      if (invokeCallback && myToken === activeUtteranceToken) {
         options.onEnd?.();
       }
+      if (speechQueue.length > 0) {
+        setTimeout(pumpVoiceQueue, 120);
+      }
     };
+
+    // Guard against Chromium hanging onend on rapid queued utterances
+    safetyTimer = setTimeout(() => handleDone(true), 12_000);
 
     utterance.onend = () => handleDone(true);
     utterance.onerror = (ev) => {
@@ -337,24 +405,104 @@ export function speakVoiceAlert(
     };
 
     synth.speak(utterance);
-    return true;
   } catch (err) {
     console.warn('[VoiceAlert] SpeechSynthesis error:', err);
+    isProcessingQueue = false;
+    if (speechQueue.length > 0) {
+      setTimeout(pumpVoiceQueue, 150);
+    }
+  }
+}
+
+/**
+ * Chrome-safe, English-only Web Speech API broadcaster with:
+ * - Permanent sessionStorage-backed deduplication by `eventKey`
+ * - 45s identical-text cooldown (unless `bypassCooldown`)
+ * - Non-overlapping queue for rapid TP + Ladder updates
+ * - Immediate preemption (`urgent: true`) ONLY for critical Stop-Loss / Kill Switch alerts
+ */
+export function speakVoiceAlert(
+  text: string,
+  eventKeyOrOptions?: string | VoiceAlertOptions,
+  maybeOptions?: VoiceAlertOptions
+): boolean {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window) || !window.speechSynthesis) {
     return false;
   }
+
+  hydrateAnnouncedEventIds();
+
+  const options: VoiceAlertOptions =
+    typeof eventKeyOrOptions === 'string'
+      ? { ...(maybeOptions || {}), eventKey: eventKeyOrOptions }
+      : (eventKeyOrOptions || maybeOptions || {});
+
+  const cleanText = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!cleanText) return false;
+  if (!options.force && !isVoiceAlertsEnabled()) return false;
+
+  const now = Date.now();
+  const normalizedTextKey = `text:${cleanText.toLowerCase()}`;
+  const rawEventKey = options.eventKey ? String(options.eventKey).trim() : '';
+
+  if (!options.bypassCooldown) {
+    if (rawEventKey && hasAnnouncedVoiceEvent(rawEventKey)) {
+      return false;
+    }
+    const lastSpokenAt = recentlySpokenMap.get(normalizedTextKey);
+    if (lastSpokenAt !== undefined && now - lastSpokenAt < VOICE_DEDUPE_COOLDOWN_MS) {
+      return false;
+    }
+  }
+
+  for (const [k, ts] of recentlySpokenMap.entries()) {
+    if (k.startsWith('text:') && now - ts >= VOICE_DEDUPE_COOLDOWN_MS) {
+      recentlySpokenMap.delete(k);
+    }
+  }
+
+  recentlySpokenMap.set(normalizedTextKey, now);
+  if (rawEventKey) {
+    markVoiceEventAnnounced(rawEventKey);
+  }
+
+  if (options.urgent) {
+    speechQueue.length = 0;
+    isProcessingQueue = false;
+    speechQueue.unshift({ text: cleanText, options });
+  } else {
+    // Keep queue concise (max 6 pending notifications)
+    if (speechQueue.length >= 6) {
+      speechQueue.shift();
+    }
+    speechQueue.push({ text: cleanText, options });
+  }
+
+  pumpVoiceQueue();
+  return true;
 }
 
 export function announceVoiceActivated(): boolean {
   autoplayUnlocked = true;
-  return speakVoiceAlert(VOICE_ACTIVATED_PHRASE, { force: true, bypassCooldown: true });
+  return speakVoiceAlert(VOICE_ACTIVATED_PHRASE, { force: true, bypassCooldown: true, urgent: true });
+}
+
+export function announceTestVoice(): boolean {
+  autoplayUnlocked = true;
+  return speakVoiceAlert(
+    'DeltaAI English voice alerts active. Order execution, stop loss, profit booking, and 4-stage ladder notifications are online.',
+    { force: true, bypassCooldown: true, urgent: true }
+  );
 }
 
 export function formatVoiceSymbol(symbol: string): string {
-  const raw = String(symbol || 'BTCUSDT').trim().toUpperCase();
-  if (raw.startsWith('BTC')) return 'BTC';
-  if (raw.startsWith('ETH')) return 'ETH';
-  if (raw.startsWith('SOL')) return 'SOL';
-  return raw.replace(/USDT$|USD$/i, '') || raw;
+  const raw = String(symbol || 'BTCUSD')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+  if (raw.endsWith('USDT')) return raw.slice(0, -1);
+  if (raw.endsWith('USD')) return raw;
+  return raw || 'BTCUSD';
 }
 
 export function formatVoicePrice(price?: number): string {
@@ -367,4 +515,102 @@ export function formatVoicePrice(price?: number): string {
     });
   }
   return Number(price.toFixed(4)).toString();
+}
+
+function formatVoiceUsd(usd: number): string {
+  const abs = Math.abs(Number(usd || 0));
+  if (!Number.isFinite(abs)) return '0';
+  return abs >= 10 ? abs.toFixed(2).replace(/\.00$/, '') : abs.toFixed(2);
+}
+
+/**
+ * 1. Order Execution (Entry Filled)
+ * "Order executed. [PAIR] [LONG/SHORT], [QTY] contracts at [PRICE]."
+ */
+export function announceOrderExecuted(params: {
+  eventId: string;
+  pair: string;
+  side: 'LONG' | 'SHORT' | string;
+  qty: number;
+  price: number;
+}): boolean {
+  const pair = formatVoiceSymbol(params.pair);
+  const sideLabel = String(params.side || 'LONG').toUpperCase() === 'SHORT' ? 'Short' : 'Long';
+  const qty = Math.max(1, Math.round(Math.abs(Number(params.qty || 1))));
+  const priceStr = formatVoicePrice(params.price);
+  return speakVoiceAlert(
+    `Order executed. ${pair} ${sideLabel}, ${qty} contracts at ${priceStr}.`,
+    { eventKey: params.eventId }
+  );
+}
+
+/**
+ * 2. Stop-Loss Hit
+ * "Stop loss hit on [PAIR]. Net loss [USD] dollars."
+ */
+export function announceStopLossHit(params: {
+  eventId: string;
+  pair: string;
+  lossUsd: number;
+}): boolean {
+  const pair = formatVoiceSymbol(params.pair);
+  const lossStr = formatVoiceUsd(params.lossUsd);
+  return speakVoiceAlert(
+    `Stop loss hit on ${pair}. Net loss ${lossStr} dollars.`,
+    { eventKey: params.eventId, urgent: true }
+  );
+}
+
+/**
+ * 3. Full Profit Booked
+ * "Profit booked on [PAIR]. Net profit [USD] dollars."
+ */
+export function announceProfitBooked(params: {
+  eventId: string;
+  pair: string;
+  profitUsd: number;
+}): boolean {
+  const pair = formatVoiceSymbol(params.pair);
+  const profitStr = formatVoiceUsd(params.profitUsd);
+  return speakVoiceAlert(
+    `Profit booked on ${pair}. Net profit ${profitStr} dollars.`,
+    { eventKey: params.eventId }
+  );
+}
+
+/**
+ * 4. Partial Profit Booked
+ * "Partial profit booked on [PAIR] at [STAGE]. Realized [USD] dollars."
+ */
+export function announcePartialProfitBooked(params: {
+  eventId: string;
+  pair: string;
+  stage: string;
+  profitUsd: number;
+}): boolean {
+  const pair = formatVoiceSymbol(params.pair);
+  const stage = String(params.stage || 'TP1').trim();
+  const profitStr = formatVoiceUsd(params.profitUsd);
+  return speakVoiceAlert(
+    `Partial profit booked on ${pair} at ${stage}. Realized ${profitStr} dollars.`,
+    { eventKey: params.eventId }
+  );
+}
+
+/**
+ * 5. 4-Stage Profit Ladder / Auto-Hedge Update
+ * "Ladder stage update on [PAIR]. Step [01/02/03/04] active, stop loss moved to [NEW_SL]."
+ */
+export function announceLadderStageUpdate(params: {
+  eventId: string;
+  pair: string;
+  stepLabel: string;
+  newStopLoss: number;
+}): boolean {
+  const pair = formatVoiceSymbol(params.pair);
+  const slStr = formatVoicePrice(params.newStopLoss);
+  return speakVoiceAlert(
+    `Ladder stage update on ${pair}. ${params.stepLabel} active, stop loss moved to ${slStr}.`,
+    { eventKey: params.eventId }
+  );
 }

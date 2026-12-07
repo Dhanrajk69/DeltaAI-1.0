@@ -488,7 +488,7 @@ export const OptionsPayoffChart: React.FC<OptionsPayoffChartProps> = React.memo(
           <span className="text-[10px] text-slate-400 uppercase block">Live Spot PnL (₹ / $)</span>
           {isPositionActive ? (
             <>
-              <span className={`font-extrabold text-xs mt-0.5 block ${unrealisedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+              <span className={`font-extrabold text-xs mt-0.5 block ${unrealisedPnl > 0 ? 'text-emerald-400' : unrealisedPnl < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
                 {formatInrFirstPnl(unrealisedPnl, usdInrRate, { showPlusSign: true }).inrText}
               </span>
               <span className="text-[10px] text-slate-400 block">
@@ -532,7 +532,7 @@ export const OptionsPayoffChart: React.FC<OptionsPayoffChartProps> = React.memo(
             <div className="grid grid-cols-2 gap-3 text-[10px]">
               <div>
                 <span className="text-slate-400 block">At Expiry PnL:</span>
-                <span className={`font-bold text-xs block ${hoveredPoint.expiryPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                <span className={`font-bold text-xs block ${hoveredPoint.expiryPnl > 0 ? 'text-emerald-400' : hoveredPoint.expiryPnl < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
                   {formatInrFirstPnl(hoveredPoint.expiryPnl, usdInrRate, { showPlusSign: true }).inrText}
                 </span>
                 <span className="text-[9.5px] text-slate-400">
@@ -542,7 +542,7 @@ export const OptionsPayoffChart: React.FC<OptionsPayoffChartProps> = React.memo(
               {showT0Curve && (
                 <div>
                   <span className="text-slate-400 block">T+0 Est. PnL:</span>
-                  <span className={`font-bold text-xs block ${hoveredPoint.t0Pnl >= 0 ? 'text-cyan-300' : 'text-rose-300'}`}>
+                  <span className={`font-bold text-xs block ${hoveredPoint.t0Pnl > 0 ? 'text-emerald-400' : hoveredPoint.t0Pnl < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
                     {formatInrFirstPnl(hoveredPoint.t0Pnl, usdInrRate, { showPlusSign: true }).inrText}
                   </span>
                   <span className="text-[9.5px] text-slate-400">
@@ -609,10 +609,10 @@ export const OptionsPayoffChart: React.FC<OptionsPayoffChartProps> = React.memo(
           })}
 
           {/* Grid lines (vertical spot) */}
-          {xTicks.map((tick) => {
+          {xTicks.map((tick, idx) => {
             const x = scaleX(tick);
             return (
-              <g key={`x-tick-${tick}`}>
+              <g key={`x-tick-${tick}-${idx}`}>
                 <line
                   x1={x}
                   y1={padding.top}

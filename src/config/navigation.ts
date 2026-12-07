@@ -6,6 +6,7 @@ import {
   Cpu,
   Activity,
   BarChart3,
+  TrendingUp,
   History,
   ShieldAlert,
   Settings,
@@ -17,6 +18,7 @@ export type DeltaNavId =
   | 'options-lab'
   | 'ai-centre'
   | 'markets'
+  | 'performance-dashboard'
   | 'performance'
   | 'positions'
   | 'risk'
@@ -57,6 +59,7 @@ export const DELTA_NAV_ITEMS: DeltaNavItem[] = [
     badge: 'SNIPER',
     badgeVariant: 'armed',
   },
+
   {
     id: 'options-lab',
     label: 'Options Lab',
@@ -77,6 +80,13 @@ export const DELTA_NAV_ITEMS: DeltaNavItem[] = [
     icon: Activity,
     badge: 'FEED',
     badgeVariant: 'standby',
+  },
+  {
+    id: 'performance-dashboard',
+    label: 'Performance Dashboard',
+    icon: TrendingUp,
+    badge: 'CHARTS',
+    badgeVariant: 'armed',
   },
   {
     id: 'performance',
@@ -120,6 +130,7 @@ export function resolveActiveNavId(params: {
   if (
     params.currentTab === 'ai-centre' ||
     params.currentTab === 'markets' ||
+    params.currentTab === 'performance-dashboard' ||
     params.currentTab === 'performance' ||
     params.currentTab === 'positions' ||
     params.currentTab === 'risk'

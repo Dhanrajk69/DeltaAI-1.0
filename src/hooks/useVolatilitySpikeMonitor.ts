@@ -80,7 +80,7 @@ export function useVolatilitySpikeMonitor({
 
   // Compute live 24h volatility metrics across all tracked perpetual markets
   const assetMetrics: AssetVolatilityMetric[] = useMemo(() => {
-    const canonicalOrder = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT'];
+    const canonicalOrder = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'];
     const entries = Object.values(markets).filter(
       (m) => m && m.symbol && !m.symbol.startsWith('C-') && !m.symbol.startsWith('P-')
     );

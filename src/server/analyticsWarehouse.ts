@@ -75,6 +75,7 @@ export interface WarehouseTradeLifecycleRecord {
   netRealizedPnlInr: number;
   usdInrRate: number;
   mode: 'PAPER' | 'LIVE';
+  strategyMode?: string;
   reason: string;
   details?: Record<string, unknown>;
 }
@@ -266,6 +267,36 @@ export function createAnalyticsWarehouse(baseDataDir?: string) {
     if (a.id) seenAuditEventKeys.add(`id:${a.id}`);
   }
 
+  function pruneJsonlFile(filePath: string, maxLines = 1000) {
+    try {
+      if (!fs.existsSync(filePath)) return;
+      const records = readJsonlFile<any>(filePath);
+      if (records.length <= maxLines) return;
+      const retained = records.slice(records.length - maxLines);
+      const tmpPath = `${filePath}.tmp`;
+      const serialized = retained.map((r) => JSON.stringify(r)).join('\n') + (retained.length > 0 ? '\n' : '');
+      fs.writeFileSync(tmpPath, serialized, 'utf8');
+      fs.renameSync(tmpPath, filePath);
+    } catch (err) {
+      console.warn(`[AnalyticsWarehouse] Failed to prune ${path.basename(filePath)}:`, err);
+    }
+  }
+
+  // Prune audit and signals archives on startup to enforce < 1,000 lines retention
+  pruneJsonlFile(signalsArchivePath, 1000);
+  pruneJsonlFile(auditEventsPath, 1000);
+
+  // Schedule hourly prune interval
+  const pruneInterval = setInterval(() => {
+    try {
+      pruneJsonlFile(signalsArchivePath, 1000);
+      pruneJsonlFile(auditEventsPath, 1000);
+    } catch {}
+  }, 60 * 60 * 1000);
+  if (typeof (pruneInterval as any).unref === 'function') {
+    (pruneInterval as any).unref();
+  }
+
   function appendLine(filePath: string, obj: object) {
     try {
       fs.mkdirSync(analyticsDir, { recursive: true });
@@ -413,6 +444,28 @@ export function createAnalyticsWarehouse(baseDataDir?: string) {
           : `${eventType}:${tradeId || orderId || symbol}:${timestampMs}`)
     ).trim();
 
+    const resolveWarehouseStrategyMode = (rawMode?: any, rawReason?: any, rawClientOrdId?: any): string => {
+      const m = String(rawMode || '').toUpperCase();
+      const r = String(rawReason || '').toUpperCase();
+      const c = String(rawClientOrdId || '').toUpperCase();
+      if (m.includes('$50 TARGET') || m.includes('15M MTF') || m === 'UNIFIED_MTF_PULLBACK' || m === 'STANDARD_50' || m === 'TIER_50' || r.includes('15M MTF') || r.includes('$50 TARGET') || r.includes('15M MAKER') || c.includes('STANDARD_50') || c.includes('TIER_50') || c.includes('MTF50')) {
+        return '$50 Target · 15m MTF';
+      }
+      if (m.includes('$25 TARGET') || m.includes('CAMARILLA') || m === 'CAMARILLA_SNAPBACK_25' || m === 'TIER_25' || m === 'MICRO_25' || r.includes('CAMARILLA SNAPBACK') || r.includes('$25 TARGET') || r.includes('$25 CAMARILLA') || c.includes('CAMARILLA') || c.includes('TIER_25')) {
+        return '$25 Target · Camarilla';
+      }
+      if (m.includes('$15 TARGET') || m.includes('5M EMA') || m === 'EMA_9_21_MOMENTUM_5M' || m === 'MICRO_15' || m === 'TIER_15' || r.includes('5M EMA 9/21') || r.includes('$15 TARGET') || r.includes('100PT SCALP') || c.includes('MICRO_15') || c.includes('TIER_15') || c.includes('EMA15')) {
+        return '$15 Target · 5m EMA';
+      }
+      return 'Legacy / Unclassified';
+    };
+
+    const resolvedStrategyMode = resolveWarehouseStrategyMode(
+      input.strategyMode ?? input.details?.strategyMode,
+      input.reason,
+      input.clientOrderId ?? input.details?.clientOrderId
+    );
+
     const record: WarehouseTradeLifecycleRecord = {
       eventId,
       fillId,
@@ -436,6 +489,7 @@ export function createAnalyticsWarehouse(baseDataDir?: string) {
       netRealizedPnlInr,
       usdInrRate: Number(usdInrRate.toFixed(2)),
       mode: String(input.mode || 'LIVE').toUpperCase() === 'PAPER' ? 'PAPER' : 'LIVE',
+      strategyMode: resolvedStrategyMode,
       reason: String(input.reason || eventType).trim(),
       ...(input.details && typeof input.details === 'object' ? { details: input.details } : {}),
     };
@@ -511,6 +565,7 @@ export function createAnalyticsWarehouse(baseDataDir?: string) {
       netRealizedPnlInr: Number(((Number(trade.realisedPnl) || 0) * effectiveRate).toFixed(2)),
       usdInrRate: effectiveRate,
       mode: trade.mode || 'LIVE',
+      strategyMode: trade.strategyMode || (trade as any).strategy,
       reason: trade.reason || (isDeltaFill ? 'Delta Exchange Close Fill' : 'Position Closed'),
     });
     return res.appended;

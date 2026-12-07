@@ -64,7 +64,7 @@ const INITIAL_RISK_CAP_PCT = 0.50; // 0.50%
 const DAILY_DRAWDOWN_LIMIT_PCT = 1.50; // 1.50%
 const MAX_CONSECUTIVE_STOPOUTS = 2;
 const MIN_REWARD_RISK_RATIO = 1.50; // 1.50R
-const MAX_CPR_CHOP_WIDTH_PCT = 0.35; // 0.35%
+const MAX_CPR_CHOP_WIDTH_PCT = 0.75; // 0.75%
 
 export const RiskAdjustmentContext = createContext<RiskAdjustmentContextType | null>(null);
 
@@ -353,11 +353,6 @@ export const RiskAdjustmentProvider: React.FC<RiskAdjustmentProviderProps> = ({
           detail,
           timestamp: Date.now(),
         };
-
-        if (onSendNotification && (!lastAnnouncedAdjustmentsRef.current[adjKey] || Date.now() - lastAnnouncedAdjustmentsRef.current[adjKey] > 30000)) {
-          lastAnnouncedAdjustmentsRef.current[adjKey] = Date.now();
-          onSendNotification(headline, detail, 'TRADE');
-        }
       }
       // STAGE 2: +2.0R to < +3.0R (Lock in True Profit)
       else if (currentR >= 2.0 && currentR < 3.0 && !pos.stage2Executed) {
@@ -390,11 +385,6 @@ export const RiskAdjustmentProvider: React.FC<RiskAdjustmentProviderProps> = ({
           detail,
           timestamp: Date.now(),
         };
-
-        if (onSendNotification && (!lastAnnouncedAdjustmentsRef.current[adjKey] || Date.now() - lastAnnouncedAdjustmentsRef.current[adjKey] > 30000)) {
-          lastAnnouncedAdjustmentsRef.current[adjKey] = Date.now();
-          onSendNotification(headline, detail, 'TRADE');
-        }
       }
       // STAGE 3: +3.0R+ (ATR Volatility Runner Trail)
       else if (currentR >= 3.0) {
@@ -432,11 +422,6 @@ export const RiskAdjustmentProvider: React.FC<RiskAdjustmentProviderProps> = ({
             detail,
             timestamp: Date.now(),
           };
-
-          if (onSendNotification && (!lastAnnouncedAdjustmentsRef.current[adjKey] || Date.now() - lastAnnouncedAdjustmentsRef.current[adjKey] > 30000)) {
-            lastAnnouncedAdjustmentsRef.current[adjKey] = Date.now();
-            onSendNotification(headline, detail, 'TRADE');
-          }
         }
       }
     });

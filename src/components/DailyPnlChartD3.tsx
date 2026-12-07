@@ -19,6 +19,7 @@ interface DailyPnlChartD3Props {
   tradingMode?: TradingMode;
   isLiveApiAuthenticated?: boolean;
   timezone?: CalendarTimezoneMode;
+  historicalPnl?: any;
 }
 
 export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
@@ -30,6 +31,7 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
   tradingMode = 'PAPER',
   isLiveApiAuthenticated = false,
   timezone = 'IST',
+  historicalPnl,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -61,6 +63,7 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
       isLiveApiAuthenticated,
       days: 30,
       timezone,
+      historicalPnl,
     });
   }, [
     portfolio,
@@ -70,14 +73,16 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
     tradingMode,
     isLiveApiAuthenticated,
     timezone,
+    historicalPnl,
   ]);
 
-  // 30-Day Institutional Summary Metrics (counting only sessions with non-zero PnL)
+  // 30-Day Institutional Summary Metrics (strictly reconciled to the 30 daily net buckets + live floating uPnL)
   const summary = useMemo(() => {
     const activeDays = data.filter((d) => d.tradesCount > 0 || d.openPositionsCount > 0 || Math.abs(d.dailyPnl) > 0);
     const winDays = activeDays.filter((d) => d.dailyPnl > 0).length;
     const lossDays = activeDays.filter((d) => d.dailyPnl < 0).length;
     const totalActive = winDays + lossDays;
+    // Strictly equal to the sum of the 30 daily net realized buckets + today's live floating uPnL
     const totalNetPnl = data.length > 0 ? data[data.length - 1].cumulativePnl : 0;
     const bestDay = data.reduce((best, cur) => (cur.dailyPnl > best.dailyPnl ? cur : best), data[0]);
     const worstDay = data.reduce((worst, cur) => (cur.dailyPnl < worst.dailyPnl ? cur : worst), data[0]);
@@ -87,12 +92,13 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
       grossLoss > 0 ? +(grossProfit / grossLoss).toFixed(2) : grossProfit > 0 ? 99.9 : 0;
     const avgDailyPnl =
       activeDays.length > 0 ? +(d3.mean(activeDays, (d) => d.dailyPnl) || 0).toFixed(2) : 0;
+    const winDayRate = totalActive > 0 ? +((winDays / totalActive) * 100).toFixed(1) : 0;
 
     return {
       winDays,
       lossDays,
       activeSessions: activeDays.length,
-      winDayRate: totalActive > 0 ? +((winDays / totalActive) * 100).toFixed(1) : 0,
+      winDayRate,
       totalNetPnl,
       bestDay,
       worstDay,
@@ -222,8 +228,14 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
         .attr('y', (d) => (d.dailyPnl >= 0 ? yScaleDaily(d.dailyPnl) : zeroLineY))
         .attr('height', (d) => Math.max(2, Math.abs(yScaleDaily(d.dailyPnl) - zeroLineY)))
         .attr('rx', 2.5)
-        .attr('fill', (d) => (d.dailyPnl >= 0 ? 'url(#d3-pnl-pos-grad)' : 'url(#d3-pnl-neg-grad)'))
-        .attr('stroke', (d) => (d.dailyPnl >= 0 ? '#10b981' : '#f43f5e'))
+        .attr('fill', (d) =>
+          d.dailyPnl > 0
+            ? 'url(#d3-pnl-pos-grad)'
+            : d.dailyPnl < 0
+            ? 'url(#d3-pnl-neg-grad)'
+            : '#475569'
+        )
+        .attr('stroke', (d) => (d.dailyPnl > 0 ? '#10b981' : d.dailyPnl < 0 ? '#f43f5e' : '#64748b'))
         .attr('stroke-width', 0.8);
     }
 
@@ -421,10 +433,18 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 font-mono-numbers">
         <div className="p-2.5 bg-slate-950/90 border border-slate-800/80 rounded">
           <span className="text-[10px] text-slate-400 uppercase block">30D Cumulative Net PnL</span>
-          <span className={`text-sm font-bold mt-0.5 block ${summary.totalNetPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-            {summary.totalNetPnl >= 0 ? '+' : ''}
+          <span
+            className={`text-sm font-bold mt-0.5 block ${
+              (summary.totalNetPnl || 0) > 0
+                ? 'text-emerald-400'
+                : (summary.totalNetPnl || 0) < 0
+                ? 'text-rose-400'
+                : 'text-slate-300'
+            }`}
+          >
+            {(summary.totalNetPnl || 0) > 0 ? '+' : (summary.totalNetPnl || 0) < 0 ? '-' : ''}
             {currencyPrefix}
-            {summary.totalNetPnl.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            {Math.abs(summary.totalNetPnl || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </span>
         </div>
 
@@ -438,30 +458,58 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
 
         <div className="p-2.5 bg-slate-950/90 border border-slate-800/80 rounded">
           <span className="text-[10px] text-slate-400 uppercase block">Best Session ({summary.bestDay?.shortDate})</span>
-          <span className="text-sm font-bold text-emerald-400 mt-0.5 block">
-            +{currencyPrefix}
-            {summary.bestDay?.dailyPnl.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          <span
+            className={`text-sm font-bold mt-0.5 block ${
+              (summary.bestDay?.dailyPnl || 0) > 0
+                ? 'text-emerald-400'
+                : (summary.bestDay?.dailyPnl || 0) < 0
+                ? 'text-rose-400'
+                : 'text-slate-300'
+            }`}
+          >
+            {(summary.bestDay?.dailyPnl || 0) > 0 ? '+' : (summary.bestDay?.dailyPnl || 0) < 0 ? '-' : ''}
+            {currencyPrefix}
+            {Math.abs(summary.bestDay?.dailyPnl || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </span>
         </div>
 
         <div className="p-2.5 bg-slate-950/90 border border-slate-800/80 rounded">
           <span className="text-[10px] text-slate-400 uppercase block">Max Daily Drawdown ({summary.worstDay?.shortDate})</span>
-          <span className="text-sm font-bold text-rose-400 mt-0.5 block">
+          <span
+            className={`text-sm font-bold mt-0.5 block ${
+              (summary.worstDay?.dailyPnl || 0) > 0
+                ? 'text-emerald-400'
+                : (summary.worstDay?.dailyPnl || 0) < 0
+                ? 'text-rose-400'
+                : 'text-slate-300'
+            }`}
+          >
+            {(summary.worstDay?.dailyPnl || 0) > 0 ? '+' : (summary.worstDay?.dailyPnl || 0) < 0 ? '-' : ''}
             {currencyPrefix}
-            {summary.worstDay?.dailyPnl.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            {Math.abs(summary.worstDay?.dailyPnl || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </span>
         </div>
 
-          <div className="p-2.5 bg-slate-950/90 border border-slate-800/80 rounded col-span-2 sm:col-span-1">
+        <div className="p-2.5 bg-slate-950/90 border border-slate-800/80 rounded col-span-2 sm:col-span-1">
           <span className="text-[10px] text-slate-400 uppercase block">Profit Factor · Avg Active Day</span>
-          <span className="text-sm font-bold text-cyan-400 mt-0.5 block">
+          <span className="text-sm font-bold text-slate-200 mt-0.5 block">
             {summary.profitFactor >= 99 ? 'MAX' : `${summary.profitFactor}x`} ·{' '}
-            {summary.avgDailyPnl >= 0 ? '+' : '-'}
-            {currencyPrefix}
-            {Math.abs(summary.avgDailyPnl).toLocaleString(undefined, {
-              minimumFractionDigits: 2,
-              maximumFractionDigits: 2,
-            })}
+            <span
+              className={
+                summary.avgDailyPnl > 0
+                  ? 'text-emerald-400'
+                  : summary.avgDailyPnl < 0
+                  ? 'text-rose-400'
+                  : 'text-slate-300'
+              }
+            >
+              {summary.avgDailyPnl > 0 ? '+' : summary.avgDailyPnl < 0 ? '-' : ''}
+              {currencyPrefix}
+              {Math.abs(summary.avgDailyPnl).toLocaleString(undefined, {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              })}
+            </span>
           </span>
         </div>
       </div>
@@ -498,8 +546,8 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
                   minimumFractionDigits: 2,
                   maximumFractionDigits: 2,
                 })}{' '}
-                ({activePoint.dailyPnlPct >= 0 ? '+' : ''}
-                {activePoint.dailyPnlPct}%)
+                ({activePoint.dailyPnlPct > 0 ? '+' : activePoint.dailyPnlPct < 0 ? '-' : ''}
+                {Math.abs(activePoint.dailyPnlPct)}%)
               </strong>
             </span>
             {activePoint.isToday && (activePoint.openPositionsCount > 0 || Math.abs(activePoint.unrealizedPnl) > 0) && (
@@ -507,8 +555,16 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
                 <span className="text-slate-600">|</span>
                 <span className="text-[11px] text-amber-300">
                   Floating:{' '}
-                  <strong className={activePoint.unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
-                    {activePoint.openPositionsCount}P {activePoint.unrealizedPnl >= 0 ? '+' : '-'}
+                  <strong
+                    className={
+                      activePoint.unrealizedPnl > 0
+                        ? 'text-emerald-400'
+                        : activePoint.unrealizedPnl < 0
+                        ? 'text-rose-400'
+                        : 'text-slate-300'
+                    }
+                  >
+                    {activePoint.openPositionsCount}P {activePoint.unrealizedPnl > 0 ? '+' : activePoint.unrealizedPnl < 0 ? '-' : ''}
                     {currencyPrefix}
                     {Math.abs(activePoint.unrealizedPnl).toLocaleString(undefined, {
                       minimumFractionDigits: 2,
@@ -521,8 +577,16 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
             <span className="text-slate-600">|</span>
             <span>
               30D Cumulative:{' '}
-              <strong className="text-cyan-400">
-                {activePoint.cumulativePnl >= 0 ? '+' : '-'}
+              <strong
+                className={
+                  activePoint.cumulativePnl > 0
+                    ? 'text-emerald-400'
+                    : activePoint.cumulativePnl < 0
+                    ? 'text-rose-400'
+                    : 'text-slate-300'
+                }
+              >
+                {activePoint.cumulativePnl > 0 ? '+' : activePoint.cumulativePnl < 0 ? '-' : ''}
                 {currencyPrefix}
                 {Math.abs(activePoint.cumulativePnl).toLocaleString(undefined, {
                   minimumFractionDigits: 2,

@@ -28,6 +28,8 @@ import {
 
 import { CapitalAllocationCard } from './CapitalAllocationCard';
 import { useCapitalAllocation } from '../context/CapitalAllocationContext';
+import { useGlobalTrading, AUTO_HEDGE_TRIGGER_PRESETS } from '../context/GlobalTradingContext';
+import { useControlState } from '../context/ControlStateContext';
 
 export type RebalanceStrategyMode = 'RISK_PARITY' | 'VOL_TARGET_CAPPED' | 'DEFENSIVE_SHIELD';
 
@@ -148,6 +150,23 @@ export const RiskManager: React.FC<RiskManagerProps> = ({
     leverageSyncLocked,
     applyGlobalLeverageConfig,
   } = useCapitalAllocation();
+
+  const {
+    isKillSwitchActive: globalKillSwitchActive,
+    circuitBreakerTripped: globalCircuitBreakerTripped,
+    circuitBreakerReason: globalCircuitBreakerReason,
+    normalisationCountdownLabel,
+    deactivateAndResetKillSwitch,
+    autoHedgeTriggerR,
+    setAutoHedgeTriggerR,
+    newsMacroBlackoutGuard,
+    setNewsMacroBlackoutGuard,
+  } = useGlobalTrading();
+  const {
+    autoHedgeShieldArmed,
+    toggleAuto,
+  } = useControlState();
+
   const [localSettings, setLocalSettings] = useState<RiskSettings>(() => ({
     ...riskSettings,
     defaultLotSize: riskSettings.defaultLotSize ?? defaultLotSize,
@@ -1066,8 +1085,10 @@ export const RiskManager: React.FC<RiskManagerProps> = ({
       {/* ═══════════════════════════════════════════════════════════════════════════ */}
       <CapitalAllocationCard
         availableBalance={portfolio?.availableBalance ?? (tradingMode === 'LIVE' ? 0 : 1000)}
+        totalEquity={portfolio?.totalEquity ?? portfolio?.availableBalance ?? (tradingMode === 'LIVE' ? 0 : 1000)}
         markPrice={markets?.['BTCUSDT']?.markPrice || 81702.50}
-        selectedSymbol="BTCUSDT"
+        markets={markets}
+        selectedSymbol="BTCUSD"
         leverage={globalLeverage}
       />
 
@@ -1670,6 +1691,43 @@ export const RiskManager: React.FC<RiskManagerProps> = ({
           </div>
 
           <div className="space-y-3">
+            {/* Active Kill Switch / Circuit Breaker Active Warning & Deactivation Console */}
+            {(globalKillSwitchActive || globalCircuitBreakerTripped) && (
+              <div className="p-3 bg-gradient-to-r from-rose-950/90 via-red-950/80 to-rose-950/90 border-2 border-rose-500 rounded-lg space-y-2.5 shadow-lg shadow-rose-950/60 animate-in fade-in duration-200">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-rose-200">
+                    <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0 animate-pulse" />
+                    <span>KILL SWITCH / CIRCUIT BREAKER ACTIVE</span>
+                  </div>
+                  <span className="badge-delta badge-delta-danger font-mono-numbers animate-pulse">LOCKED</span>
+                </div>
+                <p className="text-[11px] text-rose-200/90 leading-relaxed font-mono-numbers">
+                  {globalCircuitBreakerReason || 'Execution halted to prevent drawdown. All open orders cancelled.'}
+                </p>
+                <div className="flex items-center gap-1.5 px-2 py-1 rounded bg-black/40 border border-amber-500/40 text-[11px] font-mono-numbers text-amber-300">
+                  <Clock className="w-3 h-3 text-amber-400 shrink-0" />
+                  <span>{normalisationCountdownLabel}</span>
+                </div>
+                <div className="flex gap-2 pt-1 font-mono-numbers">
+                  <button
+                    type="button"
+                    onClick={deactivateAndResetKillSwitch}
+                    className="flex-1 btn-delta btn-secondary !text-[11px] !py-1.5 uppercase font-bold cursor-pointer"
+                  >
+                    Reset Now
+                  </button>
+                  <button
+                    type="button"
+                    onClick={deactivateAndResetKillSwitch}
+                    className="flex-2 px-3 py-1.5 rounded-md bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-extrabold text-[11px] uppercase tracking-wider border border-emerald-400 shadow-md flex items-center justify-center gap-1.5 transition-all active:scale-95 cursor-pointer"
+                  >
+                    <Unlock className="w-3.5 h-3.5 text-emerald-100 shrink-0" />
+                    <span>Deactivate &amp; Reset Kill Switch</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Kill Switch */}
             <div className="p-3 bg-rose-950/20 border border-rose-900/50 rounded-lg space-y-2">
               <div className="text-xs font-bold text-white flex items-center justify-between">
@@ -1723,15 +1781,76 @@ export const RiskManager: React.FC<RiskManagerProps> = ({
               )}
             </div>
 
-            {/* Auto Hedge */}
-            <div className="p-3 bg-slate-950 border border-slate-800 rounded-lg space-y-2">
-              <div className="text-xs font-bold text-white flex items-center justify-between">
-                <span>Delta Neutral Auto Hedge</span>
-                <span className="badge-delta badge-delta-armed font-mono-numbers">HEDGE</span>
+            {/* Auto Hedge Shield Configuration & Manual Trigger */}
+            <div className="p-3 bg-slate-950 border border-cyan-900/50 rounded-lg space-y-2.5">
+              <div className="text-xs font-bold text-white flex items-center justify-between gap-2">
+                <span>Auto-Hedge Shield (Drawdown Trigger)</span>
+                <button
+                  type="button"
+                  onClick={() => void toggleAuto('autoHedgeShieldArmed', !autoHedgeShieldArmed)}
+                  className={`px-2 py-0.5 rounded text-[10px] font-extrabold font-mono-numbers border transition cursor-pointer ${
+                    autoHedgeShieldArmed
+                      ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                      : 'bg-slate-900 border-slate-700 text-slate-400'
+                  }`}
+                >
+                  {autoHedgeShieldArmed ? 'ARMED' : 'OFF'}
+                </button>
               </div>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Automatically opens an opposing delta-neutral position to lock in floating PnL and neutralize directional exposure.
+                Engages automatically when an open losing leg hits{' '}
+                <strong className="text-cyan-300 font-mono-numbers">{autoHedgeTriggerR.toFixed(2)}R</strong> — bypasses all entry trend gates (EMA/VWAP/ADX/CPR) and falls back to a zero-margin{' '}
+                <strong className="text-amber-300">reduce_only 50% partial risk-cut</strong> if margin is tight.
               </p>
+
+              {/* Drawdown Trigger Presets + Custom Slider */}
+              <div className="p-2.5 bg-slate-900/80 border border-slate-800 rounded-lg space-y-2">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-slate-300 font-semibold">Activation Threshold</span>
+                  <span className="font-mono-numbers font-extrabold text-cyan-300">
+                    {autoHedgeTriggerR.toFixed(2)}R
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {AUTO_HEDGE_TRIGGER_PRESETS.map((preset) => {
+                    const isActive = Math.abs(autoHedgeTriggerR - preset) < 0.005;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => {
+                          void setAutoHedgeTriggerR(preset);
+                          showFeedback(`Auto-Hedge Shield trigger updated to ${preset.toFixed(2)}R (synced to config.json).`);
+                        }}
+                        className={`btn-delta-sm font-mono-numbers justify-center ${
+                          isActive ? 'btn-toggle-active' : 'btn-secondary'
+                        }`}
+                      >
+                        {preset.toFixed(2)}R
+                      </button>
+                    );
+                  })}
+                </div>
+                <input
+                  type="range"
+                  min="-0.85"
+                  max="-0.15"
+                  step="0.05"
+                  value={autoHedgeTriggerR}
+                  onChange={(e) => {
+                    const nextVal = Number(e.target.value);
+                    void setAutoHedgeTriggerR(nextVal);
+                  }}
+                  className="w-full accent-cyan-400 bg-slate-800 h-1.5 rounded cursor-pointer"
+                  aria-label="Auto-Hedge Shield Drawdown Trigger R"
+                />
+                <div className="flex justify-between text-[9.5px] font-mono-numbers text-slate-500">
+                  <span>-0.85R (Late)</span>
+                  <span className="text-cyan-400">-0.35R Default</span>
+                  <span>-0.15R (Early)</span>
+                </div>
+              </div>
+
               <div className="flex gap-2">
                 <select
                   value={hedgeSymbol}
@@ -1754,6 +1873,37 @@ export const RiskManager: React.FC<RiskManagerProps> = ({
                   {isHedging ? 'Hedging...' : 'Auto-Hedge'}
                 </button>
               </div>
+            </div>
+
+            {/* News / Macro Blackout Guard Gate */}
+            <div className="p-3 bg-slate-950 border border-amber-900/50 rounded-lg space-y-2">
+              <div className="text-xs font-bold text-white flex items-center justify-between gap-2">
+                <span>News / Macro Blackout Guard (±15m)</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !newsMacroBlackoutGuard;
+                    void setNewsMacroBlackoutGuard(next);
+                    showFeedback(
+                      next
+                        ? 'News/Macro Blackout Guard ARMED — Auto-Pilot pauses new entries ±15m around HIGH IMPACT FOMC/CPI/MACRO events.'
+                        : 'News/Macro Blackout Guard disabled (persisted to config.json).'
+                    );
+                  }}
+                  className={`px-2 py-0.5 rounded text-[10px] font-extrabold font-mono-numbers border transition cursor-pointer ${
+                    newsMacroBlackoutGuard
+                      ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                      : 'bg-slate-900 border-slate-700 text-slate-400'
+                  }`}
+                >
+                  {newsMacroBlackoutGuard ? 'GUARD ON' : 'OFF'}
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Automatically pauses <strong className="text-amber-300">new Auto-Pilot entries</strong> 15 minutes before &amp; after{' '}
+                <strong className="text-rose-400">HIGH IMPACT</strong> FOMC, CPI, NFP, and PCE releases while keeping open-trade{' '}
+                <strong className="text-emerald-400">4-Stage SL Ratcheting &amp; Auto-Hedge</strong> active.
+              </p>
             </div>
           </div>
         </div>

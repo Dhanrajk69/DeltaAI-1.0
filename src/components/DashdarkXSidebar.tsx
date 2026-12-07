@@ -19,6 +19,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { DeltaApiCredentials, TradingMode } from '../types';
+import { useControlState } from '../context/ControlStateContext';
 import { GoogleAuthWidget } from './GoogleAuthWidget';
 import { copyToClipboard } from '../utils/clipboardUtils';
 import { DELTA_NAV_ITEMS, DeltaNavId, resolveActiveNavId } from '../config/navigation';
@@ -92,6 +93,7 @@ export const DashdarkXSidebar: React.FC<DashdarkXSidebarProps> = ({
 
   const effectiveCollapsed = isOpenMobile ? false : isCollapsed;
 
+  const { killSwitchActive, resetKillSwitch } = useControlState();
   const handleCopyMobileServerIp = async () => {
     if (!serverIp) return;
     await copyToClipboard(serverIp);
@@ -441,14 +443,26 @@ export const DashdarkXSidebar: React.FC<DashdarkXSidebarProps> = ({
             <button
               type="button"
               onClick={() => {
-                onOpenKillSwitch();
+                if (killSwitchActive && resetKillSwitch) {
+                  resetKillSwitch();
+                } else {
+                  onOpenKillSwitch();
+                }
                 if (onCloseMobile) onCloseMobile();
               }}
-              title="Emergency Kill Switch: immediately flatten all open positions and cancel pending orders"
-              className={`w-full btn-delta btn-danger ${effectiveCollapsed ? '!px-0' : ''}`}
+              title={killSwitchActive ? 'Reset Kill Switch to re-enable Auto-Pilot' : 'Emergency Kill Switch: immediately flatten all open positions and cancel pending orders'}
+              className={`w-full btn-delta ${
+                killSwitchActive
+                  ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/60 animate-pulse'
+                  : 'btn-danger'
+              } ${effectiveCollapsed ? '!px-0' : ''}`}
             >
-              <ShieldAlert className="w-3.5 h-3.5 text-rose-300 shrink-0" />
-              {!effectiveCollapsed && <span className="tracking-wide">Emergency Kill</span>}
+              <ShieldAlert className={`w-3.5 h-3.5 ${killSwitchActive ? 'text-amber-300' : 'text-rose-300'} shrink-0`} />
+              {!effectiveCollapsed && (
+                <span className="tracking-wide">
+                  {killSwitchActive ? 'RESET KILL SWITCH' : 'Emergency Kill'}
+                </span>
+              )}
             </button>
           )}
         </div>

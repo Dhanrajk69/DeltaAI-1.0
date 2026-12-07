@@ -98,7 +98,7 @@ export interface AnalyzePortfolioParams {
   exchangeRate?: number;
 }
 
-export const CORE_REBALANCE_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'AVAXUSDT', 'DOGEUSDT'];
+export const CORE_REBALANCE_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'AVAXUSDT', 'DOGEUSDT', 'PAXGUSDT'];
 
 export const FALLBACK_ASSET_PRICES: Record<string, { price: number; vol24h: number; change24h: number; name: string }> = {
   BTCUSDT: { price: 81702.5, vol24h: 1.74, change24h: -0.68, name: 'Bitcoin Perpetual' },
@@ -107,6 +107,7 @@ export const FALLBACK_ASSET_PRICES: Record<string, { price: number; vol24h: numb
   XRPUSDT: { price: 0.6145, vol24h: 3.45, change24h: 1.12, name: 'Ripple Perpetual' },
   AVAXUSDT: { price: 28.4, vol24h: 4.52, change24h: 2.34, name: 'Avalanche Perpetual' },
   DOGEUSDT: { price: 0.1482, vol24h: 4.95, change24h: -2.1, name: 'Dogecoin Perpetual' },
+  PAXGUSDT: { price: 3656.50, vol24h: 1.45, change24h: 1.15, name: 'PAX Gold Perpetual' },
 };
 
 export const ASSET_CONTRACT_PRECISION: Record<string, number> = {
@@ -114,6 +115,7 @@ export const ASSET_CONTRACT_PRECISION: Record<string, number> = {
   ETHUSDT: 2,
   SOLUSDT: 1,
   AVAXUSDT: 1,
+  PAXGUSDT: 2,
   XRPUSDT: 0,
   DOGEUSDT: 0,
 };

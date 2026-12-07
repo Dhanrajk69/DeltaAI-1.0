@@ -134,6 +134,7 @@ export function useDeltaWebSocket(options: UseDeltaWebSocketOptions = {}) {
                   'XRPUSD', 'XRPUSDT',
                   'DOGEUSD', 'DOGEUSDT',
                   'AVAXUSD', 'AVAXUSDT',
+                  'PAXGUSD', 'PAXGUSDT',
                 ],
               },
               {

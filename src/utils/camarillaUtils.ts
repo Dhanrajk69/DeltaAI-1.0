@@ -77,10 +77,10 @@ export function computeNetZeroBreakEvenPrice(
   return formatCamarillaPrice(friction.netBreakevenPrice, entryPrice);
 }
 
-export const BTC_MIN_SL_BUFFER_PCT = 0.0055; // Minimum 0.55% SL distance from entry on BTC
-export const ALT_MIN_SL_BUFFER_PCT = 0.0045; // Minimum 0.45% SL distance for non-BTC assets
-export const MIN_5M_ATR_SL_MULTIPLIER = 1.5; // Minimum 1.5x 5m ATR SL distance floor
-export const BTC_LIQUIDITY_WICK_BUFFER_USD = 35; // $35 liquidity-wick buffer beyond L3/H3 or entry swing on BTC
+export const BTC_MIN_SL_BUFFER_PCT = 0.0085; // Minimum 0.85% SL distance from entry on BTC
+export const ALT_MIN_SL_BUFFER_PCT = 0.0085; // Minimum 0.85% SL distance for non-BTC assets
+export const MIN_5M_ATR_SL_MULTIPLIER = 2.2; // Minimum 2.2x 5m ATR SL distance floor
+export const BTC_LIQUIDITY_WICK_BUFFER_USD = 50; // $50 liquidity-wick buffer on BTC
 
 export function isBtcSymbolOrPrice(symbol?: string, referencePrice?: number): boolean {
   const sym = String(symbol || '').toUpperCase();
@@ -91,8 +91,8 @@ export function isBtcSymbolOrPrice(symbol?: string, referencePrice?: number): bo
 
 /**
  * Enforces an anti-wick Stop-Loss placement:
- * - Minimum distance of max(1.5x 5m ATR, 0.55% on BTC) + $35 liquidity-wick buffer
- * - Placed at least $35 beyond structural L3/H3 pivot or entry swing when inside range
+ * - Minimum distance of Math.max(2.2x 5m ATR, 0.85% * price + $50 on BTC)
+ * - Placed beyond structural L3/H3 pivot or entry swing when wider
  * - Idempotent across repeated evaluations
  */
 export function computeAntiWickStopLoss(params: {
@@ -119,14 +119,14 @@ export function computeAntiWickStopLoss(params: {
 
   const wickBuffer = isBtc
     ? BTC_LIQUIDITY_WICK_BUFFER_USD
-    : formatCamarillaPrice(refEntry * 0.0005, refEntry);
+    : formatCamarillaPrice(Math.min(50, refEntry * 0.0006), refEntry);
   const minPctDist = refEntry * (isBtc ? BTC_MIN_SL_BUFFER_PCT : ALT_MIN_SL_BUFFER_PCT);
   const atrFloorDist =
     typeof atr5m === 'number' && Number.isFinite(atr5m) && atr5m > 0
       ? atr5m * MIN_5M_ATR_SL_MULTIPLIER
       : 0;
 
-  const minDistanceFromEntry = Math.max(atrFloorDist, minPctDist) + wickBuffer;
+  const minDistanceFromEntry = Math.max(atrFloorDist, minPctDist + wickBuffer);
   const rawSl = Number(rawStopLoss || 0);
   const rawSlValidDirection = isLong ? rawSl > 0 && rawSl < refEntry : rawSl > refEntry;
 

@@ -12,8 +12,12 @@ import {
   VolumeX,
   Flame,
   Zap,
+  Sun,
+  Moon,
 } from 'lucide-react';
 import { TradingMode } from '../types';
+import { useTheme } from '../context/ThemeContext';
+import { useControlState } from '../context/ControlStateContext';
 
 interface LeftNavRailProps {
   currentTab: string;
@@ -40,6 +44,9 @@ export const LeftNavRail: React.FC<LeftNavRailProps> = ({
   unreadNotifications,
   openNotifications,
 }) => {
+  const { theme, toggleTheme } = useTheme();
+  const { killSwitchActive, resetKillSwitch } = useControlState();
+
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: TrendingUp },
     { id: 'markets', label: 'Markets', icon: Activity },
@@ -133,6 +140,15 @@ export const LeftNavRail: React.FC<LeftNavRailProps> = ({
           {tradingMode === 'LIVE' ? 'LIVE' : 'DEMO'}
         </button>
 
+        {/* Theme Toggle */}
+        <button
+          onClick={toggleTheme}
+          title={theme === 'dark' ? 'Switch to Pro Light Theme' : 'Switch to Institutional Dark Theme'}
+          className="w-9 h-9 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-cyan-300 border border-slate-800 flex items-center justify-center transition cursor-pointer"
+        >
+          {theme === 'dark' ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-indigo-400" />}
+        </button>
+
         {/* Sound Toggle */}
         <button
           onClick={toggleSound}
@@ -153,11 +169,15 @@ export const LeftNavRail: React.FC<LeftNavRailProps> = ({
 
         {/* Emergency Kill Switch Button */}
         <button
-          onClick={openKillSwitchModal}
-          title="Emergency Kill Switch (Close all & cancel orders)"
-          className="w-9 h-9 rounded-xl bg-rose-950/80 hover:bg-rose-900 border border-rose-600/60 text-rose-300 flex items-center justify-center transition cursor-pointer shadow-[0_0_10px_rgba(244,63,94,0.25)]"
+          onClick={killSwitchActive ? resetKillSwitch : openKillSwitchModal}
+          title={killSwitchActive ? 'Reset Kill Switch to re-enable Auto-Pilot' : 'Emergency Kill Switch (Close all & cancel orders)'}
+          className={`w-9 h-9 rounded-xl border flex items-center justify-center transition cursor-pointer ${
+            killSwitchActive
+              ? 'bg-amber-950/80 hover:bg-amber-900 border-amber-500/60 text-amber-300 animate-pulse shadow-[0_0_12px_rgba(245,158,11,0.4)]'
+              : 'bg-rose-950/80 hover:bg-rose-900 border-rose-600/60 text-rose-300 shadow-[0_0_10px_rgba(244,63,94,0.25)]'
+          }`}
         >
-          <Flame className="w-4 h-4 text-rose-400" />
+          <Flame className={`w-4 h-4 ${killSwitchActive ? 'text-amber-400 animate-spin' : 'text-rose-400'}`} />
         </button>
       </div>
     </aside>

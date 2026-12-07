@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { MarketTicker, TradingMode, AiTradeCardData, PortfolioData } from '../types';
-import { ShieldCheck, Zap, ArrowUpRight, ArrowDownRight, AlertTriangle, ShieldAlert, RefreshCw } from 'lucide-react';
+import { MarketTicker, TradingMode, AiTradeCardData, PortfolioData, CapitalAllocationMode } from '../types';
+import { ShieldCheck, Zap, ArrowUpRight, ArrowDownRight, AlertTriangle, ShieldAlert, RefreshCw, X } from 'lucide-react';
 import { useRiskAdjustment } from '../context/RiskAdjustmentContext';
 import { useAiMatrixCorrelation } from '../context/AiMatrixCorrelationContext';
 import { useCapitalAllocation } from '../context/CapitalAllocationContext';
@@ -9,6 +9,7 @@ import { SmartSizingCalculator } from './SmartSizingCalculator';
 import { triggerHaptic } from '../utils/haptics';
 import { formatDiagnosticBadgeAndMessage } from '../services/deltaExchangeService';
 import { formatEnumLabel } from '../utils/enumFormatters';
+import { calculateProfitLadder } from '../utils/profitLadder';
 
 interface OrderFormProps {
   selectedSymbol: string;
@@ -22,6 +23,9 @@ interface OrderFormProps {
     symbol: string;
     side: 'LONG' | 'SHORT';
     size: number;
+    contracts?: number;
+    allocationMode?: CapitalAllocationMode;
+    fixedLots?: number;
     orderType: 'MARKET' | 'LIMIT';
     limitPrice?: number;
     leverage: number;
@@ -84,8 +88,10 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
 
   const {
     config,
+    allocationMode,
     sizingMethod,
     lotSizingMode,
+    fixedLots,
     fixedLot,
     defaultLotSize,
     fixedRiskUsd,
@@ -146,6 +152,16 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const statusTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (!statusMessage) return;
+    const hardCapTimer = setTimeout(() => {
+      setStatusMessage(null);
+    }, 10_000);
+    return () => {
+      clearTimeout(hardCapTimer);
+    };
+  }, [statusMessage]);
 
   useEffect(() => {
     return () => {
@@ -489,34 +505,38 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
     setStatusMessage(null);
     triggerHaptic('medium');
     try {
-      const decimals = execPrice >= 100 ? 2 : execPrice >= 10 ? 3 : 4;
       const isMatchingLocked = Boolean(
         lockedActiveSignal && lockedActiveSignal.symbol === selectedSymbol && lockedActiveSignal.direction === side
       );
-      const parsedTp1 = takeProfit ? Number(takeProfit) : isMatchingLocked ? lockedActiveSignal!.tp1 : undefined;
-      const parsedSl = stopLoss ? Number(stopLoss) : isMatchingLocked ? lockedActiveSignal!.stopLoss : undefined;
-      const isLongDir = side === 'LONG';
-      const ladderTp1 = parsedTp1;
-      const ladderTp2 = isMatchingLocked
-        ? lockedActiveSignal!.tp2
-        : +(execPrice * (isLongDir ? 1.0125 : 0.9875)).toFixed(decimals);
-      const ladderTp3 = isMatchingLocked
-        ? lockedActiveSignal!.tp3
-        : +(execPrice * (isLongDir ? 1.0175 : 0.9825)).toFixed(decimals);
-      const ladderTp4 = isMatchingLocked
-        ? lockedActiveSignal!.tp4
-        : +(execPrice * (isLongDir ? 1.025 : 0.975)).toFixed(decimals);
+      const parsedSl = stopLoss ? Number(stopLoss) : isMatchingLocked ? lockedActiveSignal!.stopLoss : 0;
+      const manualLadder = calculateProfitLadder({
+        side,
+        entryPrice: execPrice,
+        stopLoss: parsedSl,
+        size: numSize,
+        markPrice: execPrice,
+        strategyType: 'MANUAL',
+        symbol: selectedSymbol,
+        isTradeActive: false,
+      });
+      const ladderTp1 = manualLadder.tp1;
+      const ladderTp2 = manualLadder.tp2;
+      const ladderTp3 = manualLadder.tp3;
+      const ladderTp4 = manualLadder.tp4;
 
       await onExecuteOrder({
         symbol: selectedSymbol,
         side,
         size: numSize,
+        contracts: getContractsCount(selectedSymbol, numSize),
+        allocationMode,
+        fixedLots,
         orderType,
         limitPrice: orderType === 'LIMIT' ? Number(limitPrice) : undefined,
         leverage: enforcedOrderLeverage,
         marginMode,
         takeProfit: ladderTp1,
-        stopLoss: parsedSl,
+        stopLoss: manualLadder.stopLoss,
         tp1: ladderTp1,
         tp2: ladderTp2,
         tp3: ladderTp3,
@@ -999,10 +1019,21 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
           )}
         </div>
 
-        {/* Status / Feedback message */}
+        {/* Status / Feedback message (strict <=10s auto-dismiss + close button) */}
         {statusMessage && (
-          <div className="p-2 text-xs rounded bg-slate-900 border border-slate-700 text-slate-200">
-            {statusMessage}
+          <div
+            role="status"
+            className="px-2.5 py-2 text-xs rounded-lg bg-slate-900 border border-slate-700 text-slate-200 flex items-start justify-between gap-2"
+          >
+            <span className="leading-snug">{statusMessage}</span>
+            <button
+              type="button"
+              onClick={() => setStatusMessage(null)}
+              aria-label="Close status message"
+              className="shrink-0 p-0.5 rounded text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         )}
 

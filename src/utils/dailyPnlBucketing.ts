@@ -118,7 +118,7 @@ function inferTopStrategyForDay(trades: ClosedTrade[], isLiveMode: boolean): str
 }
 
 export interface BuildDailyPnlSeriesParams {
-  portfolio: Pick<PortfolioData, 'initialCapital' | 'dailyPnl' | 'unrealisedPnlTotal' | 'tradesToday' | 'winRate'>;
+  portfolio: Pick<PortfolioData, 'initialCapital' | 'dailyPnl' | 'unrealisedPnlTotal' | 'tradesToday' | 'winRate'> & { historicalPnl?: any };
   history: ClosedTrade[];
   positions?: Position[];
   exchangeRate: number;
@@ -127,6 +127,41 @@ export interface BuildDailyPnlSeriesParams {
   days?: number;
   timezone?: CalendarTimezoneMode;
   nowMs?: number;
+  historicalPnl?: any;
+}
+
+export function isSyntheticOrZeroFillTrade(trade: Partial<ClosedTrade> & Record<string, any>): boolean {
+  if (!trade || typeof trade !== 'object') return true;
+  const size = Math.abs(Number(trade.size ?? (trade as any).contracts ?? 0));
+  const pnl = Number(trade.realisedPnl ?? 0);
+  const entry = Number(trade.entryPrice ?? 0);
+  const exit = Number(trade.exitPrice ?? 0);
+  const reason = String(trade.reason ?? '').toUpperCase();
+  const id = String(trade.id ?? '').toUpperCase();
+
+  // Exclude zero-size synthetic or ghost records
+  if (!Number.isFinite(size) || size <= 0) return true;
+
+  // Exclude synthetic reconciliation / purge / zero-fill entries with $0 realized PnL
+  const isZeroPnl = !Number.isFinite(pnl) || Math.abs(pnl) < 1e-6;
+  if (
+    isZeroPnl &&
+    (reason.includes('CLOSED_EXCHANGE_SYNC') ||
+      reason.includes('EXCHANGE_SYNC') ||
+      reason.includes('PURGED') ||
+      reason.includes('RECONCIL') ||
+      id.includes('RECON') ||
+      id.includes('SYNC'))
+  ) {
+    return true;
+  }
+
+  // Exclude duplicate/opening fills with identical entry === exit and $0.00 PnL
+  if (isZeroPnl && entry > 0 && exit > 0 && Math.abs(entry - exit) < 1e-8) {
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -154,11 +189,18 @@ export function buildSynchronized30DayPnlSeries(params: BuildDailyPnlSeriesParam
   const todayKey = formatDateKeyInTimezone(nowMs, timezone);
   const baseCap = portfolio.initialCapital > 0 ? portfolio.initialCapital : 1000;
 
-  // Group valid timestamped closed fills by canonical YYYY-MM-DD date key
+  const hist = params.historicalPnl || (portfolio as any)?.historicalPnl;
+  const authBuckets =
+    timezone === 'UTC'
+      ? (hist?.dailyBucketsUTC || hist?.dailyBuckets)
+      : (hist?.dailyBucketsIST || hist?.dailyBuckets);
+  const hasAuthBuckets = isLiveMode && authBuckets && typeof authBuckets === 'object' && Object.keys(authBuckets).length > 0;
+
+  // Group valid timestamped closed fills by canonical YYYY-MM-DD date key (excluding synthetic/zero-fill logs)
   const bucketMap = new Map<string, ClosedTrade[]>();
   const relevantHistory = Array.isArray(history)
     ? history.filter((t) => {
-        if (!t) return false;
+        if (!t || isSyntheticOrZeroFillTrade(t)) return false;
         if (isLiveMode) return t.mode === 'LIVE' || t.source === 'DELTA_FILL';
         return t.mode !== 'LIVE';
       })
@@ -204,6 +246,7 @@ export function buildSynchronized30DayPnlSeries(params: BuildDailyPnlSeriesParam
     const { dateKey, date, shortDate, dateStr } = buildDateKeyOffset(todayKey, -i);
     const isToday = i === 0;
     const dayTrades = isLiveInactive ? [] : bucketMap.get(dateKey) || [];
+    const authBucket = hasAuthBuckets ? authBuckets[dateKey] : null;
 
     let realizedUsd = 0;
     let unrealizedUsd = 0;
@@ -213,7 +256,25 @@ export function buildSynchronized30DayPnlSeries(params: BuildDailyPnlSeriesParam
     let winRate = 0;
     let topStrategy = isLiveMode ? 'No Closed Fills' : 'Inactive / Standby';
 
-    if (isLiveInactive) {
+    if (authBucket && typeof authBucket === 'object') {
+      const netB = Number(authBucket.netPnlUsd ?? authBucket.realizedPnlUsd ?? 0);
+      realizedUsd = Number(netB.toFixed(2));
+      tradesCount = Number(authBucket.tradesCount || 0);
+      wins = Number(authBucket.wins || 0);
+      losses = Number(authBucket.losses || 0);
+      const decided = wins + losses;
+      winRate = decided > 0 ? Math.round((wins / decided) * 100) : 0;
+      topStrategy =
+        tradesCount > 0 || Math.abs(realizedUsd) > 0.001
+          ? 'Delta Exchange India Settled Ledger'
+          : 'No Closed Fills';
+      if (isToday) {
+        unrealizedUsd = Number(liveFloatingUnrealizedUsd.toFixed(2));
+        if (tradesCount === 0 && openPositionsCount > 0) {
+          topStrategy = `${openPositionsCount} Open Live Position${openPositionsCount === 1 ? '' : 's'}`;
+        }
+      }
+    } else if (isLiveInactive) {
       realizedUsd = 0;
       unrealizedUsd = 0;
     } else if (usePaperDemoBaseline && !isToday) {
@@ -233,7 +294,8 @@ export function buildSynchronized30DayPnlSeries(params: BuildDailyPnlSeriesParam
         else if (pnl < 0) losses += 1;
       }
       realizedUsd = Number(realizedUsd.toFixed(2));
-      winRate = tradesCount > 0 ? Math.round((wins / tradesCount) * 100) : 0;
+      const decided = wins + losses;
+      winRate = decided > 0 ? Math.round((wins / decided) * 100) : 0;
       topStrategy = inferTopStrategyForDay(dayTrades, isLiveMode);
 
       if (isToday) {

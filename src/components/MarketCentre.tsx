@@ -3,6 +3,7 @@ import { MarketTicker } from '../types';
 import { Search, Flame, ArrowUpRight, ArrowDownRight, BarChart3, Clock, ShieldAlert, Radio, Activity } from 'lucide-react';
 import { TelemetryProcessorPanel } from './TelemetryProcessorPanel';
 import { SentimentVolatilityGatePanel } from './SentimentVolatilityGatePanel';
+import { MarketCatalystTracker } from './MarketCatalystTracker';
 
 interface MarketCentreProps {
   markets: Record<string, MarketTicker>;
@@ -27,7 +28,7 @@ export const MarketCentre: React.FC<MarketCentreProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [filterType, setFilterType] = useState<'ALL' | 'HOT' | 'HIGH_OI' | 'FUNDING'>('ALL');
-  const [activeSubView, setActiveSubView] = useState<'MARKETS' | 'TELEMETRY_PROCESSOR' | 'SENTIMENT_GATE'>('MARKETS');
+  const [activeSubView, setActiveSubView] = useState<'MARKETS' | 'CATALYSTS' | 'TELEMETRY_PROCESSOR' | 'SENTIMENT_GATE'>('MARKETS');
 
   const marketList = Object.values(markets).filter((m) => {
     const matchesSearch = m.symbol.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -70,6 +71,15 @@ export const MarketCentre: React.FC<MarketCentreProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setActiveSubView('CATALYSTS')}
+              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
+                activeSubView === 'CATALYSTS' ? 'bg-slate-800 text-rose-300' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Upcoming Catalysts
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveSubView('TELEMETRY_PROCESSOR')}
               className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
                 activeSubView === 'TELEMETRY_PROCESSOR' ? 'bg-slate-800 text-cyan-300' : 'text-slate-400 hover:text-white'
@@ -101,7 +111,9 @@ export const MarketCentre: React.FC<MarketCentreProps> = ({
         </div>
       </div>
 
-      {activeSubView === 'TELEMETRY_PROCESSOR' ? (
+      {activeSubView === 'CATALYSTS' ? (
+        <MarketCatalystTracker onSelectSymbol={onSelectSymbol} />
+      ) : activeSubView === 'TELEMETRY_PROCESSOR' ? (
         <TelemetryProcessorPanel markets={markets} selectedSymbol={selectedSymbol} />
       ) : activeSubView === 'SENTIMENT_GATE' ? (
         <SentimentVolatilityGatePanel markets={markets} selectedSymbol={selectedSymbol} />
@@ -287,6 +299,8 @@ export const MarketCentre: React.FC<MarketCentreProps> = ({
           </table>
         </div>
       </div>
+      {/* Upcoming Crypto Market Events Catalyst Tracker */}
+      <MarketCatalystTracker onSelectSymbol={onSelectSymbol} />
         </>
       )}
     </div>

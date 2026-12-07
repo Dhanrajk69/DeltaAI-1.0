@@ -58,6 +58,8 @@ export interface Position {
   fees_and_cashflows_inr?: number;
   takeProfit?: number;
   stopLoss?: number;
+  exchangeStopLoss?: number;
+  exchangeTakeProfit?: number;
   initialStop?: number;
   tp1?: number;
   tp2?: number;
@@ -107,11 +109,15 @@ export interface ClosedTrade {
   source?: 'DELTA_FILL' | 'LOCAL_EXECUTION' | 'PAPER_SIM';
   reason: string;
   mode?: TradingMode;
+  strategyMode?: '$50 Target · 15m MTF' | '$25 Target · Camarilla' | '$15 Target · 5m EMA' | 'Legacy / Unclassified' | string;
   notes?: string;
   sentimentTag?: TradeSentimentTag;
   tags?: string[];
   lessonLearned?: string;
   journalUpdatedAt?: number;
+  isOpeningFill?: boolean;
+  isClosingFill?: boolean;
+  reduceOnly?: boolean;
 }
 
 export interface RiskEvaluationResult {
@@ -268,6 +274,9 @@ export interface PortfolioData {
   unrealisedPnlTotal: number;
   tradesToday: number;
   winRate: number;
+  netPnl30dUsd?: number;
+  netPnl30dInr?: number;
+  winRatePct?: number;
   walletDiagnosticError?: {
     code: string;
     message: string;
@@ -340,11 +349,20 @@ export interface NewsSentimentRadarData {
 
 export type MarginMode = 'ISOLATED' | 'CROSS';
 export type LotSizingMode = 'FIXED_LOT' | 'RISK_BASED';
+export type CapitalAllocationMode = 'risk_margin' | 'risk_usd' | 'risk_pct' | 'fixed_lots';
+export type PrimaryCapitalAllocationMode = 'risk_margin' | 'fixed_lots';
 
 export interface RiskSettings {
   maxDailyLossUsd: number;
   maxDailyLossPct?: number;
   maxRiskPerTradePct?: number;
+  capitalAllocationMode?: PrimaryCapitalAllocationMode;
+  allocationMode?: CapitalAllocationMode;
+  lotSizeByPair?: Record<string, number>;
+  fixedLots?: number;
+  sizingMethod?: 'FIXED_LOT' | 'FIXED_RISK' | 'EQUITY_PERCENT';
+  fixedRiskUsd?: number;
+  equityPercent?: number;
   defaultLotSize?: number;
   defaultLeverage?: number;
   lotSizingMode?: LotSizingMode;
@@ -501,6 +519,9 @@ export interface SniperValidationCriteria {
   fibonacciConfluenceDesc?: string;
 }
 
+export type AiDirectionalBias = 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+export type Gate8SniperTier = 'MICRO_15' | 'STANDARD_50';
+
 export interface SniperRiskChecks {
   signalValidationPassed: boolean;
   signalValidationStatus?: 'PASS' | 'PASS_OVERRIDE' | 'AWAITING_CANDLE' | 'WARNING' | 'FAIL';
@@ -544,12 +565,35 @@ export interface SniperRiskChecks {
   maxUtcDayTrades?: number;
   postSlCooldownBarsRemaining?: number;
   regimeStatusLabel?: string;
+  // Gate #8 (Directional Confluence Gate)
+  gate8Passed?: boolean;
+  gate8AiBias?: AiDirectionalBias;
+  gate8SniperTier?: Gate8SniperTier;
+  gate8AllowCounterTrend?: boolean;
+  gate8CounterTrendOverride?: boolean;
+  gate8StatusLabel?: string;
+  gate8Reason?: string;
+  gate8Code?: 'ALIGNED' | 'COUNTER_TREND_OVERRIDE' | 'COUNTER_TREND_BLOCKED' | 'NEUTRAL_BIAS_BLOCKED';
+  postTpCooldownRemainingSec?: number;
+  postSlCooldownRemainingSec?: number;
+  cooldownReason?: string;
+  sl24hCount?: number;
+  daily3SlHalted?: boolean;
+  adx15m?: number;
+  adxPassed?: boolean;
+  ema15mAligned?: boolean;
+  ema15mDirection?: 'LONG' | 'SHORT' | 'NEUTRAL';
+  vwapStretchBlocked?: boolean;
+  consecutiveSameDirBars?: number;
+  barExhaustionBlocked?: boolean;
+  cprWideChopBlocked?: boolean;
+  dynamicSlDistance?: number;
 }
 
-export type SniperScalpTier = 'TIER_50' | 'TIER_15';
-export type SniperExposureMode = 'MACRO' | 'MICRO_50' | 'MICRO_15';
+export type SniperScalpTier = 'TIER_50' | 'TIER_25' | 'TIER_15';
+export type SniperExposureMode = 'MACRO' | 'MICRO_50' | 'MICRO_25' | 'MICRO_15';
 export type SniperExecutionTriggerMode = 'IMMEDIATE_TOUCH' | 'CANDLE_CLOSE';
-export type SniperStrategyMode = 'UNIFIED_MTF_PULLBACK' | 'EMA_9_21_MOMENTUM_5M';
+export type SniperStrategyMode = 'UNIFIED_MTF_PULLBACK' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M';
 
 export interface SniperFrictionData {
   entryNotional: number;
@@ -687,6 +731,31 @@ export interface SniperSignal {
   hardNoTradeReasons?: string[];
   isHardNoTradeBlocked?: boolean;
   btcSniperResult?: any;
+  autoRegimeEnabled?: boolean;
+  autoRegimeReason?: string;
+  autoRoutedBadge?: string;
+  strategySuitabilityScores?: {
+    mtf50Score: number;
+    camarilla25Score: number;
+    ema15Score: number;
+  };
+  suitabilityStripText?: string;
+  camarillaSnapback?: {
+    isValid: boolean;
+    side: 'LONG' | 'SHORT' | 'NEUTRAL';
+    rsi5m: number;
+    rsi14_5m: number;
+    pattern: 'PIN+' | 'ENG+' | 'PIN-' | 'ENG-' | 'NONE';
+    patternTag: 'PIN+' | 'ENG+' | 'PIN-' | 'ENG-' | 'NONE';
+    zoneMatched: string;
+    activeZoneLabel: string;
+    slPrice: number;
+    tp1Price: number;
+    tp2Price: number;
+    tp3Price: number;
+    tp4Price: number;
+    statusLabel: string;
+  };
 }
 
 export type SniperTradeStatus = 
@@ -884,6 +953,7 @@ export interface SniperActiveTrade {
   netBreakevenPrice?: number;
   scalpTier?: SniperScalpTier;
   beArmed?: boolean;
+  earlyBeArmed?: boolean;
   status?: 'OPEN' | 'CLOSED';
   adoptedFromExchange?: boolean;
   unrealizedPnlUsd?: number;
@@ -902,6 +972,10 @@ export interface SniperActiveTrade {
   sniperStrategyMode?: SniperStrategyMode;
   partialTakeProfitPct?: number;
   trailBasis?: '5M_EMA21' | '15M_EMA20';
+  hybridRunnerActive?: boolean;
+  hybridRunnerFloorSl?: number;
+  hybridRunnerTrailSl?: number;
+  lastRunner5mBarTime?: number;
 }
 
 export interface SniperLogEntry {

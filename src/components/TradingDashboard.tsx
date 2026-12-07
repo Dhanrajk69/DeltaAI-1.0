@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useMemo } from 'react';
 import { PortfolioData, Position, ClosedTrade, TradingMode } from '../types';
 import {
   TrendingUp,
@@ -30,6 +30,12 @@ import { PnlHeatmapD3 } from './PnlHeatmapD3';
 import { usePortfolio } from '../context/PortfolioContext';
 import { useCapitalAllocation } from '../context/CapitalAllocationContext';
 import { CollapsibleTierPanel } from './CollapsibleTierPanel';
+import {
+  getPnlTextClass,
+  getPnlSubTextClass,
+  getPnlHexColor,
+  formatPnlSignPrefix,
+} from '../utils/formatters';
 
 interface TradingDashboardProps {
   portfolio: PortfolioData;
@@ -96,7 +102,15 @@ const CustomIntradaySparklineTooltip: React.FC<{
     <div className="bg-[#0b101d]/95 backdrop-blur-md border border-cyan-500/40 rounded-xl p-3 text-xs shadow-2xl text-white font-mono-numbers z-50 min-w-[210px]">
       <div className="flex items-center justify-between pb-1.5 border-b border-slate-800">
         <span className="font-bold text-cyan-300 text-[11px] flex items-center gap-1.5">
-          <span className={`w-2 h-2 rounded-full ${data.isWin ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]' : 'bg-rose-400 shadow-[0_0_6px_rgba(244,63,94,0.8)]'}`} />
+          <span
+            className={`w-2 h-2 rounded-full ${
+              data.tradePnl > 0
+                ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]'
+                : data.tradePnl < 0
+                ? 'bg-rose-400 shadow-[0_0_6px_rgba(244,63,94,0.8)]'
+                : 'bg-slate-400'
+            }`}
+          />
           Trade #{data.tradeNumber} · {data.symbol}
         </span>
         <span
@@ -113,16 +127,16 @@ const CustomIntradaySparklineTooltip: React.FC<{
       <div className="space-y-1.5 pt-2">
         <div className="flex items-center justify-between">
           <span className="text-slate-400 text-[10px] uppercase">Trade Realized PnL:</span>
-          <span className={`font-bold text-xs ${data.isWin ? 'text-emerald-400' : 'text-rose-400'}`}>
-            {data.tradePnl >= 0 ? '+' : ''}
+          <span className={`font-bold text-xs ${getPnlTextClass(data.tradePnl)}`}>
+            {formatPnlSignPrefix(data.tradePnl)}
             {currencyPrefix}
             {Math.abs(data.tradePnl).toFixed(2)}
           </span>
         </div>
         <div className="flex items-center justify-between">
           <span className="text-slate-400 text-[10px] uppercase">Cumulative 10-T PnL:</span>
-          <span className={`font-extrabold text-xs ${data.cumulativePnl >= 0 ? 'text-cyan-300' : 'text-rose-400'}`}>
-            {data.cumulativePnl >= 0 ? '+' : ''}
+          <span className={`font-extrabold text-xs ${getPnlTextClass(data.cumulativePnl)}`}>
+            {formatPnlSignPrefix(data.cumulativePnl)}
             {currencyPrefix}
             {Math.abs(data.cumulativePnl).toFixed(2)}
           </span>
@@ -215,41 +229,6 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
   const effectiveDailyPnl = isCurrencyInr
     ? +(effectiveDailyPnlUsd * portfolioTelemetry.usdInrRate).toFixed(2)
     : effectiveDailyPnlUsd;
-
-  // Real-time subtle green/red CSS transitions whenever Daily P&L and Unrealised P&L update
-  const [dailyPnlFlash, setDailyPnlFlash] = useState<'UP' | 'DOWN' | null>(null);
-  const [unrealizedPnlFlash, setUnrealizedPnlFlash] = useState<'UP' | 'DOWN' | null>(null);
-
-  const prevDailyPnlRef = useRef<number | null>(null);
-  const prevUnrealizedPnlRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (prevDailyPnlRef.current !== null) {
-      const diff = effectiveDailyPnl - prevDailyPnlRef.current;
-      if (Math.abs(diff) >= 0.005) {
-        setDailyPnlFlash(diff > 0 ? 'UP' : 'DOWN');
-        const timer = setTimeout(() => {
-          setDailyPnlFlash(null);
-        }, 900);
-        return () => clearTimeout(timer);
-      }
-    }
-    prevDailyPnlRef.current = effectiveDailyPnl;
-  }, [effectiveDailyPnl]);
-
-  useEffect(() => {
-    if (prevUnrealizedPnlRef.current !== null) {
-      const diff = effectiveUnrealizedPnl - prevUnrealizedPnlRef.current;
-      if (Math.abs(diff) >= 0.005) {
-        setUnrealizedPnlFlash(diff > 0 ? 'UP' : 'DOWN');
-        const timer = setTimeout(() => {
-          setUnrealizedPnlFlash(null);
-        }, 900);
-        return () => clearTimeout(timer);
-      }
-    }
-    prevUnrealizedPnlRef.current = effectiveUnrealizedPnl;
-  }, [effectiveUnrealizedPnl]);
 
   // Strict Paper Demo vs Live India isolation & API key enforcement
   const effectivePortfolio: PortfolioData = isLiveUnverified ? ZERO_LIVE_PORTFOLIO : portfolio;
@@ -532,13 +511,7 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
         {/* Card 3: Unrealised P&L */}
         <div
           className={`panel-delta panel-delta-body transition-all duration-200 hover:-translate-y-0.5 flex flex-col justify-between ${
-            unrealizedPnlFlash === 'UP'
-              ? 'border-emerald-500/80 shadow-[0_0_20px_rgba(16,185,129,0.25)]'
-              : unrealizedPnlFlash === 'DOWN'
-              ? 'border-rose-500/80 shadow-[0_0_20px_rgba(244,63,94,0.25)]'
-              : isLiveUnverified
-              ? 'border-amber-500/40'
-              : ''
+            isLiveUnverified ? 'border-amber-500/40' : ''
           }`}
           title={isLiveUnverified ? 'API Keys Required · Balances Inactive' : 'Unrealised P&L (Global Unified Telemetry)'}
         >
@@ -551,122 +524,157 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                 className={`badge-delta font-mono tabular-nums ${
                   isLiveUnverified
                     ? 'badge-delta-paper'
-                    : effectiveUnrealizedPnl >= 0
+                    : effectiveUnrealizedPnl > 0
                     ? 'badge-delta-live'
-                    : 'badge-delta-danger'
+                    : effectiveUnrealizedPnl < 0
+                    ? 'badge-delta-danger'
+                    : 'badge-delta-standby'
                 }`}
               >
-                {isLiveUnverified ? 'INACTIVE' : effectiveUnrealizedPnl >= 0 ? '+▲ PROFIT' : '-▼ DEFICIT'}
+                {isLiveUnverified
+                  ? 'INACTIVE'
+                  : effectiveUnrealizedPnl > 0
+                  ? '+▲ PROFIT'
+                  : effectiveUnrealizedPnl < 0
+                  ? '-▼ DEFICIT'
+                  : '0.00 FLAT'}
               </span>
             </div>
 
             <div
               className={`text-2xl font-extrabold font-mono tracking-tight mt-1 tabular-nums transition-colors duration-300 ${
-                isLiveUnverified
-                  ? 'text-slate-300'
-                  : effectiveUnrealizedPnl >= 0
-                  ? 'text-emerald-400'
-                  : 'text-rose-400'
+                isLiveUnverified ? 'text-slate-300' : getPnlTextClass(effectiveUnrealizedPnl)
               }`}
             >
-              {!isLiveUnverified && (effectiveUnrealizedPnl >= 0 ? '+ ' : '- ')}
+              {!isLiveUnverified && effectiveUnrealizedPnl !== 0 && (effectiveUnrealizedPnl > 0 ? '+ ' : '- ')}
               {currencyPrefix}{Math.abs(effectiveUnrealizedPnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </div>
           </div>
 
           {/* Mini Sparkline Curve */}
           <PnlSparkline
-            color={effectiveUnrealizedPnl >= 0 ? '#10B981' : '#F43F5E'}
+            color={getPnlHexColor(effectiveUnrealizedPnl)}
             fillId="unrealizedSparklineGrad"
-            data={effectiveUnrealizedPnl >= 0 ? [10, 14, 18, 16, 22, 28, 25, 34, 38, 44] : [44, 38, 34, 28, 25, 22, 18, 16, 14, 10]}
+            data={
+              effectiveUnrealizedPnl > 0
+                ? [10, 14, 18, 16, 22, 28, 25, 34, 38, 44]
+                : effectiveUnrealizedPnl < 0
+                ? [44, 38, 34, 28, 25, 22, 18, 16, 14, 10]
+                : [20, 20, 20, 20, 20, 20, 20, 20, 20, 20]
+            }
           />
 
           <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 pt-2 border-t border-slate-800/60 mt-1 tabular-nums">
-            <span>Sniper: <strong className={portfolioTelemetry.sniperUnrealizedPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}>{currencyPrefix}{Math.abs(isCurrencyInr ? portfolioTelemetry.sniperUnrealizedPnlInr : portfolioTelemetry.sniperUnrealizedPnlUsd).toFixed(1)}</strong></span>
+            <span>
+              Sniper:{' '}
+              <strong className={getPnlTextClass(portfolioTelemetry.sniperUnrealizedPnlUsd)}>
+                {formatPnlSignPrefix(portfolioTelemetry.sniperUnrealizedPnlUsd)}
+                {currencyPrefix}
+                {Math.abs(isCurrencyInr ? portfolioTelemetry.sniperUnrealizedPnlInr : portfolioTelemetry.sniperUnrealizedPnlUsd).toFixed(1)}
+              </strong>
+            </span>
             <span className="text-slate-600">·</span>
-            <span>Opt: <strong className={portfolioTelemetry.optionsUnrealizedPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}>{currencyPrefix}{Math.abs(isCurrencyInr ? portfolioTelemetry.optionsUnrealizedPnlInr : portfolioTelemetry.optionsUnrealizedPnlUsd).toFixed(1)}</strong></span>
+            <span>
+              Opt:{' '}
+              <strong className={getPnlTextClass(portfolioTelemetry.optionsUnrealizedPnlUsd)}>
+                {formatPnlSignPrefix(portfolioTelemetry.optionsUnrealizedPnlUsd)}
+                {currencyPrefix}
+                {Math.abs(isCurrencyInr ? portfolioTelemetry.optionsUnrealizedPnlInr : portfolioTelemetry.optionsUnrealizedPnlUsd).toFixed(1)}
+              </strong>
+            </span>
           </div>
         </div>
 
         {/* Card 4: Daily & Realized Performance */}
-        <div
-          className={`panel-delta panel-delta-body transition-all duration-200 hover:-translate-y-0.5 flex flex-col justify-between ${
-            dailyPnlFlash === 'UP'
-              ? 'border-emerald-500/80 shadow-[0_0_20px_rgba(16,185,129,0.25)]'
-              : dailyPnlFlash === 'DOWN'
-              ? 'border-rose-500/80 shadow-[0_0_20px_rgba(244,63,94,0.25)]'
-              : isLiveUnverified
-              ? 'border-amber-500/40'
-              : ''
-          }`}
-          title={isLiveUnverified ? 'API Keys Required · Balances Inactive' : 'Daily P&L & Net Performance'}
-        >
-          <div>
-            <div className="flex items-center justify-between pb-1">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                Daily Performance
-              </span>
-              <span
-                className={`badge-delta font-mono tabular-nums ${
-                  isLiveUnverified
-                    ? 'badge-delta-paper'
-                    : effectiveDailyPnl >= 0
-                    ? 'badge-delta-live'
-                    : 'badge-delta-danger'
-                }`}
-              >
-                {effectiveDailyPnl >= 0 ? '+8.6% ROI' : '-2.1%'}
-              </span>
-            </div>
-
+        {(() => {
+          const dailyRoiPct =
+            effectiveDailyPnl === 0
+              ? 0
+              : effectivePortfolio.initialCapital > 0
+              ? +((effectiveDailyPnlUsd / effectivePortfolio.initialCapital) * 100).toFixed(2)
+              : Number(effectivePortfolio.dailyPnlPercent || 0);
+          return (
             <div
-              className={`text-2xl font-extrabold font-mono tracking-tight mt-1 tabular-nums transition-colors duration-300 ${
-                isLiveUnverified
-                  ? 'text-slate-300'
-                  : effectiveDailyPnl >= 0
-                  ? 'text-emerald-400'
-                  : 'text-rose-400'
+              className={`panel-delta panel-delta-body transition-all duration-200 hover:-translate-y-0.5 flex flex-col justify-between ${
+                isLiveUnverified ? 'border-amber-500/40' : ''
               }`}
+              title={isLiveUnverified ? 'API Keys Required · Balances Inactive' : 'Daily P&L & Net Performance'}
             >
-              {!isLiveUnverified && (effectiveDailyPnl >= 0 ? '+ ' : '- ')}
-              {currencyPrefix}{Math.abs(effectiveDailyPnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              <div>
+                <div className="flex items-center justify-between pb-1">
+                  <span className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                    Daily Performance
+                  </span>
+                  <span
+                    className={`badge-delta font-mono tabular-nums ${
+                      isLiveUnverified
+                        ? 'badge-delta-paper'
+                        : effectiveDailyPnl > 0
+                        ? 'badge-delta-live'
+                        : effectiveDailyPnl < 0
+                        ? 'badge-delta-danger'
+                        : 'badge-delta-standby'
+                    }`}
+                  >
+                    {isLiveUnverified
+                      ? 'INACTIVE'
+                      : `${formatPnlSignPrefix(dailyRoiPct)}${Math.abs(dailyRoiPct).toFixed(1)}% ROI`}
+                  </span>
+                </div>
+
+                <div
+                  className={`text-2xl font-extrabold font-mono tracking-tight mt-1 tabular-nums transition-colors duration-300 ${
+                    isLiveUnverified ? 'text-slate-300' : getPnlTextClass(effectiveDailyPnl)
+                  }`}
+                >
+                  {!isLiveUnverified && effectiveDailyPnl !== 0 && (effectiveDailyPnl > 0 ? '+ ' : '- ')}
+                  {currencyPrefix}{Math.abs(effectiveDailyPnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+              </div>
+
+              {/* Mini Intraday Recharts Sparkline */}
+              <div className="w-full h-8 overflow-hidden my-1">
+                <ResponsiveContainer width="100%" height={32} minWidth={1} minHeight={1} initialDimension={{ width: 280, height: 32 }}>
+                  <AreaChart data={intradaySparklineData} margin={{ top: 2, right: 2, left: 2, bottom: 2 }}>
+                    <defs>
+                      <linearGradient id="card4SparklineGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor={getPnlHexColor(last10Metrics.netPnl)} stopOpacity={0.4} />
+                        <stop offset="95%" stopColor={getPnlHexColor(last10Metrics.netPnl)} stopOpacity={0.0} />
+                      </linearGradient>
+                    </defs>
+                    <Tooltip
+                      content={<CustomIntradaySparklineTooltip currencyPrefix={currencyPrefix} />}
+                    />
+                    <ReferenceLine y={0} stroke="#334155" strokeDasharray="2 2" strokeWidth={1} />
+                    <Area
+                      type="monotone"
+                      dataKey="cumulativePnl"
+                      stroke={getPnlHexColor(last10Metrics.netPnl)}
+                      strokeWidth={2}
+                      fill="url(#card4SparklineGrad)"
+                      dot={false}
+                      isAnimationActive={false}
+                    />
+                    <YAxis domain={['auto', 'auto']} hide />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+
+              <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 pt-2 border-t border-slate-800/60 mt-1 tabular-nums">
+                <span>
+                  10-T Net:{' '}
+                  <strong className={`${getPnlTextClass(last10Metrics.netPnl)} font-semibold`}>
+                    {formatPnlSignPrefix(last10Metrics.netPnl)}
+                    {currencyPrefix}
+                    {Math.abs(last10Metrics.netPnl).toFixed(1)}
+                  </strong>
+                </span>
+                <span className="text-slate-600">·</span>
+                <span>Trades: <strong className="text-white font-semibold">{last10ClosedTrades.length}</strong></span>
+              </div>
             </div>
-          </div>
-
-          {/* Mini Intraday Recharts Sparkline */}
-          <div className="w-full h-8 overflow-hidden my-1">
-            <ResponsiveContainer width="100%" height={32} minWidth={1} minHeight={1} initialDimension={{ width: 280, height: 32 }}>
-              <AreaChart data={intradaySparklineData} margin={{ top: 2, right: 2, left: 2, bottom: 2 }}>
-                <defs>
-                  <linearGradient id="card4SparklineGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor={last10Metrics.netPnl >= 0 ? '#10B981' : '#F43F5E'} stopOpacity={0.4} />
-                    <stop offset="95%" stopColor={last10Metrics.netPnl >= 0 ? '#10B981' : '#F43F5E'} stopOpacity={0.0} />
-                  </linearGradient>
-                </defs>
-                <Tooltip
-                  content={<CustomIntradaySparklineTooltip currencyPrefix={currencyPrefix} />}
-                />
-                <ReferenceLine y={0} stroke="#334155" strokeDasharray="2 2" strokeWidth={1} />
-                <Area
-                  type="monotone"
-                  dataKey="cumulativePnl"
-                  stroke={last10Metrics.netPnl >= 0 ? '#10B981' : '#F43F5E'}
-                  strokeWidth={2}
-                  fill="url(#card4SparklineGrad)"
-                  dot={false}
-                  isAnimationActive={false}
-                />
-                <YAxis domain={['auto', 'auto']} hide />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-
-          <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 pt-2 border-t border-slate-800/60 mt-1 tabular-nums">
-            <span>10-T Net: <strong className={last10Metrics.netPnl >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>{last10Metrics.netPnl >= 0 ? '+' : ''}{currencyPrefix}{Math.abs(last10Metrics.netPnl).toFixed(1)}</strong></span>
-            <span className="text-slate-600">·</span>
-            <span>Trades: <strong className="text-white font-semibold">{last10ClosedTrades.length}</strong></span>
-          </div>
-        </div>
+          );
+        })()}
       </div>
 
       {/* TIER 2A: Unified Real-Time Portfolio Telemetry Bar (Delta India Rate 1 USD = ₹85) */}
@@ -679,42 +687,57 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
             <span className="text-slate-500 text-[10px]">(1 USD = ₹{portfolioTelemetry.usdInrRate})</span>
           </span>
         </div>
-        <div className="flex flex-wrap items-center gap-3 sm:gap-4 text-[11px]">
-          <div>
-            <span className="text-slate-400">Total Net PnL: </span>
-            <span className={`font-extrabold ${effectiveNetPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-              {effectiveNetPnl >= 0 ? '+' : ''}
-              {currencyPrefix}{Math.abs(effectiveNetPnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-            </span>
-          </div>
-          <span className="text-slate-700 hidden sm:inline">|</span>
-          <div>
-            <span className="text-slate-400">Sniper Scalp Engine: </span>
-            <span className={`font-bold ${(portfolioTelemetry.sniperUnrealizedPnlInr + portfolioTelemetry.sniperRealizedPnlInr) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-              {(portfolioTelemetry.sniperUnrealizedPnlInr + portfolioTelemetry.sniperRealizedPnlInr) >= 0 ? '+' : ''}
-              {isCurrencyInr ? '₹' : '$'}
-              {(isCurrencyInr ? (portfolioTelemetry.sniperUnrealizedPnlInr + portfolioTelemetry.sniperRealizedPnlInr) : (portfolioTelemetry.sniperUnrealizedPnlUsd + portfolioTelemetry.sniperRealizedPnlUsd)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-            </span>
-          </div>
-          <span className="text-slate-700 hidden sm:inline">|</span>
-          <div>
-            <span className="text-slate-400">Options Lab: </span>
-            <span className={`font-bold ${(portfolioTelemetry.optionsUnrealizedPnlInr + portfolioTelemetry.optionsRealizedPnlInr) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-              {(portfolioTelemetry.optionsUnrealizedPnlInr + portfolioTelemetry.optionsRealizedPnlInr) >= 0 ? '+' : ''}
-              {isCurrencyInr ? '₹' : '$'}
-              {(isCurrencyInr ? (portfolioTelemetry.optionsUnrealizedPnlInr + portfolioTelemetry.optionsRealizedPnlInr) : (portfolioTelemetry.optionsUnrealizedPnlUsd + portfolioTelemetry.optionsRealizedPnlUsd)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-            </span>
-          </div>
-          <span className="text-slate-700 hidden sm:inline">|</span>
-          <div>
-            <span className="text-slate-400">Base Positions: </span>
-            <span className={`font-bold ${(portfolioTelemetry.basePositionsPnlInr + portfolioTelemetry.baseRealizedPnlInr) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-              {(portfolioTelemetry.basePositionsPnlInr + portfolioTelemetry.baseRealizedPnlInr) >= 0 ? '+' : ''}
-              {isCurrencyInr ? '₹' : '$'}
-              {(isCurrencyInr ? (portfolioTelemetry.basePositionsPnlInr + portfolioTelemetry.baseRealizedPnlInr) : (portfolioTelemetry.basePositionsPnlUsd + portfolioTelemetry.baseRealizedPnlUsd)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-            </span>
-          </div>
-        </div>
+        {(() => {
+          const sniperTotal = isCurrencyInr
+            ? portfolioTelemetry.sniperUnrealizedPnlInr + portfolioTelemetry.sniperRealizedPnlInr
+            : portfolioTelemetry.sniperUnrealizedPnlUsd + portfolioTelemetry.sniperRealizedPnlUsd;
+          const optionsTotal = isCurrencyInr
+            ? portfolioTelemetry.optionsUnrealizedPnlInr + portfolioTelemetry.optionsRealizedPnlInr
+            : portfolioTelemetry.optionsUnrealizedPnlUsd + portfolioTelemetry.optionsRealizedPnlUsd;
+          const baseTotal = isCurrencyInr
+            ? portfolioTelemetry.basePositionsPnlInr + portfolioTelemetry.baseRealizedPnlInr
+            : portfolioTelemetry.basePositionsPnlUsd + portfolioTelemetry.baseRealizedPnlUsd;
+          const currSym = isCurrencyInr ? '₹' : '$';
+          return (
+            <div className="flex flex-wrap items-center gap-3 sm:gap-4 text-[11px]">
+              <div>
+                <span className="text-slate-400">Total Net PnL: </span>
+                <span className={`font-extrabold ${getPnlTextClass(effectiveNetPnl)}`}>
+                  {formatPnlSignPrefix(effectiveNetPnl)}
+                  {currencyPrefix}
+                  {Math.abs(effectiveNetPnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </div>
+              <span className="text-slate-700 hidden sm:inline">|</span>
+              <div>
+                <span className="text-slate-400">Sniper Scalp Engine: </span>
+                <span className={`font-bold ${getPnlTextClass(sniperTotal)}`}>
+                  {formatPnlSignPrefix(sniperTotal)}
+                  {currSym}
+                  {Math.abs(sniperTotal).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </div>
+              <span className="text-slate-700 hidden sm:inline">|</span>
+              <div>
+                <span className="text-slate-400">Options Lab: </span>
+                <span className={`font-bold ${getPnlTextClass(optionsTotal)}`}>
+                  {formatPnlSignPrefix(optionsTotal)}
+                  {currSym}
+                  {Math.abs(optionsTotal).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </div>
+              <span className="text-slate-700 hidden sm:inline">|</span>
+              <div>
+                <span className="text-slate-400">Base Positions: </span>
+                <span className={`font-bold ${getPnlTextClass(baseTotal)}`}>
+                  {formatPnlSignPrefix(baseTotal)}
+                  {currSym}
+                  {Math.abs(baseTotal).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {/* TIER 2B: Intraday PnL Trend Sparkline (Last 10 Trades Cumulative Progression) */}
@@ -745,22 +768,26 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
             {/* 10-Trade Cumulative Result */}
             <div
               className={`px-3 py-1.5 rounded-xl border flex items-center gap-2 ${
-                last10Metrics.netPnl >= 0
+                last10Metrics.netPnl > 0
                   ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.15)]'
-                  : 'bg-rose-950/60 border-rose-500/40 text-rose-300 shadow-[0_0_12px_rgba(244,63,94,0.15)]'
+                  : last10Metrics.netPnl < 0
+                  ? 'bg-rose-950/60 border-rose-500/40 text-rose-300 shadow-[0_0_12px_rgba(244,63,94,0.15)]'
+                  : 'bg-slate-900/80 border-slate-700/60 text-slate-300'
               }`}
             >
-              {last10Metrics.netPnl >= 0 ? (
+              {last10Metrics.netPnl > 0 ? (
                 <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
-              ) : (
+              ) : last10Metrics.netPnl < 0 ? (
                 <TrendingDown className="w-3.5 h-3.5 text-rose-400" />
+              ) : (
+                <Activity className="w-3.5 h-3.5 text-slate-400" />
               )}
               <div className="flex flex-col text-left">
                 <span className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-tight">
                   10-T Realized PnL
                 </span>
                 <span className="font-extrabold text-xs">
-                  {last10Metrics.netPnl >= 0 ? '+' : ''}
+                  {formatPnlSignPrefix(last10Metrics.netPnl)}
                   {currencyPrefix}
                   {Math.abs(last10Metrics.netPnl).toLocaleString(undefined, {
                     minimumFractionDigits: 2,
@@ -788,8 +815,9 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
               <span className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-tight">
                 Peak Equity Curve
               </span>
-              <span className="font-bold text-xs text-cyan-300">
-                +{currencyPrefix}
+              <span className={`font-bold text-xs ${getPnlTextClass(last10Metrics.peakCumulativePnl)}`}>
+                {formatPnlSignPrefix(last10Metrics.peakCumulativePnl)}
+                {currencyPrefix}
                 {Math.abs(last10Metrics.peakCumulativePnl).toFixed(2)}
               </span>
             </div>
@@ -799,12 +827,8 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
               <span className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-tight">
                 Avg / Trade
               </span>
-              <span
-                className={`font-bold text-xs ${
-                  last10Metrics.avgTradePnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                }`}
-              >
-                {last10Metrics.avgTradePnl >= 0 ? '+' : ''}
+              <span className={`font-bold text-xs ${getPnlTextClass(last10Metrics.avgTradePnl)}`}>
+                {formatPnlSignPrefix(last10Metrics.avgTradePnl)}
                 {currencyPrefix}
                 {Math.abs(last10Metrics.avgTradePnl).toFixed(2)}
               </span>
@@ -827,6 +851,10 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                 <linearGradient id="intradayPnlAreaGradRed" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="5%" stopColor="#F43F5E" stopOpacity={0.45} />
                   <stop offset="95%" stopColor="#F43F5E" stopOpacity={0.0} />
+                </linearGradient>
+                <linearGradient id="intradayPnlAreaGradNeutral" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="#94A3B8" stopOpacity={0.3} />
+                  <stop offset="95%" stopColor="#94A3B8" stopOpacity={0.0} />
                 </linearGradient>
               </defs>
               <ReferenceLine
@@ -856,7 +884,7 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                 axisLine={false}
                 tick={{ fill: '#64748b', fontFamily: 'monospace' }}
                 tickFormatter={(val) =>
-                  `${currencyPrefix}${val >= 0 ? '' : '-'}${
+                  `${currencyPrefix}${val < 0 ? '-' : ''}${
                     Math.abs(val) >= 1000
                       ? `${(Math.abs(val) / 1000).toFixed(1)}k`
                       : Math.abs(val).toFixed(0)
@@ -870,22 +898,29 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
               <Area
                 type="monotone"
                 dataKey="cumulativePnl"
-                stroke={last10Metrics.netPnl >= 0 ? '#10B981' : '#F43F5E'}
+                stroke={getPnlHexColor(last10Metrics.netPnl)}
                 strokeWidth={2.5}
                 fill={
-                  last10Metrics.netPnl >= 0
+                  last10Metrics.netPnl > 0
                     ? 'url(#intradayPnlAreaGradGreen)'
-                    : 'url(#intradayPnlAreaGradRed)'
+                    : last10Metrics.netPnl < 0
+                    ? 'url(#intradayPnlAreaGradRed)'
+                    : 'url(#intradayPnlAreaGradNeutral)'
                 }
                 dot={{
                   r: 3,
                   fill: '#0A0E1A',
-                  stroke: last10Metrics.netPnl >= 0 ? '#10B981' : '#F43F5E',
+                  stroke: getPnlHexColor(last10Metrics.netPnl),
                   strokeWidth: 2,
                 }}
                 activeDot={{
                   r: 5,
-                  fill: last10Metrics.netPnl >= 0 ? '#34D399' : '#FB7185',
+                  fill:
+                    last10Metrics.netPnl > 0
+                      ? '#34D399'
+                      : last10Metrics.netPnl < 0
+                      ? '#FB7185'
+                      : '#CBD5E1',
                   stroke: '#ffffff',
                   strokeWidth: 2,
                 }}
@@ -909,15 +944,16 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
           ) : (
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none font-mono-numbers">
               {last10ClosedTrades.map((t, idx) => {
-                const isWin = t.realisedPnl >= 0;
                 const convertedTradePnl = t.realisedPnl * exchangeRate;
                 return (
                   <div
                     key={t.id || `trade-${idx}`}
                     className={`shrink-0 px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center gap-1.5 transition-all duration-150 hover:-translate-y-0.5 ${
-                      isWin
+                      t.realisedPnl > 0
                         ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300'
-                        : 'bg-rose-950/40 border-rose-500/30 text-rose-300'
+                        : t.realisedPnl < 0
+                        ? 'bg-rose-950/40 border-rose-500/30 text-rose-300'
+                        : 'bg-slate-900/70 border-slate-700/60 text-slate-300'
                     }`}
                     title={`Trade #${idx + 1} (${t.symbol} ${t.side}): ${t.reason}`}
                   >
@@ -928,7 +964,9 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                       {t.side === 'LONG' ? '▲' : '▼'}
                     </span>
                     <span className="font-extrabold tabular-nums">
-                      {isWin ? '+' : ''}{currencyPrefix}{Math.abs(convertedTradePnl).toFixed(1)}
+                      {formatPnlSignPrefix(convertedTradePnl)}
+                      {currencyPrefix}
+                      {Math.abs(convertedTradePnl).toFixed(1)}
                     </span>
                   </div>
                 );
@@ -998,11 +1036,14 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                       </div>
                     </div>
                     <div className="text-right">
-                      <div className={`font-bold font-mono-numbers ${pos.unrealisedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {pos.unrealisedPnl >= 0 ? '+' : '-'}{currencyPrefix}{Math.abs(pos.unrealisedPnl * exchangeRate).toFixed(2)}
+                      <div className={`font-bold font-mono-numbers ${getPnlTextClass(pos.unrealisedPnl)}`}>
+                        {formatPnlSignPrefix(pos.unrealisedPnl)}
+                        {currencyPrefix}
+                        {Math.abs(pos.unrealisedPnl * exchangeRate).toFixed(2)}
                       </div>
-                      <div className={`text-[10px] font-mono-numbers ${pos.unrealisedPnl >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
-                        ({pos.unrealisedPnlPercent > 0 ? '+' : ''}{pos.unrealisedPnlPercent}%)
+                      <div className={`text-[10px] font-mono-numbers ${getPnlSubTextClass(pos.unrealisedPnlPercent)}`}>
+                        ({formatPnlSignPrefix(pos.unrealisedPnlPercent)}
+                        {Math.abs(pos.unrealisedPnlPercent)}%)
                       </div>
                     </div>
                   </div>
@@ -1226,8 +1267,10 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                         </div>
                       </div>
                       <div className="text-right">
-                        <div className={`font-bold font-mono-numbers ${trade.realisedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                          {trade.realisedPnl >= 0 ? '+' : ''}{currencyPrefix}{(trade.realisedPnl * exchangeRate).toFixed(2)}
+                        <div className={`font-bold font-mono-numbers ${getPnlTextClass(trade.realisedPnl)}`}>
+                          {formatPnlSignPrefix(trade.realisedPnl)}
+                          {currencyPrefix}
+                          {Math.abs(trade.realisedPnl * exchangeRate).toFixed(2)}
                         </div>
                         <div className="text-[10px] text-slate-400">
                           {new Date(trade.closedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}

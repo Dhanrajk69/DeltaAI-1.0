@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import { getSideColorClasses } from '../utils/themeColors';
 import { 
   MarketTicker, 
   TradingMode, 
@@ -14,16 +15,12 @@ import { useOptionsStrategyEngine } from '../hooks/useOptionsStrategyEngine';
 import { OptionsPayoffChart } from './OptionsPayoffChart';
 import { OptionsLivePriceTracker } from './OptionsLivePriceTracker';
 import { getMarketTicker, resolveLiveUsdInrRate, formatInrFirstPnl } from '../utils/marketUtils';
-import {
-  buildOptionsProfitLadder,
-  formatLadderPrice,
-  formatProfitCounterUsd,
-  formatProfitCounterInr,
-} from '../utils/optionsProfitLadder';
+import { ProfitLadder } from './ProfitLadder';
 import { usePortfolio } from '../context/PortfolioContext';
 import { useCapitalAllocation } from '../context/CapitalAllocationContext';
 import { useAiMatrixCorrelation } from '../context/AiMatrixCorrelationContext';
 import { useLayoutPriority } from '../context/LayoutPriorityContext';
+import { useControlState } from '../context/ControlStateContext';
 import { CollapsibleTierPanel } from './CollapsibleTierPanel';
 import { getTodayExpiry, getNextValidDailyExpiry, OptionsExpiryInfo } from '../utils/optionsExpiryUtils';
 import { useVoiceAlerts } from '../hooks/useVoiceAlerts';
@@ -118,6 +115,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
   const liveUsdInrRate = portfolioTelemetry.usdInrRate || resolveLiveUsdInrRate(markets, 85.0).rate;
   const fxSource: 'DELTA_LIVE_FEED' = 'DELTA_LIVE_FEED';
 
+  const controlState = useControlState();
   const optionsEngine = useOptionsStrategyEngine({
     markets,
     selectedSymbol,
@@ -136,6 +134,12 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     signalValidity,
     positions: portfolioTelemetry.positions,
     maSlopePct: maSlopeData?.slopePct,
+    externalAutoPilotArmed: controlState.optionsAutoPilotArmed,
+    onToggleExternalAutoPilot: (val) => {
+      void controlState.toggleAuto('optionsAutoPilotArmed', val);
+    },
+    killSwitchActive: controlState.killSwitchActive,
+    threeSlLocked: controlState.threeSlLocked,
   });
 
   const {
@@ -159,6 +163,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     setIsAutoPilotEnabled,
     isAutoPilotPaused,
     autoPilotPauseReason,
+    autoPilotSubStatus,
     autoCooldownRemaining,
     postCloseCooldownRemaining,
     isSinglePositionLocked,
@@ -516,14 +521,14 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
               <ShieldCheck className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
               <span className="break-words min-w-0">
                 {portfolioTelemetry.positions.length > 0
-                  ? `LIVE POSITIONS AUDIT: ${portfolioTelemetry.positions.length} Active (${liveOptionPositions?.length || 0} Option Legs) · Val: ${currencyPrefix}${(portfolioTelemetry.openPositionValueUsd * exchangeRate).toFixed(2)} · Net UPNL: ${portfolioTelemetry.totalPortfolioUnrealizedPnlUsd >= 0 ? '+' : '-'}₹${Math.abs(portfolioTelemetry.totalPortfolioUnrealizedPnlUsd * liveUsdInrRate).toFixed(2)} (${portfolioTelemetry.totalPortfolioUnrealizedPnlUsd >= 0 ? '+' : '-'}$${Math.abs(portfolioTelemetry.totalPortfolioUnrealizedPnlUsd).toFixed(4)})`
+                  ? `LIVE POSITIONS AUDIT: ${portfolioTelemetry.positions.length} Active (${liveOptionPositions?.length || 0} Option Legs) · Val: ${currencyPrefix}${(portfolioTelemetry.openPositionValueUsd * exchangeRate).toFixed(2)} · Net UPNL: ${portfolioTelemetry.totalPortfolioUnrealizedPnlUsd > 0 ? '+' : portfolioTelemetry.totalPortfolioUnrealizedPnlUsd < 0 ? '-' : ''}₹${Math.abs(portfolioTelemetry.totalPortfolioUnrealizedPnlUsd * liveUsdInrRate).toFixed(2)} (${portfolioTelemetry.totalPortfolioUnrealizedPnlUsd > 0 ? '+' : portfolioTelemetry.totalPortfolioUnrealizedPnlUsd < 0 ? '-' : ''}$${Math.abs(portfolioTelemetry.totalPortfolioUnrealizedPnlUsd).toFixed(4)})`
                   : `LIVE POSITIONS AUDIT: 0 Active Positions · Avail Margin: ${currencyPrefix}${(portfolioTelemetry.availableMargin * exchangeRate).toFixed(2)}`}
               </span>
             </div>
             {portfolioTelemetry.positions.length > 0 && (
               <div className="text-[10px] text-slate-400 pl-5 font-normal">
                 Cashflows &amp; Fees (incl. GST):{' '}
-                <span className={auditCashflowsFormatted.isPositive ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold'}>
+                <span className={`${auditCashflowsFormatted.sentimentClass} font-semibold`}>
                   {auditCashflowsFormatted.usdText} / {auditCashflowsFormatted.inrText}
                 </span>
               </div>
@@ -751,17 +756,13 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                     ? 'badge-delta-paper'
                     : !isAutoPilotEnabled
                     ? 'badge-delta-standby'
-                    : isAutoPilotPaused
-                    ? 'badge-delta-warning'
                     : 'badge-delta-live'
                 }`}>
                   {isLiveUnverified
                     ? 'KEYS REQ'
                     : !isAutoPilotEnabled
                     ? 'OFF'
-                    : isAutoPilotPaused
-                    ? 'PAUSED'
-                    : 'READY'}
+                    : autoPilotSubStatus || 'ARMED'}
                 </span>
                 {(isAutoPilotEnabled || isSinglePositionLocked || Boolean(autoPilotLockReason)) && !isLiveUnverified && (
                   <span
@@ -1047,9 +1048,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                   </div>
                 </div>
                 <div className="flex items-baseline gap-1.5 mt-1 font-mono-numbers">
-                  <span className={`text-lg font-extrabold tracking-tight ${
-                    liveMtmFormatted.isPositive ? 'text-emerald-400' : 'text-rose-400'
-                  }`}>
+                  <span className={`text-lg font-extrabold tracking-tight ${liveMtmFormatted.sentimentClass}`}>
                     {liveMtmFormatted.usdText}
                   </span>
                   <span className="text-xs text-slate-400 font-medium">/ {liveMtmFormatted.inrText}</span>
@@ -1073,7 +1072,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                     ) : (pos.currentProfitPercent || 0) > 0 ? (
                       <>
                         <span className="text-slate-400">Target Trajectory</span>
-                        <span className="font-bold text-amber-300 font-mono">
+                        <span className="font-bold text-emerald-400 font-mono">
                           +{pos.currentProfitPercent.toFixed(1)}% / {pos.maxProfitTargetPercent}% target
                         </span>
                       </>
@@ -1101,26 +1100,26 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                   <span className="text-slate-500">{pos ? 'OPEN LEGS' : 'STANDBY'}</span>
                 </div>
                 <div className="flex items-baseline gap-1.5 mt-1 font-mono-numbers">
-                  <span className={`text-lg font-extrabold tracking-tight ${
-                    unrealisedFormatted.isPositive ? 'text-emerald-400' : 'text-rose-400'
-                  }`}>
+                  <span className={`text-lg font-extrabold tracking-tight ${unrealisedFormatted.sentimentClass}`}>
                     {unrealisedFormatted.inrText}
                   </span>
                   <span className="text-xs text-slate-400 font-medium">/ {unrealisedFormatted.usdText}</span>
                 </div>
                 <div className="mt-1 text-[10px] text-slate-400 font-mono-numbers">
                   Cashflows &amp; Fees (incl. GST):{' '}
-                  <span className={cashflowsFormatted.isPositive ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold'}>
-                    {pos ? `${cashflowsFormatted.usdText} / ${cashflowsFormatted.inrText}` : '+$0.00 / +₹0.00'}
+                  <span className={`${pos ? cashflowsFormatted.sentimentClass : 'text-slate-300'} font-semibold`}>
+                    {pos ? `${cashflowsFormatted.usdText} / ${cashflowsFormatted.inrText}` : '$0.00 / ₹0.00'}
                   </span>
                 </div>
                 <div className="mt-0.5 flex items-center justify-between text-[10px] text-slate-400">
                   <span>Daily Decay</span>
-                  <span className={`font-mono font-semibold ${pos && pos.greeks.netTheta >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  <span className={`font-mono font-semibold ${pos && pos.greeks.netTheta > 0 ? 'text-emerald-400' : pos && pos.greeks.netTheta < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
                     {pos ? (
-                      pos.greeks.netTheta >= 0
+                      pos.greeks.netTheta > 0
                         ? `Θ +$${pos.greeks.netTheta.toFixed(2)}/d (+₹${(pos.greeks.netTheta * liveUsdInrRate).toFixed(2)}/d)`
-                        : `Θ -$${Math.abs(pos.greeks.netTheta).toFixed(2)}/d (-₹${(Math.abs(pos.greeks.netTheta) * liveUsdInrRate).toFixed(2)}/d)`
+                        : pos.greeks.netTheta < 0
+                        ? `Θ -$${Math.abs(pos.greeks.netTheta).toFixed(2)}/d (-₹${(Math.abs(pos.greeks.netTheta) * liveUsdInrRate).toFixed(2)}/d)`
+                        : 'Θ $0.00/d (₹0.00/d)'
                     ) : '---'}
                   </span>
                 </div>
@@ -1133,9 +1132,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                   <span className="text-amber-400 font-bold">BOOKED</span>
                 </div>
                 <div className="flex items-baseline gap-1.5 mt-1 font-mono-numbers">
-                  <span className={`text-lg font-extrabold tracking-tight ${
-                    realisedFormatted.isPositive ? 'text-emerald-400' : 'text-rose-400'
-                  }`}>
+                  <span className={`text-lg font-extrabold tracking-tight ${realisedFormatted.sentimentClass}`}>
                     {realisedFormatted.usdText}
                   </span>
                   <span className="text-xs text-slate-400 font-medium">/ {realisedFormatted.inrText}</span>
@@ -1207,13 +1204,11 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                     <span className="text-slate-400">Current Profit:</span>
                     <span
                       className={`font-extrabold ${
-                        (pos.unrealisedPnlUsd || 0) < 0
-                          ? 'text-rose-400'
-                          : Math.abs(pos.unrealisedPnlUsd || 0) < 0.005
-                          ? 'text-slate-300'
-                          : (pos.currentProfitPercent || 0) >= (pos.maxProfitTargetPercent || 65)
+                        (pos.unrealisedPnlUsd || 0) > 0
                           ? 'text-emerald-400'
-                          : 'text-amber-300'
+                          : (pos.unrealisedPnlUsd || 0) < 0
+                          ? 'text-rose-400'
+                          : 'text-slate-300'
                       }`}
                     >
                       {unrealisedFormatted.usdText}{' '}
@@ -1532,18 +1527,14 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                   onClick={() => setIsAutoPilotEnabled(!isAutoPilotEnabled)}
                   disabled={isLiveUnverified}
                   className={`btn-delta-sm uppercase ${
-                    !isAutoPilotEnabled
-                      ? 'btn-secondary'
-                      : isAutoPilotPaused
-                      ? 'btn-secondary'
-                      : 'btn-toggle-active'
+                    isAutoPilotEnabled ? 'btn-toggle-active' : 'btn-secondary'
                   }`}
                   title={
                     !isAutoPilotEnabled
-                      ? 'Click to Arm Auto-Pilot (persists across views & reloads)'
-                      : isAutoPilotPaused
-                      ? `Auto-Pilot Armed & Paused: ${autoPilotPauseReason || 'Waiting for fresh signal'}`
-                      : 'Auto-Pilot Armed & Ready (All 5 gates clear)'
+                      ? 'Click to Arm Auto-Pilot (persists until manually turned OFF or Kill Switch / 3-SL Lock triggers)'
+                      : autoPilotPauseReason
+                      ? `${autoPilotSubStatus || 'ARMED'}: ${autoPilotPauseReason}`
+                      : 'Auto-Pilot Armed & Scanning (All gates clear)'
                   }
                 >
                   <span className={`w-2 h-2 rounded-full ${
@@ -1554,7 +1545,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                       : 'bg-emerald-400 animate-ping'
                   }`} />
                   <span>
-                    Auto-Pilot: {!isAutoPilotEnabled ? 'OFF' : isAutoPilotPaused ? 'PAUSED' : 'READY'}
+                    {!isAutoPilotEnabled ? 'ARM AUTO-PILOT' : (autoPilotSubStatus || 'ARMED')}
                   </span>
                 </button>
               </div>
@@ -1689,13 +1680,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                     <div className="flex items-center gap-2">
                       <span className="text-[10px] font-bold text-slate-400 uppercase">Signal:</span>
                       <span className="font-extrabold text-white">{signalOptionsCorrelation.signalSymbol}</span>
-                      <span className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase border flex items-center gap-1 ${
-                        signalOptionsCorrelation.signalSide === 'LONG'
-                          ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/50'
-                          : signalOptionsCorrelation.signalSide === 'SHORT'
-                          ? 'bg-rose-950/80 text-rose-300 border-rose-500/50'
-                          : 'bg-amber-950/80 text-amber-300 border-amber-500/50'
-                      }`}>
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase flex items-center gap-1 ${getSideColorClasses(signalOptionsCorrelation.signalSide).badge}`}>
                         {signalOptionsCorrelation.signalSide === 'LONG' ? <TrendingUp className="w-3 h-3" /> : signalOptionsCorrelation.signalSide === 'SHORT' ? <TrendingDown className="w-3 h-3" /> : <Activity className="w-3 h-3" />}
                         <span>{signalOptionsCorrelation.signalSide}</span>
                       </span>
@@ -2361,198 +2346,49 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
             </div>
           </div>
 
-          {/* Strategy-Specific Profit Management Ladder (7 cols) */}
-          {(() => {
-            const ladderData = buildOptionsProfitLadder(
-              pos,
-              pos.underlyingPrice || livePrice,
-              liveUsdInrRate,
-              true
-            );
-            const overallLoss = ladderData.overallSentiment === 'LOSS';
-            const overallP = ladderData.overallPalette;
-            const barWidth = overallLoss
-              ? Math.min(100, Math.max(8, ladderData.overallDrawdownPct))
-              : Math.min(100, Math.max(ladderData.overallProgressPct, ladderData.liveProfitUsd > 0 ? 4 : 0));
+          {/* Unified 4-Stage Profit Ladder (Options Lab: 25% / 50% / 70% / 85% Max Profit) + Rolling Controller */}
+          <div className="lg:col-span-7 min-w-0 max-w-full space-y-3">
+            <ProfitLadder
+              side={
+                (pos.marketOutlook || '').toLowerCase().includes('bear') ||
+                pos.strategyName.toLowerCase().includes('bear') ||
+                pos.strategyName === 'Long Put' ||
+                pos.strategyName === 'Covered Put'
+                  ? 'SHORT'
+                  : 'LONG'
+              }
+              entryPrice={pos.entryUnderlyingPrice || livePrice}
+              stopLoss={
+                (pos.marketOutlook || '').toLowerCase().includes('bear')
+                  ? (pos.entryUnderlyingPrice || livePrice) * 1.02
+                  : (pos.entryUnderlyingPrice || livePrice) * 0.98
+              }
+              markPrice={pos.underlyingPrice || livePrice}
+              size={pos.lotSize || 1}
+              contracts={
+                pos.legs.reduce((maxC, l) => Math.max(maxC, Math.abs(Number(l.contracts || 0))), 0) ||
+                pos.lotSize ||
+                1
+              }
+              strategyType="OPTIONS"
+              symbol={pos.symbol || selectedSymbol}
+              isTradeActive={pos.status === 'ACTIVE'}
+              unrealizedPnlUsd={pos.unrealisedPnlUsd}
+              optionPosition={pos}
+              maxProfitUsd={pos.maxProfitUsd}
+              maxRiskUsd={pos.maxRiskUsd}
+              usdInrRate={liveUsdInrRate}
+              currencyPrefix={currencyPrefix}
+            />
 
-            return (
-              <div className="lg:col-span-7 min-w-0 max-w-full rounded-xl border border-slate-800 bg-[#0b0f19] p-4 shadow-sm space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-800/80 pb-2 min-w-0">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Flame className="h-4 w-4 shrink-0 transition-colors duration-300" style={{ color: overallP.solid }} />
-                    <h3
-                      className="text-xs font-bold text-white uppercase tracking-wider truncate"
-                      title="STRATEGY-SPECIFIC PROFIT LADDER & TRAILING SYSTEM"
-                    >
-                      STRATEGY-SPECIFIC PROFIT LADDER & TRAILING SYSTEM
-                    </h3>
-                  </div>
-                  <span
-                    className="text-[10px] font-mono-numbers font-bold shrink-0 transition-colors duration-300"
-                    style={{ color: overallP.text }}
-                  >
-                    TARGET: {pos.maxProfitTargetPercent}%
-                  </span>
-                </div>
-
-                {/* Current Profit Progress Bar (Electric Cyan -> Vibrant Teal -> Neon Mint OR Cool Indigo -> Warm Rose -> Deep Crimson) */}
-                <div className="space-y-1.5 font-mono-numbers min-w-0">
-                  <div className="flex flex-wrap items-baseline justify-between gap-1.5 text-xs min-w-0">
-                    <span className="text-slate-400">Current Profit Progression</span>
-                    <span
-                      className="font-extrabold text-sm tabular-nums transition-colors duration-300"
-                      style={{ color: overallP.profitText }}
-                    >
-                      {formatProfitCounterUsd(ladderData.liveProfitUsd, currencyPrefix)} ({formatProfitCounterInr(ladderData.liveProfitInr)}) ·{' '}
-                      {overallLoss
-                        ? `-${ladderData.overallDrawdownPct}% DD`
-                        : `${Math.max(0, Math.round(pos.currentProfitPercent))}% / ${pos.maxProfitTargetPercent}%`}
-                    </span>
-                  </div>
-                  <div className="relative w-full bg-slate-950 h-3 rounded-full border border-slate-800 overflow-hidden">
-                    <div
-                      className="h-full rounded-full transition-all duration-500"
-                      style={{
-                        width: `${barWidth}%`,
-                        background: overallP.barGradient,
-                        boxShadow: barWidth > 0 ? `0 0 10px ${overallP.solid}` : 'none',
-                      }}
-                    />
-                  </div>
-                  <div className="flex flex-wrap justify-between gap-1 text-[10px] text-slate-500">
-                    <span>$0.00 Entry</span>
-                    <span>Step 01 (25%)</span>
-                    <span>Step 02 (50%)</span>
-                    <span>Step 03 ({pos.maxProfitTargetPercent}%)</span>
-                    <span>Step 04 (90%)</span>
-                  </div>
-                </div>
-
-                {/* Dynamic 4-Step Profit Ladder (Step 01 -> Step 04) */}
-                <div className="space-y-2 text-xs min-w-0">
-                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] font-bold text-slate-300 uppercase tracking-wider min-w-0">
-                    <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-                      <Target className="h-3.5 w-3.5 shrink-0" style={{ color: overallP.solid }} />
-                      <span className="truncate">Options Lab Profit Ladder: {pos.strategyName}</span>
-                    </span>
-                    <span className="text-[10px] font-mono-numbers text-slate-300 shrink-0">
-                      <span style={{ color: '#38BDF8' }}>Cyan</span> →{' '}
-                      <span style={{ color: '#14B8A6' }}>Teal</span> →{' '}
-                      <span style={{ color: '#10B981' }}>Mint</span>
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono-numbers min-w-0">
-                    {ladderData.steps.map((step) => {
-                      const isLoss = step.isReversing || step.sentiment === 'LOSS';
-                      const p = step.palette;
-                      const isCompleted = step.statusBadge === 'COMPLETED';
-                      const isActive = step.statusBadge === 'ACTIVE';
-
-                      const cardSurfaceClass = isCompleted
-                        ? isLoss
-                          ? 'bg-[#1a090e] border-rose-500/40 shadow-[0_0_18px_rgba(244,63,94,0.14)]'
-                          : 'bg-[#081c18] border-emerald-500/40 shadow-[0_0_18px_rgba(16,185,129,0.12)]'
-                        : isActive
-                        ? isLoss
-                          ? 'bg-[#15080c] border-rose-400/50 shadow-[0_0_20px_rgba(244,63,94,0.18)]'
-                          : 'bg-[#0c1220] border-cyan-400/50 shadow-[0_0_20px_rgba(56,189,248,0.12)]'
-                        : 'bg-[#0c1220] border-white/10';
-
-                      return (
-                        <div
-                          key={step.stepNumber}
-                          className={`p-2.5 rounded-lg border space-y-1.5 min-w-0 max-w-full transition-all duration-300 ${cardSurfaceClass}`}
-                        >
-                          {/* Step Header */}
-                          <div className="flex flex-wrap items-center justify-between gap-1 min-w-0">
-                            <span className="font-extrabold uppercase tracking-wide truncate text-[#F8FAFC]">
-                              {step.stepLabel} <span className="text-[#94A3B8] font-semibold">· {step.targetPct}%</span>
-                            </span>
-                            {isCompleted ? (
-                              <span className="text-[10px] font-extrabold shrink-0" style={{ color: p.text }}>
-                                ✓ COMPLETED
-                              </span>
-                            ) : isActive ? (
-                              <span className="text-[10px] font-extrabold shrink-0 tabular-nums" style={{ color: p.text }}>
-                                ACTIVE · {step.displayLabel}
-                              </span>
-                            ) : (
-                              <span className="text-[10px] font-bold shrink-0 text-slate-400">
-                                LOCKED / PENDING
-                              </span>
-                            )}
-                          </div>
-
-                          {/* Recessed Inner Telemetry Well: Target Price (#F8FAFC) & Option Premium */}
-                          <div className="flex flex-wrap items-center justify-between gap-1.5 px-2 py-1.5 rounded bg-[#070b14] border border-white/10 text-[10px] min-w-0">
-                            <span className="text-[#94A3B8] font-semibold">
-                              TARGET{' '}
-                              <strong className="text-[#F8FAFC] font-extrabold">
-                                {currencyPrefix}
-                                {formatLadderPrice(step.targetSpotPrice)}
-                              </strong>
-                            </span>
-                            <span className="text-[#94A3B8] font-semibold">
-                              Opt Prem:{' '}
-                              <strong className="text-[#F8FAFC]">
-                                {currencyPrefix}
-                                {formatLadderPrice(step.targetOptionPremium)}
-                              </strong>
-                            </span>
-                          </div>
-
-                          {/* Live Profit Counter ($0.00 -> +$Target / ₹) */}
-                          <div className="flex flex-wrap items-baseline justify-between gap-1 text-[10.5px] min-w-0 px-0.5">
-                            <span
-                              className="font-extrabold tabular-nums transition-colors duration-300"
-                              style={{ color: p.profitText }}
-                            >
-                              {formatProfitCounterUsd(step.currentProfitUsd, currencyPrefix)}
-                            </span>
-                            <span className="text-[#94A3B8]/60">→</span>
-                            <span className="font-extrabold tabular-nums text-[#F8FAFC]">
-                              +{currencyPrefix}
-                              {step.targetUsd.toFixed(2)}{' '}
-                              <span className="text-[9.5px] text-[#94A3B8] font-normal">
-                                (₹{step.targetInr.toLocaleString('en-IN', { maximumFractionDigits: 0 })})
-                              </span>
-                            </span>
-                          </div>
-
-                          {/* Rung Progress Bar (Electric Cyan -> Vibrant Teal -> Neon Mint OR Rose -> Crimson) */}
-                          <div className="w-full bg-[#070b14] h-2 rounded-full overflow-hidden border border-white/10">
-                            <div
-                              className="h-full rounded-full transition-all duration-500"
-                              style={{
-                                width: `${step.progressPct}%`,
-                                background: isLoss
-                                  ? 'linear-gradient(90deg, #fda4af 0%, #f43f5e 50%, #be123c 100%)'
-                                  : p.barGradient,
-                                boxShadow: step.progressPct > 0
-                                  ? (isLoss ? '0 0 8px rgba(244, 63, 94, 0.5)' : `0 0 8px ${p.solid}`)
-                                  : 'none',
-                              }}
-                            />
-                          </div>
-
-                          <div className="text-[10px] text-[#94A3B8] truncate" title={step.actionDescription}>
-                            {step.actionDescription}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Compact Dynamic Trailing Stop Footnote */}
-                  <div className="px-2.5 py-1.5 rounded-lg border bg-slate-950 border-slate-800 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] font-mono-numbers min-w-0">
-                    <span className="font-bold text-cyan-400">Dynamic Trailing Stop</span>
-                    <span className="text-slate-300 break-words">
-                      Adapting to underlying S/R, IV contraction &amp; daily theta harvest
-                    </span>
-                    <span className="text-cyan-300 font-bold shrink-0">ARMED</span>
-                  </div>
-                </div>
+            {/* Compact Dynamic Trailing Stop Footnote */}
+            <div className="px-3 py-2 rounded-xl border bg-[#0b0f19] border-slate-800 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] font-mono-numbers min-w-0">
+              <span className="font-bold text-cyan-400">Dynamic Trailing Stop</span>
+              <span className="text-slate-300 break-words">
+                Adapting to underlying S/R, IV contraction &amp; daily theta harvest
+              </span>
+              <span className="text-cyan-300 font-bold shrink-0">ARMED</span>
+            </div>
 
             {/* Rolling Engine Controller Callout */}
             <div className="rounded-lg border border-slate-800 bg-slate-950 p-3 space-y-2">
@@ -2600,9 +2436,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                 </button>
               </div>
             </div>
-              </div>
-            );
-          })()}
+          </div>
         </div>
       )}
 
@@ -2681,7 +2515,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
               <div className="text-xs text-slate-400 font-mono-numbers flex flex-wrap items-center gap-2">
                 <span>
                   Unrealised:{' '}
-                  <strong className={`font-extrabold ${unrealisedFormatted.isPositive ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  <strong className={`font-extrabold ${pos ? unrealisedFormatted.sentimentClass : 'text-slate-300'}`}>
                     {pos ? unrealisedFormatted.usdText : '$0.00'}
                   </strong>{' '}
                   <span className="text-slate-400 text-[11px]">({pos ? unrealisedFormatted.inrText : '₹0.00'})</span>
@@ -2689,7 +2523,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                 <span>·</span>
                 <span>
                   Realised:{' '}
-                  <strong className={`font-extrabold ${realisedFormatted.isPositive ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  <strong className={`font-extrabold ${realisedFormatted.sentimentClass}`}>
                     {realisedFormatted.usdText}
                   </strong>{' '}
                   <span className="text-slate-400 text-[11px]">({realisedFormatted.inrText})</span>
@@ -2738,14 +2572,8 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                       ? leg.unrealisedPnlUsd
                       : (markPremDisplay - entryPremDisplay) * signedSizeBtc
                     : 0;
-                  const baseLegPnlFmt = formatInrFirstPnl(pnl, liveUsdInrRate, { showPlusSign: true });
-                  const legPnlFmt =
-                    pos && typeof leg.unrealisedPnlInr === 'number' && Number.isFinite(leg.unrealisedPnlInr) && leg.unrealisedPnlInr !== 0
-                      ? {
-                          ...baseLegPnlFmt,
-                          inrText: `${leg.unrealisedPnlInr >= 0 ? '+' : '-'}₹${Math.abs(leg.unrealisedPnlInr).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
-                        }
-                      : baseLegPnlFmt;
+                  // Always derive both INR and USD from ONE signed USD float so signs never disagree
+                  const legPnlFmt = formatInrFirstPnl(pnl, liveUsdInrRate, { showPlusSign: true });
                   const isUnifiedBasket =
                     leg.tpSlStatus === 'UNIFIED_BASKET' ||
                     displayPosition.exitMode === 'UNIFIED_BASKET' ||
@@ -2892,7 +2720,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                       <td className="py-2 px-2 text-right">
                         {pos ? (
                           <>
-                            <div className={`font-extrabold ${legPnlFmt.isPositive ? 'text-emerald-400' : 'text-rose-400'}`}>
+                            <div className={`font-extrabold ${legPnlFmt.sentimentClass}`}>
                               {legPnlFmt.usdText}
                             </div>
                             <div className="text-[10px] text-slate-400 font-normal">

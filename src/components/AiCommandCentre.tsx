@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { getSideColorClasses } from '../utils/themeColors';
 import { AiAnalysisResult, AiTradeCardData, MarketTicker, Position, PortfolioData, SniperLogEntry } from '../types';
 import { computeCamarillaLevels, computeCprRegime } from '../utils/camarillaUtils';
 import { useAiConsensusEngine } from '../hooks/useAiConsensusEngine';
@@ -8,6 +9,7 @@ import { useAiMatrixCorrelation } from '../context/AiMatrixCorrelationContext';
 import { useCapitalAllocation } from '../context/CapitalAllocationContext';
 import { formatEnumLabel, formatConduitText } from '../utils/enumFormatters';
 import { CollapsibleTierPanel } from './CollapsibleTierPanel';
+import { AiApiTelemetryCard } from './AiApiTelemetryCard';
 import {
   Cpu,
   RefreshCw,
@@ -247,7 +249,7 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
     ? +activeSymbolPosition.unrealisedPnlPercent.toFixed(1)
     : 3.4;
 
-  const defaultPairs = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT'];
+  const defaultPairs = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'];
   const pairKeys = Object.keys(markets).length > 0 ? Object.keys(markets) : defaultPairs;
 
   // CPR Regime calculation (pivot, tc, bc)
@@ -504,6 +506,11 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
 
   return (
     <div className="p-3 sm:p-4 flex flex-col gap-4 w-full min-w-0 max-w-[1600px] mx-auto">
+      {/* ═══════════════════════════════════════════════════════════════════════════
+          0. AI COMMAND API KEY ACTIVITY & QUOTA TELEMETRY (GET /api/ai/status)
+         ═══════════════════════════════════════════════════════════════════════════ */}
+      <AiApiTelemetryCard isScanning={isLoading} className="order-[-10]" />
+
       {/* ═══════════════════════════════════════════════════════════════════════════
           1. CONSOLIDATED TOP HEADER & FILTER CONTROLS (Single Toolbar, No Redundancies)
          ═══════════════════════════════════════════════════════════════════════════ */}
@@ -1868,8 +1875,8 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
                 <div className="space-y-1.5 text-xs font-mono tabular-nums">
                   <div className="flex justify-between py-1 border-b border-slate-800/60">
                     <span className="text-slate-400">Current PnL</span>
-                    <span className="text-emerald-400 font-bold">
-                      {currentPosPnlPct >= 0 ? `+${currentPosPnlPct}%` : `${currentPosPnlPct}%`}
+                    <span className={`font-bold ${currentPosPnlPct > 0 ? 'text-emerald-400' : currentPosPnlPct < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+                      {currentPosPnlPct > 0 ? `+${currentPosPnlPct}%` : currentPosPnlPct < 0 ? `${currentPosPnlPct}%` : `0%`}
                     </span>
                   </div>
                   <div className="text-[11px] text-slate-400 pt-1">Recommended Adjustments:</div>
@@ -2355,7 +2362,7 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
                       {totalQualityPct}%
                     </td>
                     <td className="py-3 px-3 text-slate-300 font-sans text-[11px]">
-                      Grade <strong className="text-amber-300 font-mono">{tradeGrade} ({isLong ? 'BULLISH' : 'BEARISH'})</strong> • Authorised positioning for {isLong ? 'Futures Long' : 'Futures Short'}
+                      Grade <strong className={`${getSideColorClasses(masterDirection).text} font-mono`}>{tradeGrade} ({isLong ? 'BULLISH' : 'BEARISH'})</strong> • Authorised positioning for {isLong ? 'Futures Long' : 'Futures Short'}
                     </td>
                     <td className="py-3 px-3 text-right">
                       <span className="px-2.5 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 border border-emerald-500/50 text-[10px] font-black uppercase tracking-wider shadow-sm">
@@ -2402,9 +2409,7 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
             </span>
           </div>
           <span
-            className={`badge-delta font-mono tabular-nums ${
-              isLong ? 'badge-delta-live' : 'badge-delta-danger'
-            }`}
+            className={`px-2 py-0.5 rounded text-[10px] font-bold font-mono tabular-nums ${getSideColorClasses(masterDirection).badge}`}
           >
             VERDICT SCORE: {totalScore}/{totalMax} ({totalQualityPct}% • GRADE {tradeGrade} {isLong ? 'BULLISH' : 'BEARISH'}) • {isLong ? 'BULLISH CONTINUATION' : 'BEARISH BREAKDOWN'}
           </span>
@@ -2414,7 +2419,7 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
         <div className="mb-4">
           <div className="flex items-center justify-between text-[11px] text-slate-400 uppercase font-semibold mb-2">
             <span>AI Market Narrative (Consensus Synthesis • Grade {tradeGrade} {isLong ? 'BULLISH' : 'BEARISH'} · {totalScore}/{totalMax} Pts)</span>
-            <span className={`font-mono text-[10px] font-bold ${isLong ? 'text-emerald-400' : 'text-rose-400'}`}>
+            <span className={`font-mono text-[10px] font-bold ${getSideColorClasses(masterDirection).text}`}>
               {isLong ? '▲ LONG DIRECTIVE ACTIVE' : '▼ SHORT DIRECTIVE ACTIVE'}
             </span>
           </div>
@@ -2429,7 +2434,7 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
                 key={idx}
                 className="flex items-start gap-2 p-2.5 rounded bg-slate-900/70 border border-slate-800/80 leading-relaxed"
               >
-                <span className={`font-bold mt-0.5 ${isLong ? 'text-cyan-400' : 'text-rose-400'}`}>•</span>
+                <span className={`font-bold mt-0.5 ${getSideColorClasses(masterDirection).text}`}>•</span>
                 <span>{bullet}</span>
               </div>
             ))}
@@ -2439,17 +2444,15 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
         {/* FINAL VERDICT */}
         <div className={`p-3.5 rounded-lg border ${
           isLong
-            ? 'bg-gradient-to-r from-emerald-950/40 via-slate-900 to-cyan-950/40 border-emerald-500/40'
-            : 'bg-gradient-to-r from-rose-950/40 via-slate-900 to-amber-950/40 border-rose-500/40'
+            ? 'bg-gradient-to-r from-emerald-950/40 via-slate-900 to-emerald-950/20 border-emerald-500/40'
+            : 'bg-gradient-to-r from-rose-950/40 via-slate-900 to-rose-950/20 border-rose-500/40'
         }`}>
           <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 mb-2.5 border-b border-slate-800/80">
             <span className="text-xs font-extrabold uppercase tracking-wider text-white flex items-center gap-1.5">
-              <ShieldCheck className={`w-3.5 h-3.5 ${isLong ? 'text-emerald-400' : 'text-rose-400'}`} />
+              <ShieldCheck className={`w-3.5 h-3.5 ${getSideColorClasses(masterDirection).text}`} />
               <span>Final Verdict ({totalScore}/{totalMax} · Grade {tradeGrade} {isLong ? 'BULLISH' : 'BEARISH'})</span>
             </span>
-            <span className={`px-3 py-1 rounded font-extrabold text-xs uppercase tracking-wider shadow-sm inline-flex items-center gap-1.5 ${
-              isLong ? 'bg-emerald-500 text-slate-950' : 'bg-rose-500 text-white'
-            }`}>
+            <span className={`px-3 py-1 rounded font-extrabold text-xs uppercase tracking-wider shadow-sm inline-flex items-center gap-1.5 ${getSideColorClasses(masterDirection).solidButton}`}>
               <Zap className="w-3.5 h-3.5 fill-current" />
               <span>EXECUTE {isLong ? 'LONG' : 'SHORT'}</span>
             </span>
@@ -2461,9 +2464,7 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
               <div className="text-xs font-extrabold text-amber-300 mt-0.5 inline-flex items-center gap-1.5 flex-wrap">
                 <Award className="w-3.5 h-3.5 text-amber-300" />
                 <span>Grade {tradeGrade}</span>
-                <span className={`text-[9px] px-1 py-0.2 rounded font-black uppercase ${
-                  isLong ? 'bg-emerald-950 text-emerald-300' : 'bg-rose-950 text-rose-300'
-                }`}>
+                <span className={`text-[9px] px-1.5 py-0.5 rounded font-black uppercase ${getSideColorClasses(masterDirection).badge}`}>
                   {isLong ? 'BULLISH' : 'BEARISH'}
                 </span>
               </div>

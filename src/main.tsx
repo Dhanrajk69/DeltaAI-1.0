@@ -5,33 +5,50 @@ import { PortfolioProvider } from './context/PortfolioContext.tsx';
 import { TradingIntelligenceProvider } from './context/TradingIntelligenceContext.tsx';
 import { AuthProvider } from './context/AuthContext.tsx';
 import { CapitalAllocationProvider } from './context/CapitalAllocationContext.tsx';
-import { registerSW } from 'virtual:pwa-register';
+import { ThemeProvider } from './context/ThemeContext.tsx';
+import { GlobalTradingProvider } from './context/GlobalTradingContext.tsx';
 import './index.css';
 
-// Initialize PWA service worker for Android offline caching and background synchronization
-if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-  registerSW({
-    immediate: true,
-    onNeedRefresh() {
-      console.log('[DeltaAI PWA] New update available.');
-    },
-    onOfflineReady() {
-      console.log('[DeltaAI PWA] DeltaAI ready for offline trading operations.');
-    },
-  });
+// Proactively unregister any legacy PWA service workers and clear stale Workbox precaches
+// so production deployments always execute the latest bundle without stale cached JS.
+if (typeof window !== 'undefined') {
+  try {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.getRegistrations().then((registrations) => {
+        for (const registration of registrations) {
+          registration.unregister().catch(() => {});
+        }
+      }).catch(() => {});
+    }
+    if ('caches' in window) {
+      window.caches.keys().then((cacheNames) => {
+        for (const name of cacheNames) {
+          if (name.includes('workbox') || name.includes('precache')) {
+            window.caches.delete(name).catch(() => {});
+          }
+        }
+      }).catch(() => {});
+    }
+  } catch {
+    // Ignore storage access errors in restricted iframes
+  }
 }
 
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>
-    <AuthProvider>
-      <PortfolioProvider>
-        <TradingIntelligenceProvider>
-          <CapitalAllocationProvider>
-            <App />
-          </CapitalAllocationProvider>
-        </TradingIntelligenceProvider>
-      </PortfolioProvider>
-    </AuthProvider>
+    <ThemeProvider>
+      <AuthProvider>
+        <GlobalTradingProvider>
+          <PortfolioProvider>
+            <TradingIntelligenceProvider>
+              <CapitalAllocationProvider>
+                <App />
+              </CapitalAllocationProvider>
+            </TradingIntelligenceProvider>
+          </PortfolioProvider>
+        </GlobalTradingProvider>
+      </AuthProvider>
+    </ThemeProvider>
   </ErrorBoundary>
 );
 

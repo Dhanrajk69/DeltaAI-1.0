@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { OptionStrategyPosition } from '../types';
 import { formatInrFirstPnl } from '../utils/marketUtils';
+import { getPnlTextClass } from '../utils/formatters';
 import {
   buildOptionsProfitLadder,
   formatLadderPrice,
@@ -175,13 +176,12 @@ export const OptionsLivePriceTracker: React.FC<OptionsLivePriceTrackerProps> = (
           <div className="space-y-0.5 min-w-0">
             <div className="text-[10px] text-[#94A3B8] uppercase">Live Profit</div>
             <div
-              className="font-extrabold text-xs sm:text-sm truncate transition-colors duration-300"
-              style={{ color: activeStep.palette.profitText }}
+              className={`font-extrabold text-xs sm:text-sm truncate transition-colors duration-300 ${getPnlTextClass(liveProfitUsd)}`}
               title={`${formatProfitCounterUsd(liveProfitUsd, currencyPrefix)} (${formatProfitCounterInr(ladder.liveProfitInr)})`}
             >
               {formatProfitCounterUsd(liveProfitUsd, currencyPrefix)}
             </div>
-            <div className="text-[9.5px] text-[#94A3B8] truncate">
+            <div className={`text-[9.5px] truncate ${getPnlTextClass(ladder.liveProfitInr)} opacity-85`}>
               {formatProfitCounterInr(ladder.liveProfitInr)}
             </div>
           </div>
@@ -207,7 +207,7 @@ export const OptionsLivePriceTracker: React.FC<OptionsLivePriceTrackerProps> = (
           return (
             <div className="text-[10px] text-[#94A3B8] px-1">
               Cashflows &amp; Fees (incl. GST):{' '}
-              <span className={cfFmt.isPositive ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
+              <span className={`${getPnlTextClass(position.totalFeesAndCashflowsUsd)} font-semibold`}>
                 {cfFmt.usdText} / {cfFmt.inrText}
               </span>
             </div>
@@ -303,6 +303,7 @@ export const OptionsLivePriceTracker: React.FC<OptionsLivePriceTrackerProps> = (
           const isActive = step.statusBadge === 'ACTIVE';
           const isLocked = step.statusBadge === 'LOCKED / PENDING';
 
+          const isProfitPositive = step.currentProfitUsd > 0;
           const cardSurfaceClass = isCompleted
             ? isLoss
               ? 'bg-[#1a090e] border-rose-500/40 shadow-[0_0_18px_rgba(244,63,94,0.14)]'
@@ -310,7 +311,9 @@ export const OptionsLivePriceTracker: React.FC<OptionsLivePriceTrackerProps> = (
             : isActive
             ? isLoss
               ? 'bg-[#15080c] border-rose-400/50 shadow-[0_0_20px_rgba(244,63,94,0.18)]'
-              : 'bg-[#0c1220] border-cyan-400/50 shadow-[0_0_20px_rgba(56,189,248,0.12)]'
+              : isProfitPositive
+              ? 'bg-[#081a15] border-emerald-400/50 shadow-[0_0_20px_rgba(16,185,129,0.14)]'
+              : 'bg-[#0c1220] border-slate-600/60'
             : 'bg-[#0c1220] border-white/10';
 
           return (
@@ -359,7 +362,9 @@ export const OptionsLivePriceTracker: React.FC<OptionsLivePriceTrackerProps> = (
                     className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[9px] font-extrabold uppercase tracking-wider shrink-0 ${
                       isLoss
                         ? 'bg-rose-500/20 border-rose-400/60 text-rose-300 shadow-[0_0_10px_rgba(244,63,94,0.25)] animate-pulse'
-                        : 'bg-cyan-500/20 border-cyan-400/60 text-cyan-200 shadow-[0_0_10px_rgba(56,189,248,0.25)] animate-pulse'
+                        : isProfitPositive
+                        ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300 shadow-[0_0_10px_rgba(16,185,129,0.25)] animate-pulse'
+                        : 'bg-slate-800/80 border-slate-600/60 text-slate-300'
                     }`}
                   >
                     <Target className="w-2.5 h-2.5 shrink-0" />
@@ -399,7 +404,7 @@ export const OptionsLivePriceTracker: React.FC<OptionsLivePriceTrackerProps> = (
                   </span>
                 </div>
                 <div className="flex items-baseline justify-between gap-1 text-xs leading-tight">
-                  <span className="font-extrabold tabular-nums" style={{ color: p.profitText }}>
+                  <span className={`font-extrabold tabular-nums ${getPnlTextClass(step.currentProfitUsd)}`}>
                     {formatProfitCounterUsd(step.currentProfitUsd, currencyPrefix)}
                   </span>
                   <span className="font-extrabold tabular-nums text-[#F8FAFC]">
@@ -407,7 +412,7 @@ export const OptionsLivePriceTracker: React.FC<OptionsLivePriceTrackerProps> = (
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-1 text-[9.5px] min-w-0">
-                  <span className="tabular-nums font-semibold" style={{ color: p.profitText }}>
+                  <span className={`tabular-nums font-semibold ${getPnlTextClass(step.currentProfitInr)}`}>
                     {formatProfitCounterInr(step.currentProfitInr)}
                   </span>
                   <span className="tabular-nums text-[#94A3B8]">

@@ -76,6 +76,19 @@ import {
   parseOptionSymbolExpiryUtcMs,
 } from '../utils/optionsExpiryUtils';
 
+const OPTION_CONTRACT_SYMBOL_REGEX = /^(?:C|P)-[A-Z0-9]+-/i;
+const OPTION_RECONCILE_GRACE_MS = 20_000; // 20-second post-fill grace period before any CLOSED_EXCHANGE_SYNC check
+const OPTION_RECONCILE_CONSECUTIVE_ZEROS = 3; // Require 3 consecutive confirmed 0-size checks
+const OPTION_UNDERLYING_COOLDOWN_MS = 5 * 60 * 1000; // 5-minute (300s) mandatory per-underlying cooldown after any close
+const OPTION_AUTO_MAX_TRADES_PER_HOUR = 2; // Cap Options Lab Auto-Pilot to max 2 option trades per rolling 60 min
+
+function extractOptionUnderlyingKey(symOrUnderlying?: string): string {
+  const s = String(symOrUnderlying || '').trim().toUpperCase();
+  const m = s.match(/^(?:C|P)-([A-Z0-9]+)-/i);
+  if (m?.[1]) return m[1];
+  return s.replace(/(USDT|USD)$/i, '') || 'BTC';
+}
+
 function isOptionContractPosition(p: any): boolean {
   if (!p) return false;
   const sym = String(p.product_symbol || p.rawSymbol || p.symbol || '').trim().toUpperCase();
@@ -83,8 +96,7 @@ function isOptionContractPosition(p: any): boolean {
   return (
     cType === 'call_options' ||
     cType === 'put_options' ||
-    sym.startsWith('C-') ||
-    sym.startsWith('P-')
+    OPTION_CONTRACT_SYMBOL_REGEX.test(sym)
   );
 }
 
@@ -632,6 +644,10 @@ interface UseOptionsStrategyEngineOptions {
   signalValidity?: SignalValidityState | null;
   positions?: Position[];
   maSlopePct?: number;
+  externalAutoPilotArmed?: boolean;
+  onToggleExternalAutoPilot?: (enabled: boolean) => void;
+  killSwitchActive?: boolean;
+  threeSlLocked?: boolean;
 }
 
 export function useOptionsStrategyEngine({
@@ -653,7 +669,13 @@ export function useOptionsStrategyEngine({
   signalValidity,
   positions = [],
   maSlopePct = -0.05,
+  externalAutoPilotArmed,
+  onToggleExternalAutoPilot,
+  killSwitchActive = false,
+  threeSlLocked = false,
 }: UseOptionsStrategyEngineOptions) {
+  const onToggleExternalAutoPilotRef = useRef(onToggleExternalAutoPilot);
+  onToggleExternalAutoPilotRef.current = onToggleExternalAutoPilot;
   const isLiveUnverified = tradingMode === 'LIVE' && !isLiveApiAuthenticated;
   const {
     refreshPositions,
@@ -738,45 +760,64 @@ export function useOptionsStrategyEngine({
     });
   }, [selectedSymbol, tradingMode]);
   const [isExecuting, setIsExecuting] = useState(false);
-  // Boot safety: Auto-Pilot MUST initialize to false on every fresh boot
-  const hasUserArmedInSessionRef = useRef<boolean>(false);
+  const hasUserArmedInSessionRef = useRef<boolean>(true);
   const mountTimestampSecRef = useRef<number>(Math.floor(Date.now() / 1000));
-  const [isAutoPilotEnabled, setIsAutoPilotEnabledState] = useState<boolean>(false);
+  const [isAutoPilotEnabled, setIsAutoPilotEnabledState] = useState<boolean>(() => {
+    if (typeof externalAutoPilotArmed === 'boolean') {
+      return externalAutoPilotArmed;
+    }
+    try {
+      if (typeof window !== 'undefined') {
+        return localStorage.getItem('deltaai_options_autopilot_armed') === 'true';
+      }
+    } catch {}
+    return false;
+  });
   const disarmReasonRef = useRef<string | null>(null);
 
+  // Sync authoritative server state & ONLY auto-disarm on explicit Kill Switch or 3-SL Lock
+  useEffect(() => {
+    if (killSwitchActive || threeSlLocked) {
+      setIsAutoPilotEnabledState(false);
+      disarmReasonRef.current = killSwitchActive ? 'Kill Switch Active' : '3-SL Lock Active';
+      try {
+        localStorage.setItem('deltaai_options_autopilot_armed', 'false');
+      } catch {}
+      return;
+    }
+    if (typeof externalAutoPilotArmed === 'boolean') {
+      setIsAutoPilotEnabledState(externalAutoPilotArmed);
+    }
+  }, [externalAutoPilotArmed, killSwitchActive, threeSlLocked]);
+
   const setIsAutoPilotEnabled = useCallback((enabled: boolean, reason?: string) => {
+    if (enabled && (killSwitchActive || threeSlLocked)) {
+      const lockMsg = killSwitchActive
+        ? 'Kill Switch is active — deactivate Kill Switch before arming Options Auto-Pilot.'
+        : '3-SL Lock is active — reset the 3-SL lock before re-arming Options Auto-Pilot.';
+      onSendNotification('Options Auto-Pilot Locked', lockMsg, 'RISK');
+      return;
+    }
     hasUserArmedInSessionRef.current = enabled;
     if (!enabled && reason) {
       disarmReasonRef.current = reason;
     }
     setIsAutoPilotEnabledState(enabled);
-    fetch('/api/options/autopilot-state', {
+    try {
+      localStorage.setItem('deltaai_options_autopilot_armed', enabled ? 'true' : 'false');
+    } catch {}
+    onToggleExternalAutoPilotRef.current?.(enabled);
+    fetch('/api/control-state/toggle-auto', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
       body: JSON.stringify({
-        enabled,
-        armedAt: enabled ? Date.now() : 0,
-        pauseReason: enabled ? null : (reason || 'Manual user toggle'),
+        optionsAutoPilotArmed: enabled,
+        clientLabel: 'options-lab',
       }),
     }).catch((err) => {
-      console.warn('[AutoPilot] Failed to sync with server:', err);
+      console.warn('[AutoPilot] Failed to sync with control-state:', err);
     });
-  }, []);
-
-  // On mount, force server & local autopilot state to false unless explicitly armed in current session
-  useEffect(() => {
-    if (!hasUserArmedInSessionRef.current) {
-      fetch('/api/options/autopilot-state', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          enabled: false,
-          armedAt: 0,
-          pauseReason: 'Boot safety reset',
-        }),
-      }).catch(() => {});
-    }
-  }, []);
+  }, [killSwitchActive, threeSlLocked, onSendNotification]);
 
   // Max 3 trades per UTC day + 3-bar (45m on 15m chart) post-SL cooldown (in-memory only)
   const getOptTodayUtcStr = () => new Date().toISOString().slice(0, 10);
@@ -852,12 +893,15 @@ export function useOptionsStrategyEngine({
   const [sessionRealisedPnlUsd, setSessionRealisedPnlUsd] = useState<number>(0);
   const [intradayMode, setIntradayMode] = useState<boolean>(true);
 
-  // Single-strategy position lock & 15-minute post-close cooldown + explicit signal direction change state
+  // Single-strategy position lock, 5-minute (300s) mandatory per-underlying cooldown, and max 2 trades/hour cap
   const [liveExchangePositionsCount, setLiveExchangePositionsCount] = useState<number>(0);
   const [lastFullCloseAt, setLastFullCloseAt] = useState<number>(0);
   const [postCloseCooldownRemaining, setPostCloseCooldownRemaining] = useState<number>(0);
+  const [hourlyAutoTradesCount, setHourlyAutoTradesCount] = useState<number>(0);
   const [lastClosedSignalDirection, setLastClosedSignalDirection] = useState<'LONG' | 'SHORT' | 'NEUTRAL' | null>(null);
   const lastFullCloseAtRef = useRef<number>(0);
+  const lastOptionCloseByUnderlyingRef = useRef<Record<string, number>>({});
+  const optionAutoTradeTimestampsRef = useRef<number[]>([]);
   const lastClosedSignalDirectionRef = useRef<'LONG' | 'SHORT' | 'NEUTRAL' | null>(null);
   const autoPilotCheckInFlightRef = useRef<boolean>(false);
   const mtmExitInFlightRef = useRef<boolean>(false);
@@ -1120,13 +1164,18 @@ export function useOptionsStrategyEngine({
         window.dispatchEvent(new CustomEvent('delta:record-closed-trade', { detail: closedTrade }));
       }
 
-      // Immediately clear active position and unlock 1/1 Options Slot without imposing 15m cooldown
+      // Clear active position and enforce mandatory 5-minute (300s) per-underlying cooldown after ANY option close
       recordClosedOptionPositionSignatures(pos);
+      const closedUnderlyingKey = extractOptionUnderlyingKey(
+        pos.legs?.[0]?.symbol || pos.symbol || selectedSymbol
+      );
+      lastOptionCloseByUnderlyingRef.current[closedUnderlyingKey] = now;
+      lastFullCloseAtRef.current = now;
+      setLastFullCloseAt(now);
+      setPostCloseCooldownRemaining(Math.ceil(OPTION_UNDERLYING_COOLDOWN_MS / 1000));
       setActivePosition(null);
       setLiveExchangePositionsCount(0);
       setLiveExchangeOptionLegs([]);
-      lastFullCloseAtRef.current = 0;
-      setLastFullCloseAt(0);
       lastClosedSignalDirectionRef.current = null;
       setLastClosedSignalDirection(null);
       consecutiveZeroOptionMatchPollsRef.current = { positionId: '', count: 0 };
@@ -3030,7 +3079,8 @@ export function useOptionsStrategyEngine({
               mark_price: markPx,
               spot_price: wsTick?.spotPrice || (p as any).spot_price,
               unrealized_pnl: uPnlUsd,
-              unrealized_pnl_inr: Number(p.unrealized_pnl_inr ?? +(uPnlUsd * (usdInrRate || 85)).toFixed(2)),
+              // Always derive INR directly from single signed uPnlUsd so INR & USD signs never diverge
+              unrealized_pnl_inr: +(uPnlUsd * (usdInrRate || 85)).toFixed(2),
               realized_cashflow: Number(p.realized_cashflow ?? 0),
               fees: Number(p.fees ?? 0),
               fees_and_cashflows_usd: Number(
@@ -3056,22 +3106,9 @@ export function useOptionsStrategyEngine({
       return true;
     });
 
-    // Instant Mismatch Purge: When Delta Exchange India reports 0 open option legs, purge activePosition immediately
+    // NEVER trigger instant [CLOSED_EXCHANGE_SYNC] purge on a single empty reactive sync!
+    // Reconciliation is strictly delegated to the MTM poller after the 20s grace period AND 3 consecutive confirmed 0-size checks.
     if (exchangeSourceLegs.length === 0) {
-      if (tradingMode === 'LIVE' && exchangeSyncReady && activePosition && activePosition.status === 'ACTIVE') {
-        console.warn(
-          `[DeltaAI Options Mismatch] Delta Exchange reported 0 open option contracts while Options Lab held "${activePosition.strategyName}". Purging immediately.`
-        );
-        const archived = archiveAndClearOptionsPosition(
-          activePosition,
-          'CLOSED_EXCHANGE_SYNC',
-          'Delta Exchange India reported 0 open option contracts — purged immediately'
-        );
-        if (!archived) {
-          setActivePosition(null);
-          setOptionsPnl(0, cumulativeRealisedPnlRef.current);
-        }
-      }
       return;
     }
 
@@ -3780,6 +3817,35 @@ export function useOptionsStrategyEngine({
 
       if (tradingMode === 'LIVE') {
         const safeLegContracts = unifiedBasketLots;
+        const underlyingKey = extractOptionUnderlyingKey(selectedSymbol);
+
+        // Enforce 5-minute per-underlying cooldown and max 2 trades/hour cap on AUTO_PILOT entries
+        if (source === 'AUTO_PILOT') {
+          const nowGuard = Date.now();
+          const lastUnderlyingClose = lastOptionCloseByUnderlyingRef.current[underlyingKey] || 0;
+          if (lastUnderlyingClose > 0 && nowGuard - lastUnderlyingClose < OPTION_UNDERLYING_COOLDOWN_MS) {
+            const remSec = Math.ceil((OPTION_UNDERLYING_COOLDOWN_MS - (nowGuard - lastUnderlyingClose)) / 1000);
+            addAuditLog(
+              'RISK_TRIGGER',
+              `${logPrefix} BLOCKED BY 5-MIN COOLDOWN (${underlyingKey})`,
+              `Mandatory 5-minute post-close cooldown active for ${underlyingKey} options (${remSec}s remaining).`
+            );
+            return;
+          }
+          const recentHourTrades = optionAutoTradeTimestampsRef.current.filter(
+            (ts) => ts >= nowGuard - 60 * 60 * 1000
+          );
+          optionAutoTradeTimestampsRef.current = recentHourTrades;
+          setHourlyAutoTradesCount(recentHourTrades.length);
+          if (recentHourTrades.length >= OPTION_AUTO_MAX_TRADES_PER_HOUR) {
+            addAuditLog(
+              'RISK_TRIGGER',
+              `${logPrefix} BLOCKED BY HOURLY CAP (${OPTION_AUTO_MAX_TRADES_PER_HOUR}/HR)`,
+              `Options Auto-Pilot reached the max ${OPTION_AUTO_MAX_TRADES_PER_HOUR} option trades per hour limit.`
+            );
+            return;
+          }
+        }
 
         const strategyRes = await executeDeltaOptionsStrategy(
           {
@@ -3790,6 +3856,8 @@ export function useOptionsStrategyEngine({
             marginMode,
             availableBalanceUsd: liveAvailableEquityUsd,
             autoPilot: source === 'AUTO_PILOT',
+            source,
+            allowLimitOnWideSpread: true,
             legs: legs.map((leg) => ({
               id: leg.id,
               optionType: leg.type,
@@ -3955,7 +4023,7 @@ export function useOptionsStrategyEngine({
   }, [isLiveUnverified, tradingMode, activePosition, liveOptionPositions.length, markPrice, selectedSymbol, aiDirective, generateLegsForStrategy, decorateLegsWithTpSl, calculateGreeksSummary, addAuditLog, onSendNotification, onPlaySound, refreshPositions, refreshWallet, effectiveGlobalLeverage, marginMode, equitySizingSummary, liveAvailableEquityUsd, executionLane, selectedExpiryCycle]);
 
   // ═══════════════════════════════════════════════════════════
-  // COOLDOWN TIMERS (60s DISPATCH & 15-MINUTE POST-CLOSE LOCK)
+  // COOLDOWN TIMERS (60s DISPATCH, 5-MINUTE PER-UNDERLYING POST-CLOSE LOCK & HOURLY CAP)
   // ═══════════════════════════════════════════════════════════
   useEffect(() => {
     const tick = () => {
@@ -3967,18 +4035,28 @@ export function useOptionsStrategyEngine({
         setAutoCooldownRemaining(0);
       }
 
-      if (lastFullCloseAt > 0) {
-        const elapsedClose = now - lastFullCloseAt;
-        const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
-        setPostCloseCooldownRemaining(Math.max(0, Math.ceil((FIFTEEN_MINUTES_MS - elapsedClose) / 1000)));
+      const activeUnderlyingKey = extractOptionUnderlyingKey(selectedSymbol);
+      const underlyingCloseTs = lastOptionCloseByUnderlyingRef.current[activeUnderlyingKey] || 0;
+      const effectiveCloseTs = Math.max(lastFullCloseAt, underlyingCloseTs);
+      if (effectiveCloseTs > 0) {
+        const elapsedClose = now - effectiveCloseTs;
+        setPostCloseCooldownRemaining(
+          Math.max(0, Math.ceil((OPTION_UNDERLYING_COOLDOWN_MS - elapsedClose) / 1000))
+        );
       } else {
         setPostCloseCooldownRemaining(0);
       }
+
+      const prunedHour = optionAutoTradeTimestampsRef.current.filter((ts) => ts >= now - 60 * 60 * 1000);
+      if (prunedHour.length !== optionAutoTradeTimestampsRef.current.length) {
+        optionAutoTradeTimestampsRef.current = prunedHour;
+      }
+      setHourlyAutoTradesCount(prunedHour.length);
     };
     tick();
     const interval = setInterval(tick, 1000);
     return () => clearInterval(interval);
-  }, [lastAutoExecutionAt, lastFullCloseAt]);
+  }, [lastAutoExecutionAt, lastFullCloseAt, selectedSymbol]);
 
   // ═══════════════════════════════════════════════════════════
   // AUTO-SETTLEMENT GUARD FOR EXPIRED CONTRACTS (12:00 UTC / 17:30 IST CUTOFF)
@@ -4132,7 +4210,9 @@ export function useOptionsStrategyEngine({
           return;
         }
 
-        // Real-Time Exchange Reconciliation Auto-Close (2 consecutive polls ~3s with 0 matching option legs on Delta)
+        // Real-Time Exchange Reconciliation Auto-Close:
+        // Strictly enforce 20-second post-fill grace period AND 3 consecutive confirmed 0-size checks
+        // before marking an exchange option leg closed (never purge on a single empty sync response).
         const matchingLegs = (activePosition.legs || []).filter((leg) =>
           livePosList.some(
             (lp) =>
@@ -4144,10 +4224,10 @@ export function useOptionsStrategyEngine({
           )
         );
 
-        if (
-          matchingLegs.length === 0 &&
-          Date.now() - (activePosition.openedAt || 0) >= 3000
-        ) {
+        const elapsedSinceOpenedMs = Date.now() - (activePosition.openedAt || 0);
+        if (elapsedSinceOpenedMs < OPTION_RECONCILE_GRACE_MS) {
+          consecutiveZeroOptionMatchPollsRef.current = { positionId: activePosition.id, count: 0 };
+        } else if (matchingLegs.length === 0) {
           const prevTracker = consecutiveZeroOptionMatchPollsRef.current;
           const nextCount = prevTracker.positionId === activePosition.id ? prevTracker.count + 1 : 1;
           consecutiveZeroOptionMatchPollsRef.current = {
@@ -4155,7 +4235,7 @@ export function useOptionsStrategyEngine({
             count: nextCount,
           };
 
-          if (nextCount >= 2) {
+          if (nextCount >= OPTION_RECONCILE_CONSECUTIVE_ZEROS) {
             // Block re-adoption immediately before async reconciliation
             recordClosedOptionPositionSignatures(activePosition);
             consecutiveZeroOptionMatchPollsRef.current = { positionId: '', count: 0 };
@@ -4354,6 +4434,8 @@ export function useOptionsStrategyEngine({
             strategyName: activePosition?.strategyName || 'Live Options Basket',
             reason: `${exitTypeLabel} · Net UPNL: ${combinedUpnlInr >= 0 ? '+' : ''}₹${combinedUpnlInr.toFixed(2)} (${combinedProfitPct.toFixed(1)}%)`,
             mode: 'LIVE',
+            underlying: activePosition?.symbol || selectedSymbol,
+            openedAt: activePosition?.openedAt,
             legs: (activePosition?.legs || []).map((l) => ({
               productId: l.productId,
               symbol: l.symbol,
@@ -4364,12 +4446,20 @@ export function useOptionsStrategyEngine({
           storedCreds
         );
 
+        if ((basketCloseRes as any)?.skipped) {
+          return;
+        }
+
         const closeSummaries = (basketCloseRes.results || []).map(
           (r) =>
             `[${r.phase}] ${r.side.toUpperCase()} ${r.size}x ${r.symbol} (reduce_only: true -> order_id: ${r.order_id ?? 'closed'})`
         );
 
         const now = Date.now();
+        const closedUnderlying = extractOptionUnderlyingKey(
+          activePosition?.legs?.[0]?.symbol || activePosition?.symbol || selectedSymbol
+        );
+        lastOptionCloseByUnderlyingRef.current[closedUnderlying] = now;
         lastFullCloseAtRef.current = now;
         setLastFullCloseAt(now);
         lastClosedSignalDirectionRef.current = signalOptionsCorrelation.signalSide;
@@ -4557,7 +4647,8 @@ export function useOptionsStrategyEngine({
       autoCooldownRemaining === 0 &&
       postCloseCooldownRemaining === 0 &&
       optPostSlCooldownUntilMs <= Date.now();
-    const utcCapOk = utcDayTradesCount < MAX_TRADES_PER_UTC_DAY;
+    const hourlyCapOk = hourlyAutoTradesCount < OPTION_AUTO_MAX_TRADES_PER_HOUR;
+    const utcCapOk = utcDayTradesCount < MAX_TRADES_PER_UTC_DAY && hourlyCapOk;
     const regimeApproved = !(candles15m.length >= 15 && regimeRouter.isNoTrade);
     const timeframeAligned = isNeutralLane ? true : (!hasTimeframeConflict || forceSpotDirection);
     const totalAccountEq = ctxTotalEquity > 0 ? ctxTotalEquity : liveAvailableEquityUsd + ctxMarginUsed;
@@ -4576,6 +4667,7 @@ export function useOptionsStrategyEngine({
       zeroPositions,
       cooldownClear,
       utcCapOk,
+      hourlyCapOk,
       regimeApproved,
       timeframeAligned,
       equityMarginSafe,
@@ -4588,6 +4680,7 @@ export function useOptionsStrategyEngine({
         zeroPositions &&
         cooldownClear &&
         utcCapOk &&
+        hourlyCapOk &&
         regimeApproved &&
         timeframeAligned &&
         equityMarginSafe,
@@ -4613,6 +4706,7 @@ export function useOptionsStrategyEngine({
     postCloseCooldownRemaining,
     optPostSlCooldownUntilMs,
     utcDayTradesCount,
+    hourlyAutoTradesCount,
     candles15m.length,
     regimeRouter.isNoTrade,
     hasTimeframeConflict,
@@ -4704,6 +4798,19 @@ export function useOptionsStrategyEngine({
   }, [autoPilotGates.allPassed, autoPilotLockReason, executionLane, autoPilotPauseReason]);
 
   const isAutoPilotPaused = Boolean(isAutoPilotEnabled && autoPilotPauseReason);
+
+  const autoPilotSubStatus = useMemo<string | null>(() => {
+    if (killSwitchActive) return 'HALTED · KILL SWITCH';
+    if (threeSlLocked) return 'HALTED · 3-SL LOCK';
+    if (!isAutoPilotEnabled) return null;
+    if (!autoPilotGates.zeroPositions || isSinglePositionLocked) {
+      return 'ARMED · MANAGING OPEN LEG';
+    }
+    if (!autoPilotGates.allPassed || Boolean(autoPilotLockReason)) {
+      return 'ARMED · WAITING FOR GATE 7/7';
+    }
+    return 'ARMED · SCANNING 7/7 READY';
+  }, [killSwitchActive, threeSlLocked, isAutoPilotEnabled, autoPilotGates.zeroPositions, autoPilotGates.allPassed, isSinglePositionLocked, autoPilotLockReason]);
 
   // 15-Minute Execution Heartbeat & Near-Miss Audit Telemetry (Local Audit Log + Backend Sync)
   const latestTelemetryPayloadRef = useRef<any>(null);
@@ -4835,6 +4942,8 @@ export function useOptionsStrategyEngine({
     const withinBootGuard = Boolean(appBootTimestamp && Date.now() - appBootTimestamp < 10_000);
     if (
       !isAutoPilotEnabled ||
+      killSwitchActive ||
+      threeSlLocked ||
       isLiveUnverified ||
       !isExchangeHydrated ||
       withinBootGuard ||
@@ -4860,9 +4969,17 @@ export function useOptionsStrategyEngine({
       return;
     }
 
-    // 2. Enforce 15-minute cooldown + explicit signal direction change after a full close
-    const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
-    if (lastFullCloseAtRef.current > 0 && Date.now() - lastFullCloseAtRef.current < FIFTEEN_MINUTES_MS) {
+    // 2. Enforce mandatory 5-minute (300s) per-underlying cooldown + max 2 trades/hour cap after any close
+    const activeUnderlyingKey = extractOptionUnderlyingKey(selectedSymbol);
+    const lastUnderlyingCloseMs = lastOptionCloseByUnderlyingRef.current[activeUnderlyingKey] || 0;
+    const effectiveLastCloseMs = Math.max(lastFullCloseAtRef.current, lastUnderlyingCloseMs);
+    if (effectiveLastCloseMs > 0 && Date.now() - effectiveLastCloseMs < OPTION_UNDERLYING_COOLDOWN_MS) {
+      return;
+    }
+    const recentAutoTrades = optionAutoTradeTimestampsRef.current.filter(
+      (ts) => ts >= Date.now() - 60 * 60 * 1000
+    );
+    if (recentAutoTrades.length >= OPTION_AUTO_MAX_TRADES_PER_HOUR) {
       return;
     }
     if (awaitingSignalDirectionChange) {
@@ -4916,6 +5033,12 @@ export function useOptionsStrategyEngine({
         const dispatchTs = Date.now();
         lastAutoExecRef.current = dispatchTs;
         setLastAutoExecutionAt(dispatchTs);
+        const updatedHourly = [
+          ...optionAutoTradeTimestampsRef.current.filter((ts) => ts >= dispatchTs - 60 * 60 * 1000),
+          dispatchTs,
+        ];
+        optionAutoTradeTimestampsRef.current = updatedHourly;
+        setHourlyAutoTradesCount(updatedHourly.length);
         await executeStrategy(recommended, 'AUTO_PILOT');
         queueAnalyticsSignal({
           signalId: `optlab-auto-${selectedSymbol}-${String(recommended).replace(/\s+/g, '_')}-${dispatchTs}`,
@@ -4953,6 +5076,8 @@ export function useOptionsStrategyEngine({
     verifyAndDispatch();
   }, [
     isAutoPilotEnabled,
+    killSwitchActive,
+    threeSlLocked,
     isLiveUnverified,
     isExecuting,
     isSignalOverdue,
@@ -5083,11 +5208,15 @@ export function useOptionsStrategyEngine({
     setSessionRealisedPnlUsd(totalPnl);
 
     const now = Date.now();
+    const closedUnderlying = extractOptionUnderlyingKey(
+      activePosition?.legs?.[0]?.symbol || activePosition?.symbol || selectedSymbol
+    );
+    lastOptionCloseByUnderlyingRef.current[closedUnderlying] = now;
     lastFullCloseAtRef.current = now;
     setLastFullCloseAt(now);
     lastClosedSignalDirectionRef.current = signalOptionsCorrelation.signalSide;
     setLastClosedSignalDirection(signalOptionsCorrelation.signalSide);
-    // Keep Auto-Pilot ARMED in standby with 15m cooldown instead of hard shutoff
+    // Keep Auto-Pilot ARMED in standby with mandatory 5-minute (300s) per-underlying cooldown
 
     if (tradingMode === 'LIVE' && !isLiveUnverified) {
       const storedCreds = getStoredDeltaCredentials();
@@ -5096,6 +5225,9 @@ export function useOptionsStrategyEngine({
           strategyName: stratLabel,
           reason: cleanReason,
           mode: 'LIVE',
+          underlying: activePosition?.symbol || selectedSymbol,
+          openedAt: activePosition?.openedAt,
+          forceManual: true,
           legs: (activePosition?.legs || []).map((l) => ({
             productId: l.productId,
             symbol: l.symbol,
@@ -5347,6 +5479,7 @@ export function useOptionsStrategyEngine({
     setIsAutoPilotEnabled,
     isAutoPilotPaused,
     autoPilotPauseReason,
+    autoPilotSubStatus,
     autoCooldownRemaining,
     postCloseCooldownRemaining,
     lastAutoExecutionAt,

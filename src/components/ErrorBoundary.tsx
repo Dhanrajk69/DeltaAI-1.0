@@ -30,6 +30,30 @@ export class ErrorBoundary extends Component<Props, State> {
     return { hasError: true, errorMessage: msg };
   }
 
+  private purgeCachesAndReload = async () => {
+    try {
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister().catch(() => false)));
+      }
+      if (typeof window !== 'undefined' && 'caches' in window) {
+        const names = await window.caches.keys();
+        await Promise.all(names.map((n) => window.caches.delete(n).catch(() => false)));
+      }
+    } catch {
+      // Ignore cleanup errors in restricted contexts
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set('_cb', String(Date.now()));
+        window.location.replace(url.toString());
+      } catch {
+        window.location.reload();
+      }
+    }
+  };
+
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     const msg = error?.message || String(error || '');
     if (
@@ -41,10 +65,30 @@ export class ErrorBoundary extends Component<Props, State> {
       return;
     }
     console.error('[DeltaAI] UI Error caught by boundary:', error, errorInfo);
+
+    // If a stale cached bundle triggers a TDZ/chunk error, perform a single automatic cache purge + reload
+    if (
+      typeof window !== 'undefined' &&
+      /Cannot access .* before initialization|Failed to fetch dynamically imported module|Loading chunk/i.test(msg)
+    ) {
+      try {
+        const key = 'deltaai_bundle_recovery_reloaded';
+        if (!window.sessionStorage.getItem(key)) {
+          window.sessionStorage.setItem(key, String(Date.now()));
+          void this.purgeCachesAndReload();
+        }
+      } catch {
+        // Ignore sessionStorage errors
+      }
+    }
   }
 
   private handleReset = () => {
+    try {
+      window.sessionStorage.removeItem('deltaai_bundle_recovery_reloaded');
+    } catch {}
     this.setState({ hasError: false, errorMessage: '' });
+    void this.purgeCachesAndReload();
   };
 
   public render() {
@@ -73,6 +117,9 @@ export class ErrorBoundary extends Component<Props, State> {
               <RefreshCw className="w-4 h-4" />
               Restore Live Terminal
             </button>
+            <div className="text-[10px] font-mono text-slate-500 text-center">
+              DeltaAI Build 2026.11.29-r2
+            </div>
           </div>
         </div>
       );

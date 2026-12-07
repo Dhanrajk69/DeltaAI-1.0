@@ -100,6 +100,7 @@ export function useAiConsensusEngine({
 
   const [isAutoScanActive, setIsAutoScanActive] = useState<boolean>(true);
   const [countdownSec, setCountdownSec] = useState<number>(60);
+  const countdownSecRef = useRef<number>(60);
   const [lastScanReason, setLastScanReason] = useState<ScanTriggerReason>('INITIAL');
   const [lastEvaluatedAt, setLastEvaluatedAt] = useState<number>(Date.now());
   const [lastDispatchedInfo, setLastDispatchedInfo] = useState<SignalDispatchTelemetry | null>(null);
@@ -185,14 +186,13 @@ export function useAiConsensusEngine({
 
     if (cd <= 0) return;
 
+    let remaining = cd;
     const timer = setInterval(() => {
-      setCooldownCountdownSec((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          return 0;
-        }
-        return prev - 1;
-      });
+      remaining = Math.max(0, remaining - 1);
+      setCooldownCountdownSec(remaining);
+      if (remaining <= 0) {
+        clearInterval(timer);
+      }
     }, 1000);
 
     return () => clearInterval(timer);
@@ -536,6 +536,7 @@ export function useAiConsensusEngine({
       if (isScanningRef.current || isLoading) return;
       isScanningRef.current = true;
       setLastScanReason(reason);
+      countdownSecRef.current = 60;
       setCountdownSec(60);
       lastEvaluatedPriceRef.current = markPrice > 0 ? markPrice : lastEvaluatedPriceRef.current;
       setLastEvaluatedAt(Date.now());
@@ -597,13 +598,14 @@ export function useAiConsensusEngine({
       }
 
       // Trigger C: Fallback interval heartbeat every 60 seconds
-      setCountdownSec((prev) => {
-        if (prev <= 1) {
-          triggerScan('HEARTBEAT_60S');
-          return 60;
-        }
-        return prev - 1;
-      });
+      if (countdownSecRef.current <= 1) {
+        countdownSecRef.current = 60;
+        setCountdownSec(60);
+        void triggerScan('HEARTBEAT_60S');
+      } else {
+        countdownSecRef.current -= 1;
+        setCountdownSec(countdownSecRef.current);
+      }
     }, 1000);
 
     return () => clearInterval(interval);

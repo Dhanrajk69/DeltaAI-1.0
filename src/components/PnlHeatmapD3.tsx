@@ -17,6 +17,7 @@ interface PnlHeatmapD3Props {
   tradingMode?: TradingMode;
   isLiveApiAuthenticated?: boolean;
   timezone?: CalendarTimezoneMode;
+  historicalPnl?: any;
 }
 
 type HeatmapFilter = 'ALL' | 'GAINS' | 'LOSSES' | 'OUTLIERS';
@@ -30,6 +31,7 @@ export const PnlHeatmapD3: React.FC<PnlHeatmapD3Props> = ({
   tradingMode = 'PAPER',
   isLiveApiAuthenticated = false,
   timezone = 'IST',
+  historicalPnl,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -62,6 +64,7 @@ export const PnlHeatmapD3: React.FC<PnlHeatmapD3Props> = ({
       isLiveApiAuthenticated,
       days: 30,
       timezone,
+      historicalPnl,
     });
   }, [
     portfolio,
@@ -71,6 +74,7 @@ export const PnlHeatmapD3: React.FC<PnlHeatmapD3Props> = ({
     tradingMode,
     isLiveApiAuthenticated,
     timezone,
+    historicalPnl,
   ]);
 
   // Summary intensity statistics (strictly over days with realized/floating PnL activity)
@@ -254,7 +258,7 @@ export const PnlHeatmapD3: React.FC<PnlHeatmapD3Props> = ({
       })
       .attr('height', 2.5)
       .attr('rx', 1.25)
-      .attr('fill', (d) => (d.dailyPnl >= 0 ? '#34d399' : '#fb7185'))
+      .attr('fill', (d) => (d.dailyPnl > 0 ? '#34d399' : d.dailyPnl < 0 ? '#fb7185' : '#64748b'))
       .attr('opacity', (d) => (isCellActive(d) && hasDayActivity(d) ? 0.9 : 0.15));
 
     // Top row inside cell: Short Date + LIVE badge for TODAY
@@ -283,12 +287,14 @@ export const PnlHeatmapD3: React.FC<PnlHeatmapD3Props> = ({
         .attr('text-anchor', 'end')
         .attr('fill', (d) => {
           if (!isCellActive(d) || !hasDayActivity(d)) return '#475569';
-          return d.dailyPnl >= 0 ? '#6ee7b7' : '#fda4af';
+          return d.dailyPnl > 0 ? '#6ee7b7' : d.dailyPnl < 0 ? '#fda4af' : '#94a3b8';
         })
         .attr('font-size', '8px')
         .attr('font-family', 'JetBrains Mono, monospace')
         .text((d) =>
-          !hasDayActivity(d) ? '' : `${d.dailyPnlPct >= 0 ? '+' : ''}${d.dailyPnlPct}%`
+          !hasDayActivity(d)
+            ? ''
+            : `${d.dailyPnlPct > 0 ? '+' : d.dailyPnlPct < 0 ? '-' : ''}${Math.abs(d.dailyPnlPct)}%`
         );
     }
 
@@ -334,7 +340,7 @@ export const PnlHeatmapD3: React.FC<PnlHeatmapD3Props> = ({
         .attr('font-family', 'JetBrains Mono, monospace')
         .text((d) => {
           if (d.isToday && (d.openPositionsCount > 0 || Math.abs(d.unrealizedPnl) > 0)) {
-            const fSign = d.unrealizedPnl >= 0 ? '+' : '-';
+            const fSign = d.unrealizedPnl > 0 ? '+' : d.unrealizedPnl < 0 ? '-' : '';
             const fAbs = Math.abs(d.unrealizedPnl).toFixed(2);
             return `${d.openPositionsCount}P ${fSign}${currencyPrefix}${fAbs}`;
           }
@@ -461,23 +467,23 @@ export const PnlHeatmapD3: React.FC<PnlHeatmapD3Props> = ({
         <div className="bg-slate-900/60 border border-slate-800/80 rounded px-3 py-2 flex items-center justify-between">
           <div>
             <div className="text-[10px] text-slate-400 uppercase">Avg Green Day</div>
-            <div className="text-xs sm:text-sm font-bold font-mono-numbers text-emerald-400 mt-0.5">
-              +{currencyPrefix}
+            <div className={`text-xs sm:text-sm font-bold font-mono-numbers mt-0.5 ${stats.avgGain > 0 ? 'text-emerald-400' : 'text-slate-300'}`}>
+              {stats.avgGain > 0 ? '+' : ''}{currencyPrefix}
               {stats.avgGain.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </div>
           </div>
-          <TrendingUp className="w-4 h-4 text-emerald-400/70" />
+          <TrendingUp className={`w-4 h-4 ${stats.avgGain > 0 ? 'text-emerald-400/70' : 'text-slate-400/70'}`} />
         </div>
 
         <div className="bg-slate-900/60 border border-slate-800/80 rounded px-3 py-2 flex items-center justify-between">
           <div>
             <div className="text-[10px] text-slate-400 uppercase">Avg Red Day</div>
-            <div className="text-xs sm:text-sm font-bold font-mono-numbers text-rose-400 mt-0.5">
-              -{currencyPrefix}
+            <div className={`text-xs sm:text-sm font-bold font-mono-numbers mt-0.5 ${stats.avgLoss < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+              {stats.avgLoss < 0 ? '-' : ''}{currencyPrefix}
               {Math.abs(stats.avgLoss).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </div>
           </div>
-          <TrendingDown className="w-4 h-4 text-rose-400/70" />
+          <TrendingDown className={`w-4 h-4 ${stats.avgLoss < 0 ? 'text-rose-400/70' : 'text-slate-400/70'}`} />
         </div>
 
         <div className="bg-slate-900/60 border border-slate-800/80 rounded px-3 py-2 flex items-center justify-between">
@@ -535,15 +541,15 @@ export const PnlHeatmapD3: React.FC<PnlHeatmapD3Props> = ({
                 minimumFractionDigits: 2,
                 maximumFractionDigits: 2,
               })}{' '}
-              ({activePoint.dailyPnlPct >= 0 ? '+' : ''}
-              {activePoint.dailyPnlPct}%)
+              ({activePoint.dailyPnlPct > 0 ? '+' : activePoint.dailyPnlPct < 0 ? '-' : ''}
+              {Math.abs(activePoint.dailyPnlPct)}%)
             </span>
 
             {activePoint.isToday && (activePoint.openPositionsCount > 0 || Math.abs(activePoint.unrealizedPnl) > 0) && (
               <span className="text-amber-300 font-mono-numbers">
                 Floating:{' '}
-                <strong className={activePoint.unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
-                  {activePoint.openPositionsCount}P {activePoint.unrealizedPnl >= 0 ? '+' : '-'}
+                <strong className={activePoint.unrealizedPnl > 0 ? 'text-emerald-400' : activePoint.unrealizedPnl < 0 ? 'text-rose-400' : 'text-slate-300'}>
+                  {activePoint.openPositionsCount}P {activePoint.unrealizedPnl > 0 ? '+' : activePoint.unrealizedPnl < 0 ? '-' : ''}
                   {currencyPrefix}
                   {Math.abs(activePoint.unrealizedPnl).toLocaleString(undefined, {
                     minimumFractionDigits: 2,
@@ -555,7 +561,7 @@ export const PnlHeatmapD3: React.FC<PnlHeatmapD3Props> = ({
 
             <span className="text-slate-400 font-mono-numbers">
               Intensity:{' '}
-              <strong className={activePoint.dailyPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+              <strong className={activePoint.dailyPnl > 0 ? 'text-emerald-400' : activePoint.dailyPnl < 0 ? 'text-rose-400' : 'text-slate-300'}>
                 {activeIntensityPct}%
               </strong>
             </span>

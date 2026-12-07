@@ -535,12 +535,13 @@ export interface DeltaLivePositionsResponse {
 
 let inMemoryDeltaCredentials: StoredDeltaCredentials | null = null;
 let hasPurgedLegacyCredStorage = false;
+const DELTA_SESSION_CREDENTIALS_KEY = 'delta_ai_live_api_session_creds_v2';
 
 export function getStoredDeltaCredentials(): StoredDeltaCredentials | null {
   if (typeof window !== 'undefined' && !hasPurgedLegacyCredStorage) {
     hasPurgedLegacyCredStorage = true;
     try {
-      // Strictly purge any legacy credential keys from localStorage (never hydrate credentials from localStorage)
+      // Strictly purge any legacy unencrypted localStorage keys
       window.localStorage.removeItem(DELTA_LIVE_CREDENTIALS_STORAGE_KEY);
       window.localStorage.removeItem('delta_api_credentials');
       window.localStorage.removeItem('delta_api_credentials_v1');
@@ -549,13 +550,51 @@ export function getStoredDeltaCredentials(): StoredDeltaCredentials | null {
       // Ignore storage access errors
     }
   }
+  if (!inMemoryDeltaCredentials && typeof window !== 'undefined') {
+    try {
+      const rawSession = window.sessionStorage.getItem(DELTA_SESSION_CREDENTIALS_KEY);
+      if (rawSession) {
+        const parsed = JSON.parse(rawSession);
+        if (parsed && typeof parsed.apiKey === 'string' && typeof parsed.apiSecret === 'string') {
+          inMemoryDeltaCredentials = {
+            apiKey: parsed.apiKey.trim(),
+            apiSecret: parsed.apiSecret.trim(),
+            environment: parsed.environment === 'TESTNET' ? 'TESTNET' : 'PROD',
+            isVerified: Boolean(parsed.isVerified),
+            verifiedAt: parsed.verifiedAt,
+          };
+        }
+      }
+    } catch {}
+  }
   return inMemoryDeltaCredentials;
 }
 
 export function saveStoredDeltaCredentials(creds: StoredDeltaCredentials): void {
+  const cleanKey = String(creds.apiKey || '').trim();
+  const cleanSecret = String(creds.apiSecret || '').trim();
+  const hasRealUnmasked =
+    cleanKey.length >= 8 &&
+    cleanSecret.length >= 8 &&
+    !cleanKey.includes('*') &&
+    !cleanSecret.includes('*') &&
+    !cleanKey.toLowerCase().startsWith('demo_');
+
+  // If we already have real unmasked credentials in memory/session and incoming creds are masked placeholders, preserve the real unmasked keys!
+  if (
+    !hasRealUnmasked &&
+    inMemoryDeltaCredentials &&
+    inMemoryDeltaCredentials.apiKey.length >= 8 &&
+    inMemoryDeltaCredentials.apiSecret.length >= 8 &&
+    !inMemoryDeltaCredentials.apiKey.includes('*') &&
+    !inMemoryDeltaCredentials.apiSecret.includes('*')
+  ) {
+    return;
+  }
+
   inMemoryDeltaCredentials = {
-    apiKey: String(creds.apiKey || '').trim(),
-    apiSecret: String(creds.apiSecret || '').trim(),
+    apiKey: cleanKey,
+    apiSecret: cleanSecret,
     environment: creds.environment === 'TESTNET' ? 'TESTNET' : 'PROD',
     isVerified: Boolean(creds.isVerified),
     verifiedAt: creds.verifiedAt,
@@ -564,6 +603,9 @@ export function saveStoredDeltaCredentials(creds: StoredDeltaCredentials): void 
     try {
       window.localStorage.removeItem(DELTA_LIVE_CREDENTIALS_STORAGE_KEY);
       window.localStorage.removeItem('delta_api_credentials');
+      if (hasRealUnmasked) {
+        window.sessionStorage.setItem(DELTA_SESSION_CREDENTIALS_KEY, JSON.stringify(inMemoryDeltaCredentials));
+      }
     } catch {}
   }
 }
@@ -574,6 +616,7 @@ export function clearStoredDeltaCredentials(): void {
     try {
       window.localStorage.removeItem(DELTA_LIVE_CREDENTIALS_STORAGE_KEY);
       window.localStorage.removeItem('delta_api_credentials');
+      window.sessionStorage.removeItem(DELTA_SESSION_CREDENTIALS_KEY);
     } catch {}
   }
 }
@@ -599,8 +642,19 @@ export function formatDiagnosticBadgeAndMessage(
     };
   }
 
+  if (
+    normalizedCode === 'PREVIEW_SANDBOX_IP' ||
+    /preview[_\s]+sandbox/i.test(rawMessage)
+  ) {
+    return {
+      label: 'PREVIEW SANDBOX IP',
+      message: 'Preview Sandbox IP — Deploy to 34.47.205.98 for Live Sync. Running in simulated fallback mode.',
+    };
+  }
+
   const CODE_LABELS: Record<string, string> = {
     IP_NOT_WHITELISTED: 'IP WHITELIST REQUIRED',
+    PREVIEW_SANDBOX_IP: 'PREVIEW SANDBOX IP',
     INVALID_API_KEY: 'INVALID API KEY',
     INVALID_SIGNATURE: 'INVALID SIGNATURE',
     SIGNATURE_EXPIRED: 'SIGNATURE EXPIRED',
@@ -957,6 +1011,62 @@ export async function fetchDeltaAuthoritativeResync(
   }
 }
 
+export interface DeltaTradeHistoryResponse {
+  success: boolean;
+  count: number;
+  tradeHistory: any[];
+  upstreamOk: boolean;
+  lastSyncedAt: number;
+  error?: string | null;
+}
+
+/**
+ * Fetches live & historical executed fills + filled/closed orders from Delta Exchange India
+ * via GET /api/delta/trade-history without any re-render-cancellable AbortController.
+ */
+export async function fetchDeltaTradeHistory(
+  creds?: DeltaCredentialsInput | null
+): Promise<DeltaTradeHistoryResponse> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'Cache-Control': 'no-store, no-cache, must-revalidate',
+    Pragma: 'no-cache',
+    Expires: '0',
+    ...buildDeltaCredentialHeaders(creds),
+  };
+
+  try {
+    const res = await authFetch(`/api/delta/trade-history?_t=${Date.now()}`, {
+      method: 'GET',
+      headers,
+      cache: 'no-store',
+    });
+    const data = await res.json().catch(() => null);
+    const list = Array.isArray(data?.tradeHistory)
+      ? data.tradeHistory
+      : Array.isArray(data?.fills)
+      ? data.fills
+      : [];
+    return {
+      success: Boolean(res.ok && data?.success !== false),
+      count: typeof data?.count === 'number' ? data.count : list.length,
+      tradeHistory: list,
+      upstreamOk: Boolean(data?.upstreamOk ?? (res.ok && list.length >= 0)),
+      lastSyncedAt: Number(data?.lastSyncedAt || Date.now()),
+      error: data?.error || null,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      count: 0,
+      tradeHistory: [],
+      upstreamOk: false,
+      lastSyncedAt: Date.now(),
+      error: err?.message || 'Failed to fetch Delta Exchange India trade history',
+    };
+  }
+}
+
 export async function fetchDeltaLiveWalletAndPositions(
   creds?: { apiKey?: string; apiSecret?: string; environment?: 'PROD' | 'TESTNET' } | null
 ): Promise<{
@@ -1103,6 +1213,8 @@ export const DELTA_PERPETUAL_CONTRACT_MAP: Record<
   DOGEUSD: { symbol: 'DOGEUSD', canonicalSymbol: 'DOGEUSDT', product_id: 13967, contractValue: 100 },
   AVAXUSDT: { symbol: 'AVAXUSD', canonicalSymbol: 'AVAXUSDT', product_id: 13968, contractValue: 1 },
   AVAXUSD: { symbol: 'AVAXUSD', canonicalSymbol: 'AVAXUSDT', product_id: 13968, contractValue: 1 },
+  PAXGUSDT: { symbol: 'PAXGUSD', canonicalSymbol: 'PAXGUSDT', product_id: 13969, contractValue: 0.01 },
+  PAXGUSD: { symbol: 'PAXGUSD', canonicalSymbol: 'PAXGUSDT', product_id: 13969, contractValue: 0.01 },
 };
 
 export function mapToDeltaPerpetualContract(rawSymbol: string): {
@@ -1420,6 +1532,8 @@ export async function executeDeltaOptionsStrategy(
     marginMode?: 'ISOLATED' | 'CROSS';
     availableBalanceUsd?: number;
     autoPilot?: boolean;
+    source?: 'MANUAL' | 'AUTO_PILOT';
+    allowLimitOnWideSpread?: boolean;
     legs: Array<{
       id: string;
       optionType: 'CALL' | 'PUT';
@@ -1606,6 +1720,9 @@ export async function closeDeltaOptionsBasket(
     strategyName?: string;
     reason?: string;
     mode?: 'LIVE' | 'PAPER';
+    underlying?: string;
+    openedAt?: number;
+    forceManual?: boolean;
     legs?: Array<{
       productId?: number;
       symbol?: string;

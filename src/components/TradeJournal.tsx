@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { ClosedTrade, TradeSentimentTag } from '../types';
 import { usePortfolio } from '../context/PortfolioContext';
+import { getSideColorClasses } from '../utils/themeColors';
 import {
   BookOpen,
   Tag,
@@ -431,7 +432,6 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                 const journal = tradeJournalMap[trade.id];
                 const sentiment = journal?.sentimentTag ?? trade.sentimentTag;
                 const tagObj = AVAILABLE_SENTIMENT_TAGS.find((s) => s.tag === sentiment);
-                const isWin = trade.realisedPnl >= 0;
                 const dateStr = new Date(trade.closedAt).toLocaleDateString([], {
                   month: 'short',
                   day: 'numeric',
@@ -453,11 +453,7 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
-                        <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
-                          trade.side === 'LONG'
-                            ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-600/60'
-                            : 'bg-rose-950/80 text-rose-300 border border-rose-600/60'
-                        }`}>
+                        <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${getSideColorClasses(trade.side).badge}`}>
                           {trade.side}
                         </span>
                         <span className="font-bold text-white text-xs">{trade.symbol}</span>
@@ -495,13 +491,30 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                     </div>
 
                     <div className="text-right shrink-0">
-                      <div className={`font-bold text-xs ${isWin ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {isWin ? '+' : ''}
+                      <div
+                        className={`font-bold text-xs ${
+                          trade.realisedPnl > 0
+                            ? 'text-emerald-400'
+                            : trade.realisedPnl < 0
+                            ? 'text-rose-400'
+                            : 'text-slate-300'
+                        }`}
+                      >
+                        {trade.realisedPnl > 0 ? '+' : trade.realisedPnl < 0 ? '-' : ''}
                         {currencyPrefix}
-                        {(trade.realisedPnl * exchangeRate).toFixed(2)}
+                        {Math.abs(trade.realisedPnl * exchangeRate).toFixed(2)}
                       </div>
-                      <div className={`text-[10px] ${isWin ? 'text-emerald-500' : 'text-rose-500'}`}>
-                        {trade.pnlPercent >= 0 ? '+' : ''}{trade.pnlPercent.toFixed(2)}%
+                      <div
+                        className={`text-[10px] ${
+                          trade.pnlPercent > 0
+                            ? 'text-emerald-400/80'
+                            : trade.pnlPercent < 0
+                            ? 'text-rose-400/80'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        {trade.pnlPercent > 0 ? '+' : trade.pnlPercent < 0 ? '-' : ''}
+                        {Math.abs(trade.pnlPercent).toFixed(2)}%
                       </div>
                       <ChevronRight className="w-3.5 h-3.5 text-slate-500 ml-auto mt-1" />
                     </div>
@@ -533,12 +546,20 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                 <div className="flex items-center gap-3">
                   <div>
                     <span className="text-[10px] text-slate-500 uppercase">Realized P&L</span>
-                    <div className={`text-sm font-extrabold ${
-                      activeTrade.realisedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                    }`}>
-                      {activeTrade.realisedPnl >= 0 ? '+' : ''}
+                    <div
+                      className={`text-sm font-extrabold ${
+                        activeTrade.realisedPnl > 0
+                          ? 'text-emerald-400'
+                          : activeTrade.realisedPnl < 0
+                          ? 'text-rose-400'
+                          : 'text-slate-300'
+                      }`}
+                    >
+                      {activeTrade.realisedPnl > 0 ? '+' : activeTrade.realisedPnl < 0 ? '-' : ''}
                       {currencyPrefix}
-                      {(activeTrade.realisedPnl * exchangeRate).toFixed(2)} ({activeTrade.pnlPercent >= 0 ? '+' : ''}{activeTrade.pnlPercent.toFixed(2)}%)
+                      {Math.abs(activeTrade.realisedPnl * exchangeRate).toFixed(2)} (
+                      {activeTrade.pnlPercent > 0 ? '+' : activeTrade.pnlPercent < 0 ? '-' : ''}
+                      {Math.abs(activeTrade.pnlPercent).toFixed(2)}%)
                     </div>
                   </div>
 

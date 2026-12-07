@@ -16,6 +16,7 @@ import {
 import { PortfolioData, Position, TradingMode } from '../types';
 import { usePortfolio } from '../context/PortfolioContext';
 import { formatDiagnosticBadgeAndMessage } from '../services/deltaExchangeService';
+import { getPnlSentiment, getPnlColorClass } from '../utils/formatters';
 
 interface HeaderWalletProps {
   tradingMode: TradingMode;
@@ -215,11 +216,12 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
     if (isRefreshing || portfolioCtx.isSyncingLive) return;
     setIsRefreshing(true);
     try {
+      if (onRefreshWallet) {
+        await onRefreshWallet();
+      }
       if (portfolioCtx.syncNow) {
         await portfolioCtx.syncNow();
-      } else if (onRefreshWallet) {
-        await onRefreshWallet();
-      } else if (tradingMode === 'LIVE') {
+      } else if (!onRefreshWallet && tradingMode === 'LIVE') {
         await portfolioCtx.refreshLiveWalletAndPositions();
       }
     } finally {
@@ -307,23 +309,24 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
             </span>
             <span className="text-slate-500 hidden sm:inline">·</span>
             <span className="font-bold text-white">{formattedPrimaryEquity}</span>
-            {activePositionsCount > 0 && (
-              <span
-                className={`badge-delta hidden md:inline-flex ${
-                  unrealisedPnlUsd >= 0 ? 'badge-delta-live' : 'badge-delta-danger'
-                }`}
-              >
-                <span>{activePositionsCount}P</span>
-                <span>
-                  {unrealisedPnlUsd >= 0 ? '+' : '-'}
-                  {activePrefix}
-                  {Math.abs(unrealisedPnlUsd * activeRate).toLocaleString(undefined, {
-                    minimumFractionDigits: activeCurrency === 'INR' ? 0 : 2,
-                    maximumFractionDigits: 2,
-                  })}
+            {activePositionsCount > 0 && (() => {
+              const walletUpnlSentiment = getPnlSentiment(unrealisedPnlUsd);
+              return (
+                <span
+                  className={`badge-delta hidden md:inline-flex tabular-nums ${walletUpnlSentiment.deltaBadgeClass}`}
+                >
+                  <span>{activePositionsCount}P</span>
+                  <span className={walletUpnlSentiment.colorClass}>
+                    {walletUpnlSentiment.prefix}
+                    {activePrefix}
+                    {Math.abs(unrealisedPnlUsd * activeRate).toLocaleString(undefined, {
+                      minimumFractionDigits: activeCurrency === 'INR' ? 0 : 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </span>
                 </span>
-              </span>
-            )}
+              );
+            })()}
           </div>
           <ChevronDown
             className={`w-3 h-3 text-slate-300 transition-transform duration-150 shrink-0 ${
@@ -521,20 +524,19 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
                     })}
                   </strong>
                 </span>
-                <span
-                  className={
-                    unrealisedPnlUsd >= 0
-                      ? 'text-emerald-400 font-semibold'
-                      : 'text-rose-400 font-semibold'
-                  }
-                >
-                  UPNL: {unrealisedPnlUsd >= 0 ? '+' : '-'}
-                  {activePrefix}
-                  {Math.abs(unrealisedPnlUsd * activeRate).toLocaleString(undefined, {
-                    minimumFractionDigits: 2,
-                    maximumFractionDigits: 2,
-                  })}
-                </span>
+                {(() => {
+                  const popUpnlSentiment = getPnlSentiment(unrealisedPnlUsd);
+                  return (
+                    <span className={`font-semibold tabular-nums ${popUpnlSentiment.colorClass}`}>
+                      UPNL: {popUpnlSentiment.prefix}
+                      {activePrefix}
+                      {Math.abs(unrealisedPnlUsd * activeRate).toLocaleString(undefined, {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </span>
+                  );
+                })()}
               </div>
               <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
                 <div
@@ -589,12 +591,8 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
                         </div>
                       </div>
                       <div className="text-right shrink-0">
-                        <div
-                          className={`font-bold ${
-                            posUpnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                          }`}
-                        >
-                          {posUpnl >= 0 ? '+' : '-'}
+                        <div className={`font-bold tabular-nums ${getPnlColorClass(posUpnl)}`}>
+                          {getPnlSentiment(posUpnl).prefix}
                           {activePrefix}
                           {Math.abs(posUpnl * activeRate).toLocaleString(undefined, {
                             minimumFractionDigits: 2,

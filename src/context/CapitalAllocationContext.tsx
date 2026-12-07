@@ -1,167 +1,49 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { calculateNetLadderPayouts } from '../utils/frictionUtils';
-import type { MarginMode, LotSizingMode, RiskSettings } from '../types';
+import type { MarginMode, LotSizingMode, CapitalAllocationMode, RiskSettings } from '../types';
+import type {
+  SizingMethod,
+  GlobalLeverageUpdate,
+  EquitySafeLotParams,
+  EquitySafeLotResult,
+  SafeExecutionLotParams,
+  SafeExecutionLotResult,
+  CapitalAllocationConfig,
+  CapitalAllocationContextType,
+  EffectiveContractsParams,
+  EffectiveContractsResult,
+} from '../types/trading';
+import {
+  getContractUnitForSymbol,
+  getContractsForLot,
+} from '../utils/tradingMath';
+import {
+  DEFAULT_LOT_SIZE_BY_PAIR,
+  normalizeLotSizeByPair,
+  normalizeContractsInput,
+  normalizePairSpecKey,
+  getPairSpec,
+  computeAutoRiskMarginContracts,
+  computePairCoinQty,
+} from '../utils/pairSpecs';
 
-export type SizingMethod = 'FIXED_LOT' | 'FIXED_RISK' | 'EQUITY_PERCENT';
+export type { SizingMethod, CapitalAllocationMode };
 
-export interface GlobalLeverageUpdate {
-  globalLeverage?: number;
-  defaultLeverage?: number;
-  maxLeverageCap?: number;
-  marginMode?: MarginMode;
-  leverageSyncLocked?: boolean;
-}
 
-export interface EquitySafeLotParams {
-  symbol: string;
-  markPrice: number;
-  availableBalance: number;
-  leverage?: number;
-  maxEquityPct?: number;
-  requestedLotSize?: number;
-  isOption?: boolean;
-  optionPremiumUsd?: number;
-  legsCount?: number;
-}
-
-export interface EquitySafeLotResult {
-  lotSize: number;
-  contracts: number;
-  estimatedMarginUsd: number;
-  maxAllowedMarginUsd: number;
-  wasScaled: boolean;
-  scaleReason?: string;
-}
-
-export interface SafeExecutionLotParams {
-  symbol: string;
-  markPrice: number;
-  availableBalance: number;
-  totalEquity?: number;
-  stopLossDistance?: number;
-  leverage?: number;
-  overrideLotSize?: number;
-  isOption?: boolean;
-  optionMarginPerContractUsd?: number;
-}
-
-export interface SafeExecutionLotResult {
-  lotSize: number;
-  requestedLotSize: number;
-  contracts: number;
-  requestedContracts: number;
-  contractUnit: number;
-  lotSizingMode: LotSizingMode;
-  estimatedMarginUsd: number;
-  estimatedRiskUsd: number;
-  maxAllowedRiskUsd: number;
-  wasClamped: boolean;
-  clampReason?: string;
-  clampSource?: 'MARGIN' | 'MAX_RISK_PCT' | 'BOTH';
-}
-
-export interface CapitalAllocationConfig {
-  sizingMethod: SizingMethod;
-  lotSizingMode: LotSizingMode;
-  fixedLot: number;
-  defaultLotSize: number;
-  fixedRiskUsd: number;
-  equityPercent: number;
-  maxRiskPerTradePct: number;
-  maxDailyLossPct: number;
-  maxDailyLossUsd: number;
-  maxTradesPerDay: number;
-  maxPositionSizePercent: number;
-  maxDrawdownPercent: number;
-  killSwitchArmed: boolean;
-  autoHedgeEnabled: boolean;
-  leverage: number;
-  globalLeverage: number;
-  defaultLeverage: number;
-  maxLeverageCap: number;
-  marginMode: MarginMode;
-  leverageSyncLocked: boolean;
-}
-
-export interface CapitalAllocationContextType {
-  config: CapitalAllocationConfig;
-  riskSettings: RiskSettings;
-  sizingMethod: SizingMethod;
-  lotSizingMode: LotSizingMode;
-  fixedLot: number;
-  defaultLotSize: number;
-  fixedRiskUsd: number;
-  equityPercent: number;
-  maxRiskPerTradePct: number;
-  maxDailyLossPct: number;
-  leverage: number;
-  globalLeverage: number;
-  defaultLeverage: number;
-  maxLeverageCap: number;
-  marginMode: MarginMode;
-  leverageSyncLocked: boolean;
-  lastServerSyncAt: number | null;
-  setSizingMethod: (method: SizingMethod) => void;
-  setLotSizingMode: (mode: LotSizingMode) => void;
-  setFixedLot: (lot: number) => void;
-  setDefaultLotSize: (lot: number) => void;
-  setFixedRiskUsd: (risk: number) => void;
-  setEquityPercent: (pct: number) => void;
-  setMaxRiskPerTradePct: (pct: number) => void;
-  setMaxDailyLossPct: (pct: number) => void;
-  setLeverage: (lev: number) => void;
-  setGlobalLeverage: (lev: number) => void;
-  setMaxLeverageCap: (cap: number) => void;
-  setMarginMode: (mode: MarginMode) => void;
-  setLeverageSyncLocked: (locked: boolean) => void;
-  applyGlobalLeverageConfig: (partial: GlobalLeverageUpdate) => void;
-  updateRiskSettings: (partial: Partial<RiskSettings>, options?: { persistServer?: boolean; immediate?: boolean }) => void;
-  hydrateFromServerConfig: (serverRisk: Partial<RiskSettings>) => void;
-  clampLeverage: (requestedLev?: number) => number;
-  getContractUnitValue: (symbol: string) => number;
-  getContractsCount: (symbol: string, lotSize: number) => number;
-  resolveSafeExecutionLot: (params: SafeExecutionLotParams) => SafeExecutionLotResult;
-  calculateLotSize: (
-    symbol: string,
-    markPrice: number,
-    stopLossDistance?: number,
-    availableBalance?: number,
-    customLeverage?: number
-  ) => number;
-  getMarginRequirement: (lotSize: number, markPrice: number, customLeverage?: number) => number;
-  getPointValue: (lotSize: number) => number;
-  getLadderPayouts: (
-    entryPrice: number,
-    targets: { tp1: number; tp2: number; tp3: number; tp4: number },
-    lotSize: number,
-    isShort?: boolean
-  ) => {
-    tp1Payout: number;
-    tp2Payout: number;
-    tp3Payout: number;
-    tp4Payout: number;
-    tp1Gross?: number;
-    tp1Net?: number;
-    tp2Gross?: number;
-    tp2Net?: number;
-    tp3Gross?: number;
-    tp3Net?: number;
-    tp4Gross?: number;
-    tp4Net?: number;
-  };
-  autoFitLotToMaxMargin: (availableBalance: number, markPrice: number, customLeverage?: number) => number;
-  autoScaleToEquityCap: (params: EquitySafeLotParams) => EquitySafeLotResult;
-}
 
 const STORAGE_KEY = 'delta_capital_allocation_v1';
 const RISK_SETTINGS_STORAGE_KEY = 'delta_risk_settings_v1';
 const SYNC_EVENT = 'delta_capital_allocation_change';
 
 const DEFAULT_CONFIG: CapitalAllocationConfig = {
+  capitalAllocationMode: 'risk_margin',
+  allocationMode: 'risk_margin',
   sizingMethod: 'FIXED_RISK',
   lotSizingMode: 'RISK_BASED',
-  fixedLot: 0.10, // Default 0.10 BTC = 100 contracts on Delta Exchange India (0.001 BTC/ct)
-  defaultLotSize: 0.10,
+  lotSizeByPair: { ...DEFAULT_LOT_SIZE_BY_PAIR },
+  fixedLots: 10, // Integer contract count (10 cts = 0.010 BTC on Delta Exchange India)
+  fixedLot: 10,
+  defaultLotSize: 10,
   fixedRiskUsd: 50,
   equityPercent: 5,
   maxRiskPerTradePct: 1,
@@ -180,19 +62,8 @@ const DEFAULT_CONFIG: CapitalAllocationConfig = {
   leverageSyncLocked: true,
 };
 
-export function getContractUnitForSymbol(symbol: string): number {
-  const clean = String(symbol || 'BTCUSDT').toUpperCase();
-  if (clean.startsWith('BTC')) return 0.001;
-  if (clean.startsWith('ETH')) return 0.01;
-  if (clean.startsWith('SOL')) return 0.1;
-  return 1;
-}
+export { getContractUnitForSymbol, getContractsForLot };
 
-export function getContractsForLot(symbol: string, lotSize: number): number {
-  const unit = getContractUnitForSymbol(symbol);
-  if (!Number.isFinite(lotSize) || lotSize <= 0) return 1;
-  return Math.max(1, Math.round(lotSize / unit));
-}
 
 function floorLotToUnit(lot: number, unit: number): number {
   if (!Number.isFinite(lot) || lot <= unit) return unit;
@@ -234,20 +105,47 @@ function sanitizeConfig(parsed: any): CapitalAllocationConfig {
       : DEFAULT_CONFIG.leverageSyncLocked;
 
   const rawLot =
-    typeof parsed?.defaultLotSize === 'number' && parsed.defaultLotSize > 0
+    typeof parsed?.fixedLots === 'number' && parsed.fixedLots > 0
+      ? parsed.fixedLots
+      : typeof parsed?.defaultLotSize === 'number' && parsed.defaultLotSize > 0
       ? parsed.defaultLotSize
       : typeof parsed?.fixedLot === 'number' && parsed.fixedLot > 0
       ? parsed.fixedLot
-      : DEFAULT_CONFIG.defaultLotSize;
-  const sanitizedLot = Math.max(0.001, Math.min(100, +Number(rawLot).toFixed(4)));
+      : DEFAULT_CONFIG.fixedLots;
+  const sanitizedContracts = normalizeContractsInput(rawLot, 'BTCUSD', DEFAULT_CONFIG.fixedLots);
+  const lotSizeByPair = normalizeLotSizeByPair(parsed?.lotSizeByPair, sanitizedContracts);
 
-  const rawSizingMethod: SizingMethod =
-    parsed?.sizingMethod === 'EQUITY_PERCENT'
+  const rawPrimaryMode = String(parsed?.capitalAllocationMode || '').toLowerCase();
+  const rawAllocStr = String(parsed?.allocationMode || '').toLowerCase();
+  let allocationMode: CapitalAllocationMode;
+  if (rawPrimaryMode === 'fixed_lots' || rawAllocStr === 'fixed_lots' || rawAllocStr === 'fixed_lot') {
+    allocationMode = 'fixed_lots';
+  } else if (rawAllocStr === 'risk_pct' || rawAllocStr === 'equity_percent') {
+    allocationMode = 'risk_pct';
+  } else if (rawAllocStr === 'risk_usd' || rawAllocStr === 'fixed_risk') {
+    allocationMode = 'risk_usd';
+  } else if (rawPrimaryMode === 'risk_margin' || rawAllocStr === 'risk_margin') {
+    allocationMode = 'risk_margin';
+  } else if (parsed?.sizingMethod === 'FIXED_LOT' || parsed?.lotSizingMode === 'FIXED_LOT') {
+    allocationMode = 'fixed_lots';
+  } else if (parsed?.sizingMethod === 'EQUITY_PERCENT') {
+    allocationMode = 'risk_pct';
+  } else {
+    allocationMode = 'risk_margin';
+  }
+
+  const capitalAllocationMode: 'risk_margin' | 'fixed_lots' =
+    allocationMode === 'fixed_lots' ? 'fixed_lots' : 'risk_margin';
+
+  const syncedSizingMethod: SizingMethod =
+    allocationMode === 'fixed_lots'
+      ? 'FIXED_LOT'
+      : allocationMode === 'risk_pct'
       ? 'EQUITY_PERCENT'
       : 'FIXED_RISK';
 
-  const rawLotSizingMode: LotSizingMode = 'RISK_BASED';
-  const syncedSizingMethod: SizingMethod = rawSizingMethod;
+  const rawLotSizingMode: LotSizingMode =
+    allocationMode === 'fixed_lots' ? 'FIXED_LOT' : 'RISK_BASED';
 
   const numInRange = (val: any, min: number, max: number, defVal: number, decimals = 2): number => {
     const n = Number(val);
@@ -256,10 +154,14 @@ function sanitizeConfig(parsed: any): CapitalAllocationConfig {
   };
 
   return {
+    capitalAllocationMode,
+    allocationMode,
     sizingMethod: syncedSizingMethod,
     lotSizingMode: rawLotSizingMode,
-    fixedLot: sanitizedLot,
-    defaultLotSize: sanitizedLot,
+    lotSizeByPair,
+    fixedLots: sanitizedContracts,
+    fixedLot: sanitizedContracts,
+    defaultLotSize: sanitizedContracts,
     fixedRiskUsd: numInRange(parsed?.fixedRiskUsd, 1, 50000, DEFAULT_CONFIG.fixedRiskUsd, 2),
     equityPercent: numInRange(parsed?.equityPercent, 0.5, 100, DEFAULT_CONFIG.equityPercent, 2),
     maxRiskPerTradePct: numInRange(parsed?.maxRiskPerTradePct, 0.1, 25, DEFAULT_CONFIG.maxRiskPerTradePct, 2),
@@ -281,6 +183,13 @@ function sanitizeConfig(parsed: any): CapitalAllocationConfig {
 
 function toRiskSettingsObject(cfg: CapitalAllocationConfig): RiskSettings {
   return {
+    capitalAllocationMode: cfg.capitalAllocationMode,
+    allocationMode: cfg.allocationMode,
+    lotSizeByPair: cfg.lotSizeByPair,
+    fixedLots: cfg.fixedLots,
+    sizingMethod: cfg.sizingMethod,
+    fixedRiskUsd: cfg.fixedRiskUsd,
+    equityPercent: cfg.equityPercent,
     defaultLotSize: cfg.defaultLotSize,
     maxRiskPerTradePct: cfg.maxRiskPerTradePct,
     maxDailyLossPct: cfg.maxDailyLossPct,
@@ -311,6 +220,11 @@ const CapitalAllocationContext = createContext<CapitalAllocationContextType | nu
 
 export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [config, setConfig] = useState<CapitalAllocationConfig>(DEFAULT_CONFIG);
+  const configRef = useRef<CapitalAllocationConfig>(DEFAULT_CONFIG);
+
+  useEffect(() => {
+    configRef.current = config;
+  }, [config]);
 
   const [lastServerSyncAt, setLastServerSyncAt] = useState<number | null>(null);
   const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -329,6 +243,13 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
         method: 'POST',
         headers: getAuthHeadersForConfigSync(),
         body: JSON.stringify({
+          capitalAllocationMode: nextCfg.capitalAllocationMode,
+          allocationMode: nextCfg.allocationMode,
+          lotSizeByPair: nextCfg.lotSizeByPair,
+          fixedLots: nextCfg.fixedLots,
+          sizingMethod: nextCfg.sizingMethod,
+          fixedRiskUsd: nextCfg.fixedRiskUsd,
+          equityPercent: nextCfg.equityPercent,
           globalLeverage: nextCfg.globalLeverage,
           defaultLeverage: nextCfg.globalLeverage,
           maxLeverageCap: nextCfg.maxLeverageCap,
@@ -376,12 +297,31 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
         if (!data) return;
         const srvRisk = data.riskSettings || data.config?.riskSettings;
         const srvLev = data.globalLeverageConfig || data.config?.globalLeverageConfig;
-        if (srvRisk || srvLev) {
+        const topPrimaryMode = data.capitalAllocationMode ?? data.config?.capitalAllocationMode;
+        const topAllocationMode = data.allocationMode ?? data.config?.allocationMode;
+        const topLotSizeByPair = data.lotSizeByPair ?? data.config?.lotSizeByPair ?? srvRisk?.lotSizeByPair;
+        const topFixedLots = data.fixedLots ?? data.config?.fixedLots;
+        if (
+          srvRisk ||
+          srvLev ||
+          topPrimaryMode !== undefined ||
+          topAllocationMode !== undefined ||
+          topLotSizeByPair !== undefined ||
+          topFixedLots !== undefined
+        ) {
           setConfig((prev) =>
             sanitizeConfig({
               ...prev,
               ...(srvLev || {}),
               ...(srvRisk || {}),
+              ...(topPrimaryMode !== undefined ? { capitalAllocationMode: topPrimaryMode } : {}),
+              ...(topAllocationMode !== undefined ? { allocationMode: topAllocationMode } : {}),
+              ...(topLotSizeByPair && typeof topLotSizeByPair === 'object'
+                ? { lotSizeByPair: topLotSizeByPair }
+                : {}),
+              ...(typeof topFixedLots === 'number' && topFixedLots > 0
+                ? { fixedLots: topFixedLots, fixedLot: topFixedLots, defaultLotSize: topFixedLots }
+                : {}),
             })
           );
           setLastServerSyncAt(Date.now());
@@ -399,18 +339,17 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
       const shouldPersist = options?.persistServer !== false;
       const immediate = Boolean(options?.immediate);
 
-      setConfig((prev) => {
-        const next = sanitizeConfig(updater(prev));
-        try {
-          window.dispatchEvent(new CustomEvent(SYNC_EVENT, { detail: next }));
-        } catch (err) {
-          console.warn('[CapitalAllocation] Failed to dispatch config sync event:', err);
-        }
-        if (shouldPersist) {
-          persistToServer(next, immediate);
-        }
-        return next;
-      });
+      const next = sanitizeConfig(updater(configRef.current));
+      configRef.current = next;
+      setConfig(next);
+      try {
+        window.dispatchEvent(new CustomEvent(SYNC_EVENT, { detail: next }));
+      } catch (err) {
+        console.warn('[CapitalAllocation] Failed to dispatch config sync event:', err);
+      }
+      if (shouldPersist) {
+        persistToServer(next, immediate);
+      }
     },
     [persistToServer]
   );
@@ -418,24 +357,83 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
   const hydrateFromServerConfig = useCallback((serverRisk: Partial<RiskSettings>) => {
     if (!serverRisk || typeof serverRisk !== 'object') return;
     updateConfig(
-      (prev) => ({
-        ...prev,
-        ...serverRisk,
-        fixedLot: serverRisk.defaultLotSize ?? prev.fixedLot,
-        defaultLotSize: serverRisk.defaultLotSize ?? prev.defaultLotSize,
-        globalLeverage: serverRisk.defaultLeverage ?? serverRisk.globalLeverage ?? prev.globalLeverage,
-        defaultLeverage: serverRisk.defaultLeverage ?? serverRisk.globalLeverage ?? prev.defaultLeverage,
-        leverage: serverRisk.defaultLeverage ?? serverRisk.globalLeverage ?? prev.leverage,
-      }),
+      (prev) => {
+        const nextContracts =
+          typeof serverRisk.fixedLots === 'number' && serverRisk.fixedLots > 0
+            ? normalizeContractsInput(serverRisk.fixedLots, 'BTCUSD', prev.fixedLots)
+            : typeof serverRisk.defaultLotSize === 'number' && serverRisk.defaultLotSize > 0
+            ? normalizeContractsInput(serverRisk.defaultLotSize, 'BTCUSD', prev.fixedLots)
+            : prev.fixedLots;
+        const nextLotByPair =
+          serverRisk.lotSizeByPair && typeof serverRisk.lotSizeByPair === 'object'
+            ? normalizeLotSizeByPair(serverRisk.lotSizeByPair, nextContracts)
+            : prev.lotSizeByPair;
+        return {
+          ...prev,
+          ...serverRisk,
+          lotSizeByPair: nextLotByPair,
+          fixedLots: nextContracts,
+          fixedLot: nextContracts,
+          defaultLotSize: nextContracts,
+          globalLeverage: serverRisk.defaultLeverage ?? serverRisk.globalLeverage ?? prev.globalLeverage,
+          defaultLeverage: serverRisk.defaultLeverage ?? serverRisk.globalLeverage ?? prev.defaultLeverage,
+          leverage: serverRisk.defaultLeverage ?? serverRisk.globalLeverage ?? prev.leverage,
+        };
+      },
       { persistServer: false }
     );
   }, [updateConfig]);
 
-  const setSizingMethod = useCallback(
-    (method: SizingMethod) => {
+  const setCapitalAllocationMode = useCallback(
+    (mode: 'risk_margin' | 'fixed_lots') => {
       updateConfig(
         (prev) => ({
           ...prev,
+          capitalAllocationMode: mode,
+          allocationMode: mode === 'fixed_lots' ? 'fixed_lots' : 'risk_margin',
+          sizingMethod: mode === 'fixed_lots' ? 'FIXED_LOT' : 'FIXED_RISK',
+          lotSizingMode: mode === 'fixed_lots' ? 'FIXED_LOT' : 'RISK_BASED',
+        }),
+        { persistServer: true, immediate: true }
+      );
+    },
+    [updateConfig]
+  );
+
+  const setAllocationMode = useCallback(
+    (mode: CapitalAllocationMode) => {
+      updateConfig(
+        (prev) => ({
+          ...prev,
+          capitalAllocationMode: mode === 'fixed_lots' ? 'fixed_lots' : 'risk_margin',
+          allocationMode: mode,
+          sizingMethod:
+            mode === 'fixed_lots'
+              ? 'FIXED_LOT'
+              : mode === 'risk_pct'
+              ? 'EQUITY_PERCENT'
+              : 'FIXED_RISK',
+          lotSizingMode: mode === 'fixed_lots' ? 'FIXED_LOT' : 'RISK_BASED',
+        }),
+        { persistServer: true, immediate: true }
+      );
+    },
+    [updateConfig]
+  );
+
+  const setSizingMethod = useCallback(
+    (method: SizingMethod) => {
+      const nextAlloc: CapitalAllocationMode =
+        method === 'FIXED_LOT'
+          ? 'fixed_lots'
+          : method === 'EQUITY_PERCENT'
+          ? 'risk_pct'
+          : 'risk_margin';
+      updateConfig(
+        (prev) => ({
+          ...prev,
+          capitalAllocationMode: nextAlloc === 'fixed_lots' ? 'fixed_lots' : 'risk_margin',
+          allocationMode: nextAlloc,
           sizingMethod: method,
           lotSizingMode: method === 'FIXED_LOT' ? 'FIXED_LOT' : 'RISK_BASED',
         }),
@@ -448,15 +446,51 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
   const setLotSizingMode = useCallback(
     (mode: LotSizingMode) => {
       updateConfig(
-        (prev) => ({
-          ...prev,
-          lotSizingMode: mode,
-          sizingMethod:
+        (prev) => {
+          const nextSizing: SizingMethod =
             mode === 'FIXED_LOT'
               ? 'FIXED_LOT'
               : prev.sizingMethod === 'FIXED_LOT'
               ? 'FIXED_RISK'
-              : prev.sizingMethod,
+              : prev.sizingMethod;
+          const nextAlloc: CapitalAllocationMode =
+            mode === 'FIXED_LOT'
+              ? 'fixed_lots'
+              : nextSizing === 'EQUITY_PERCENT'
+              ? 'risk_pct'
+              : 'risk_margin';
+          return {
+            ...prev,
+            capitalAllocationMode: nextAlloc === 'fixed_lots' ? 'fixed_lots' : 'risk_margin',
+            allocationMode: nextAlloc,
+            lotSizingMode: mode,
+            sizingMethod: nextSizing,
+          };
+        },
+        { persistServer: true, immediate: true }
+      );
+    },
+    [updateConfig]
+  );
+
+  const setPairFixedContracts = useCallback(
+    (pair: string, contracts: number) => {
+      const canonical = normalizePairSpecKey(pair);
+      const validContracts = normalizeContractsInput(contracts, canonical, 10);
+      updateConfig(
+        (prev) => ({
+          ...prev,
+          lotSizeByPair: {
+            ...prev.lotSizeByPair,
+            [canonical]: validContracts,
+          },
+          ...(canonical === 'BTCUSD'
+            ? {
+                fixedLots: validContracts,
+                fixedLot: validContracts,
+                defaultLotSize: validContracts,
+              }
+            : {}),
         }),
         { persistServer: true, immediate: true }
       );
@@ -464,14 +498,41 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
     [updateConfig]
   );
 
+  const getPairFixedContracts = useCallback(
+    (pair: string): number => {
+      const canonical = normalizePairSpecKey(pair);
+      const val = config.lotSizeByPair?.[canonical];
+      return normalizeContractsInput(val ?? config.fixedLots ?? 10, canonical, 10);
+    },
+    [config.lotSizeByPair, config.fixedLots]
+  );
+
+  const resetToAutoRiskMargin = useCallback(() => {
+    updateConfig(
+      (prev) => ({
+        ...prev,
+        capitalAllocationMode: 'risk_margin',
+        allocationMode: 'risk_margin',
+        sizingMethod: 'FIXED_RISK',
+        lotSizingMode: 'RISK_BASED',
+      }),
+      { persistServer: true, immediate: true }
+    );
+  }, [updateConfig]);
+
   const setFixedLot = useCallback(
     (lot: number) => {
-      const valid = Math.max(0.001, Math.min(100, +Number(lot || 0.001).toFixed(4)));
+      const validContracts = normalizeContractsInput(lot, 'BTCUSD', 10);
       updateConfig(
         (prev) => ({
           ...prev,
-          fixedLot: valid,
-          defaultLotSize: valid,
+          fixedLots: validContracts,
+          fixedLot: validContracts,
+          defaultLotSize: validContracts,
+          lotSizeByPair: {
+            ...prev.lotSizeByPair,
+            BTCUSD: validContracts,
+          },
         }),
         { persistServer: true, immediate: false }
       );
@@ -479,6 +540,7 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
     [updateConfig]
   );
 
+  const setFixedLots = setFixedLot;
   const setDefaultLotSize = setFixedLot;
 
   const setFixedRiskUsd = useCallback(
@@ -618,35 +680,66 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
     (partial: Partial<RiskSettings>, options?: { persistServer?: boolean; immediate?: boolean }) => {
       updateConfig(
         (prev) => {
-          const nextLot =
-            typeof partial.defaultLotSize === 'number' && partial.defaultLotSize > 0
-              ? Math.max(0.001, Math.min(100, +partial.defaultLotSize.toFixed(4)))
-              : prev.defaultLotSize;
+          const rawLotPartial = partial.fixedLots ?? partial.defaultLotSize;
+          const nextContracts =
+            typeof rawLotPartial === 'number' && rawLotPartial > 0
+              ? normalizeContractsInput(rawLotPartial, 'BTCUSD', prev.fixedLots)
+              : prev.fixedLots;
+          const nextLotByPair =
+            partial.lotSizeByPair && typeof partial.lotSizeByPair === 'object'
+              ? normalizeLotSizeByPair({ ...prev.lotSizeByPair, ...partial.lotSizeByPair }, nextContracts)
+              : prev.lotSizeByPair;
           const nextCap =
             typeof (partial.maxLeverageCap ?? partial.maxLeverage) === 'number'
               ? Math.max(1, Math.min(100, Math.round((partial.maxLeverageCap ?? partial.maxLeverage) as number)))
               : prev.maxLeverageCap;
           const nextLevRaw = partial.defaultLeverage ?? partial.globalLeverage ?? prev.globalLeverage;
           const nextLev = Math.max(1, Math.min(nextCap, Math.round(nextLevRaw)));
-          const nextMode: LotSizingMode =
-            partial.lotSizingMode === 'RISK_BASED'
-              ? 'RISK_BASED'
-              : partial.lotSizingMode === 'FIXED_LOT'
-              ? 'FIXED_LOT'
-              : prev.lotSizingMode;
+
+          let nextAllocationMode: CapitalAllocationMode = prev.allocationMode;
+          if (
+            partial.allocationMode === 'risk_margin' ||
+            partial.allocationMode === 'fixed_lots' ||
+            partial.allocationMode === 'risk_pct' ||
+            partial.allocationMode === 'risk_usd'
+          ) {
+            nextAllocationMode = partial.allocationMode;
+          } else if (partial.capitalAllocationMode === 'fixed_lots') {
+            nextAllocationMode = 'fixed_lots';
+          } else if (partial.capitalAllocationMode === 'risk_margin') {
+            nextAllocationMode = 'risk_margin';
+          } else if (partial.sizingMethod === 'FIXED_LOT' || partial.lotSizingMode === 'FIXED_LOT') {
+            nextAllocationMode = 'fixed_lots';
+          } else if (partial.sizingMethod === 'EQUITY_PERCENT') {
+            nextAllocationMode = 'risk_pct';
+          } else if (partial.sizingMethod === 'FIXED_RISK') {
+            nextAllocationMode = 'risk_margin';
+          } else if (partial.lotSizingMode === 'RISK_BASED' && prev.allocationMode === 'fixed_lots') {
+            nextAllocationMode = 'risk_margin';
+          }
+
+          const nextPrimaryMode: 'risk_margin' | 'fixed_lots' =
+            nextAllocationMode === 'fixed_lots' ? 'fixed_lots' : 'risk_margin';
+          const nextMode: LotSizingMode = nextAllocationMode === 'fixed_lots' ? 'FIXED_LOT' : 'RISK_BASED';
           const nextSizingMethod: SizingMethod =
-            nextMode === 'FIXED_LOT'
+            nextAllocationMode === 'fixed_lots'
               ? 'FIXED_LOT'
-              : prev.sizingMethod === 'FIXED_LOT'
-              ? 'FIXED_RISK'
-              : prev.sizingMethod;
+              : nextAllocationMode === 'risk_pct'
+              ? 'EQUITY_PERCENT'
+              : 'FIXED_RISK';
 
           return {
             ...prev,
-            defaultLotSize: nextLot,
-            fixedLot: nextLot,
+            capitalAllocationMode: nextPrimaryMode,
+            allocationMode: nextAllocationMode,
+            lotSizeByPair: nextLotByPair,
+            fixedLots: nextContracts,
+            defaultLotSize: nextContracts,
+            fixedLot: nextContracts,
             lotSizingMode: nextMode,
             sizingMethod: nextSizingMethod,
+            fixedRiskUsd: partial.fixedRiskUsd ?? prev.fixedRiskUsd,
+            equityPercent: partial.equityPercent ?? prev.equityPercent,
             maxRiskPerTradePct: partial.maxRiskPerTradePct ?? prev.maxRiskPerTradePct,
             maxDailyLossPct: partial.maxDailyLossPct ?? prev.maxDailyLossPct,
             maxDailyLossUsd: partial.maxDailyLossUsd ?? prev.maxDailyLossUsd,
@@ -689,17 +782,157 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
   );
 
   const getContractUnitValue = useCallback((symbol: string): number => {
-    return getContractUnitForSymbol(symbol);
+    return getPairSpec(symbol).contractSize;
   }, []);
 
-  const getContractsCount = useCallback((symbol: string, lotSize: number): number => {
-    return getContractsForLot(symbol, lotSize);
+  const getContractsCount = useCallback((symbol: string, lotOrContracts: number): number => {
+    return normalizeContractsInput(lotOrContracts, symbol, 1);
   }, []);
 
-  // Unified Execution Lot Resolver respecting FIXED_LOT vs RISK_BASED + Safe Wallet Margin & Max Risk % Clamp
+  const resolveEffectiveContractsForPair = useCallback(
+    (params: EffectiveContractsParams): EffectiveContractsResult => {
+      const canonicalPair = normalizePairSpecKey(params.pair);
+      const spec = getPairSpec(canonicalPair);
+      const effLev = clampLeverage(params.leverage);
+      const safeMark = Number(params.markPrice) > 0 ? Number(params.markPrice) : 0;
+      const safeSlDist =
+        typeof params.slDistanceUsd === 'number' && params.slDistanceUsd > 0
+          ? params.slDistanceUsd
+          : safeMark > 0
+          ? safeMark * 0.005
+          : 1;
+      const availMargin = Math.max(0, Number(params.availableMarginUsd || 0));
+      const availEquity = Math.max(availMargin, Number(params.availableEquityUsd ?? availMargin) || 0);
+
+      const autoRiskMargin = computeAutoRiskMarginContracts({
+        pair: canonicalPair,
+        availableMarginUsd: availMargin,
+        availableEquityUsd: availEquity,
+        markPrice: safeMark,
+        slDistanceUsd: safeSlDist,
+        leverage: effLev,
+        maxRiskPerTradePct: config.maxRiskPerTradePct > 0 ? config.maxRiskPerTradePct : 1.0,
+        maxMarginUtilPct: 50,
+      });
+
+      const isFixedMode =
+        config.capitalAllocationMode === 'fixed_lots' || config.allocationMode === 'fixed_lots';
+
+      if (isFixedMode) {
+        const fixedCts = normalizeContractsInput(
+          config.lotSizeByPair?.[canonicalPair] ?? config.fixedLots ?? 10,
+          canonicalPair,
+          10
+        );
+        const coinQty = computePairCoinQty(fixedCts, canonicalPair);
+        const notionalUsd = +(coinQty * safeMark).toFixed(2);
+        const requiredMarginUsd = effLev > 0 ? +(notionalUsd / effLev).toFixed(2) : notionalUsd;
+        const marginUtilPct = availMargin > 0 ? +((requiredMarginUsd / availMargin) * 100).toFixed(1) : 0;
+        const projectedRiskUsd = +(coinQty * safeSlDist).toFixed(2);
+        return {
+          pair: canonicalPair,
+          mode: 'fixed_lots',
+          allocationSubMode: 'fixed_lots',
+          effectiveContracts: fixedCts,
+          riskContracts: autoRiskMargin.riskContracts,
+          marginContracts: autoRiskMargin.marginContracts,
+          coinQty,
+          contractSize: spec.contractSize,
+          baseAsset: spec.baseAsset,
+          notionalUsd,
+          requiredMarginUsd,
+          marginUtilPct,
+          projectedRiskUsd,
+          limitingFactor: 'FIXED_OVERRIDE',
+        };
+      }
+
+      // Auto Risk-Margin primary mode (with optional $ Risk / % Equity sub-mode sync, always capped at <= 50% margin)
+      if (config.allocationMode === 'risk_usd' && safeSlDist > 0 && spec.contractSize > 0) {
+        const usdCts = Math.floor(config.fixedRiskUsd / (safeSlDist * spec.contractSize));
+        const cappedCts = Math.max(1, Math.min(usdCts, autoRiskMargin.marginContracts));
+        const coinQty = computePairCoinQty(cappedCts, canonicalPair);
+        const notionalUsd = +(coinQty * safeMark).toFixed(2);
+        const requiredMarginUsd = effLev > 0 ? +(notionalUsd / effLev).toFixed(2) : notionalUsd;
+        const marginUtilPct = availMargin > 0 ? +((requiredMarginUsd / availMargin) * 100).toFixed(1) : 0;
+        return {
+          pair: canonicalPair,
+          mode: 'risk_margin',
+          allocationSubMode: 'risk_usd',
+          effectiveContracts: cappedCts,
+          riskContracts: Math.max(0, usdCts),
+          marginContracts: autoRiskMargin.marginContracts,
+          coinQty,
+          contractSize: spec.contractSize,
+          baseAsset: spec.baseAsset,
+          notionalUsd,
+          requiredMarginUsd,
+          marginUtilPct,
+          projectedRiskUsd: +(coinQty * safeSlDist).toFixed(2),
+          limitingFactor:
+            Math.min(usdCts, autoRiskMargin.marginContracts) < 1
+              ? 'MIN_ONE'
+              : usdCts <= autoRiskMargin.marginContracts
+              ? 'RISK'
+              : 'MARGIN',
+        };
+      }
+
+      if (config.allocationMode === 'risk_pct' && safeMark > 0 && spec.contractSize > 0) {
+        const cappedEqPct = Math.min(50, Math.max(0.5, config.equityPercent));
+        const eqCts = Math.floor((availEquity * (cappedEqPct / 100) * effLev) / (safeMark * spec.contractSize));
+        const cappedCts = Math.max(1, Math.min(eqCts, autoRiskMargin.marginContracts));
+        const coinQty = computePairCoinQty(cappedCts, canonicalPair);
+        const notionalUsd = +(coinQty * safeMark).toFixed(2);
+        const requiredMarginUsd = effLev > 0 ? +(notionalUsd / effLev).toFixed(2) : notionalUsd;
+        const marginUtilPct = availMargin > 0 ? +((requiredMarginUsd / availMargin) * 100).toFixed(1) : 0;
+        return {
+          pair: canonicalPair,
+          mode: 'risk_margin',
+          allocationSubMode: 'risk_pct',
+          effectiveContracts: cappedCts,
+          riskContracts: autoRiskMargin.riskContracts,
+          marginContracts: autoRiskMargin.marginContracts,
+          coinQty,
+          contractSize: spec.contractSize,
+          baseAsset: spec.baseAsset,
+          notionalUsd,
+          requiredMarginUsd,
+          marginUtilPct,
+          projectedRiskUsd: +(coinQty * safeSlDist).toFixed(2),
+          limitingFactor:
+            Math.min(eqCts, autoRiskMargin.marginContracts) < 1
+              ? 'MIN_ONE'
+              : 'MARGIN',
+        };
+      }
+
+      return {
+        pair: canonicalPair,
+        mode: 'risk_margin',
+        allocationSubMode: 'risk_margin',
+        effectiveContracts: autoRiskMargin.effectiveContracts,
+        riskContracts: autoRiskMargin.riskContracts,
+        marginContracts: autoRiskMargin.marginContracts,
+        coinQty: autoRiskMargin.coinQty,
+        contractSize: autoRiskMargin.contractSize,
+        baseAsset: autoRiskMargin.baseAsset,
+        notionalUsd: autoRiskMargin.notionalUsd,
+        requiredMarginUsd: autoRiskMargin.requiredMarginUsd,
+        marginUtilPct: autoRiskMargin.marginUtilPct,
+        projectedRiskUsd: autoRiskMargin.projectedRiskUsd,
+        limitingFactor: autoRiskMargin.limitingFactor,
+      };
+    },
+    [config, clampLeverage]
+  );
+
+  // Unified Execution Lot Resolver respecting Auto Risk-Margin vs per-pair Fixed Lots override
   const resolveSafeExecutionLot = useCallback(
     (params: SafeExecutionLotParams): SafeExecutionLotResult => {
-      const unit = getContractUnitForSymbol(params.symbol);
+      const canonicalPair = normalizePairSpecKey(params.symbol);
+      const spec = getPairSpec(canonicalPair);
+      const unit = spec.contractSize;
       const price = params.markPrice > 0 ? params.markPrice : 65000;
       const effLev = clampLeverage(params.leverage);
       const availBal = Math.max(0, Number(params.availableBalance || 0));
@@ -708,120 +941,77 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
         typeof params.stopLossDistance === 'number' && params.stopLossDistance > 0
           ? params.stopLossDistance
           : price * 0.005;
-      const mode: LotSizingMode = config.lotSizingMode || 'FIXED_LOT';
+      const mode: LotSizingMode =
+        config.capitalAllocationMode === 'fixed_lots' || config.allocationMode === 'fixed_lots'
+          ? 'FIXED_LOT'
+          : 'RISK_BASED';
       const maxRiskPct = config.maxRiskPerTradePct > 0 ? config.maxRiskPerTradePct : 1;
       const maxAllowedRiskUsd = eq > 0 ? +(eq * (maxRiskPct / 100)).toFixed(2) : 0;
 
-      // Determine requested baseline lot
-      let requestedLot: number;
       if (typeof params.overrideLotSize === 'number' && params.overrideLotSize > 0) {
-        requestedLot = roundLotToUnit(params.overrideLotSize, unit);
-      } else if (mode === 'FIXED_LOT') {
-        requestedLot = roundLotToUnit(config.defaultLotSize || config.fixedLot || 0.1, unit);
-      } else {
-        // RISK_BASED: scale contracts strictly within maxRiskPerTradePct of equity (or equityPercent/fixedRiskUsd)
-        if (config.sizingMethod === 'EQUITY_PERCENT' && availBal > 0) {
-          const marginToCommit = (config.equityPercent / 100) * availBal;
-          requestedLot = floorLotToUnit((marginToCommit * effLev) / price, unit);
-        } else if (eq > 0 && slDist > 0) {
-          const riskBudgetUsd = maxAllowedRiskUsd > 0 ? maxAllowedRiskUsd : config.fixedRiskUsd;
-          requestedLot = floorLotToUnit(riskBudgetUsd / slDist, unit);
-        } else {
-          requestedLot = floorLotToUnit(config.fixedRiskUsd / Math.max(0.01, slDist), unit);
-        }
+        const overrideCts = normalizeContractsInput(params.overrideLotSize, canonicalPair, 1);
+        const overrideCoinQty = computePairCoinQty(overrideCts, canonicalPair);
+        const estMargin = params.isOption
+          ? +(overrideCts * Math.max(0.25, Number(params.optionMarginPerContractUsd || 10))).toFixed(2)
+          : +((overrideCoinQty * price) / effLev).toFixed(2);
+        return {
+          lotSize: overrideCoinQty,
+          requestedLotSize: overrideCoinQty,
+          contracts: overrideCts,
+          requestedContracts: overrideCts,
+          contractUnit: unit,
+          lotSizingMode: mode,
+          estimatedMarginUsd: estMargin,
+          estimatedRiskUsd: +(overrideCoinQty * slDist).toFixed(2),
+          maxAllowedRiskUsd,
+          wasClamped: false,
+        };
       }
 
-      const requestedContracts = Math.max(1, Math.round(requestedLot / unit));
-      let finalLot = requestedLot;
-      let wasClamped = false;
-      const clampReasons: string[] = [];
-      let clampedByMargin = false;
-      let clampedByRisk = false;
+      const resolved = resolveEffectiveContractsForPair({
+        pair: canonicalPair,
+        availableMarginUsd: availBal,
+        availableEquityUsd: eq,
+        markPrice: price,
+        slDistanceUsd: slDist,
+        leverage: effLev,
+      });
 
-      if (mode !== 'FIXED_LOT') {
-        if (params.isOption) {
-          const marginPerContract = Math.max(0.25, Number(params.optionMarginPerContractUsd || 10));
-          const desiredMargin = +(requestedContracts * marginPerContract).toFixed(2);
-          if (availBal > 0 && desiredMargin > availBal * 0.95) {
-            const safeContracts = Math.max(1, Math.floor((availBal * 0.95) / marginPerContract));
-            if (safeContracts < requestedContracts) {
-              finalLot = +(safeContracts * unit).toFixed(4);
-              wasClamped = true;
-              clampedByMargin = true;
-              clampReasons.push(
-                `Wallet Margin Clamp: ${requestedContracts} → ${safeContracts} cts (Avail $${availBal.toFixed(2)})`
-              );
-            }
-          }
-        } else {
-          // 1. Wallet margin hard clamp (only in RISK_BASED mode)
-          const reqMargin = (finalLot * price) / effLev;
-          if (availBal > 0 && reqMargin > availBal * 0.95) {
-            const maxLotByMargin = floorLotToUnit(((availBal * 0.95) * effLev) / price, unit);
-            if (maxLotByMargin < finalLot) {
-              const marginCts = Math.max(1, Math.floor((maxLotByMargin + 1e-9) / unit));
-              finalLot = +(marginCts * unit).toFixed(4);
-              wasClamped = true;
-              clampedByMargin = true;
-              clampReasons.push(
-                `Margin Clamp: ${requestedContracts} → ${marginCts} cts ($${availBal.toFixed(2)} avail @ ${effLev}x)`
-              );
-            }
-          }
-
-          // 2. Max Risk % per trade strict hard clamp (never exceed riskSettings.maxRiskPerTradePct)
-          if (maxAllowedRiskUsd > 0 && slDist > 0) {
-            const projectedRiskUsd = finalLot * slDist;
-            if (projectedRiskUsd > maxAllowedRiskUsd + 1e-6) {
-              const maxLotByRisk = floorLotToUnit(maxAllowedRiskUsd / slDist, unit);
-              if (maxLotByRisk < finalLot) {
-                const riskCts = Math.max(1, Math.floor((maxLotByRisk + 1e-9) / unit));
-                finalLot = +(riskCts * unit).toFixed(4);
-                wasClamped = true;
-                clampedByRisk = true;
-                clampReasons.push(
-                  `Max Risk ${maxRiskPct}% Clamp: scaled to ${riskCts} cts ($${maxAllowedRiskUsd.toFixed(2)} max risk)`
-                );
-              }
-            }
-          }
-        }
-      }
-
-      const finalContracts = Math.max(1, Math.round(finalLot / unit));
+      const finalContracts = resolved.effectiveContracts;
+      const finalLot = resolved.coinQty;
       const estimatedMarginUsd = params.isOption
         ? +(finalContracts * Math.max(0.25, Number(params.optionMarginPerContractUsd || 10))).toFixed(2)
-        : +((finalLot * price) / effLev).toFixed(2);
-      const estimatedRiskUsd = +(finalLot * slDist).toFixed(2);
-
-      const clampSource =
-        clampedByMargin && clampedByRisk
-          ? 'BOTH'
-          : clampedByMargin
-          ? 'MARGIN'
-          : clampedByRisk
-          ? 'MAX_RISK_PCT'
-          : undefined;
+        : resolved.requiredMarginUsd;
 
       return {
         lotSize: finalLot,
-        requestedLotSize: requestedLot,
+        requestedLotSize: finalLot,
         contracts: finalContracts,
-        requestedContracts,
+        requestedContracts: finalContracts,
         contractUnit: unit,
         lotSizingMode: mode,
         estimatedMarginUsd,
-        estimatedRiskUsd,
+        estimatedRiskUsd: resolved.projectedRiskUsd,
         maxAllowedRiskUsd,
-        wasClamped,
-        clampReason: clampReasons.length > 0 ? clampReasons.join(' · ') : undefined,
-        clampSource,
+        wasClamped: resolved.limitingFactor === 'MARGIN' || resolved.limitingFactor === 'RISK',
+        clampReason:
+          resolved.limitingFactor === 'MARGIN'
+            ? `Auto Risk-Margin 50% Cap: ${finalContracts} cts (${resolved.marginUtilPct.toFixed(1)}% util)`
+            : resolved.limitingFactor === 'RISK'
+            ? `Auto Risk-Margin ${maxRiskPct}% Risk Cap: ${finalContracts} cts`
+            : undefined,
+        clampSource:
+          resolved.limitingFactor === 'MARGIN'
+            ? 'MARGIN'
+            : resolved.limitingFactor === 'RISK'
+            ? 'MAX_RISK_PCT'
+            : undefined,
       };
     },
-    [config, clampLeverage]
+    [config, clampLeverage, resolveEffectiveContractsForPair]
   );
 
-  // Dynamic lot size calculator based on active sizing method
+  // Dynamic coin lot size calculator backed directly by resolveEffectiveContractsForPair (never multiplies integers by 1000)
   const calculateLotSize = useCallback(
     (
       symbol: string,
@@ -830,31 +1020,17 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
       availableBalance: number = 1000,
       customLeverage?: number
     ): number => {
-      const lev = customLeverage || config.globalLeverage || config.leverage || 10;
-      const price = markPrice > 0 ? markPrice : 81702.50;
-
-      let computedLot = config.defaultLotSize || config.fixedLot;
-
-      if (config.lotSizingMode === 'FIXED_LOT' || config.sizingMethod === 'FIXED_LOT') {
-        computedLot = config.defaultLotSize || config.fixedLot;
-      } else if (config.sizingMethod === 'EQUITY_PERCENT') {
-        const marginToCommit = (config.equityPercent / 100) * Math.max(100, availableBalance);
-        const notional = marginToCommit * lev;
-        computedLot = notional / price;
-      } else {
-        // RISK_BASED / FIXED_RISK: use maxRiskPerTradePct of equity when available, else fixedRiskUsd
-        const slDist = stopLossDistance && stopLossDistance > 0 ? stopLossDistance : price * 0.005;
-        const riskUsd =
-          availableBalance > 0 && config.maxRiskPerTradePct > 0
-            ? availableBalance * (config.maxRiskPerTradePct / 100)
-            : config.fixedRiskUsd;
-        computedLot = riskUsd / slDist;
-      }
-
-      const unit = getContractUnitForSymbol(symbol);
-      return roundLotToUnit(computedLot, unit);
+      const resolved = resolveEffectiveContractsForPair({
+        pair: symbol,
+        availableMarginUsd: availableBalance,
+        availableEquityUsd: availableBalance,
+        markPrice,
+        slDistanceUsd: stopLossDistance,
+        leverage: customLeverage,
+      });
+      return resolved.coinQty;
     },
-    [config]
+    [resolveEffectiveContractsForPair]
   );
 
   // Margin Requirement: (Lot Size * Mark Price) / Leverage
@@ -901,27 +1077,31 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
     []
   );
 
-  // Auto-fit Lot Size to safely consume at most 90% of available margin
+  // Auto-fit Lot Size to safely consume at most 50% green cap of available margin
   const autoFitLotToMaxMargin = useCallback(
     (availableBalance: number, markPrice: number, customLeverage?: number): number => {
       const lev = customLeverage || config.globalLeverage || config.leverage || 10;
       const price = markPrice > 0 ? markPrice : 81702.50;
-      const safeMargin = Math.max(10, availableBalance * 0.90);
-      const maxNotional = safeMargin * lev;
-      const safeLot = maxNotional / price;
-
-      const clamped = Math.max(0.001, Math.floor(safeLot * 1000) / 1000);
+      const safeMargin = Math.max(1, availableBalance * 0.50);
+      const safeContracts = Math.max(1, Math.min(10000, Math.floor((safeMargin * lev) / (price * 0.001))));
       updateConfig(
         (prev) => ({
           ...prev,
-          fixedLot: clamped,
-          defaultLotSize: clamped,
+          capitalAllocationMode: 'fixed_lots',
+          allocationMode: 'fixed_lots',
+          fixedLots: safeContracts,
+          fixedLot: safeContracts,
+          defaultLotSize: safeContracts,
+          lotSizeByPair: {
+            ...prev.lotSizeByPair,
+            BTCUSD: safeContracts,
+          },
           sizingMethod: 'FIXED_LOT',
           lotSizingMode: 'FIXED_LOT',
         }),
         { persistServer: true, immediate: true }
       );
-      return clamped;
+      return safeContracts;
     },
     [config.globalLeverage, config.leverage, updateConfig]
   );
@@ -1043,8 +1223,12 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
     () => ({
       config,
       riskSettings,
+      capitalAllocationMode: config.capitalAllocationMode,
+      allocationMode: config.allocationMode,
       sizingMethod: config.sizingMethod,
       lotSizingMode: config.lotSizingMode,
+      lotSizeByPair: config.lotSizeByPair,
+      fixedLots: config.fixedLots,
       fixedLot: config.defaultLotSize,
       defaultLotSize: config.defaultLotSize,
       fixedRiskUsd: config.fixedRiskUsd,
@@ -1058,8 +1242,15 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
       marginMode: config.marginMode,
       leverageSyncLocked: config.leverageSyncLocked,
       lastServerSyncAt,
+      setCapitalAllocationMode,
+      setAllocationMode,
       setSizingMethod,
       setLotSizingMode,
+      setPairFixedContracts,
+      getPairFixedContracts,
+      resetToAutoRiskMargin,
+      resolveEffectiveContractsForPair,
+      setFixedLots,
       setFixedLot,
       setDefaultLotSize,
       setFixedRiskUsd,
@@ -1089,8 +1280,15 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
       config,
       riskSettings,
       lastServerSyncAt,
+      setCapitalAllocationMode,
+      setAllocationMode,
       setSizingMethod,
       setLotSizingMode,
+      setPairFixedContracts,
+      getPairFixedContracts,
+      resetToAutoRiskMargin,
+      resolveEffectiveContractsForPair,
+      setFixedLots,
       setFixedLot,
       setDefaultLotSize,
       setFixedRiskUsd,
@@ -1127,8 +1325,12 @@ export const useCapitalAllocation = (): CapitalAllocationContextType => {
     return {
       config: DEFAULT_CONFIG,
       riskSettings: toRiskSettingsObject(DEFAULT_CONFIG),
+      capitalAllocationMode: DEFAULT_CONFIG.capitalAllocationMode,
+      allocationMode: DEFAULT_CONFIG.allocationMode,
       sizingMethod: DEFAULT_CONFIG.sizingMethod,
       lotSizingMode: DEFAULT_CONFIG.lotSizingMode,
+      lotSizeByPair: DEFAULT_CONFIG.lotSizeByPair,
+      fixedLots: DEFAULT_CONFIG.fixedLots,
       fixedLot: DEFAULT_CONFIG.defaultLotSize,
       defaultLotSize: DEFAULT_CONFIG.defaultLotSize,
       fixedRiskUsd: DEFAULT_CONFIG.fixedRiskUsd,
@@ -1142,8 +1344,32 @@ export const useCapitalAllocation = (): CapitalAllocationContextType => {
       marginMode: DEFAULT_CONFIG.marginMode,
       leverageSyncLocked: DEFAULT_CONFIG.leverageSyncLocked,
       lastServerSyncAt: null,
+      setCapitalAllocationMode: () => {},
+      setAllocationMode: () => {},
       setSizingMethod: () => {},
       setLotSizingMode: () => {},
+      setPairFixedContracts: () => {},
+      getPairFixedContracts: (pair) =>
+        DEFAULT_CONFIG.lotSizeByPair[normalizePairSpecKey(pair)] ?? 10,
+      resetToAutoRiskMargin: () => {},
+      resolveEffectiveContractsForPair: (p) => {
+        const res = computeAutoRiskMarginContracts({
+          pair: p.pair,
+          availableMarginUsd: p.availableMarginUsd,
+          availableEquityUsd: p.availableEquityUsd,
+          markPrice: p.markPrice,
+          slDistanceUsd: p.slDistanceUsd || p.markPrice * 0.005,
+          leverage: p.leverage || 10,
+          maxRiskPerTradePct: DEFAULT_CONFIG.maxRiskPerTradePct,
+          maxMarginUtilPct: 50,
+        });
+        return {
+          ...res,
+          mode: 'risk_margin',
+          allocationSubMode: 'risk_margin',
+        };
+      },
+      setFixedLots: () => {},
       setFixedLot: () => {},
       setDefaultLotSize: () => {},
       setFixedRiskUsd: () => {},
@@ -1160,35 +1386,42 @@ export const useCapitalAllocation = (): CapitalAllocationContextType => {
       hydrateFromServerConfig: () => {},
       clampLeverage: (lev) =>
         Math.max(1, Math.min(DEFAULT_CONFIG.maxLeverageCap, Math.round(lev || DEFAULT_CONFIG.globalLeverage))),
-      getContractUnitValue: getContractUnitForSymbol,
-      getContractsCount: getContractsForLot,
+      getContractUnitValue: (sym) => getPairSpec(sym).contractSize,
+      getContractsCount: (sym, lot) => normalizeContractsInput(lot, sym, 1),
       resolveSafeExecutionLot: (p) => {
-        const unit = getContractUnitForSymbol(p.symbol);
-        const lot = DEFAULT_CONFIG.defaultLotSize;
-        const cts = Math.max(1, Math.round(lot / unit));
+        const res = computeAutoRiskMarginContracts({
+          pair: p.symbol,
+          availableMarginUsd: p.availableBalance,
+          availableEquityUsd: p.totalEquity ?? p.availableBalance,
+          markPrice: p.markPrice || 65000,
+          slDistanceUsd: p.stopLossDistance || (p.markPrice || 65000) * 0.005,
+          leverage: p.leverage || 10,
+          maxRiskPerTradePct: DEFAULT_CONFIG.maxRiskPerTradePct,
+          maxMarginUtilPct: 50,
+        });
         return {
-          lotSize: lot,
-          requestedLotSize: lot,
-          contracts: cts,
-          requestedContracts: cts,
-          contractUnit: unit,
-          lotSizingMode: 'FIXED_LOT',
-          estimatedMarginUsd: +((lot * (p.markPrice || 65000)) / (p.leverage || 10)).toFixed(2),
-          estimatedRiskUsd: +(lot * (p.stopLossDistance || 300)).toFixed(2),
-          maxAllowedRiskUsd: 0,
+          lotSize: res.coinQty,
+          requestedLotSize: res.coinQty,
+          contracts: res.effectiveContracts,
+          requestedContracts: res.effectiveContracts,
+          contractUnit: res.contractSize,
+          lotSizingMode: 'RISK_BASED',
+          estimatedMarginUsd: res.requiredMarginUsd,
+          estimatedRiskUsd: res.projectedRiskUsd,
+          maxAllowedRiskUsd: +((p.totalEquity ?? p.availableBalance) * 0.01).toFixed(2),
           wasClamped: false,
         };
       },
-      calculateLotSize: () => DEFAULT_CONFIG.defaultLotSize,
+      calculateLotSize: (sym) => computePairCoinQty(10, sym),
       getMarginRequirement: (lot, price, lev) => (lot * price) / (lev || 10),
       getPointValue: (lot) => lot,
       getLadderPayouts: () => ({ tp1Payout: 12.5, tp2Payout: 25.0, tp3Payout: 37.5, tp4Payout: 50.0 }),
-      autoFitLotToMaxMargin: () => DEFAULT_CONFIG.defaultLotSize,
+      autoFitLotToMaxMargin: () => DEFAULT_CONFIG.fixedLots,
       autoScaleToEquityCap: (p) => {
         const lev = p.leverage || 10;
-        const lot = DEFAULT_CONFIG.defaultLotSize;
-        const unit = getContractUnitForSymbol(p.symbol);
-        const cts = Math.max(1, Math.round(lot / unit));
+        const unit = getPairSpec(p.symbol).contractSize;
+        const cts = DEFAULT_CONFIG.fixedLots;
+        const lot = computePairCoinQty(cts, p.symbol);
         return {
           lotSize: lot,
           contracts: cts,

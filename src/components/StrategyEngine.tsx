@@ -12,6 +12,7 @@ import { useAiMatrixCorrelation } from '../context/AiMatrixCorrelationContext';
 import { useCapitalAllocation } from '../context/CapitalAllocationContext';
 import { MaSlopeTrendIndicator } from './MaSlopeTrendIndicator';
 import { CollapsibleTierPanel } from './CollapsibleTierPanel';
+import { getSideColorClasses } from '../utils/themeColors';
 
 interface StrategyEngineProps {
   markets: Record<string, MarketTicker>;
@@ -847,105 +848,12 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
   );
 
   // ═══════════════════════════════════════════════════════════
-  // AUTO-PILOT EXECUTION DISPATCHER (ARMED)
-  // When Auto-Pilot is enabled (ARMED), automatically identifies and executes trades:
-  // When isAutoSniperEnabled === true AND activeTrade === null AND currentSignal.riskChecks.tradeApproved === true AND currentSignal.confidence >= 75%:
-  // - Automatically calls executeSniperTrade() after a 1.5-second signal confirmation window
-  // - Enforces 60-second cooldown so it does not trigger duplicate executions for the same signal candle
-  // - Logs automated trigger: "AUTO-PILOT: Order executed based on AI Command consensus (Confidence: X%)"
-  // - Works seamlessly in both 'Paper Demo' (virtual fill) and 'Live India' (Delta Exchange API when keys verified)
+  // HEADLESS 24/7 SERVER EXECUTION ONLY
+  // All automated Auto-Pilot entries, 4-Stage Profit Ladder SL ratchets,
+  // and Auto-Hedge Shield actions run exclusively in the headless Node.js
+  // background worker (serverAutoEngine.ts). The Trading Desk UI never
+  // auto-submits orders on tab open/close — manual buttons remain user-triggered.
   // ═══════════════════════════════════════════════════════════
-  const prevAutoEnabledRef = useRef<boolean>(false);
-  const lastAutoDispatchTsRef = useRef<number>(0);
-
-  useEffect(() => {
-    const wasJustEnabled = sniperAutoEnabled && !prevAutoEnabledRef.current;
-    prevAutoEnabledRef.current = sniperAutoEnabled;
-
-    if (!sniperAutoEnabled || sniperIsExecuting || activePosition) return;
-
-    const isBypassActive = tradingMode === 'PAPER' && (sniperBypassHtfFilter ?? false);
-
-    // Guard against stale/overdue setups
-    if (signalValidity?.status === 'OVERDUE') return;
-
-    // Guard against 15m post-stop cooldown on this symbol
-    const currentPairCooldown = sniperPairCooldowns?.[selectedAsset] || 0;
-    if (Date.now() < currentPairCooldown) return;
-
-    // Guard against wide CPR (> 0.35%) unless 5m/15m Narrow CPR override, EMA 9/21 5m Sniper mode, or Bypass HTF / VWAP Guard is active
-    const isEma921AutoMode = camarillaSniperSignal?.sniperStrategyMode === 'EMA_9_21_MOMENTUM_5M';
-    const isWideCpr = isEma921AutoMode ? false : (camarillaSniperSignal?.camarilla?.isWideCpr ?? false);
-    const hasNarrowCprOverride = Boolean(
-      camarillaSniperSignal?.riskChecks?.narrowCprOverrideActive ||
-        camarillaSniperSignal?.isNarrow5mCprAutoRouted ||
-        camarillaSniperSignal?.isNarrow5mCpr
-    );
-    if (isWideCpr && !hasNarrowCprOverride && !isBypassActive) return;
-
-    // Guard total account margin utilization < 65% and Micro anti-chop (3/hr max + 10m post-SL cooldown)
-    if (camarillaSniperSignal?.riskChecks?.marginUtilizationSafe === false) return;
-    if (
-      camarillaSniperSignal?.exposureMode === 'MICRO_15' &&
-      camarillaSniperSignal?.riskChecks?.microAntiChopPassed === false
-    ) {
-      return;
-    }
-
-    // Guard against intra-candle touch without 5m candle close confirmation
-    if (camarillaSniperSignal?.validation?.candleConfirmed === false && !isBypassActive) return;
-
-    // Guard against Gate 1 FAIL unless Bypass is active
-    const gate1Passed = camarillaSniperSignal?.riskChecks?.signalValidationPassed === true || isBypassActive;
-    if (!gate1Passed) return;
-
-    const isSignalApproved = camarillaSniperSignal?.riskChecks?.tradeApproved === true;
-    const meetsConfidence = (camarillaSniperSignal?.confidence ?? 0) >= 75;
-    const hasValidEntry = (camarillaSniperSignal?.entryPrice ?? 0) > 0 || (camarillaTargets?.entryPrice ?? 0) > 0 || activeMarket.markPrice > 0;
-
-    const currentSignalId = camarillaSniperSignal.id || `${selectedAsset}-${camarillaSniperSignal.signal}-${camarillaSniperSignal.confidence}`;
-    if (sniperLastAutoSignalId?.current === currentSignalId) {
-      return;
-    }
-
-    if (isSignalApproved && meetsConfidence && hasValidEntry) {
-      const now = Date.now();
-      // Enforce 60-second cooldown between auto executions unless just enabled
-      if (!wasJustEnabled && now - lastAutoDispatchTsRef.current < 60000) return;
-      lastAutoDispatchTsRef.current = now;
-
-      const timer = setTimeout(() => {
-        if (addSniperLog) {
-          addSniperLog(
-            'EXECUTION',
-            'Auto-Pilot Triggered',
-            `AUTO-PILOT: Order executed based on AI Command consensus (Confidence: ${camarillaSniperSignal.confidence}%)`
-          );
-        }
-        executeSniperTrade(camarillaSniperSignal);
-      }, 1500);
-
-      return () => clearTimeout(timer);
-    }
-  }, [
-    sniperAutoEnabled,
-    sniperIsExecuting,
-    sniperBypassHtfFilter,
-    sniperPairCooldowns,
-    sniperLastAutoSignalId,
-    addSniperLog,
-    executeSniperTrade,
-    activePosition,
-    camarillaSniperSignal,
-    camarillaTargets,
-    activeMarket.markPrice,
-    signalValidity?.status,
-    tradingMode,
-    selectedAsset,
-    defaultLotSize,
-    lotSizingMode,
-    getContractsCount,
-  ]);
 
   return (
     <div className="space-y-3 w-full min-w-0 max-w-full">
@@ -1218,7 +1126,7 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
             <div className="flex items-center gap-3 min-w-[260px] max-w-full flex-1">
               <div className="min-w-0 max-w-full flex-1">
                 <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                  <span className="badge-delta badge-delta-armed whitespace-normal break-words">
+                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold whitespace-normal break-words ${getSideColorClasses(latestDispatchedSignal.direction).badge}`}>
                     SCORE {latestDispatchedSignal.convictionScore}/180 ({latestDispatchedSignal.confidencePct}% · GRADE {latestDispatchedSignal.grade} {latestDispatchedSignal.direction === 'LONG' ? 'BULLISH' : 'BEARISH'})
                   </span>
                   <span className="badge-delta badge-delta-standby whitespace-normal break-words">

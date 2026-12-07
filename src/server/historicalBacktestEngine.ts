@@ -5,10 +5,13 @@ import { runUnifiedStrategyBacktest } from '../utils/backtestEngine.ts';
 
 export type HistoricalResolution = '1m' | '5m' | '15m' | '1h' | '4h' | '1d';
 export type HistoricalBacktestStrategyMode =
-  | 'CAMARILLA_CPR_SNIPER'
-  | 'AI_MATRIX_CONSENSUS'
+  | 'AI_AUTO_REGIME_ROUTER'
+  | 'UNIFIED_MTF_PULLBACK'
+  | 'CAMARILLA_SNAPBACK_25'
   | 'EMA_9_21_MOMENTUM_5M'
-  | 'WAREHOUSE_SIGNALS_REPLAY';
+  | 'WAREHOUSE_SIGNALS_REPLAY'
+  | 'CAMARILLA_CPR_SNIPER'
+  | 'AI_MATRIX_CONSENSUS';
 
 export interface DeltaOhlcvCandle {
   time: number; // UNIX seconds
@@ -35,6 +38,7 @@ export interface BacktestTradeRecord {
   symbol: string;
   side: 'LONG' | 'SHORT';
   strategyMode: HistoricalBacktestStrategyMode;
+  executedStrategyLabel?: '$50 Target · 15m MTF' | '$25 Target · Camarilla' | '$15 Target · 5m EMA' | 'Warehouse Signal' | string;
   entryTime: number; // UNIX seconds
   exitTime: number; // UNIX seconds
   entryTimeIso: string;
@@ -149,9 +153,9 @@ export function normalizeHistoricalResolution(res: string): HistoricalResolution
   return '15m';
 }
 
-function getCacheFilePath(dataDir: string, symbol: string, resolution: HistoricalResolution): string {
-  return path.join(dataDir, 'candles-cache', `${symbol}_${resolution}.json`);
-}
+// In-memory 5-minute TTL cache for historical candles to prevent disk bloat
+const memoryCandlesCache = new Map<string, { fetchedAt: number; candles: DeltaOhlcvCandle[] }>();
+const CANDLES_TTL_MS = 5 * 60 * 1000;
 
 function loadCachedCandles(
   dataDir: string,
@@ -159,30 +163,13 @@ function loadCachedCandles(
   resolution: HistoricalResolution
 ): DeltaOhlcvCandle[] {
   try {
-    const filePath = getCacheFilePath(dataDir, symbol, resolution);
-    if (!fs.existsSync(filePath)) return [];
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (!Array.isArray(parsed?.candles)) return [];
-    return parsed.candles
-      .filter(
-        (c: any) =>
-          c &&
-          Number.isFinite(Number(c.time)) &&
-          Number.isFinite(Number(c.close)) &&
-          Number(c.close) > 0
-      )
-      .map((c: any) => ({
-        time: Math.floor(Number(c.time)),
-        open: Number(c.open),
-        high: Number(c.high),
-        low: Number(c.low),
-        close: Number(c.close),
-        volume: Number(c.volume || 0),
-      }))
-      .sort((a: DeltaOhlcvCandle, b: DeltaOhlcvCandle) => a.time - b.time);
-  } catch {
-    return [];
-  }
+    const key = `${symbol}_${resolution}`;
+    const cached = memoryCandlesCache.get(key);
+    if (cached && Date.now() - cached.fetchedAt < CANDLES_TTL_MS) {
+      return cached.candles;
+    }
+  } catch {}
+  return [];
 }
 
 function saveCachedCandles(
@@ -192,25 +179,10 @@ function saveCachedCandles(
   candles: DeltaOhlcvCandle[]
 ): void {
   try {
-    const filePath = getCacheFilePath(dataDir, symbol, resolution);
-    const dir = path.dirname(filePath);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    // Cap disk cache per pair/resolution to most recent 40,000 bars (~138 days at 5m)
+    const key = `${symbol}_${resolution}`;
     const trimmed = candles.length > 40_000 ? candles.slice(candles.length - 40_000) : candles;
-    fs.writeFileSync(
-      filePath,
-      JSON.stringify({
-        symbol,
-        resolution,
-        updatedAt: Date.now(),
-        count: trimmed.length,
-        candles: trimmed,
-      }),
-      'utf8'
-    );
-  } catch {
-    // Non-fatal disk cache write failure
-  }
+    memoryCandlesCache.set(key, { fetchedAt: Date.now(), candles: trimmed });
+  } catch {}
 }
 
 export function mergeAndSortCandles(
@@ -526,11 +498,7 @@ export function runHistoricalBacktest(params: {
 }): HistoricalBacktestSummary {
   const symbol = normalizeDeltaHistoricalSymbol(params.symbol);
   const candles = [...params.candles].sort((a, b) => a.time - b.time);
-  if (
-    params.strategyMode === 'CAMARILLA_CPR_SNIPER' ||
-    params.strategyMode === 'AI_MATRIX_CONSENSUS' ||
-    params.strategyMode === 'EMA_9_21_MOMENTUM_5M'
-  ) {
+  if (params.strategyMode !== 'WAREHOUSE_SIGNALS_REPLAY') {
     return runUnifiedStrategyBacktest({
       symbol: params.symbol,
       timeframe: params.timeframe,
@@ -699,6 +667,7 @@ export function runHistoricalBacktest(params: {
       symbol,
       side: openTrade.side,
       strategyMode: params.strategyMode,
+      executedStrategyLabel: 'Warehouse Signal',
       entryTime: openTrade.entryTime,
       exitTime: bar.time,
       entryTimeIso: new Date(openTrade.entryTime * 1000).toISOString(),
@@ -1024,6 +993,7 @@ export function backtestTradesToCsv(trades: BacktestTradeRecord[]): string {
     'symbol',
     'side',
     'strategy_mode',
+    'executed_strategy',
     'entry_time_utc',
     'exit_time_utc',
     'entry_price',
@@ -1049,6 +1019,7 @@ export function backtestTradesToCsv(trades: BacktestTradeRecord[]): string {
       t.symbol,
       t.side,
       t.strategyMode,
+      t.executedStrategyLabel || t.strategyMode,
       t.entryTimeIso,
       t.exitTimeIso,
       t.entryPrice,

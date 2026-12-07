@@ -6,6 +6,7 @@ import {
   computeEmaSeries,
   computeRsiSeries,
   computeSessionVwapSeries,
+  evaluateAutoRegimeRouter,
   evaluateUnifiedRegimeRouter,
   normalizeCandleTimeSec,
   resampleCandlesToBucketSec,
@@ -26,8 +27,8 @@ export const EMA921_BE_OFFSET_USD_BTC = 35; // Entry ± $35 fee+GST breakeven on
 export const EMA921_PARTIAL_PTS_BTC = 100; // +100 pts (~1.1R) 60% partial bank on BTC
 export const EMA921_RUNNER_PTS_BTC = 220; // +220 pts (2.5R) 40% runner target on BTC
 export const MAX_TRADES_PER_UTC_DAY = 3;
-export const POST_SL_COOLDOWN_BARS = 3;
-export const PENDING_LIMIT_TTL_BARS = 3;
+export const POST_SL_COOLDOWN_BARS = 2; // 30 minutes (2 x 15m bars)
+export const PENDING_LIMIT_TTL_BARS = 2; // 10 minutes (2 x 5m candles)
 
 export const BACKTEST_CONTRACT_VALUE_MAP: Record<string, number> = {
   BTCUSD: 0.001,
@@ -48,6 +49,19 @@ function normalizeBacktestSymbol(symbol: string): string {
   return 'BTCUSD';
 }
 
+type ActiveSingleStrategy =
+  | 'UNIFIED_MTF_PULLBACK'
+  | 'CAMARILLA_SNAPBACK_25'
+  | 'EMA_9_21_MOMENTUM_5M';
+
+function getStrategyDisplayLabel(
+  mode: ActiveSingleStrategy
+): '$50 Target · 15m MTF' | '$25 Target · Camarilla' | '$15 Target · 5m EMA' {
+  if (mode === 'CAMARILLA_SNAPBACK_25') return '$25 Target · Camarilla';
+  if (mode === 'EMA_9_21_MOMENTUM_5M') return '$15 Target · 5m EMA';
+  return '$50 Target · 15m MTF';
+}
+
 export interface UnifiedBacktestParams {
   symbol: string;
   timeframe: HistoricalResolution;
@@ -65,7 +79,8 @@ export interface UnifiedBacktestParams {
 }
 
 /**
- * Unified Multi-Timeframe & 5m EMA 9/21 Momentum Cross Backtest Simulation Engine
+ * Unified Multi-Timeframe ($50 MTF), $25 Camarilla Snapback, $15 5m EMA 9/21 Cross,
+ * and AI Auto-Regime Router (All 3 Strategies with 10% hysteresis) Backtest Simulation Engine
  */
 export function runUnifiedStrategyBacktest(
   params: UnifiedBacktestParams
@@ -77,18 +92,26 @@ export function runUnifiedStrategyBacktest(
     .sort((a, b) => a.time - b.time);
 
   const initialCapitalUsd = Math.max(50, Number(params.initialCapitalUsd || 1000));
-  const leverage = Math.max(1, Math.min(20, Number(params.leverage || 10)));
+  const leverage = Math.max(1, Math.min(25, Number(params.leverage || 10)));
   const riskPerTradePct = Math.max(0.25, Math.min(3, Number(params.riskPerTradePct || 1.0)));
   const takerFeeRate = params.takerFeeRate ?? DELTA_TAKER_FEE_RATE_UNIFIED;
   const makerFeeRate = params.makerFeeRate ?? DELTA_MAKER_FEE_RATE;
   const gstRate = params.gstRate ?? DELTA_GST_RATE_UNIFIED;
   const slippageRate = (params.slippageBps ?? 2) / 10_000;
-  const usdInrRate = params.usdInrRate && params.usdInrRate > 0 ? params.usdInrRate : 89.0;
+  const usdInrRate = params.usdInrRate && params.usdInrRate > 0 ? params.usdInrRate : 85.0;
   const contractVal = BACKTEST_CONTRACT_VALUE_MAP[symbol] ?? 0.001;
   const isBtc = symbol.includes('BTC');
-  const isEma921Mode = params.strategyMode === 'EMA_9_21_MOMENTUM_5M';
 
-  if (candles.length < (isEma921Mode ? 30 : 15)) {
+  const isAutoRegimeRouter = params.strategyMode === 'AI_AUTO_REGIME_ROUTER';
+  const fixedStrategy: ActiveSingleStrategy =
+    params.strategyMode === 'EMA_9_21_MOMENTUM_5M'
+      ? 'EMA_9_21_MOMENTUM_5M'
+      : params.strategyMode === 'CAMARILLA_SNAPBACK_25' ||
+        params.strategyMode === 'CAMARILLA_CPR_SNIPER'
+      ? 'CAMARILLA_SNAPBACK_25'
+      : 'UNIFIED_MTF_PULLBACK';
+
+  if (candles.length < 20) {
     return {
       symbol,
       timeframe: params.timeframe,
@@ -135,10 +158,12 @@ export function runUnifiedStrategyBacktest(
   const vwap = computeSessionVwapSeries(candles);
   const dailyCpr = computeDailyCprStats(candles);
 
-  // Precompute 15m EMA 50 aligned by bar timestamp for O(N) 5m EMA 9/21 filtering
+  // Precompute 15m EMA 50 and 15m ADX(14) aligned by bar timestamp
   const candles15m = resampleCandlesToBucketSec(candles, 900);
   const ema50_15mSeries = computeEmaSeries(candles15m.map((c) => c.close), 50);
+  const adx14_15mSeries = computeAdxSeries(candles15m, 14);
   const ema50_15mAtBar: number[] = new Array(candles.length).fill(0);
+  const adx15mAtBar: number[] = new Array(candles.length).fill(0);
   {
     let ptr15 = 0;
     for (let i = 0; i < candles.length; i += 1) {
@@ -146,6 +171,43 @@ export function runUnifiedStrategyBacktest(
         ptr15 += 1;
       }
       ema50_15mAtBar[i] = ema50_15mSeries[ptr15] ?? candles[i].close;
+      adx15mAtBar[i] = adx14_15mSeries[ptr15] ?? (adx14[i] || 20);
+    }
+  }
+
+  // Precompute daily Camarilla H3/H4/L3/L4/PDH/PDL/P pivots from previous UTC day
+  const dailyCamarillaByDay = new Map<
+    string,
+    { h3: number; h4: number; l3: number; l4: number; pdh: number; pdl: number; pivot: number }
+  >();
+  {
+    const dayOhlc = new Map<string, { high: number; low: number; close: number }>();
+    const orderedDays: string[] = [];
+    for (const c of candles) {
+      const dk = new Date(c.time * 1000).toISOString().slice(0, 10);
+      const ex = dayOhlc.get(dk);
+      if (!ex) {
+        orderedDays.push(dk);
+        dayOhlc.set(dk, { high: c.high, low: c.low, close: c.close });
+      } else {
+        ex.high = Math.max(ex.high, c.high);
+        ex.low = Math.min(ex.low, c.low);
+        ex.close = c.close;
+      }
+    }
+    for (let d = 1; d < orderedDays.length; d += 1) {
+      const prev = dayOhlc.get(orderedDays[d - 1])!;
+      const range = Math.max(prev.high - prev.low, prev.close * 0.002);
+      const pivot = (prev.high + prev.low + prev.close) / 3;
+      dailyCamarillaByDay.set(orderedDays[d], {
+        h3: prev.close + range * (1.1 / 4),
+        h4: prev.close + range * (1.1 / 2),
+        l3: prev.close - range * (1.1 / 4),
+        l4: prev.close - range * (1.1 / 2),
+        pdh: prev.high,
+        pdl: prev.low,
+        pivot,
+      });
     }
   }
 
@@ -154,23 +216,30 @@ export function runUnifiedStrategyBacktest(
     limitPrice: number;
     stopLoss: number;
     takeProfit: number;
+    tp1Price: number;
+    feeBePrice: number;
+    partialBankPct: number;
     expiresAtIdx: number;
     grade: string;
+    executedStrategy: ActiveSingleStrategy;
   }
 
   interface OpenSimTrade {
     side: 'LONG' | 'SHORT';
+    executedStrategy: ActiveSingleStrategy;
     entryTime: number;
     entryPrice: number;
     stopLoss: number;
     initialStopLoss: number;
     takeProfit: number;
     tp1Price: number;
+    beTriggerPrice: number;
     feeBePrice: number;
     movedToBe: boolean;
+    partialBooked: boolean;
     emaTrailActive: boolean;
     trailWithEma21: boolean;
-    partialBankPct: number; // 0.60 for EMA_9_21_MOMENTUM_5M, 0 for unified
+    partialBankPct: number;
     remainingFraction: number;
     partialGrossUsd: number;
     partialFeeUsd: number;
@@ -189,6 +258,7 @@ export function runUnifiedStrategyBacktest(
   let openTrade: OpenSimTrade | null = null;
   let pendingLimit: PendingLimitOrder | null = null;
   let cooldownUntilIdx = 0;
+  let currentRoutedStrategy: ActiveSingleStrategy = fixedStrategy;
   const tradesPerUtcDay = new Map<string, number>();
 
   const trades: BacktestTradeRecord[] = [];
@@ -196,7 +266,7 @@ export function runUnifiedStrategyBacktest(
   const dailyEndEquity = new Map<string, number>();
 
   const bookPartialBank = (exitPrice: number) => {
-    if (!openTrade || openTrade.partialBankPct <= 0 || openTrade.movedToBe) return;
+    if (!openTrade || openTrade.partialBankPct <= 0 || openTrade.partialBooked) return;
     const bankFraction = openTrade.partialBankPct;
     const totalCoinQty = openTrade.contracts * contractVal;
     const bankCoinQty = totalCoinQty * bankFraction;
@@ -207,7 +277,6 @@ export function runUnifiedStrategyBacktest(
         ? (exitPrice - openTrade.entryPrice) * bankCoinQty
         : (openTrade.entryPrice - exitPrice) * bankCoinQty;
     const entryFeeRate = openTrade.isMakerEntry ? makerFeeRate : takerFeeRate;
-    // Partial TP uses limit take-profit (0.02% maker + 18% GST = 0.0236%)
     const feeUsd = bankEntryNotional * entryFeeRate + bankExitNotional * makerFeeRate;
     const gstUsd = feeUsd * gstRate;
     const netPnlUsd = grossPnlUsd - feeUsd - gstUsd;
@@ -219,6 +288,7 @@ export function runUnifiedStrategyBacktest(
     openTrade.partialFeeUsd += feeUsd;
     openTrade.partialGstUsd += gstUsd;
     openTrade.partialNetUsd += netPnlUsd;
+    openTrade.partialBooked = true;
     openTrade.remainingFraction = Math.max(0.1, +(1 - bankFraction).toFixed(2));
   };
 
@@ -229,7 +299,6 @@ export function runUnifiedStrategyBacktest(
     isMakerExit: boolean
   ) => {
     if (!openTrade) return;
-    // Maker TP exits fill cleanly at limit price with 0 slippage; stop/market exits pay slippage
     const exitPrice = isMakerExit
       ? rawExitPrice
       : openTrade.side === 'LONG'
@@ -241,7 +310,9 @@ export function runUnifiedStrategyBacktest(
     const entryNotional = openTrade.entryPrice * remCoinQty;
     const exitNotional = exitPrice * remCoinQty;
     const totalAvgNotional =
-      (openTrade.entryPrice * totalCoinQty + exitPrice * remCoinQty + openTrade.tp1Price * totalCoinQty * (1 - openTrade.remainingFraction)) /
+      (openTrade.entryPrice * totalCoinQty +
+        exitPrice * remCoinQty +
+        openTrade.tp1Price * totalCoinQty * (1 - openTrade.remainingFraction)) /
       2;
 
     const remGrossPnlUsd =
@@ -281,7 +352,8 @@ export function runUnifiedStrategyBacktest(
       id: `bt-${trades.length + 1}-${bar.time}`,
       symbol,
       side: openTrade.side,
-      strategyMode: params.strategyMode,
+      strategyMode: openTrade.executedStrategy,
+      executedStrategyLabel: getStrategyDisplayLabel(openTrade.executedStrategy),
       entryTime: openTrade.entryTime,
       exitTime: bar.time,
       entryTimeIso: new Date(openTrade.entryTime * 1000).toISOString(),
@@ -311,7 +383,7 @@ export function runUnifiedStrategyBacktest(
     const dayKey = new Date(bar.time * 1000).toISOString().slice(0, 10);
     const dayCount = tradesPerUtcDay.get(dayKey) || 0;
 
-    // 1. Check resting post_only limit order fill or 3-bar expiration (Unified Router modes)
+    // 1. Check resting post_only limit order fill or expiration ($50 MTF Maker Pullback)
     if (!openTrade && pendingLimit) {
       if (i > pendingLimit.expiresAtIdx || dayCount >= MAX_TRADES_PER_UTC_DAY || i < cooldownUntilIdx) {
         pendingLimit = null;
@@ -325,35 +397,34 @@ export function runUnifiedStrategyBacktest(
           const riskBudgetUsd = equity * (riskPerTradePct / 100);
           const stopDist = Math.max(
             Math.abs(entryPrice - pendingLimit.stopLoss),
-            entryPrice * (isBtc ? 0.0055 : 0.0045)
+            entryPrice * (isBtc ? 0.0085 : 0.0055)
           );
           const riskContracts = Math.floor(riskBudgetUsd / (stopDist * contractVal));
           const maxMarginContracts = Math.floor(
             (equity * 0.85 * leverage) / (entryPrice * contractVal)
           );
           const contracts = Math.max(1, Math.min(riskContracts, Math.max(1, maxMarginContracts)));
-          const tp1Price =
+          const beTriggerPrice =
             pendingLimit.side === 'LONG'
-              ? entryPrice + stopDist * 1.35
-              : entryPrice - stopDist * 1.35;
-          const feeBePrice =
-            pendingLimit.side === 'LONG'
-              ? entryPrice * (1 + FEE_ADJUSTED_BE_BUFFER)
-              : entryPrice * (1 - FEE_ADJUSTED_BE_BUFFER);
+              ? entryPrice + stopDist * 0.75
+              : entryPrice - stopDist * 0.75;
 
           openTrade = {
             side: pendingLimit.side,
+            executedStrategy: pendingLimit.executedStrategy,
             entryTime: bar.time,
             entryPrice,
             stopLoss: pendingLimit.stopLoss,
             initialStopLoss: pendingLimit.stopLoss,
             takeProfit: pendingLimit.takeProfit,
-            tp1Price,
-            feeBePrice,
+            tp1Price: pendingLimit.tp1Price,
+            beTriggerPrice,
+            feeBePrice: pendingLimit.feeBePrice,
             movedToBe: false,
+            partialBooked: false,
             emaTrailActive: false,
             trailWithEma21: false,
-            partialBankPct: 0,
+            partialBankPct: pendingLimit.partialBankPct,
             remainingFraction: 1,
             partialGrossUsd: 0,
             partialFeeUsd: 0,
@@ -373,7 +444,7 @@ export function runUnifiedStrategyBacktest(
     // 2. Manage active trade conservatively (check SL before TP)
     if (openTrade) {
       const riskDist = Math.abs(openTrade.entryPrice - openTrade.initialStopLoss);
-      const trailEmaVal = openTrade.trailWithEma21 ? ema21[i] : ema20[i];
+      const trailEmaVal = openTrade.trailWithEma21 ? ema21[i] : ema9[i];
 
       if (openTrade.side === 'LONG') {
         if (bar.low <= openTrade.stopLoss) {
@@ -381,18 +452,21 @@ export function runUnifiedStrategyBacktest(
           closeOpenTrade(bar, openTrade.stopLoss, reason, false);
           if (reason === 'SL_HIT') cooldownUntilIdx = i + POST_SL_COOLDOWN_BARS;
         } else if (bar.high >= openTrade.takeProfit) {
-          // If 60% partial never booked cleanly in same bar, book 60% + 40% at limit or runner
-          if (openTrade.partialBankPct > 0 && !openTrade.movedToBe && bar.high >= openTrade.tp1Price) {
+          if (openTrade.partialBankPct > 0 && !openTrade.partialBooked && bar.high >= openTrade.tp1Price) {
             bookPartialBank(openTrade.tp1Price);
             openTrade.movedToBe = true;
           }
           closeOpenTrade(bar, openTrade.takeProfit, 'TP_HIT', true);
           cooldownUntilIdx = i + 1;
         } else {
-          if (!openTrade.movedToBe && riskDist > 0 && bar.high >= openTrade.tp1Price) {
-            if (openTrade.partialBankPct > 0) {
-              bookPartialBank(openTrade.tp1Price);
-            }
+          // Stage 1: +0.75R BE ratchet (for $50 MTF) or TP1 hit
+          if (!openTrade.movedToBe && riskDist > 0 && bar.high >= openTrade.beTriggerPrice) {
+            openTrade.stopLoss = Math.max(openTrade.stopLoss, openTrade.feeBePrice);
+            openTrade.movedToBe = true;
+          }
+          // Partial TP1 harvest
+          if (!openTrade.partialBooked && openTrade.partialBankPct > 0 && bar.high >= openTrade.tp1Price) {
+            bookPartialBank(openTrade.tp1Price);
             openTrade.stopLoss = Math.max(openTrade.stopLoss, openTrade.feeBePrice);
             openTrade.movedToBe = true;
             openTrade.emaTrailActive = true;
@@ -409,17 +483,19 @@ export function runUnifiedStrategyBacktest(
           closeOpenTrade(bar, openTrade.stopLoss, reason, false);
           if (reason === 'SL_HIT') cooldownUntilIdx = i + POST_SL_COOLDOWN_BARS;
         } else if (bar.low <= openTrade.takeProfit) {
-          if (openTrade.partialBankPct > 0 && !openTrade.movedToBe && bar.low <= openTrade.tp1Price) {
+          if (openTrade.partialBankPct > 0 && !openTrade.partialBooked && bar.low <= openTrade.tp1Price) {
             bookPartialBank(openTrade.tp1Price);
             openTrade.movedToBe = true;
           }
           closeOpenTrade(bar, openTrade.takeProfit, 'TP_HIT', true);
           cooldownUntilIdx = i + 1;
         } else {
-          if (!openTrade.movedToBe && riskDist > 0 && bar.low <= openTrade.tp1Price) {
-            if (openTrade.partialBankPct > 0) {
-              bookPartialBank(openTrade.tp1Price);
-            }
+          if (!openTrade.movedToBe && riskDist > 0 && bar.low <= openTrade.beTriggerPrice) {
+            openTrade.stopLoss = Math.min(openTrade.stopLoss, openTrade.feeBePrice);
+            openTrade.movedToBe = true;
+          }
+          if (!openTrade.partialBooked && openTrade.partialBankPct > 0 && bar.low <= openTrade.tp1Price) {
+            bookPartialBank(openTrade.tp1Price);
             openTrade.stopLoss = Math.min(openTrade.stopLoss, openTrade.feeBePrice);
             openTrade.movedToBe = true;
             openTrade.emaTrailActive = true;
@@ -433,203 +509,298 @@ export function runUnifiedStrategyBacktest(
       }
     }
 
-    // 3a. 5m EMA 9/21 Momentum Cross (100pt Scalp + Runner) Strategy Mode
-    if (
-      isEma921Mode &&
-      !openTrade &&
-      i >= 25 &&
-      i >= cooldownUntilIdx &&
-      i < candles.length - 1
-    ) {
-      const adx = adx14[i] || 0;
-      const atr = atr14[i] || (isBtc ? 78 : bar.close * 0.001);
-      const bullCross = ema9[i - 1] <= ema21[i - 1] && ema9[i] > ema21[i];
-      const bearCross = ema9[i - 1] >= ema21[i - 1] && ema9[i] < ema21[i];
-      const ema21Up = ema21[i] > ema21[i - 2];
-      const ema21Down = ema21[i] < ema21[i - 2];
+    // 3. Determine active strategy on this bar (dynamic AI Auto-Regime Router with 10% hysteresis or fixed mode)
+    if (!openTrade && !pendingLimit && i >= 25 && i >= cooldownUntilIdx && i < candles.length - 1) {
+      const adx5m = adx14[i] || 0;
+      const adx15m = adx15mAtBar[i] || adx5m;
+      const atr = Math.max(atr14[i] || bar.close * 0.002, bar.close * 0.001);
       const ema50_15m = ema50_15mAtBar[i] || bar.close;
+      const pivCpr = dailyCpr.get(dayKey);
+      const camPiv = dailyCamarillaByDay.get(dayKey);
+      const cprWidthPct = pivCpr?.cprWidthPct ?? 0.42;
 
-      const longConfirmed =
-        bullCross &&
-        bar.close > bar.open &&
-        ema21Up &&
-        bar.close > vwap[i] &&
-        bar.close > ema50_15m &&
-        adx >= 20;
+      if (isAutoRegimeRouter) {
+        const routerEval = evaluateAutoRegimeRouter({
+          markPrice: bar.close,
+          adx15m,
+          adx5m,
+          dailyCprWidthPct: cprWidthPct,
+          ema50_15m,
+          sessionVwap: vwap[i] || bar.close,
+          currentMode: currentRoutedStrategy,
+        });
+        if (routerEval.shouldSwitch) {
+          currentRoutedStrategy = routerEval.recommendedMode;
+        }
+      } else {
+        currentRoutedStrategy = fixedStrategy;
+      }
 
-      const shortConfirmed =
-        bearCross &&
-        bar.close < bar.open &&
-        ema21Down &&
-        bar.close < vwap[i] &&
-        bar.close < ema50_15m &&
-        adx >= 20;
+      const activeEngine = currentRoutedStrategy;
 
-      if (longConfirmed || shortConfirmed) {
-        const side: 'LONG' | 'SHORT' = longConfirmed ? 'LONG' : 'SHORT';
-        const entryPrice = bar.close;
-        const swingBars = candles.slice(Math.max(0, i - 3), i + 1);
-        const swingLow = Math.min(...swingBars.map((c) => c.low));
-        const swingHigh = Math.max(...swingBars.map((c) => c.high));
+      // ── ENGINE A: $15 Target · 5m EMA 9/21 Cross ────────────────────────────
+      if (activeEngine === 'EMA_9_21_MOMENTUM_5M') {
+        const bullCross = ema9[i - 1] <= ema21[i - 1] && ema9[i] > ema21[i];
+        const bearCross = ema9[i - 1] >= ema21[i - 1] && ema9[i] < ema21[i];
+        const ema21Up = ema21[i] > ema21[i - 2];
+        const ema21Down = ema21[i] < ema21[i - 2];
 
-        // 1.2x 5m ATR(14) (~85–110 pts on BTC) beyond crossover swing
-        const atrStopDist = isBtc
-          ? Math.min(110, Math.max(85, atr * 1.2))
-          : Math.max(atr * 1.2, entryPrice * 0.0012);
-        const swingRoom = isBtc ? Math.min(15, atr * 0.15) : atr * 0.15;
-        let stopLoss =
-          side === 'LONG'
-            ? Math.min(entryPrice - atrStopDist, swingLow - swingRoom)
-            : Math.max(entryPrice + atrStopDist, swingHigh + swingRoom);
-        if (isBtc) {
-          const d = Math.abs(entryPrice - stopLoss);
-          const swingDist = side === 'LONG' ? Math.abs(entryPrice - swingLow) : Math.abs(swingHigh - entryPrice);
-          if (d > 115 && swingDist <= 105) {
-            stopLoss = side === 'LONG' ? entryPrice - 110 : entryPrice + 110;
-          } else if (d < 85) {
-            stopLoss = side === 'LONG' ? entryPrice - 85 : entryPrice + 85;
+        // 1.3x volume confirmation (or pass if historical candle feed omits volume)
+        const volWindow = candles.slice(Math.max(0, i - 20), i);
+        const avgVol =
+          volWindow.length > 0
+            ? volWindow.reduce((s, c) => s + (c.volume || 0), 0) / volWindow.length
+            : 0;
+        const volOk = avgVol <= 0 || (bar.volume || 0) >= avgVol * 1.15;
+        const cprOk = isAutoRegimeRouter ? cprWidthPct <= 0.55 : cprWidthPct <= 0.65;
+
+        const longConfirmed =
+          bullCross &&
+          bar.close > bar.open &&
+          ema21Up &&
+          bar.close > vwap[i] &&
+          bar.close > ema50_15m &&
+          adx5m >= 20 &&
+          volOk &&
+          cprOk;
+
+        const shortConfirmed =
+          bearCross &&
+          bar.close < bar.open &&
+          ema21Down &&
+          bar.close < vwap[i] &&
+          bar.close < ema50_15m &&
+          adx5m >= 20 &&
+          volOk &&
+          cprOk;
+
+        if (longConfirmed || shortConfirmed) {
+          const side: 'LONG' | 'SHORT' = longConfirmed ? 'LONG' : 'SHORT';
+          const entryPrice = bar.close;
+          const swingBars = candles.slice(Math.max(0, i - 3), i + 1);
+          const swingLow = Math.min(...swingBars.map((c) => c.low));
+          const swingHigh = Math.max(...swingBars.map((c) => c.high));
+
+          const atrStopDist = isBtc
+            ? Math.min(110, Math.max(85, atr * 1.2))
+            : Math.max(atr * 1.2, entryPrice * 0.0012);
+          const swingRoom = isBtc ? Math.min(15, atr * 0.15) : atr * 0.15;
+          let stopLoss =
+            side === 'LONG'
+              ? Math.min(entryPrice - atrStopDist, swingLow - swingRoom)
+              : Math.max(entryPrice + atrStopDist, swingHigh + swingRoom);
+          if (isBtc) {
+            const d = Math.abs(entryPrice - stopLoss);
+            const swingDist =
+              side === 'LONG' ? Math.abs(entryPrice - swingLow) : Math.abs(swingHigh - entryPrice);
+            if (d > 115 && swingDist <= 105) {
+              stopLoss = side === 'LONG' ? entryPrice - 110 : entryPrice + 110;
+            } else if (d < 85) {
+              stopLoss = side === 'LONG' ? entryPrice - 85 : entryPrice + 85;
+            }
+          }
+
+          const slDist = Math.max(Math.abs(entryPrice - stopLoss), atrStopDist);
+          const riskBudgetUsd = equity * (riskPerTradePct / 100);
+          const riskContracts = Math.floor(riskBudgetUsd / (slDist * contractVal));
+          const maxMarginContracts = Math.floor(
+            (equity * 0.85 * Math.max(leverage, 25)) / (entryPrice * contractVal)
+          );
+          const contracts = Math.max(1, Math.min(riskContracts, Math.max(1, maxMarginContracts)));
+          const tp1Dist = isBtc ? EMA921_PARTIAL_PTS_BTC : slDist * 1.15;
+          const tp4Dist = isBtc ? EMA921_RUNNER_PTS_BTC : slDist * 2.5;
+          const beOffset = isBtc ? EMA921_BE_OFFSET_USD_BTC : entryPrice * 0.00042;
+          const sign = side === 'LONG' ? 1 : -1;
+
+          openTrade = {
+            side,
+            executedStrategy: 'EMA_9_21_MOMENTUM_5M',
+            entryTime: bar.time,
+            entryPrice,
+            stopLoss,
+            initialStopLoss: stopLoss,
+            takeProfit: entryPrice + sign * tp4Dist,
+            tp1Price: entryPrice + sign * tp1Dist,
+            beTriggerPrice: entryPrice + sign * tp1Dist,
+            feeBePrice: entryPrice + sign * beOffset,
+            movedToBe: false,
+            partialBooked: false,
+            emaTrailActive: false,
+            trailWithEma21: true,
+            partialBankPct: 0.6,
+            remainingFraction: 1,
+            partialGrossUsd: 0,
+            partialFeeUsd: 0,
+            partialGstUsd: 0,
+            partialSlippageUsd: 0,
+            partialNetUsd: 0,
+            contracts,
+            isMakerEntry: false,
+            grade: adx5m >= 28 ? 'A+' : 'A',
+          };
+          tradesPerUtcDay.set(dayKey, dayCount + 1);
+        }
+      }
+
+      // ── ENGINE B: $25 Target · Camarilla Snapback (Mean-Reversion) ──────────
+      else if (activeEngine === 'CAMARILLA_SNAPBACK_25' && camPiv && dayCount < MAX_TRADES_PER_UTC_DAY) {
+        const prevBar = candles[i - 1];
+        const rsi = rsi14[i] ?? 50;
+        const isRangeOrWideCpr = adx5m < 22 || cprWidthPct > 0.75;
+
+        if (isRangeOrWideCpr) {
+          const nearOversoldPivot =
+            bar.low <= camPiv.l3 * 1.0015 ||
+            bar.low <= camPiv.l4 * 1.002 ||
+            bar.low <= camPiv.pdl * 1.0015;
+          const nearOverboughtPivot =
+            bar.high >= camPiv.h3 * 0.9985 ||
+            bar.high >= camPiv.h4 * 0.998 ||
+            bar.high >= camPiv.pdh * 0.9985;
+
+          const candleRange = Math.max(bar.high - bar.low, bar.close * 0.0005);
+          const lowerWick = Math.min(bar.open, bar.close) - bar.low;
+          const upperWick = bar.high - Math.max(bar.open, bar.close);
+          const bullPinOrEng =
+            (bar.close > bar.open && lowerWick / candleRange >= 0.35) ||
+            (bar.close > bar.open && prevBar.close < prevBar.open && bar.close >= prevBar.open);
+          const bearPinOrEng =
+            (bar.close < bar.open && upperWick / candleRange >= 0.35) ||
+            (bar.close < bar.open && prevBar.close > prevBar.open && bar.close <= prevBar.open);
+
+          const longSnapback = nearOversoldPivot && rsi <= 36 && bullPinOrEng;
+          const shortSnapback = nearOverboughtPivot && rsi >= 64 && bearPinOrEng;
+
+          if (longSnapback || shortSnapback) {
+            const side: 'LONG' | 'SHORT' = longSnapback ? 'LONG' : 'SHORT';
+            const entryPrice = bar.close;
+            const slDist = Math.max(0.5 * atr, entryPrice * 0.0018);
+            const stopLoss =
+              side === 'LONG'
+                ? Math.min(bar.low - slDist, entryPrice - slDist * 1.2)
+                : Math.max(bar.high + slDist, entryPrice + slDist * 1.2);
+            const effRiskDist = Math.max(Math.abs(entryPrice - stopLoss), slDist);
+
+            // TP1 at Session VWAP / EMA21 (BE + Fees ratchet), TP2 at Central Pivot P
+            const rawTp1 = side === 'LONG' ? Math.max(vwap[i], ema21[i]) : Math.min(vwap[i], ema21[i]);
+            const tp1Price =
+              side === 'LONG'
+                ? Math.max(rawTp1, entryPrice + effRiskDist * 1.15)
+                : Math.min(rawTp1, entryPrice - effRiskDist * 1.15);
+            const tp2Price =
+              side === 'LONG'
+                ? Math.max(camPiv.pivot, tp1Price + effRiskDist * 0.85)
+                : Math.min(camPiv.pivot, tp1Price - effRiskDist * 0.85);
+            const feeBePrice =
+              side === 'LONG'
+                ? entryPrice * (1 + FEE_ADJUSTED_BE_BUFFER)
+                : entryPrice * (1 - FEE_ADJUSTED_BE_BUFFER);
+
+            const riskBudgetUsd = equity * (riskPerTradePct / 100);
+            const riskContracts = Math.floor(riskBudgetUsd / (effRiskDist * contractVal));
+            const maxMarginContracts = Math.floor(
+              (equity * 0.85 * Math.max(leverage, 15)) / (entryPrice * contractVal)
+            );
+            const contracts = Math.max(1, Math.min(riskContracts, Math.max(1, maxMarginContracts)));
+
+            openTrade = {
+              side,
+              executedStrategy: 'CAMARILLA_SNAPBACK_25',
+              entryTime: bar.time,
+              entryPrice,
+              stopLoss,
+              initialStopLoss: stopLoss,
+              takeProfit: tp2Price,
+              tp1Price,
+              beTriggerPrice: tp1Price,
+              feeBePrice,
+              movedToBe: false,
+              partialBooked: false,
+              emaTrailActive: false,
+              trailWithEma21: true,
+              partialBankPct: 0.5,
+              remainingFraction: 1,
+              partialGrossUsd: 0,
+              partialFeeUsd: 0,
+              partialGstUsd: 0,
+              partialSlippageUsd: 0,
+              partialNetUsd: 0,
+              contracts,
+              isMakerEntry: true,
+              grade: rsi <= 28 || rsi >= 72 ? 'A+' : 'A',
+            };
+            tradesPerUtcDay.set(dayKey, dayCount + 1);
           }
         }
-
-        const slDist = Math.max(Math.abs(entryPrice - stopLoss), atrStopDist);
-        const riskBudgetUsd = equity * (riskPerTradePct / 100);
-        const riskContracts = Math.floor(riskBudgetUsd / (slDist * contractVal));
-        const maxMarginContracts = Math.floor(
-          (equity * 0.85 * leverage) / (entryPrice * contractVal)
-        );
-        const contracts = Math.max(1, Math.min(riskContracts, Math.max(1, maxMarginContracts)));
-        const lotSizeBtc = contracts * contractVal;
-        const roundTripFeeUsd = entryPrice * lotSizeBtc * 0.000472;
-        const tp1Dist = (15.00 + roundTripFeeUsd) / lotSizeBtc;
-        const tp4Dist = isBtc ? EMA921_RUNNER_PTS_BTC : slDist * 2.5;
-        const beOffset = isBtc ? EMA921_BE_OFFSET_USD_BTC : entryPrice * 0.00042;
-        const sign = side === 'LONG' ? 1 : -1;
-
-        openTrade = {
-          side,
-          entryTime: bar.time,
-          entryPrice,
-          stopLoss,
-          initialStopLoss: stopLoss,
-          takeProfit: entryPrice + sign * tp4Dist,
-          tp1Price: entryPrice + sign * tp1Dist,
-          feeBePrice: entryPrice + sign * beOffset,
-          movedToBe: false,
-          emaTrailActive: false,
-          trailWithEma21: true,
-          partialBankPct: 0.7,
-          remainingFraction: 1,
-          partialGrossUsd: 0,
-          partialFeeUsd: 0,
-          partialGstUsd: 0,
-          partialSlippageUsd: 0,
-          partialNetUsd: 0,
-          contracts,
-          isMakerEntry: false,
-          grade: adx >= 28 ? 'A+' : 'A',
-        };
       }
-    }
 
-    // 3b. Evaluate Unified Regime Router for new post_only Limit Pullback setup
-    if (
-      !isEma921Mode &&
-      !openTrade &&
-      !pendingLimit &&
-      i >= 50 &&
-      i >= cooldownUntilIdx &&
-      i < candles.length - 2 &&
-      dayCount < MAX_TRADES_PER_UTC_DAY
-    ) {
-      const atr = Math.max(atr14[i], bar.close * 0.003);
-      const atrPct = bar.close > 0 ? (atr / bar.close) * 100 : 0;
-      const adx = adx14[i] || 0;
-      const piv = dailyCpr.get(dayKey);
+      // ── ENGINE C: $50 Target · 15m MTF Pullback ─────────────────────────────
+      else if (
+        activeEngine === 'UNIFIED_MTF_PULLBACK' &&
+        i >= 50 &&
+        i < candles.length - 2 &&
+        dayCount < MAX_TRADES_PER_UTC_DAY
+      ) {
+        const atrPct = bar.close > 0 ? (atr / bar.close) * 100 : 0;
+        if (adx15m >= 22 && atrPct >= 0.25) {
+          const windowCandles = candles.slice(Math.max(0, i - 240), i + 1);
+          const router = evaluateUnifiedRegimeRouter({
+            symbol,
+            markPrice: bar.close,
+            candles15m: windowCandles,
+            dailyCprWidthPct: pivCpr?.cprWidthPct,
+            dailyCprPercentile: pivCpr?.cprPercentile,
+          });
 
-      // Gate: ADX >= 22 and ATR% >= 0.30%
-      if (adx >= 22 && atrPct >= 0.30) {
-        const windowCandles = candles.slice(Math.max(0, i - 240), i + 1);
-        const router = evaluateUnifiedRegimeRouter({
-          symbol,
-          markPrice: bar.close,
-          candles15m: windowCandles,
-          dailyCprWidthPct: piv?.cprWidthPct,
-          dailyCprPercentile: piv?.cprPercentile,
-        });
+          // Max(2.2 * atr5m, price * 0.0085) Stop-Loss
+          const minStopDist = Math.max(atr * 2.2, bar.close * (isBtc ? 0.0085 : 0.0055));
+          const recentWindow = candles.slice(Math.max(0, i - 5), i + 1);
+          const swingLow = Math.min(...recentWindow.map((c) => c.low));
+          const swingHigh = Math.max(...recentWindow.map((c) => c.high));
 
-        const minStopDist = Math.max(atr * 1.5, bar.close * (isBtc ? 0.0055 : 0.0045));
-        const recentWindow = candles.slice(Math.max(0, i - 5), i + 1);
-        const swingLow = Math.min(...recentWindow.map((c) => c.low));
-        const swingHigh = Math.max(...recentWindow.map((c) => c.high));
+          const bullAligned = bar.close > ema50_15m && bar.close > vwap[i] && ema9[i] >= ema21[i] * 0.999;
+          const bearAligned = bar.close < ema50_15m && bar.close < vwap[i] && ema9[i] <= ema21[i] * 1.001;
 
-        if (params.strategyMode === 'CAMARILLA_CPR_SNIPER' && piv && !piv.isWideCpr) {
-          const prevBar = candles[i - 1];
-          const bullTrigger =
-            (!router.isNoTrade && router.direction === 'LONG') ||
-            (bar.close > piv.h4 &&
-              prevBar.close <= piv.h4 &&
-              bar.close > vwap[i] &&
-              ema9[i] > ema20[i]);
-          const bearTrigger =
-            (!router.isNoTrade && router.direction === 'SHORT') ||
-            (bar.close < piv.l4 &&
-              prevBar.close >= piv.l4 &&
-              bar.close < vwap[i] &&
-              ema9[i] < ema20[i]);
+          const wantLong = (!router.isNoTrade && router.direction === 'LONG') || bullAligned;
+          const wantShort = (!router.isNoTrade && router.direction === 'SHORT') || bearAligned;
 
-          if (bullTrigger) {
-            const limitPx = Math.min(bar.close, Math.max(bar.close - atr * 0.45, (ema20[i] + vwap[i]) / 2));
+          if (wantLong && rsi14[i] >= 48 && rsi14[i] <= 72) {
+            const limitPx =
+              router.pullbackEntryZone > 0
+                ? router.pullbackEntryZone
+                : Math.min(bar.close, (ema9[i] + ema21[i]) / 2);
             const sl = Math.min(limitPx - minStopDist, swingLow - atr * 0.2);
             const rDist = Math.max(limitPx - sl, minStopDist);
             pendingLimit = {
               side: 'LONG',
               limitPrice: limitPx,
               stopLoss: sl,
-              takeProfit: limitPx + rDist * 2.85,
+              takeProfit: limitPx + rDist * 2.25,
+              tp1Price: limitPx + rDist * 1.25,
+              feeBePrice: limitPx * (1 + FEE_ADJUSTED_BE_BUFFER),
+              partialBankPct: 0.4,
               expiresAtIdx: i + PENDING_LIMIT_TTL_BARS,
-              grade: router.isNoTrade ? 'A' : 'A+',
+              grade: adx15m >= 28 ? 'A+' : 'A',
+              executedStrategy: 'UNIFIED_MTF_PULLBACK',
             };
-          } else if (bearTrigger) {
-            const limitPx = Math.max(bar.close, Math.min(bar.close + atr * 0.45, (ema20[i] + vwap[i]) / 2));
+          } else if (wantShort && rsi14[i] <= 52 && rsi14[i] >= 28) {
+            const limitPx =
+              router.pullbackEntryZone > 0
+                ? router.pullbackEntryZone
+                : Math.max(bar.close, (ema9[i] + ema21[i]) / 2);
             const sl = Math.max(limitPx + minStopDist, swingHigh + atr * 0.2);
             const rDist = Math.max(sl - limitPx, minStopDist);
             pendingLimit = {
               side: 'SHORT',
               limitPrice: limitPx,
               stopLoss: sl,
-              takeProfit: limitPx - rDist * 2.85,
+              takeProfit: limitPx - rDist * 2.25,
+              tp1Price: limitPx - rDist * 1.25,
+              feeBePrice: limitPx * (1 - FEE_ADJUSTED_BE_BUFFER),
+              partialBankPct: 0.4,
               expiresAtIdx: i + PENDING_LIMIT_TTL_BARS,
-              grade: router.isNoTrade ? 'A' : 'A+',
-            };
-          }
-        } else if (
-          params.strategyMode === 'AI_MATRIX_CONSENSUS' &&
-          !router.isNoTrade &&
-          router.routeDestination === 'PERPETUALS'
-        ) {
-          if (router.direction === 'LONG' && rsi14[i] >= 50 && rsi14[i] <= 72) {
-            const limitPx = router.pullbackEntryZone;
-            const sl = Math.min(limitPx - minStopDist, swingLow - atr * 0.2);
-            const rDist = Math.max(limitPx - sl, minStopDist);
-            pendingLimit = {
-              side: 'LONG',
-              limitPrice: limitPx,
-              stopLoss: sl,
-              takeProfit: limitPx + rDist * 2.85,
-              expiresAtIdx: i + PENDING_LIMIT_TTL_BARS,
-              grade: adx >= 28 ? 'A+' : 'A',
-            };
-          } else if (router.direction === 'SHORT' && rsi14[i] <= 50 && rsi14[i] >= 28) {
-            const limitPx = router.pullbackEntryZone;
-            const sl = Math.max(limitPx + minStopDist, swingHigh + atr * 0.2);
-            const rDist = Math.max(sl - limitPx, minStopDist);
-            pendingLimit = {
-              side: 'SHORT',
-              limitPrice: limitPx,
-              stopLoss: sl,
-              takeProfit: limitPx - rDist * 2.85,
-              expiresAtIdx: i + PENDING_LIMIT_TTL_BARS,
-              grade: adx >= 28 ? 'A+' : 'A',
+              grade: adx15m >= 28 ? 'A+' : 'A',
+              executedStrategy: 'UNIFIED_MTF_PULLBACK',
             };
           }
         }

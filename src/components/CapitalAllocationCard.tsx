@@ -1,143 +1,273 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Sliders,
   DollarSign,
   Percent,
   Plus,
   Minus,
-  Zap,
   ShieldCheck,
   AlertTriangle,
   Layers,
-  Sparkles,
-  TrendingUp,
-  Info,
   CheckCircle2,
+  RotateCcw,
+  Shield,
 } from 'lucide-react';
-import { useCapitalAllocation, SizingMethod } from '../context/CapitalAllocationContext';
+import { useCapitalAllocation } from '../context/CapitalAllocationContext';
+import { usePortfolio } from '../context/PortfolioContext';
 import { calculateSniperFriction } from '../utils/frictionUtils';
+import {
+  SUPPORTED_PERP_PAIRS,
+  getPairSpec,
+  normalizePairSpecKey,
+  computePairCoinQty,
+  formatPairPrice,
+} from '../utils/pairSpecs';
 
 export interface CapitalAllocationCardProps {
   availableBalance?: number;
+  totalEquity?: number;
   markPrice?: number;
+  markets?: Record<string, { markPrice?: number }>;
   selectedSymbol?: string;
   leverage?: number;
+  activeStopLossDistance?: number;
   className?: string;
 }
 
+const FIXED_CONTRACT_PRESETS = [1, 5, 10, 25, 50, 100] as const;
+const RISK_PCT_PRESETS = [0.5, 1.0, 1.5, 2.0, 3.0] as const;
+
+const FALLBACK_PAIR_PRICES: Record<string, number> = {
+  BTCUSD: 81702.5,
+  PAXGUSD: 3756.0,
+  ETHUSD: 2200.0,
+  SOLUSD: 145.0,
+  XRPUSD: 2.15,
+  AVAXUSD: 18.5,
+  DOGEUSD: 0.17,
+};
+
+function resolvePairMarkPrice(
+  pair: string,
+  markets?: Record<string, { markPrice?: number }>,
+  propMarkPrice?: number,
+  propSelectedSymbol?: string
+): number {
+  const canonical = normalizePairSpecKey(pair);
+  const usdtKey = `${canonical}T`;
+  const fromMarkets =
+    Number(markets?.[usdtKey]?.markPrice) ||
+    Number(markets?.[canonical]?.markPrice) ||
+    Number(markets?.[canonical.replace(/USD$/, '')]?.markPrice) ||
+    0;
+  if (fromMarkets > 0) return fromMarkets;
+  if (
+    propMarkPrice &&
+    propMarkPrice > 0 &&
+    propSelectedSymbol &&
+    normalizePairSpecKey(propSelectedSymbol) === canonical
+  ) {
+    return propMarkPrice;
+  }
+  return FALLBACK_PAIR_PRICES[canonical] || 100;
+}
+
 export const CapitalAllocationCard: React.FC<CapitalAllocationCardProps> = ({
-  availableBalance = 1000,
-  markPrice = 81702.50,
-  selectedSymbol = 'BTCUSDT',
+  availableBalance,
+  totalEquity,
+  markPrice,
+  markets,
+  selectedSymbol = 'BTCUSD',
   leverage: propLeverage,
+  activeStopLossDistance,
   className = '',
 }) => {
   const {
-    sizingMethod,
-    lotSizingMode,
-    fixedLot,
-    defaultLotSize,
+    capitalAllocationMode,
+    allocationMode,
+    lotSizeByPair,
     fixedRiskUsd,
     equityPercent,
     maxRiskPerTradePct,
     maxDailyLossPct,
     leverage: contextLeverage,
     lastServerSyncAt,
-    setSizingMethod,
-    setFixedLot,
+    setAllocationMode,
+    setPairFixedContracts,
+    getPairFixedContracts,
+    resetToAutoRiskMargin,
+    resolveEffectiveContractsForPair,
     setFixedRiskUsd,
     setEquityPercent,
-    getContractUnitValue,
-    getContractsCount,
-    resolveSafeExecutionLot,
-    calculateLotSize,
-    getMarginRequirement,
-    getPointValue,
-    autoFitLotToMaxMargin,
+    setMaxRiskPerTradePct,
   } = useCapitalAllocation();
 
+  const {
+    usdInrRate,
+    positions,
+    availableBalance: portfolioAvailBal,
+    availableMargin: portfolioAvailMargin,
+    totalEquity: portfolioTotalEquity,
+  } = usePortfolio();
+
+  const [selectedPair, setSelectedPair] = useState<string>(() =>
+    normalizePairSpecKey(selectedSymbol || 'BTCUSD')
+  );
   const [notificationMsg, setNotificationMsg] = useState<string | null>(null);
 
+  const fxRate = Number.isFinite(usdInrRate) && usdInrRate > 0 ? usdInrRate : 85;
   const activeLeverage = propLeverage || contextLeverage || 10;
-  const activeLot = calculateLotSize(selectedSymbol, markPrice, undefined, availableBalance, activeLeverage);
-  const contractUnit = getContractUnitValue(selectedSymbol);
-  const activeContracts = getContractsCount(selectedSymbol, activeLot);
-  const safeCheck = resolveSafeExecutionLot({
-    symbol: selectedSymbol,
-    markPrice,
-    availableBalance,
-    totalEquity: availableBalance,
-    leverage: activeLeverage,
-  });
-  const requiredMargin = getMarginRequirement(activeLot, markPrice, activeLeverage);
-  const pointValue = getPointValue(activeLot);
-  const notionalValue = activeLot * markPrice;
+
+  const liveAvailableMargin =
+    typeof availableBalance === 'number' && availableBalance > 0
+      ? availableBalance
+      : portfolioAvailMargin > 0
+      ? portfolioAvailMargin
+      : portfolioAvailBal > 0
+      ? portfolioAvailBal
+      : 135.95;
+
+  const liveTotalEquity =
+    typeof totalEquity === 'number' && totalEquity > 0
+      ? Math.max(totalEquity, liveAvailableMargin)
+      : portfolioTotalEquity > 0
+      ? Math.max(portfolioTotalEquity, liveAvailableMargin)
+      : liveAvailableMargin;
+
+  const pairSpec = getPairSpec(selectedPair);
+  const pairMarkPrice = useMemo(
+    () => resolvePairMarkPrice(selectedPair, markets, markPrice, selectedSymbol),
+    [selectedPair, markets, markPrice, selectedSymbol]
+  );
+
+  const matchingPosition = positions?.find(
+    (p) =>
+      normalizePairSpecKey(String(p.product_symbol || p.symbol || '')) === selectedPair &&
+      Number(p.stopLoss) > 0 &&
+      Number(p.entryPrice) > 0
+  );
+
+  const derivedSlDistance =
+    typeof activeStopLossDistance === 'number' &&
+    activeStopLossDistance > 0 &&
+    normalizePairSpecKey(selectedSymbol) === selectedPair
+      ? activeStopLossDistance
+      : matchingPosition && matchingPosition.stopLoss && matchingPosition.entryPrice
+      ? Math.abs(Number(matchingPosition.entryPrice) - Number(matchingPosition.stopLoss))
+      : pairMarkPrice * 0.005;
+
+  const activeSlPct = pairMarkPrice > 0 ? (derivedSlDistance / pairMarkPrice) * 100 : 0.5;
+  const isLivePositionSl = Boolean(matchingPosition && matchingPosition.stopLoss);
+
+  const isFixedLotsMode =
+    capitalAllocationMode === 'fixed_lots' || allocationMode === 'fixed_lots';
+  const isRiskMarginPrimary = !isFixedLotsMode && allocationMode === 'risk_margin';
+  const isRiskUsdSubMode = !isFixedLotsMode && allocationMode === 'risk_usd';
+  const isEquityPctSubMode = !isFixedLotsMode && allocationMode === 'risk_pct';
+
+  const sized = useMemo(
+    () =>
+      resolveEffectiveContractsForPair({
+        pair: selectedPair,
+        availableMarginUsd: liveAvailableMargin,
+        availableEquityUsd: liveTotalEquity,
+        markPrice: pairMarkPrice,
+        slDistanceUsd: derivedSlDistance,
+        leverage: activeLeverage,
+      }),
+    [
+      resolveEffectiveContractsForPair,
+      selectedPair,
+      liveAvailableMargin,
+      liveTotalEquity,
+      pairMarkPrice,
+      derivedSlDistance,
+      activeLeverage,
+    ]
+  );
+
+  const savedPairContracts = getPairFixedContracts(selectedPair);
+  const activeContracts = sized.effectiveContracts;
+  const activeCoinQty = sized.coinQty;
+  const requiredMargin = sized.requiredMarginUsd;
+  const notionalValue = sized.notionalUsd;
+  const estimatedSlRiskUsd = sized.projectedRiskUsd;
+  const estimatedSlRiskInr = +(estimatedSlRiskUsd * fxRate).toFixed(0);
+  const utilizationPct = sized.marginUtilPct;
+  const isMarginExceeded = requiredMargin > liveAvailableMargin || utilizationPct > 100;
 
   const friction = calculateSniperFriction({
-    entryPrice: markPrice,
+    entryPrice: pairMarkPrice,
     direction: 'LONG',
-    lotSize: activeLot,
+    lotSize: activeCoinQty,
     isTaker: true,
   });
 
-  // Margin utilization percentage with color thresholds (<50% Green, 50-80% Amber, >80% Red)
-  const utilizationPct = availableBalance > 0 ? (requiredMargin / availableBalance) * 100 : 0;
-  const isMarginExceeded = requiredMargin > availableBalance || utilizationPct > 100;
-  const isHighUtilization = utilizationPct > 80;
-  const isMediumUtilization = utilizationPct >= 50 && utilizationPct <= 80;
-
-  const cleanSym = selectedSymbol.replace('USDT', '').replace('USD', '') || 'BTC';
-
-  const handleAutoFit = () => {
-    autoFitLotToMaxMargin(availableBalance, markPrice, activeLeverage);
-    setNotificationMsg('Lot size automatically calibrated to 90% available margin limit.');
-    setTimeout(() => setNotificationMsg(null), 3500);
+  const flashNotice = (msg: string) => {
+    setNotificationMsg(msg);
+    setTimeout(() => setNotificationMsg(null), 3200);
   };
 
-  const lotPresets = [0.01, 0.05, 0.10, 0.25, 0.50, 1.0];
-  const riskPresets = [25, 50, 100, 200, 250, 500];
+  const handleStepPairContracts = (delta: number) => {
+    const next = Math.max(1, Math.min(10000, Math.round(savedPairContracts + delta)));
+    setPairFixedContracts(selectedPair, next);
+  };
+
+  const handleResetToAuto = () => {
+    resetToAutoRiskMargin();
+    flashNotice('Switched to Auto Risk-Margin (Default) — dynamic sizing synced to config.json.');
+  };
+
+  const riskUsdPresets = [15, 25, 50, 100, 200, 500];
   const equityPresets = [1, 2, 5, 10, 15, 25];
 
   return (
     <div
       className={`panel-delta p-4 sm:p-5 space-y-4 font-mono-numbers relative overflow-hidden ${className}`}
     >
-      {/* Background cyber accent glow */}
-      <div className="absolute top-0 right-0 w-80 h-40 bg-cyan-500/5 rounded-full blur-3xl pointer-events-none -mr-20 -mt-20" />
-
       {/* Card Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/80 relative z-10">
-        <div className="flex items-center gap-2.5">
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-950 via-slate-900 to-blue-950 border border-cyan-500/40 flex items-center justify-center text-cyan-400 shrink-0 shadow-[0_0_12px_rgba(6,182,212,0.2)]">
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-slate-900 border border-slate-700/80 flex items-center justify-center text-cyan-400 shrink-0">
             <Sliders className="w-4 h-4 text-cyan-300" />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <h3 className="panel-delta-title text-white">
                 Global Capital Sizing &amp; Lot Configuration
               </h3>
-              <span className="badge-delta badge-delta-armed">
-                MODE: RISK-SCALED
+              <span
+                className={`badge-delta ${
+                  isFixedLotsMode ? 'badge-delta-paper' : 'badge-delta-live'
+                }`}
+              >
+                {isFixedLotsMode
+                  ? `FIXED OVERRIDE · ${selectedPair}`
+                  : isEquityPctSubMode
+                  ? 'AUTO RISK-MARGIN · % EQUITY'
+                  : isRiskUsdSubMode
+                  ? 'AUTO RISK-MARGIN · $ RISK'
+                  : 'AUTO RISK-MARGIN (DEFAULT)'}
               </span>
-              <span className="badge-delta badge-delta-standby">
-                {activeLot.toFixed(3)} {cleanSym} · {activeContracts} CTS
+              <span className="badge-delta badge-delta-standby tabular-nums">
+                {activeContracts} cts ({activeCoinQty} {pairSpec.baseAsset})
               </span>
               {lastServerSyncAt && (
-                <span className="badge-delta badge-delta-live text-[10px]">
+                <span className="badge-delta badge-delta-armed text-[10px]">
                   CONFIG.JSON SYNCED
                 </span>
               )}
             </div>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              Single source of truth for Camarilla Sniper, Trading Desk, Options Lab &amp; AI Command (1 ct = {contractUnit} {cleanSym} · Max Risk {maxRiskPerTradePct}% · Daily Loss {maxDailyLossPct}%)
+              Single source of truth for Cockpit, 4-Stage Profit Ladder &amp; 24/7 Auto-Pilot · {selectedPair} (1 ct = {pairSpec.contractSize} {pairSpec.baseAsset} · Max Risk {maxRiskPerTradePct}% · Daily Loss {maxDailyLossPct}%)
             </p>
           </div>
         </div>
 
         {/* Live Active Margin Badge */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <div
-            className={`badge-delta ${
+            className={`badge-delta tabular-nums ${
               utilizationPct > 80
                 ? 'badge-delta-danger'
                 : utilizationPct >= 50
@@ -152,8 +282,8 @@ export const CapitalAllocationCard: React.FC<CapitalAllocationCardProps> = ({
             )}
             <span>
               {isMarginExceeded
-                ? 'MARGIN EXCEEDED'
-                : `${utilizationPct.toFixed(1)}% MARGIN UTILIZATION`}
+                ? `MARGIN DEFICIT (${utilizationPct.toFixed(1)}%)`
+                : `${utilizationPct.toFixed(1)}% MARGIN UTIL`}
             </span>
           </div>
         </div>
@@ -167,53 +297,173 @@ export const CapitalAllocationCard: React.FC<CapitalAllocationCardProps> = ({
       )}
 
       {/* Sizing Mode Tabs & Active Controls Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 relative z-10">
-        {/* Left Column: Mode Tabs & Dynamic Inputs */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        {/* Left Column: Mode Tabs, Pair Selector & Dynamic Inputs */}
         <div className="lg:col-span-7 space-y-4">
-          {/* Sizing Mode Tabs */}
+          {/* Mode Tabs */}
           <div>
-            <label className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-2">
-              Capital Allocation Mode:
-            </label>
-            <div className="grid grid-cols-2 gap-2 p-1.5 bg-slate-950/90 rounded-xl border border-slate-800">
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <label className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+                Capital Allocation Mode
+              </label>
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="capital-pair-select"
+                  className="text-[10px] font-bold text-slate-400 uppercase tracking-wider"
+                >
+                  Pair:
+                </label>
+                <select
+                  id="capital-pair-select"
+                  value={selectedPair}
+                  onChange={(e) => setSelectedPair(normalizePairSpecKey(e.target.value))}
+                  className="h-7 bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-md px-2 text-xs text-white font-semibold focus:outline-none cursor-pointer"
+                >
+                  {SUPPORTED_PERP_PAIRS.map((p) => {
+                    const spec = getPairSpec(p);
+                    const savedCts = lotSizeByPair?.[p] ?? 10;
+                    return (
+                      <option key={p} value={p}>
+                        {p} ({spec.contractSize} {spec.baseAsset}/ct{isFixedLotsMode ? ` · ${savedCts} cts` : ''})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1.5 bg-slate-950 rounded-xl border border-slate-800">
               <button
                 type="button"
-                onClick={() => setSizingMethod('FIXED_RISK')}
-                className={`btn-delta w-full ${
-                  sizingMethod !== 'EQUITY_PERCENT' ? 'btn-toggle-active' : 'btn-secondary'
+                onClick={() => setAllocationMode('risk_margin')}
+                className={`btn-delta w-full whitespace-nowrap text-xs ${
+                  isRiskMarginPrimary ? 'btn-toggle-active' : 'btn-secondary'
                 }`}
               >
-                <DollarSign className="w-3.5 h-3.5 text-emerald-400" />
+                <Shield className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>Auto Risk-Margin</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setAllocationMode('risk_usd')}
+                className={`btn-delta w-full whitespace-nowrap text-xs ${
+                  isRiskUsdSubMode ? 'btn-toggle-active' : 'btn-secondary'
+                }`}
+              >
+                <DollarSign className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
                 <span>$ Risk</span>
               </button>
 
               <button
                 type="button"
-                onClick={() => setSizingMethod('EQUITY_PERCENT')}
-                className={`btn-delta w-full ${
-                  sizingMethod === 'EQUITY_PERCENT' ? 'btn-toggle-active' : 'btn-secondary'
+                onClick={() => setAllocationMode('risk_pct')}
+                className={`btn-delta w-full whitespace-nowrap text-xs ${
+                  isEquityPctSubMode ? 'btn-toggle-active' : 'btn-secondary'
                 }`}
               >
-                <Percent className="w-3.5 h-3.5 text-purple-400" />
+                <Percent className="w-3.5 h-3.5 text-purple-400 shrink-0" />
                 <span>% Equity</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setAllocationMode('fixed_lots')}
+                className={`btn-delta w-full whitespace-nowrap text-xs ${
+                  isFixedLotsMode ? 'btn-toggle-active' : 'btn-secondary'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>Fixed Lots</span>
               </button>
             </div>
           </div>
 
-          {/* Risk Dollar Amount Configuration */}
-          {sizingMethod !== 'EQUITY_PERCENT' && (
+          {/* Mode 0 (Default): Auto Risk-Margin Dynamic Sizing */}
+          {isRiskMarginPrimary && (
+            <div className="p-3.5 bg-slate-950/70 border border-emerald-500/30 rounded-xl space-y-3">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-slate-200 font-bold">
+                  Max Risk per Trade (% of Equity) · ≤ 50% Green Margin Cap
+                </span>
+                <span className="text-emerald-400 font-bold text-sm tabular-nums shrink-0">
+                  {maxRiskPerTradePct.toFixed(2)}% Risk → {sized.effectiveContracts} cts
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 text-[11px] bg-slate-900/80 border border-slate-800 rounded-lg p-2.5 tabular-nums">
+                <div>
+                  <div className="text-[10px] text-slate-400 uppercase">Risk Limit</div>
+                  <div className="text-white font-bold mt-0.5">{sized.riskContracts} cts</div>
+                  <div className="text-[10px] text-slate-500">
+                    ${(liveTotalEquity * (maxRiskPerTradePct / 100)).toFixed(2)} max SL
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-400 uppercase">50% Margin Cap</div>
+                  <div className="text-white font-bold mt-0.5">{sized.marginContracts} cts</div>
+                  <div className="text-[10px] text-slate-500">
+                    ≤ ${(liveAvailableMargin * 0.5).toFixed(2)} @ {activeLeverage}x
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-emerald-400 uppercase">Safe Effective</div>
+                  <div className="text-emerald-300 font-bold mt-0.5">
+                    {sized.effectiveContracts} cts
+                  </div>
+                  <div className="text-[10px] text-slate-400">
+                    {sized.coinQty} {pairSpec.baseAsset}
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block mb-1.5">
+                  Max Risk Per Trade Presets:
+                </span>
+                <div className="grid grid-cols-5 gap-1.5">
+                  {RISK_PCT_PRESETS.map((pct) => {
+                    const isSelected = Math.abs(maxRiskPerTradePct - pct) < 0.01;
+                    return (
+                      <button
+                        key={pct}
+                        type="button"
+                        onClick={() => setMaxRiskPerTradePct(pct)}
+                        className={`btn-delta-sm w-full tabular-nums ${
+                          isSelected ? 'btn-toggle-active' : 'btn-secondary'
+                        }`}
+                      >
+                        {pct.toFixed(1)}%
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Automatically computes safe contracts across all 7 pairs using live Delta India available margin (${liveAvailableMargin.toFixed(2)}), equity (${liveTotalEquity.toFixed(2)}), {activeLeverage}x leverage, and {selectedPair} tick/contract specs.
+              </p>
+            </div>
+          )}
+
+          {/* Sub-Mode 1: Risk Dollar Amount (synced with <= 50% margin cap) */}
+          {isRiskUsdSubMode && (
             <div className="p-3.5 bg-slate-950/70 border border-slate-800/80 rounded-xl space-y-3">
               <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-300 font-bold">Maximum Dollar Risk per Trade:</span>
-                <span className="text-emerald-400 font-bold text-sm">${fixedRiskUsd.toFixed(2)}</span>
+                <span className="text-slate-300 font-bold">
+                  Maximum Dollar Risk per Trade (≤ 50% Margin Cap):
+                </span>
+                <span className="text-cyan-400 font-bold text-sm tabular-nums">
+                  ${fixedRiskUsd.toFixed(2)} → {sized.effectiveContracts} cts
+                </span>
               </div>
 
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setFixedRiskUsd(Math.max(5, fixedRiskUsd - 10))}
+                  onClick={() => setFixedRiskUsd(Math.max(5, fixedRiskUsd - 5))}
                   className="btn-delta btn-secondary w-9 px-0 shrink-0"
-                  title="Decrease $10"
+                  title="Decrease $5"
                 >
                   <Minus className="w-4 h-4 text-slate-300" />
                 </button>
@@ -225,19 +475,19 @@ export const CapitalAllocationCard: React.FC<CapitalAllocationCardProps> = ({
                     min="5"
                     max="5000"
                     value={fixedRiskUsd}
-                    onChange={(e) => setFixedRiskUsd(Math.max(5, parseFloat(e.target.value) || 50))}
-                    className="w-full h-9 bg-slate-900/90 border border-slate-700 focus:border-emerald-400 rounded-lg px-4 text-center text-white font-bold text-sm focus:outline-none transition"
+                    onChange={(e) => setFixedRiskUsd(Math.max(5, parseFloat(e.target.value) || 25))}
+                    className="w-full h-9 bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-lg px-4 text-center text-white font-bold text-sm focus:outline-none transition tabular-nums"
                   />
-                  <span className="absolute right-3 top-2 text-xs text-emerald-400 pointer-events-none font-bold">
+                  <span className="absolute right-3 top-2 text-xs text-cyan-400 pointer-events-none font-bold">
                     USD ($)
                   </span>
                 </div>
 
                 <button
                   type="button"
-                  onClick={() => setFixedRiskUsd(fixedRiskUsd + 10)}
+                  onClick={() => setFixedRiskUsd(fixedRiskUsd + 5)}
                   className="btn-delta btn-secondary w-9 px-0 shrink-0"
-                  title="Increase $10"
+                  title="Increase $5"
                 >
                   <Plus className="w-4 h-4 text-slate-300" />
                 </button>
@@ -248,14 +498,14 @@ export const CapitalAllocationCard: React.FC<CapitalAllocationCardProps> = ({
                   Risk Presets ($):
                 </span>
                 <div className="grid grid-cols-6 gap-1.5">
-                  {riskPresets.map((val) => {
+                  {riskUsdPresets.map((val) => {
                     const isSelected = fixedRiskUsd === val;
                     return (
                       <button
                         key={val}
                         type="button"
                         onClick={() => setFixedRiskUsd(val)}
-                        className={`btn-delta-sm w-full ${
+                        className={`btn-delta-sm w-full tabular-nums ${
                           isSelected ? 'btn-toggle-active' : 'btn-secondary'
                         }`}
                       >
@@ -268,25 +518,27 @@ export const CapitalAllocationCard: React.FC<CapitalAllocationCardProps> = ({
             </div>
           )}
 
-          {/* Mode 3: Percentage of Equity */}
-          {sizingMethod === 'EQUITY_PERCENT' && (
+          {/* Sub-Mode 2: Percentage of Equity (synced with <= 50% margin cap) */}
+          {isEquityPctSubMode && (
             <div className="p-3.5 bg-slate-950/70 border border-slate-800/80 rounded-xl space-y-3">
               <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-300 font-bold">Margin Allocation (% of Equity):</span>
-                <span className="text-purple-300 font-bold text-sm">{equityPercent}%</span>
+                <span className="text-slate-300 font-bold">
+                  Margin Allocation (% of Equity, ≤ 50% Cap):
+                </span>
+                <span className="text-purple-300 font-bold text-sm tabular-nums">
+                  {equityPercent}% → {sized.effectiveContracts} cts
+                </span>
               </div>
 
-              <div className="space-y-2">
-                <input
-                  type="range"
-                  min="0.5"
-                  max="30"
-                  step="0.5"
-                  value={equityPercent}
-                  onChange={(e) => setEquityPercent(parseFloat(e.target.value))}
-                  className="w-full accent-purple-400 cursor-pointer h-2 bg-slate-800 rounded-lg"
-                />
-              </div>
+              <input
+                type="range"
+                min="0.5"
+                max="50"
+                step="0.5"
+                value={Math.min(50, equityPercent)}
+                onChange={(e) => setEquityPercent(parseFloat(e.target.value))}
+                className="w-full accent-purple-400 cursor-pointer h-2 bg-slate-800 rounded-lg"
+              />
 
               <div>
                 <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block mb-1.5">
@@ -300,7 +552,7 @@ export const CapitalAllocationCard: React.FC<CapitalAllocationCardProps> = ({
                         key={val}
                         type="button"
                         onClick={() => setEquityPercent(val)}
-                        className={`btn-delta-sm w-full ${
+                        className={`btn-delta-sm w-full tabular-nums ${
                           isSelected ? 'btn-toggle-active' : 'btn-secondary'
                         }`}
                       >
@@ -312,40 +564,164 @@ export const CapitalAllocationCard: React.FC<CapitalAllocationCardProps> = ({
               </div>
             </div>
           )}
+
+          {/* Mode 3 (Optional Override): Per-Pair Fixed Lots in Integer Contracts */}
+          {isFixedLotsMode && (
+            <div className="p-3.5 bg-slate-950/70 border border-amber-500/35 rounded-xl space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-slate-200 font-bold">
+                  Manual Fixed Contracts Override ({selectedPair}):
+                </span>
+                <span className="text-amber-300 font-bold text-sm tabular-nums shrink-0">
+                  {savedPairContracts} cts ({computePairCoinQty(savedPairContracts, selectedPair)} {pairSpec.baseAsset})
+                </span>
+              </div>
+
+              {/* Explicit Per-Pair Selector + Reset Button Row */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label
+                    htmlFor="fixed-lot-pair-dropdown"
+                    className="block text-[10px] text-slate-400 font-bold uppercase tracking-wider mb-1"
+                  >
+                    Select Pair to Override
+                  </label>
+                  <select
+                    id="fixed-lot-pair-dropdown"
+                    value={selectedPair}
+                    onChange={(e) => setSelectedPair(normalizePairSpecKey(e.target.value))}
+                    className="w-full h-9 bg-slate-900 border border-amber-500/40 focus:border-amber-400 rounded-lg px-2.5 text-xs text-white font-semibold focus:outline-none cursor-pointer"
+                  >
+                    {SUPPORTED_PERP_PAIRS.map((p) => {
+                      const sp = getPairSpec(p);
+                      const cts = lotSizeByPair?.[p] ?? 10;
+                      const qty = computePairCoinQty(cts, p);
+                      return (
+                        <option key={p} value={p}>
+                          {p} — {cts} cts ({qty} {sp.baseAsset})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] text-slate-400 font-bold uppercase tracking-wider mb-1">
+                    Integer Contracts (1 ct = {pairSpec.contractSize} {pairSpec.baseAsset})
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleStepPairContracts(savedPairContracts <= 10 ? -1 : -5)}
+                      className="btn-delta btn-secondary w-9 h-9 px-0 shrink-0"
+                      title="Decrease contracts"
+                    >
+                      <Minus className="w-4 h-4 text-slate-300" />
+                    </button>
+
+                    <div className="relative flex-1">
+                      <input
+                        type="number"
+                        step="1"
+                        min="1"
+                        max="10000"
+                        value={savedPairContracts}
+                        onChange={(e) => {
+                          const parsed = parseInt(e.target.value, 10);
+                          if (Number.isFinite(parsed) && parsed >= 1) {
+                            setPairFixedContracts(selectedPair, parsed);
+                          }
+                        }}
+                        className="w-full h-9 bg-slate-900 border border-amber-500/50 focus:border-amber-400 rounded-lg pl-3 pr-12 text-center text-white font-bold text-sm focus:outline-none transition tabular-nums"
+                      />
+                      <span className="absolute right-2.5 top-2.5 text-[11px] text-amber-300 pointer-events-none font-bold">
+                        cts
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => handleStepPairContracts(savedPairContracts < 10 ? 1 : 5)}
+                      className="btn-delta btn-secondary w-9 h-9 px-0 shrink-0"
+                      title="Increase contracts"
+                    >
+                      <Plus className="w-4 h-4 text-slate-300" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block mb-1.5">
+                  Quick {selectedPair} Contract Presets:
+                </span>
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+                  {FIXED_CONTRACT_PRESETS.map((cts) => {
+                    const isSelected = savedPairContracts === cts;
+                    const coinEq = computePairCoinQty(cts, selectedPair);
+                    return (
+                      <button
+                        key={cts}
+                        type="button"
+                        onClick={() => {
+                          setPairFixedContracts(selectedPair, cts);
+                          flashNotice(`Saved ${selectedPair} Fixed Override: ${cts} cts (${coinEq} ${pairSpec.baseAsset}).`);
+                        }}
+                        className={`btn-delta-sm w-full px-1.5 text-[10px] whitespace-nowrap tabular-nums ${
+                          isSelected ? 'btn-toggle-active' : 'btn-secondary'
+                        }`}
+                        title={`${cts} contracts = ${coinEq} ${pairSpec.baseAsset}`}
+                      >
+                        {cts} cts
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-2">
+                <span className="text-[10px] text-slate-400">
+                  Auto Risk-Margin recommended for {selectedPair}: <strong className="text-emerald-400 tabular-nums">{Math.max(1, Math.min(sized.riskContracts, sized.marginContracts))} cts</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleResetToAuto}
+                  className="btn-delta-sm btn-primary whitespace-nowrap text-[10px] uppercase tracking-wider"
+                >
+                  <RotateCcw className="w-3 h-3 shrink-0" />
+                  <span>Reset to Auto Risk-Margin</span>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* Right Column: Telemetry, Calculations & Utilization Gauge */}
+        {/* Right Column: Live Pair Telemetry, Formula Limits & Margin Gauge */}
         <div className="lg:col-span-5 bg-slate-950/80 border border-slate-800/90 rounded-xl p-4 flex flex-col justify-between space-y-3.5">
           <div className="space-y-3">
             <div className="flex items-center justify-between pb-2 border-b border-slate-800/70">
               <span className="panel-delta-title text-slate-300">
-                Telemetry &amp; Calculations
+                {selectedPair} Live Telemetry
               </span>
-              <span className="badge-delta badge-delta-armed">
+              <span className="badge-delta badge-delta-armed tabular-nums">
                 {activeLeverage}x LEVERAGE
               </span>
             </div>
 
-            {/* Calculations List */}
-            <div className="space-y-2 text-xs">
+            <div className="space-y-2 text-xs tabular-nums">
               <div className="flex items-center justify-between">
-                <span className="text-slate-400 text-[11px]">Mark Price:</span>
+                <span className="text-slate-400 text-[11px]">Mark Price ({selectedPair}):</span>
                 <span className="text-white font-bold">
-                  ${markPrice.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  ${formatPairPrice(pairMarkPrice, selectedPair)}
                 </span>
               </div>
 
               <div className="flex items-center justify-between">
-                <span className="text-slate-400 text-[11px]">Delta Contracts ({contractUnit} {cleanSym}/ct):</span>
-                <span className="text-amber-300 font-bold">
-                  {activeContracts} cts ({activeLot.toFixed(3)} {cleanSym})
+                <span className="text-slate-400 text-[11px]">
+                  Effective Size ({pairSpec.contractSize} {pairSpec.baseAsset}/ct):
                 </span>
-              </div>
-
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400 text-[11px]">Point Value (ΔP):</span>
-                <span className="text-cyan-300 font-bold">
-                  ${pointValue.toFixed(3)} / pt
+                <span className="text-emerald-300 font-bold">
+                  {activeContracts} cts ({activeCoinQty} {pairSpec.baseAsset})
                 </span>
               </div>
 
@@ -360,25 +736,43 @@ export const CapitalAllocationCard: React.FC<CapitalAllocationCardProps> = ({
                 <span className="text-slate-400 text-[11px]">Required Margin:</span>
                 <span
                   className={`font-bold ${
-                    utilizationPct > 80 ? 'text-rose-400' : utilizationPct >= 50 ? 'text-amber-400' : 'text-emerald-400'
+                    utilizationPct > 80
+                      ? 'text-rose-400'
+                      : utilizationPct >= 50
+                      ? 'text-amber-400'
+                      : 'text-emerald-400'
                   }`}
                 >
                   ${requiredMargin.toFixed(2)}{' '}
-                  <span className="text-slate-500 font-normal">/ ${availableBalance.toFixed(2)}</span>
+                  <span className="text-slate-500 font-normal">
+                    / ${liveAvailableMargin.toFixed(2)}
+                  </span>
                 </span>
               </div>
 
-              {/* Margin Utilization Progress Bar Component (Used vs Available) */}
+              <div className="flex items-center justify-between">
+                <span
+                  className="text-slate-400 text-[11px]"
+                  title={`Estimated loss at active stop-loss distance (${activeSlPct.toFixed(2)}% / $${derivedSlDistance.toFixed(2)} move)`}
+                >
+                  Est. Stop-Loss Risk ({isLivePositionSl ? 'Live SL' : `${activeSlPct.toFixed(2)}% SL`}):
+                </span>
+                <span className="text-rose-400 font-bold">
+                  ${estimatedSlRiskUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}{' '}
+                  <span className="text-slate-400 text-[10px] font-normal">
+                    (₹{estimatedSlRiskInr.toLocaleString('en-IN')})
+                  </span>
+                </span>
+              </div>
+
+              {/* Margin Utilization Progress Bar (<50% Green, 50-80% Amber, >80% Red) */}
               <div className="space-y-1.5 py-1.5 px-2.5 rounded-lg bg-slate-900/60 border border-slate-800/80">
                 <div className="flex items-center justify-between text-[10px]">
-                  <span className="text-slate-400 font-bold uppercase tracking-wider flex items-center gap-1">
-                    <span>Margin Utilization:</span>
-                    <span className="text-slate-500 font-normal">
-                      (${requiredMargin.toFixed(2)} used / ${availableBalance.toFixed(2)} avail)
-                    </span>
+                  <span className="text-slate-400 font-bold uppercase tracking-wider">
+                    Margin Utilization
                   </span>
                   <span
-                    className={`font-bold font-mono px-1.5 py-0.5 rounded text-[10px] border ${
+                    className={`font-bold px-1.5 py-0.5 rounded text-[10px] border ${
                       utilizationPct > 80
                         ? 'text-rose-300 bg-rose-950/80 border-rose-700'
                         : utilizationPct >= 50
@@ -386,70 +780,70 @@ export const CapitalAllocationCard: React.FC<CapitalAllocationCardProps> = ({
                         : 'text-emerald-300 bg-emerald-950/80 border-emerald-700'
                     }`}
                   >
-                    {utilizationPct.toFixed(1)}% {utilizationPct > 80 ? (isMarginExceeded ? 'DEFICIT' : '>80% RED') : utilizationPct >= 50 ? '50–80% AMBER' : '<50% GREEN'}
+                    {utilizationPct.toFixed(1)}% {utilizationPct > 80 ? 'RED' : utilizationPct >= 50 ? 'AMBER' : 'GREEN ≤50%'}
                   </span>
                 </div>
 
-                {/* Color-Coded Progress Track: Green (<50%), Amber (50-80%), Red (>80%) */}
-                <div className="w-full bg-slate-950 border border-slate-800 rounded-full h-2.5 overflow-hidden p-0.5 relative">
+                <div className="w-full bg-slate-950 border border-slate-800 rounded-full h-2 overflow-hidden p-0.5">
                   <div
                     className={`h-full rounded-full transition-all duration-300 ${
                       utilizationPct > 80
-                        ? 'bg-rose-500 shadow-[0_0_10px_rgba(244,63,94,0.6)]'
+                        ? 'bg-rose-500'
                         : utilizationPct >= 50
-                        ? 'bg-amber-400 shadow-[0_0_10px_rgba(245,158,11,0.5)]'
-                        : 'bg-emerald-500 shadow-[0_0_10px_rgba(16,185,129,0.5)]'
+                        ? 'bg-amber-400'
+                        : 'bg-emerald-500'
                     }`}
                     style={{ width: `${Math.min(100, Math.max(utilizationPct > 0 ? 3 : 0, utilizationPct))}%` }}
                   />
                 </div>
 
-                {/* Color-Coded Threshold Scale */}
-                <div className="flex justify-between items-center text-[9px] font-mono text-slate-500 pt-0.5">
+                <div className="flex justify-between items-center text-[9px] text-slate-500 pt-0.5">
                   <span className={utilizationPct < 50 ? 'text-emerald-400 font-bold' : ''}>
-                    ● &lt;50% Green
+                    &lt;50% Green Cap
                   </span>
                   <span className={utilizationPct >= 50 && utilizationPct <= 80 ? 'text-amber-400 font-bold' : ''}>
-                    ● 50–80% Amber
+                    50–80% Amber
                   </span>
                   <span className={utilizationPct > 80 ? 'text-rose-400 font-bold' : ''}>
-                    ● &gt;80% Red
+                    &gt;80% Red
                   </span>
                 </div>
               </div>
 
               <div className="flex items-center justify-between pt-1 border-t border-slate-800/60">
-                <span className="text-slate-400 text-[11px]" title="Roundtrip Taker (0.05%) + 18% GST + 3 bps Slippage">Est. Friction Drag:</span>
+                <span className="text-slate-400 text-[11px]">Est. Friction Drag:</span>
                 <span className="text-amber-300 font-bold">
                   ${friction.totalFrictionUsd.toFixed(2)}{' '}
-                  <span className="text-slate-400 text-[10px] font-normal">(₹{friction.totalFrictionInr.toFixed(2)})</span>
-                </span>
-              </div>
-
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400 text-[11px]">Net Point Drag:</span>
-                <span className="text-cyan-300 font-mono font-bold">
-                  ±${friction.pointDrag.toFixed(2)} / pt
+                  <span className="text-slate-400 text-[10px] font-normal">
+                    (₹{friction.totalFrictionInr.toFixed(2)})
+                  </span>
                 </span>
               </div>
             </div>
           </div>
 
-          {/* Safety Action: Auto-fit Lot to Max Margin */}
+          {/* Bottom Safety Action */}
           <div className="pt-2 border-t border-slate-800/80">
-            <button
-              type="button"
-              onClick={handleAutoFit}
-              className={`btn-delta w-full uppercase tracking-wider ${
-                isMarginExceeded
-                  ? 'btn-danger animate-pulse'
-                  : 'btn-primary'
-              }`}
-              title="Clamp lot size to safely consume at most 90% of available margin balance"
-            >
-              <Zap className="w-4 h-4 shrink-0" />
-              <span>Auto-fit Lot to Max Margin (≤ 90% Bal)</span>
-            </button>
+            {isFixedLotsMode ? (
+              <button
+                type="button"
+                onClick={handleResetToAuto}
+                className={`btn-delta w-full uppercase tracking-wider text-xs ${
+                  isMarginExceeded ? 'btn-danger' : 'btn-primary'
+                }`}
+              >
+                <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                <span>Reset to Auto Risk-Margin (≤ 50% Cap)</span>
+              </button>
+            ) : (
+              <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-[11px] text-emerald-300">
+                <span className="flex items-center gap-1.5 font-semibold">
+                  <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>Auto Risk-Margin Governing All 7 Pairs</span>
+                </span>
+                <span className="font-bold tabular-nums">{sized.limitingFactor}</span>
+              </div>
+            )}
           </div>
         </div>
       </div>

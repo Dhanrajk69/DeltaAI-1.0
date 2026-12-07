@@ -16,6 +16,10 @@ import {
   ChevronDown,
   Award
 } from 'lucide-react';
+import { getPnlColorClass, resolveTradeOutcomeStatusBadge } from '../utils/formatters';
+import { computeStrategyTargetLadderLevels } from '../utils/profitLadder';
+import { useGlobalTrading, getSideColorClasses } from '../context/GlobalTradingContext';
+import { useControlState } from '../context/ControlStateContext';
 
 interface PositionsTableProps {
   positions: Position[];
@@ -43,6 +47,14 @@ export const PositionsTable: React.FC<PositionsTableProps> = ({
   currencyPrefix,
   exchangeRate,
 }) => {
+  const { getConfirmedStopLossForSymbol } = useGlobalTrading();
+  const { sniperStrategyMode } = useControlState();
+  const activeTableStrategyType =
+    sniperStrategyMode === 'EMA_9_21_MOMENTUM_5M'
+      ? 'PERP_MICRO_15'
+      : sniperStrategyMode === 'CAMARILLA_SNAPBACK_25'
+      ? 'PERP_CAMARILLA_25'
+      : 'PERP_STANDARD_50';
   const [activeTab, setActiveTab] = useState<'POSITIONS' | 'HISTORY'>('POSITIONS');
   const [closingId, setClosingId] = useState<string | null>(null);
   const [hedgingSymbol, setHedgingSymbol] = useState<string | null>(null);
@@ -115,24 +127,32 @@ export const PositionsTable: React.FC<PositionsTableProps> = ({
     setCountdown(sortIntervalSec);
   }, [rankingMode, columnSortKey, columnSortDir]);
 
-  // Periodic Auto-Sort Timer
+  // Periodic Auto-Sort Timer (ref-based countdown to avoid render-phase state updates)
+  const applySortRef = useRef(applySort);
+  applySortRef.current = applySort;
+  const countdownRef = useRef(sortIntervalSec);
+  useEffect(() => {
+    countdownRef.current = sortIntervalSec;
+  }, [sortIntervalSec]);
+
   useEffect(() => {
     if (!autoSortEnabled || positions.length <= 1) {
       return;
     }
 
     const timer = setInterval(() => {
-      setCountdown((prev) => {
-        if (prev <= 1) {
-          applySort();
-          return sortIntervalSec;
-        }
-        return prev - 1;
-      });
+      if (countdownRef.current <= 1) {
+        countdownRef.current = sortIntervalSec;
+        setCountdown(sortIntervalSec);
+        applySortRef.current();
+      } else {
+        countdownRef.current -= 1;
+        setCountdown(countdownRef.current);
+      }
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [autoSortEnabled, positions, sortComparator, sortIntervalSec]);
+  }, [autoSortEnabled, positions.length, sortIntervalSec]);
 
   // Keep rankedPositions values (markPrice, notionalUsd, unrealisedPnl) live-updated on every tick while preserving current rank order
   useEffect(() => {
@@ -281,8 +301,8 @@ export const PositionsTable: React.FC<PositionsTableProps> = ({
               <span className="text-slate-700">·</span>
               <span className="text-slate-300">
                 Net PnL:{' '}
-                <strong className={totalUnrealized >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
-                  {totalUnrealized >= 0 ? '+' : '-'}
+                <strong className={getPnlColorClass(totalUnrealized)}>
+                  {totalUnrealized > 0 ? '+' : totalUnrealized < 0 ? '-' : ''}
                   {currencyPrefix}
                   {Math.abs(totalUnrealized * exchangeRate).toLocaleString(undefined, {
                     minimumFractionDigits: 2,
@@ -449,11 +469,14 @@ export const PositionsTable: React.FC<PositionsTableProps> = ({
                     </div>
                   </div>
                   <div className="text-right">
-                    <div className="text-emerald-400 font-bold text-sm">
-                      +{currencyPrefix}{(topPerformer.unrealisedPnl * exchangeRate).toFixed(2)}
+                    <div className={`font-bold text-sm ${getPnlColorClass(topPerformer.unrealisedPnl)}`}>
+                      {topPerformer.unrealisedPnl > 0 ? '+' : topPerformer.unrealisedPnl < 0 ? '-' : ''}
+                      {currencyPrefix}
+                      {Math.abs(topPerformer.unrealisedPnl * exchangeRate).toFixed(2)}
                     </div>
-                    <div className="text-[10px] text-emerald-500">
-                      +{topPerformer.unrealisedPnlPercent.toFixed(2)}%
+                    <div className={`text-[10px] opacity-85 ${getPnlColorClass(topPerformer.unrealisedPnlPercent)}`}>
+                      {topPerformer.unrealisedPnlPercent > 0 ? '+' : topPerformer.unrealisedPnlPercent < 0 ? '-' : ''}
+                      {Math.abs(topPerformer.unrealisedPnlPercent).toFixed(2)}%
                     </div>
                   </div>
                 </div>
@@ -471,11 +494,14 @@ export const PositionsTable: React.FC<PositionsTableProps> = ({
                     </div>
                   </div>
                   <div className="text-right">
-                    <div className={highestRisk.unrealisedPnl >= 0 ? 'text-emerald-400 font-bold text-sm' : 'text-rose-400 font-bold text-sm'}>
-                      {highestRisk.unrealisedPnl >= 0 ? '+' : '-'}{currencyPrefix}{Math.abs(highestRisk.unrealisedPnl * exchangeRate).toFixed(2)}
+                    <div className={`font-bold text-sm ${getPnlColorClass(highestRisk.unrealisedPnl)}`}>
+                      {highestRisk.unrealisedPnl > 0 ? '+' : highestRisk.unrealisedPnl < 0 ? '-' : ''}
+                      {currencyPrefix}
+                      {Math.abs(highestRisk.unrealisedPnl * exchangeRate).toFixed(2)}
                     </div>
-                    <div className={highestRisk.unrealisedPnl >= 0 ? 'text-[10px] text-emerald-500' : 'text-[10px] text-rose-500'}>
-                      {highestRisk.unrealisedPnlPercent > 0 ? '+' : ''}{highestRisk.unrealisedPnlPercent.toFixed(2)}%
+                    <div className={`text-[10px] opacity-85 ${getPnlColorClass(highestRisk.unrealisedPnlPercent)}`}>
+                      {highestRisk.unrealisedPnlPercent > 0 ? '+' : highestRisk.unrealisedPnlPercent < 0 ? '-' : ''}
+                      {Math.abs(highestRisk.unrealisedPnlPercent).toFixed(2)}%
                     </div>
                   </div>
                 </div>
@@ -591,7 +617,7 @@ export const PositionsTable: React.FC<PositionsTableProps> = ({
                   <tbody className="divide-y divide-slate-800/60">
                     {rankedPositions.map((pos, index) => {
                       const isLong = pos.side === 'LONG';
-                      const isProfit = (pos.unrealisedPnl || 0) >= 0;
+                      const upnl = pos.unrealisedPnl || 0;
                       const isTopRanked = index === 0;
                       const posNotionalUsd =
                         Number.isFinite(pos.notionalUsd) && (pos.notionalUsd || 0) > 0
@@ -599,14 +625,35 @@ export const PositionsTable: React.FC<PositionsTableProps> = ({
                           : Math.abs((pos.size || 0) * (pos.markPrice || pos.entryPrice || 0));
 
                       const isOptionSymbol = /^(C|P)-/i.test(pos.symbol);
+                      const posContracts =
+                        Number(pos.contracts) > 0
+                          ? Math.round(Number(pos.contracts))
+                          : Math.max(1, Math.round(Math.abs(Number(pos.size || 0)) / 0.001));
+                      const posStrategyLevels = !isOptionSymbol
+                        ? computeStrategyTargetLadderLevels({
+                            side: isLong ? 'LONG' : 'SHORT',
+                            entryPrice: Number(pos.entryPrice || 0),
+                            contracts: posContracts,
+                            strategyType: activeTableStrategyType,
+                            usdInrRate: exchangeRate || 85,
+                          })
+                        : null;
                       const effectiveTp =
-                        pos.takeProfit && pos.takeProfit > 0
+                        !isOptionSymbol && posStrategyLevels
+                          ? posStrategyLevels.tp3
+                          : pos.takeProfit && pos.takeProfit > 0
                           ? pos.takeProfit
                           : isOptionSymbol
                           ? +(pos.entryPrice * (isLong ? 1.25 : 0.60)).toFixed(2)
                           : +(pos.entryPrice * (isLong ? 1.03 : 0.97)).toFixed(2);
+                      const confirmedSl = getConfirmedStopLossForSymbol(pos.rawSymbol || pos.symbol);
+                      const exchangeSl = Number(pos.exchangeStopLoss || 0);
                       const effectiveSl =
-                        pos.stopLoss && pos.stopLoss > 0
+                        confirmedSl && confirmedSl > 0
+                          ? confirmedSl
+                          : Number.isFinite(exchangeSl) && exchangeSl > 0
+                          ? exchangeSl
+                          : pos.stopLoss && pos.stopLoss > 0
                           ? pos.stopLoss
                           : isOptionSymbol
                           ? +(pos.entryPrice * (isLong ? 0.70 : 1.30)).toFixed(2)
@@ -644,9 +691,7 @@ export const PositionsTable: React.FC<PositionsTableProps> = ({
                           <td className="py-3 px-4">
                             <div className="flex items-center gap-1.5">
                               <span className="font-bold text-white tracking-wide">{pos.symbol}</span>
-                              <span className={`badge-delta ${
-                                isLong ? 'badge-delta-live' : 'badge-delta-danger'
-                              }`}>
+                              <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${getSideColorClasses(pos.side).badge}`}>
                                 {pos.side} {pos.leverage}x
                               </span>
                               {isTopRanked && (
@@ -714,16 +759,17 @@ export const PositionsTable: React.FC<PositionsTableProps> = ({
 
                           {/* Unrealised P&L */}
                           <td className="py-3 px-4 text-right">
-                            <div className={`font-bold text-sm ${isProfit ? 'text-emerald-400' : 'text-rose-400'}`}>
-                              {isProfit ? '+' : '-'}
+                            <div className={`font-bold text-sm ${getPnlColorClass(upnl)}`}>
+                              {upnl > 0 ? '+' : upnl < 0 ? '-' : ''}
                               {currencyPrefix}
-                              {Math.abs((pos.unrealisedPnl || 0) * exchangeRate).toLocaleString(undefined, {
+                              {Math.abs(upnl * exchangeRate).toLocaleString(undefined, {
                                 minimumFractionDigits: 2,
                                 maximumFractionDigits: 2,
                               })}
                             </div>
-                            <div className={`text-[10px] ${isProfit ? 'text-emerald-500' : 'text-rose-500'}`}>
-                              ({pos.unrealisedPnlPercent > 0 ? '+' : ''}{pos.unrealisedPnlPercent.toFixed(2)}%)
+                            <div className={`text-[10px] opacity-85 ${getPnlColorClass(pos.unrealisedPnlPercent)}`}>
+                              ({pos.unrealisedPnlPercent > 0 ? '+' : pos.unrealisedPnlPercent < 0 ? '-' : ''}
+                              {Math.abs(pos.unrealisedPnlPercent).toFixed(2)}%)
                             </div>
                           </td>
 
@@ -791,21 +837,29 @@ export const PositionsTable: React.FC<PositionsTableProps> = ({
                   <th className="py-2.5 px-4 font-medium text-right">Exit Price</th>
                   <th className="py-2.5 px-4 font-medium text-right">Realised P&L</th>
                   <th className="py-2.5 px-4 font-medium text-right">Return %</th>
+                  <th className="py-2.5 px-4 font-medium">Status</th>
                   <th className="py-2.5 px-4 font-medium text-right">Closed Timestamp</th>
                   <th className="py-2.5 px-4 font-medium text-right">Exit Reason</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60 font-mono-numbers">
                 {history.map((tr) => {
-                  const isProfit = tr.realisedPnl >= 0;
+                  const statusBadge = resolveTradeOutcomeStatusBadge(tr);
+                  const feeUsd = Math.abs(Number(tr.commission || 0));
+                  const netPnlUsd =
+                    statusBadge.isOpeningFill
+                      ? 0
+                      : tr.source === 'DELTA_FILL' && feeUsd > 0
+                      ? tr.realisedPnl - feeUsd
+                      : tr.realisedPnl;
+                  const pnlClass = statusBadge.isOpeningFill ? 'text-slate-500' : getPnlColorClass(netPnlUsd);
+                  const pctClass = statusBadge.isOpeningFill ? 'text-slate-500' : getPnlColorClass(tr.pnlPercent);
                   return (
                     <tr key={tr.id} className="hover:bg-slate-900/50 transition">
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-1.5">
                           <span className="font-bold text-white">{tr.symbol}</span>
-                          <span className={`text-[10px] font-bold px-1 rounded ${
-                            tr.side === 'LONG' ? 'text-emerald-400 bg-emerald-950/60' : 'text-rose-400 bg-rose-950/60'
-                          }`}>
+                          <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${getSideColorClasses(tr.side).badge}`}>
                             {tr.side}
                           </span>
                         </div>
@@ -817,16 +871,41 @@ export const PositionsTable: React.FC<PositionsTableProps> = ({
                         ${tr.entryPrice.toLocaleString(undefined, { minimumFractionDigits: 2 })}
                       </td>
                       <td className="py-3 px-4 text-right font-semibold text-white">
-                        ${tr.exitPrice.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                        {statusBadge.isOpeningFill
+                          ? '—'
+                          : `$${tr.exitPrice.toLocaleString(undefined, { minimumFractionDigits: 2 })}`}
                       </td>
                       <td className="py-3 px-4 text-right font-bold">
-                        <span className={isProfit ? 'text-emerald-400' : 'text-rose-400'}>
-                          {isProfit ? '+' : '-'}{currencyPrefix}{Math.abs(tr.realisedPnl * exchangeRate).toFixed(2)}
+                        <span className={pnlClass}>
+                          {statusBadge.isOpeningFill ? (
+                            '—'
+                          ) : (
+                            <>
+                              {netPnlUsd > 0 ? '+' : netPnlUsd < 0 ? '-' : ''}
+                              {currencyPrefix}
+                              {Math.abs(netPnlUsd * exchangeRate).toFixed(2)}
+                            </>
+                          )}
                         </span>
                       </td>
                       <td className="py-3 px-4 text-right font-bold">
-                        <span className={isProfit ? 'text-emerald-400' : 'text-rose-400'}>
-                          {isProfit ? '+' : ''}{tr.pnlPercent.toFixed(2)}%
+                        <span className={pctClass}>
+                          {statusBadge.isOpeningFill ? (
+                            '—'
+                          ) : (
+                            <>
+                              {tr.pnlPercent > 0 ? '+' : tr.pnlPercent < 0 ? '-' : ''}
+                              {Math.abs(tr.pnlPercent).toFixed(2)}%
+                            </>
+                          )}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${statusBadge.badgeClass}`}
+                        >
+                          <span className={`w-1.5 h-1.5 rounded-full ${statusBadge.dotClass}`} />
+                          <span>{statusBadge.label}</span>
                         </span>
                       </td>
                       <td className="py-3 px-4 text-right text-slate-400 text-[11px]">

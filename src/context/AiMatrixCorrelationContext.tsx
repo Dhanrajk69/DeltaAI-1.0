@@ -245,7 +245,7 @@ const INITIAL_RISK_CAP_PCT = 0.50; // Strict 0.50% account risk budget ($5.00 on
 const DAILY_DRAWDOWN_LIMIT_PCT = 1.50; // 1.50% daily loss circuit breaker
 const MAX_CONSECUTIVE_STOPOUTS = 2; // Hard lock on 2 consecutive stop-outs
 const MIN_REWARD_RISK_RATIO = 1.50; // Mandatory 1.50R minimum
-const MAX_CPR_CHOP_WIDTH_PCT = 0.35; // CPR width > 0.35% blocks breakout entries
+const MAX_CPR_CHOP_WIDTH_PCT = 0.75; // CPR width > 0.75% blocks breakout entries
 
 const AiMatrixCorrelationContext = createContext<AiMatrixCorrelationContextType | null>(null);
 
@@ -967,22 +967,6 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
         return prev;
       }
       return newAdjustments;
-    });
-
-    // Auto-alert once per stage trigger (15-minute deduplication cooldown)
-    Object.values(newAdjustments).forEach((adj) => {
-      const key = `${adj.positionId}_${adj.stage}`;
-      const lastSent = lastEvaluatedTimesRef.current[key] || 0;
-      if (Date.now() - lastSent > 15 * 60 * 1000) {
-        lastEvaluatedTimesRef.current[key] = Date.now();
-        if (onSendNotificationRef.current) {
-          onSendNotificationRef.current(
-            adj.headline || `Dynamic Risk Ratchet Stage ${adj.stage}`,
-            `${adj.symbol} reached +${adj.rMultiple}R. ${adj.reason}`,
-            'RISK'
-          );
-        }
-      }
     });
   }, [positions]);
 

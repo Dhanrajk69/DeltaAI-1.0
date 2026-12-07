@@ -5,16 +5,21 @@ import { getDailySessionAnchor } from '../utils/dailyAnchorUtils';
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { MarketTicker, TradingMode, SniperSignal, SniperActiveTrade, SniperLogEntry, SniperExposureMode, SniperScalpTier, AiAnalysisResult, SniperExecutionTriggerMode, SniperStrategyMode } from '../types';
 import { CamarillaPriceGauge } from './CamarillaPriceGauge';
-import { ProfitLadderDashdark } from './ProfitLadderDashdark';
+import { ProfitLadder } from './ProfitLadder';
 import { usePortfolio } from '../context/PortfolioContext';
 import { useAiMatrixCorrelation, evaluateLockedSignalValidity } from '../context/AiMatrixCorrelationContext';
 import { useCapitalAllocation } from '../context/CapitalAllocationContext';
 import { useLayoutPriority } from '../context/LayoutPriorityContext';
+import { useControlState } from '../context/ControlStateContext';
+import { useGlobalTrading, normalizePairKey, getPairSpec, roundPriceToPairTick, computePairCoinQty } from '../context/GlobalTradingContext';
+import { computeStrategyTargetLadderLevels } from '../utils/profitLadder';
+import { evaluateGate8DirectionalConfluence } from '../utils/gate8Confluence';
 import { CollapsibleTierPanel } from './CollapsibleTierPanel';
 import { BtcStrategyReportModal } from './BtcStrategyReportModal';
 import { 
   Crosshair, 
   Zap, 
+  Shield,
   ShieldCheck, 
   CheckCircle2, 
   TrendingUp, 
@@ -217,8 +222,8 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
   tradingMode,
   currentSignal,
   activeTrade: propActiveTrade,
-  isAutoSniperEnabled,
-  setIsAutoSniperEnabled,
+  isAutoSniperEnabled: _propAutoSniperEnabled,
+  setIsAutoSniperEnabled: _propSetIsAutoSniperEnabled,
   isExecuting,
   tradeLogs,
   onExecuteSniperTrade,
@@ -267,7 +272,15 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
   sniperStrategyMode = 'UNIFIED_MTF_PULLBACK',
   setSniperStrategyMode,
 }) => {
-  const isEma921Mode = (sniperStrategyMode || currentSignal.sniperStrategyMode) === 'EMA_9_21_MOMENTUM_5M';
+  const { autoPilotByPair, toggleAutoPilotForPair, autoHedgeTriggerR } = useGlobalTrading();
+  const canonicalSelectedPair = normalizePairKey(selectedSymbol);
+  const isAutoSniperEnabled = Boolean(autoPilotByPair[canonicalSelectedPair]);
+  const setIsAutoSniperEnabled = (val: boolean) => {
+    void toggleAutoPilotForPair(selectedSymbol, val);
+  };
+  const activeStrategyMode = sniperStrategyMode || currentSignal.sniperStrategyMode || 'UNIFIED_MTF_PULLBACK';
+  const isEma921Mode = activeStrategyMode === 'EMA_9_21_MOMENTUM_5M';
+  const isCamarilla25Mode = activeStrategyMode === 'CAMARILLA_SNAPBACK_25';
   const isPaper = tradingMode === 'PAPER';
   const isBypassActive = Boolean(isPaper && (bypassHtfFilter || currentSignal.riskChecks.bypassActive));
   const isLiveUnverified = tradingMode === 'LIVE' && !isLiveApiAuthenticated;
@@ -276,6 +289,15 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
     signalValidity: contextSignalValidity,
     refreshLockedSignal,
   } = useAiMatrixCorrelation();
+  const {
+    isHydrated,
+    allowCounterTrendScalps,
+    setAllowCounterTrendScalps,
+    autoHedgeShieldArmed,
+    autoRegimeEnabled,
+    setAutoRegimeEnabled,
+    toggleAuto,
+  } = useControlState();
   const {
     defaultLotSize,
     lotSizingMode,
@@ -409,14 +431,15 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
   // ═══════════════════════════════════════════════════════════
   const effectiveActiveTrade = useMemo(() => {
     if (isLiveUnverified) return null;
+    const normSelected = normalizePerpSymbol(selectedSymbol);
     if (
       propActiveTrade &&
       propActiveTrade.status !== 'CLOSED' &&
-      !['STOPPED_OUT', 'COMPLETED', 'REVERSED', 'TIME_EXIT'].includes(propActiveTrade.tradeStatus)
+      !['STOPPED_OUT', 'COMPLETED', 'REVERSED', 'TIME_EXIT'].includes(propActiveTrade.tradeStatus) &&
+      normalizePerpSymbol(propActiveTrade.symbol) === normSelected
     ) {
       return propActiveTrade;
     }
-    const normSelected = normalizePerpSymbol(selectedSymbol);
     const activePerps = (Array.isArray(positions) ? positions : []).filter((p) => {
       const sym = String(p.product_symbol || p.rawSymbol || p.symbol || '').toUpperCase();
       const isOpt =
@@ -432,10 +455,10 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
 
     if (activePerps.length === 0) return null;
 
-    const matched =
-      activePerps.find(
-        (p) => normalizePerpSymbol(p.product_symbol || p.rawSymbol || p.symbol) === normSelected
-      ) || activePerps[0];
+    const matched = activePerps.find(
+      (p) => normalizePerpSymbol(p.product_symbol || p.rawSymbol || p.symbol) === normSelected
+    );
+    if (!matched) return null;
 
     const rawSym = String(matched.product_symbol || matched.rawSymbol || matched.symbol || selectedSymbol).toUpperCase();
     const sideStr = String(matched.side || '').toUpperCase();
@@ -446,13 +469,14 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
 
     const rawAbsSize = Math.abs(Number(matched.size ?? 0));
     const rawContracts = Math.abs(Number(matched.contracts ?? 0));
-    const cVal = Number(matched.contractValue || (rawSym.includes('BTC') ? 0.001 : rawSym.includes('ETH') ? 0.01 : 1));
+    const pairSpec = getPairSpec(rawSym);
+    const cVal = Number(matched.contractValue || pairSpec.contractSize);
     const coinSize = rawContracts > 0 && Math.abs(rawAbsSize - rawContracts) < 1e-6 && cVal < 1
       ? rawContracts * cVal
       : rawAbsSize > 0
       ? rawAbsSize
       : rawContracts * cVal;
-    const contracts = rawContracts > 0 ? rawContracts : Math.max(1, Math.round(coinSize / cVal));
+    const contracts = rawContracts > 0 ? rawContracts : Math.max(1, Math.round(coinSize / Math.max(1e-9, cVal)));
     const entryPx = Number(matched.entryPrice ?? matched.entry_price ?? livePrice);
     const slDist = entryPx * 0.0028;
 
@@ -512,11 +536,12 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
     ? (activeTrade.exposureMode || exposureMode)
     : exposureMode;
   const activeScalpTier: SniperScalpTier = isTradeForSelected && activeTrade
-    ? (activeTrade.scalpTier || (activeTrade.exposureMode === 'MICRO_15' ? 'TIER_15' : 'TIER_50'))
-    : (propScalpTier || currentSignal.scalpTier || (effectiveExposureMode === 'MICRO_15' ? 'TIER_15' : 'TIER_50'));
-  const isMicro15 = activeScalpTier === 'TIER_15' || effectiveExposureMode === 'MICRO_15';
-  const isMicro50 = activeScalpTier === 'TIER_50' || effectiveExposureMode === 'MICRO_50';
-  const isMicroScalp = isMicro15 || isMicro50;
+    ? (activeTrade.scalpTier || (activeTrade.exposureMode === 'MICRO_15' ? 'TIER_15' : activeTrade.exposureMode === 'MICRO_25' ? 'TIER_25' : 'TIER_50'))
+    : (propScalpTier || currentSignal.scalpTier || (isEma921Mode ? 'TIER_15' : isCamarilla25Mode ? 'TIER_25' : effectiveExposureMode === 'MICRO_15' ? 'TIER_15' : effectiveExposureMode === 'MICRO_25' ? 'TIER_25' : 'TIER_50'));
+  const isMicro15 = activeScalpTier === 'TIER_15' || effectiveExposureMode === 'MICRO_15' || isEma921Mode;
+  const isMicro25 = activeScalpTier === 'TIER_25' || effectiveExposureMode === 'MICRO_25' || isCamarilla25Mode;
+  const isMicro50 = !isMicro15 && !isMicro25;
+  const isMicroScalp = isMicro15 || isMicro25 || isMicro50;
 
   const calculatedRiskLotSize = currentSignal.lotSize > 0 ? currentSignal.lotSize : defaultLotSize;
   const effectiveLotSize = isTradeForSelected && activeTrade
@@ -528,44 +553,51 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
     typeof manualLotSize === 'number' && manualLotSize > 0
       ? getContractsCount(selectedSymbol, effectiveLotSize)
       : (currentSignal.contractsCount ?? getContractsCount(selectedSymbol, effectiveLotSize));
-  const cleanSymbolBase = selectedSymbol.replace('USDT', '').replace('USD', '') || 'BTC';
-  const lotStep = selectedSymbol.startsWith('BTC') ? 0.001 : selectedSymbol.startsWith('ETH') ? 0.01 : 0.1;
+  const selectedPairSpec = getPairSpec(selectedSymbol);
+  const cleanSymbolBase = selectedPairSpec.baseAsset;
+  const lotStep = selectedPairSpec.contractSize;
+  const effectiveCoinQty = computePairCoinQty(Math.max(1, effectiveContractsCount || 1), selectedSymbol);
+  const deltaPrice = (isMicro15 ? 15 : isMicro25 ? 25 : 50) / Math.max(1e-9, effectiveCoinQty);
 
-  const deltaPrice = (isMicro15 ? 15 : 50) / Math.max(0.001, effectiveLotSize);
+  const isSignalEntryInScale =
+    currentSignal.entryPrice > 0 &&
+    (!currentSignal.symbol || normalizePerpSymbol(currentSignal.symbol) === normalizePerpSymbol(selectedSymbol)) &&
+    (livePrice <= 0 ||
+      (currentSignal.entryPrice / livePrice >= 0.4 && currentSignal.entryPrice / livePrice <= 2.5));
 
-  // Dynamic Trade Parameters Calculation:
-  // Populate Entry Price using dynamic Camarilla L4 or H4 level
-  // Stop Loss using L3 or H3
-  // R:R Targets: TP1 at L5/H5, TP2, TP3, TP4 at L6/H6 ladder
-  const plannedEntry = currentSignal.entryPrice > 0
-    ? currentSignal.entryPrice
-    : livePrice;
+  // Dynamic Trade Parameters Calculation anchored to selected pair's live mark price & PAIR_SPECS
+  const plannedEntry = roundPriceToPairTick(
+    isSignalEntryInScale ? currentSignal.entryPrice : livePrice,
+    selectedSymbol
+  );
 
-  const plannedStopLoss = isShort
-    ? plannedEntry + 150.00
-    : plannedEntry - 150.00;
+  const plannedSlDist = plannedEntry > 0 ? Math.max(plannedEntry * 0.0045, selectedPairSpec.tickSize * 4) : 0;
+  const plannedStopLoss = roundPriceToPairTick(
+    isShort ? plannedEntry + plannedSlDist : plannedEntry - plannedSlDist,
+    selectedSymbol
+  );
 
-  const plannedTp1 = isShort
-    ? plannedEntry - 37.50
-    : plannedEntry + 37.50;
+  const plannedStrategyLevels = computeStrategyTargetLadderLevels({
+    side: isShort ? 'SHORT' : 'LONG',
+    entryPrice: plannedEntry,
+    contracts: Math.max(1, effectiveContractsCount || 1),
+    symbol: selectedSymbol,
+    strategyType: isMicro15 ? 'PERP_MICRO_15' : isMicro25 ? 'PERP_CAMARILLA_25' : 'PERP_STANDARD_50',
+    usdInrRate: liveUsdInrRate,
+  });
 
-  const plannedTp2 = isShort
-    ? plannedEntry - 75.00
-    : plannedEntry + 75.00;
-
-  const plannedTp3 = isShort
-    ? plannedEntry - 112.50
-    : plannedEntry + 112.50;
-
-  const plannedTp4 = isShort
-    ? plannedEntry - 150.00
-    : plannedEntry + 150.00;
+  const plannedTp1 = plannedStrategyLevels.tp1;
+  const plannedTp2 = plannedStrategyLevels.tp2;
+  const plannedTp3 = plannedStrategyLevels.tp3;
+  const plannedTp4 = plannedStrategyLevels.tp4;
 
   const matchingLockedSnapshot =
     !isTradeForSelected &&
     lockedActiveSignal &&
     normalizePerpSymbol(lockedActiveSignal.symbol) === normalizePerpSymbol(selectedSymbol) &&
-    lockedActiveSignal.direction === effectiveSignal
+    lockedActiveSignal.direction === effectiveSignal &&
+    (livePrice <= 0 ||
+      (lockedActiveSignal.entryPrice / livePrice >= 0.4 && lockedActiveSignal.entryPrice / livePrice <= 2.5))
       ? lockedActiveSignal
       : null;
 
@@ -573,15 +605,21 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
     ? activeTrade.entryPrice
     : matchingLockedSnapshot && matchingLockedSnapshot.entryPrice > 0
     ? matchingLockedSnapshot.entryPrice
-    : currentSignal.entryPrice > 0
+    : isSignalEntryInScale
     ? currentSignal.entryPrice
     : plannedEntry;
+
+  const isSignalSlInScale =
+    currentSignal.initialStopLoss > 0 &&
+    (!currentSignal.symbol || normalizePerpSymbol(currentSignal.symbol) === normalizePerpSymbol(selectedSymbol)) &&
+    (effectiveEntry <= 0 ||
+      (currentSignal.initialStopLoss / effectiveEntry >= 0.4 && currentSignal.initialStopLoss / effectiveEntry <= 2.5));
 
   const effectiveStopLoss = isTradeForSelected && activeTrade
     ? activeTrade.currentStopLoss
     : matchingLockedSnapshot && matchingLockedSnapshot.stopLoss > 0
     ? matchingLockedSnapshot.stopLoss
-    : currentSignal.initialStopLoss > 0
+    : isSignalSlInScale
     ? currentSignal.initialStopLoss
     : plannedStopLoss;
 
@@ -888,7 +926,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
       tp4: fmtClean(targets.tp4),
       finalUsd: targets.tp4,
       riskCapUsd: targets.riskCap,
-      tierName: isM15 ? '$15 Micro Scalp' : '$50 Standard Scalp',
+      tierName: isM15 ? '$15 Target · 5m EMA 9/21 Cross' : '$50 Target · 15m MTF Pullback',
     };
   }, [isMicro15, liveUsdInrRate, effectiveLotSize, effectiveEntry, effectiveTp1, effectiveTp2, effectiveTp3, effectiveTp4]);
 
@@ -923,14 +961,25 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
       Number.isFinite(activeTrade.unrealizedPnlInr)
     ) {
       const exactInr = activeTrade.unrealizedPnlInr;
-      const sign = exactInr > 0 ? '+' : exactInr < 0 ? '-' : '';
+      const isZero = exactInr === 0 || Object.is(exactInr, -0);
+      const isPos = exactInr > 0;
+      const isNeg = exactInr < 0;
+      const sign = isPos ? '+' : isNeg ? '-' : '';
       const inrText = `${sign}₹${Math.abs(exactInr).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
       return {
         ...baseFmt,
         inrAmount: exactInr,
         inrText,
         combined: `${inrText} (≈ ${baseFmt.usdText})`,
-        isPositive: exactInr >= 0,
+        isZero,
+        isPositive: isPos,
+        isNegative: isNeg,
+        sentimentClass: isPos ? 'text-emerald-400' : isNeg ? 'text-rose-400' : 'text-slate-300',
+        badgeClass: isPos
+          ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+          : isNeg
+          ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+          : 'bg-slate-800/80 text-slate-300 border-slate-700/60',
       };
     }
     return baseFmt;
@@ -1176,7 +1225,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                   Perpetuals Execution Control
                 </span>
                 <span className="text-[11px] font-mono-numbers text-slate-400">
-                  · {tradingMode} · {isEma921Mode ? '5m EMA 9/21 Momentum (100pt Scalp)' : '15m Post-Only Maker'}
+                  · {tradingMode} · {isEma921Mode ? '5m EMA 9/21 Momentum (100pt Scalp)' : isCamarilla25Mode ? 'Camarilla Snapback ($25 Mean-Rev)' : '15m Post-Only Maker'}
                 </span>
                 <SignalFreshnessHeaderBadge
                   effectiveSignalTimestamp={effectiveSignalTimestamp}
@@ -1187,7 +1236,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                 />
               </div>
               <div className="text-[10px] text-slate-400 font-mono-numbers mt-0.5 break-words tabular-nums">
-                INR/USD ₹{liveUsdInrRate.toFixed(2)} · {isEma921Mode ? '5m Cross + 15m EMA50 + VWAP + ADX≥20' : '4H+1H+15M Regime Router'} · UTC Trades {currentSignal.utcDayTradesCount ?? 0}/3
+                INR/USD ₹{liveUsdInrRate.toFixed(2)} · {isEma921Mode ? '5m Cross + 15m EMA50 + VWAP + ADX≥20' : isCamarilla25Mode ? 'L3/L4/H3/H4/PDH/PDL Snapback + 5m RSI≤32/≥68' : '4H+1H+15M Regime Router'} · UTC Trades {currentSignal.utcDayTradesCount ?? 0}/3
               </div>
             </div>
           </div>
@@ -1199,23 +1248,51 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                 <span className="text-slate-400 px-1.5 text-[10px] uppercase font-bold">Mode:</span>
                 <button
                   type="button"
-                  onClick={() => setSniperStrategyMode('UNIFIED_MTF_PULLBACK')}
-                  className={`btn-delta-sm ${!isEma921Mode ? 'btn-toggle-active' : 'btn-secondary'}`}
-                  title="4H+1H+15M Multi-Timeframe Pullback + Post-Only Limit"
+                  onClick={() => {
+                    if (setAutoRegimeEnabled) setAutoRegimeEnabled(false);
+                    setSniperStrategyMode('UNIFIED_MTF_PULLBACK');
+                  }}
+                  className={`btn-delta-sm ${!isEma921Mode && !isCamarilla25Mode ? 'btn-toggle-active' : 'btn-secondary'}`}
+                  title="$50 Target — 15m MTF Pullback (runs 15m EMA50 + VWAP + 5m Maker Pullback engine, session profit goal +$50.00 / +₹4,250.00, 10x Isolated)"
                 >
-                  <span>15m MTF Pullback</span>
+                  <span>$50 Target</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => {
+                    if (setAutoRegimeEnabled) setAutoRegimeEnabled(false);
+                    setSniperStrategyMode('CAMARILLA_SNAPBACK_25');
+                    setSelectedTimeframe('5m');
+                  }}
+                  className={`btn-delta-sm ${isCamarilla25Mode ? 'btn-toggle-active' : 'btn-secondary'}`}
+                  title="$25 Target — Camarilla Snapback (fades L3/L4/PDL oversold PIN+/ENG+ RSI<=32 & H3/H4/PDH/Virgin CPR overbought PIN-/ENG- RSI>=68, 0.5*ATR SL, TP1 VWAP/EMA21, TP2 Pivot P, 15x Isolated)"
+                >
+                  <span>$25 Target</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (setAutoRegimeEnabled) setAutoRegimeEnabled(false);
                     setSniperStrategyMode('EMA_9_21_MOMENTUM_5M');
                     setSelectedTimeframe('5m');
                   }}
                   className={`btn-delta-sm ${isEma921Mode ? 'btn-toggle-active' : 'btn-secondary'}`}
-                  title="5m EMA 9/21 Momentum Cross (60% @ +100pt 0.0236% Maker, Entry±$35 BE, 40% 5m EMA21 Trail -> +220pt)"
+                  title="$15 Target — 5m EMA 9/21 Cross (runs 5m bar-close EMA 9/21 Momentum Cross engine, session profit goal +$15.00 / +₹1,275.00, 25x Isolated)"
                 >
                   <Zap className="w-3 h-3" />
-                  <span>5m EMA 9/21 Cross</span>
+                  <span>$15 Target</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAutoRegimeEnabled && setAutoRegimeEnabled(!autoRegimeEnabled)}
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider border transition-colors cursor-pointer ${
+                    autoRegimeEnabled
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50 shadow-[0_0_8px_rgba(16,185,129,0.2)]'
+                      : 'bg-slate-800/80 text-slate-400 border-slate-700 hover:text-slate-200'
+                  }`}
+                  title="Automatic Market-Direction Router: Routes between $50 Target (Strong Trend 15m ADX>=24), $15 Target (Narrow CPR<=0.45% + 5m ADX>=20), and $25 Target (Range/Wide CPR) when flat"
+                >
+                  Auto-Regime: {autoRegimeEnabled ? 'ON' : 'OFF'}
                 </button>
               </div>
             )}
@@ -1336,35 +1413,69 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
               }
             >
               <span className="text-[11px] text-slate-300 font-medium">Auto:</span>
-              <button
-                type="button"
-                onClick={() => {
-                  const nextVal = !isAutoSniperEnabled;
-                  setIsAutoSniperEnabled(nextVal);
-                  if (nextVal) {
-                    setLocalStandbyAfterExit(false);
-                    if (onConfirmSignal) onConfirmSignal();
-                  }
-                }}
-                disabled={isLiveUnverified}
-                className={`relative inline-flex h-4 w-8 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                  isLiveUnverified
-                    ? 'bg-slate-800 opacity-50 cursor-not-allowed'
-                    : isAutoSniperEnabled
-                    ? 'bg-emerald-500 cursor-pointer'
-                    : 'bg-slate-700 cursor-pointer'
-                }`}
-              >
-                <span
-                  className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
-                    isAutoSniperEnabled && !isLiveUnverified ? 'translate-x-4' : 'translate-x-0'
+              {!isHydrated ? (
+                <div className="relative inline-flex h-4 w-8 shrink-0 items-center justify-center rounded-full bg-slate-800/80 border border-slate-700 animate-pulse select-none">
+                  <div className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-ping" />
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextVal = !isAutoSniperEnabled;
+                    setIsAutoSniperEnabled(nextVal);
+                    if (nextVal) {
+                      setLocalStandbyAfterExit(false);
+                      if (onConfirmSignal) onConfirmSignal();
+                    }
+                  }}
+                  disabled={isLiveUnverified}
+                  className={`relative inline-flex h-4 w-8 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                    isLiveUnverified
+                      ? 'bg-slate-800 opacity-50 cursor-not-allowed'
+                      : isAutoSniperEnabled
+                      ? 'bg-emerald-500 cursor-pointer'
+                      : 'bg-slate-700 cursor-pointer'
                   }`}
-                />
-              </button>
-              <span className={`badge-delta font-mono-numbers ${isLiveUnverified ? 'badge-delta-paper' : isAutoSniperEnabled ? 'badge-delta-live' : 'badge-delta-standby'}`}>
-                {isLiveUnverified ? 'KEYS REQ' : isAutoSniperEnabled ? 'ARMED' : 'OFF'}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
+                      isAutoSniperEnabled && !isLiveUnverified ? 'translate-x-4' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              )}
+              <span className={`badge-delta font-mono-numbers ${!isHydrated ? 'badge-delta-standby animate-pulse' : isLiveUnverified ? 'badge-delta-paper' : isAutoSniperEnabled ? 'badge-delta-live' : 'badge-delta-standby'}`}>
+                {!isHydrated
+                  ? 'SYNCING...'
+                  : isLiveUnverified
+                  ? 'KEYS REQ'
+                  : !isAutoSniperEnabled
+                  ? 'OFF'
+                  : activeTrade
+                  ? 'ARMED · MANAGING OPEN LEG'
+                  : currentSignal?.riskChecks?.gate8Passed === false ||
+                    !(currentSignal?.riskChecks?.tradeApproved || (tradingMode === 'PAPER' && bypassHtfFilter)) ||
+                    Boolean(currentSignal?.timestamp && Date.now() - currentSignal.timestamp > 15 * 60 * 1000) ||
+                    currentSignal?.regimeRouter?.isNoTrade
+                  ? 'ARMED · WAITING FOR GATE'
+                  : 'ARMED'}
               </span>
             </div>
+
+            {/* Auto-Hedge Shield Toggle Pill */}
+            <button
+              type="button"
+              onClick={() => toggleAuto('autoHedgeShieldArmed', !autoHedgeShieldArmed)}
+              className={`flex items-center gap-1.5 px-2.5 h-7 rounded-lg border text-xs font-mono transition select-none cursor-pointer ${
+                autoHedgeShieldArmed
+                  ? 'bg-cyan-950/80 border-cyan-500/80 text-cyan-300 shadow-[0_0_8px_rgba(6,182,212,0.3)]'
+                  : 'bg-slate-900/90 border-slate-800/80 text-slate-400 hover:text-slate-300'
+              }`}
+              title={`Auto-Hedge Shield (Triggers at ${autoHedgeTriggerR.toFixed(2)}R adverse move; bypasses entry gates with zero-margin reduce-only fallback)`}
+            >
+              <Shield className={`w-3.5 h-3.5 ${autoHedgeShieldArmed ? 'text-cyan-400' : 'text-slate-500'}`} />
+              <span>Auto-Hedge ({autoHedgeTriggerR.toFixed(2)}R): <strong className={autoHedgeShieldArmed ? 'text-cyan-300' : 'text-slate-500'}>{autoHedgeShieldArmed ? 'ARMED' : 'OFF'}</strong></span>
+            </button>
           </div>
         </div>
 
@@ -1382,19 +1493,19 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
           <div className="flex items-center gap-2 sm:gap-3 text-xs font-bold text-slate-200 tabular-nums">
             <span className="flex items-center gap-1.5 bg-[#131922] px-2.5 py-1 rounded-md border border-slate-800/60">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-              <span className="text-emerald-400 font-semibold">H:</span> {currencyPrefix}{dailyAnchor.prevHigh.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: livePrice > 10 ? 2 : 4 })}
+              <span className="text-emerald-400 font-semibold">H:</span> ${dailyAnchor.prevHigh.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: livePrice > 10 ? 2 : 4 })}
             </span>
             <span className="flex items-center gap-1.5 bg-[#131922] px-2.5 py-1 rounded-md border border-slate-800/60">
               <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
-              <span className="text-rose-400 font-semibold">L:</span> {currencyPrefix}{dailyAnchor.prevLow.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: livePrice > 10 ? 2 : 4 })}
+              <span className="text-rose-400 font-semibold">L:</span> ${dailyAnchor.prevLow.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: livePrice > 10 ? 2 : 4 })}
             </span>
             <span className="flex items-center gap-1.5 bg-[#131922] px-2.5 py-1 rounded-md border border-slate-800/60">
               <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
-              <span className="text-sky-300 font-semibold">C:</span> {currencyPrefix}{dailyAnchor.prevClose.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: livePrice > 10 ? 2 : 4 })}
+              <span className="text-sky-300 font-semibold">C:</span> ${dailyAnchor.prevClose.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: livePrice > 10 ? 2 : 4 })}
             </span>
             <span className="flex items-center gap-1.5 bg-[#131922] px-2.5 py-1 rounded-md border border-slate-800/60">
               <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
-              <span className="text-amber-400 font-semibold">Range:</span> {currencyPrefix}{dailyAnchor.range.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: livePrice > 10 ? 2 : 4 })}
+              <span className="text-amber-400 font-semibold">Range:</span> ${dailyAnchor.range.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: livePrice > 10 ? 2 : 4 })}
             </span>
           </div>
         </div>
@@ -1404,7 +1515,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
           camarilla={camarilla}
           currentPrice={livePrice}
           direction={effectiveSignal}
-          currencyPrefix={currencyPrefix}
+          currencyPrefix="$"
           timeframe={selectedTimeframe}
           virginCprZones={camarilla.virginCprZones}
           nearestVirginCpr={camarilla.nearestVirginCpr}
@@ -1414,7 +1525,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
         {(() => {
           const fib = currentSignal.fibonacci || computeDailyFibonacciLevels(curMarket, livePrice, undefined, effectiveSignal, dailyAnchor);
           const fmtFibPrice = (val: number) =>
-            (val * exchangeRate).toLocaleString(undefined, {
+            val.toLocaleString(undefined, {
               minimumFractionDigits: 2,
               maximumFractionDigits: livePrice > 10 ? 2 : 4,
             });
@@ -1456,7 +1567,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
 
           const checkProximity = (targetPrice: number) => {
             if (!targetPrice || targetPrice <= 0) return { isNear: false, diffUsd: 0, pct: 0 };
-            const diffUsd = (livePrice - targetPrice) * exchangeRate;
+            const diffUsd = (livePrice - targetPrice);
             const pct = (Math.abs(livePrice - targetPrice) / targetPrice) * 100;
             const isNear = pct <= 0.15;
             return { isNear, diffUsd, pct };
@@ -1651,7 +1762,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                   >
                     <span className="px-2 py-0.5 rounded bg-cyan-400 text-slate-950 text-[9.5px] font-extrabold shadow-[0_0_14px_rgba(34,211,238,0.9)] whitespace-nowrap animate-pulse flex items-center gap-1 tabular-nums">
                       <Target className="w-2.5 h-2.5" />
-                      <span>LIVE: {currencyPrefix}{fmtFibPrice(livePrice)}</span>
+                      <span>LIVE: ${fmtFibPrice(livePrice)}</span>
                     </span>
                     <div className="w-2 h-2 bg-cyan-400 rotate-45 -mt-1 shadow-[0_0_8px_rgba(34,211,238,0.8)]" />
                   </div>
@@ -1660,13 +1771,13 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                 {/* Rail Boundary Anchor Labels */}
                 <div className="flex items-center justify-between text-[9.5px] text-slate-400 font-mono px-0.5 pt-1 tabular-nums">
                   <span className={isDownsideExp ? 'text-rose-300 font-extrabold' : 'text-rose-400 font-bold'}>
-                    {level1.label} ({currencyPrefix}{fmtFibPrice(level1.price)})
+                    {level1.label} (${fmtFibPrice(level1.price)})
                   </span>
                   <span className="text-sky-300">{level2.label}</span>
                   <span className="text-cyan-400 font-semibold">{level3.label}</span>
                   <span className="text-amber-400 font-semibold">{level4.label}</span>
                   <span className={isUpsideExp ? 'text-cyan-300 font-extrabold' : 'text-emerald-400 font-bold'}>
-                    {level5.label} ({currencyPrefix}{fmtFibPrice(level5.price)})
+                    {level5.label} (${fmtFibPrice(level5.price)})
                   </span>
                 </div>
               </div>
@@ -1703,7 +1814,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                           {lvl.sub}
                         </span>
                         <div className={`text-xs font-extrabold font-mono mt-0.5 tabular-nums ${lvl.color}`}>
-                          {currencyPrefix}{fmtFibPrice(lvl.price)}
+                          ${fmtFibPrice(lvl.price)}
                         </div>
                       </div>
 
@@ -1744,9 +1855,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
               <div className={`text-base lg:text-lg font-extrabold mt-0.5 ${
                 !isTradeForSelected
                   ? 'text-slate-500'
-                  : sniperUnrealisedFmt.isPositive
-                  ? 'text-emerald-400'
-                  : 'text-rose-400'
+                  : sniperUnrealisedFmt.sentimentClass
               }`}>
                 {isTradeForSelected ? sniperUnrealisedFmt.inrText : '---'}
               </div>
@@ -1756,7 +1865,9 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                 isTradeForSelected
                   ? sniperUnrealisedFmt.isPositive
                     ? 'badge-delta-live'
-                    : 'badge-delta-danger'
+                    : sniperUnrealisedFmt.isNegative
+                    ? 'badge-delta-danger'
+                    : 'badge-delta-standby'
                   : 'badge-delta-standby'
               }`}>
                 {isTradeForSelected ? `${sniperUnrealisedFmt.usdText} · ACTIVE` : 'Standby'}
@@ -1775,14 +1886,18 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
               <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider block">
                 Booked Profit (Realized)
               </span>
-              <div className={`text-base lg:text-lg font-extrabold mt-0.5 ${
-                sniperBookedFmt.isPositive ? 'text-emerald-400' : 'text-slate-400'
-              }`}>
+              <div className={`text-base lg:text-lg font-extrabold mt-0.5 ${sniperBookedFmt.sentimentClass}`}>
                 {sniperBookedFmt.inrText}
               </div>
             </div>
             <div className="text-right">
-              <span className="badge-delta badge-delta-standby">
+              <span className={`badge-delta ${
+                sniperBookedFmt.isPositive
+                  ? 'badge-delta-live'
+                  : sniperBookedFmt.isNegative
+                  ? 'badge-delta-danger'
+                  : 'badge-delta-standby'
+              }`}>
                 {sniperBookedFmt.usdText}
               </span>
               <span className="text-[9.5px] text-slate-500 block mt-1">
@@ -1809,11 +1924,11 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
             <div className="text-right">
               <span className={`badge-delta ${isTradeForSelected ? 'badge-delta-live' : 'badge-delta-standby'}`}>
                 {isTradeForSelected
-                  ? (isMicro15 ? '$15 Micro Scalp' : isMicro50 ? '$50 Standard Sniper' : 'H6/L6 Macro')
+                  ? (isMicro15 ? '$15 Target · 5m EMA' : '$50 Target · 15m MTF')
                   : 'Awaiting Execution'}
               </span>
               <span className="text-[9.5px] text-slate-500 block mt-1">
-                {isMicroScalp ? (isMicro15 ? '4-Stage Micro ($15 Risk)' : '4-Stage Standard ($50 Risk)') : 'Institutional Goal'}
+                {isMicroScalp ? (isMicro15 ? 'Session Goal: +$15.00 (+₹1,275)' : 'Session Goal: +$50.00 (+₹4,250)') : 'Institutional Goal'}
               </span>
             </div>
           </div>
@@ -1959,7 +2074,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
           - Left: Execution Cockpit (40% width -> lg:col-span-5)
           - Right: 4-Stage Profit Ladder (60% width -> lg:col-span-7)
           ═══════════════════════════════════════════════════════════ */}
-      <div className="order-[22] grid grid-cols-1 lg:grid-cols-12 gap-3 min-w-0 max-w-full">
+      <div className="order-[22] grid grid-cols-1 lg:grid-cols-12 gap-3 items-start min-w-0 max-w-full">
         {/* Left Column (40% width): EXECUTION COCKPIT */}
         <div className="lg:col-span-5 min-w-0 max-w-full panel-delta panel-delta-body flex flex-col justify-between space-y-3">
           <div className="space-y-2.5 font-mono-numbers min-w-0">
@@ -2407,6 +2522,74 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
               </div>
             )}
 
+            {/* Gate #8 Directional Confluence Badge & Counter-Trend Override Switch */}
+            {(() => {
+              const g8Fallback = evaluateGate8DirectionalConfluence({
+                signalDirection: isShort ? 'SHORT' : 'LONG',
+                aiBias: currentSignal.riskChecks?.gate8AiBias || 'NEUTRAL',
+                sniperTier: isMicro15 ? 'MICRO_15' : 'STANDARD_50',
+                allowCounterTrendScalps: Boolean(allowCounterTrendScalps),
+              });
+              const g8Passed =
+                currentSignal.riskChecks?.gate8Passed !== undefined
+                  ? Boolean(currentSignal.riskChecks.gate8Passed)
+                  : g8Fallback.passed;
+              const g8Label = currentSignal.riskChecks?.gate8StatusLabel || g8Fallback.statusLabel;
+              const g8Reason = currentSignal.riskChecks?.gate8Reason || g8Fallback.reason;
+              return (
+                <div className="px-2.5 py-2 rounded-lg bg-slate-950/90 border border-slate-800/90 flex flex-col gap-1.5 text-[10px] font-mono-numbers">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span
+                      className={`px-2 py-0.5 rounded border font-bold inline-flex items-center gap-1.5 text-[10px] ${
+                        g8Passed
+                          ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-300'
+                          : 'bg-rose-950/80 border-rose-500/60 text-rose-300'
+                      }`}
+                      title={g8Reason}
+                    >
+                      {g8Passed ? (
+                        <ShieldCheck className="w-3 h-3 text-emerald-400 shrink-0" />
+                      ) : (
+                        <ShieldAlert className="w-3 h-3 text-rose-400 shrink-0" />
+                      )}
+                      <span>{g8Label}</span>
+                    </span>
+
+                    <label
+                      className="inline-flex items-center gap-1.5 text-[9.5px] text-slate-300 select-none cursor-pointer shrink-0"
+                      title="Allow 5m counter-trend scalps across all tiers (logs [COUNTER-TREND OVERRIDE])"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={Boolean(allowCounterTrendScalps)}
+                        onChange={(e) => {
+                          void setAllowCounterTrendScalps(e.target.checked);
+                        }}
+                        className="sr-only"
+                      />
+                      <span className="text-slate-400">Counter-Trend Override</span>
+                      <div
+                        className={`w-6 h-3.5 rounded-full relative transition-colors ${
+                          allowCounterTrendScalps ? 'bg-amber-500' : 'bg-slate-700'
+                        }`}
+                      >
+                        <div
+                          className={`w-2.5 h-2.5 rounded-full bg-white absolute top-0.5 transition-transform ${
+                            allowCounterTrendScalps ? 'translate-x-3' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </div>
+                    </label>
+                  </div>
+                  {!g8Passed && (
+                    <div className="text-[9.5px] text-rose-300/90 leading-snug">
+                      {g8Reason}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* 15m Post-Stop Cooldown Active Notification */}
             {isPairInCooldown && (
               <div className="p-2.5 rounded bg-amber-950/90 border border-amber-600/90 text-amber-300 text-[11px] font-mono-numbers flex items-center justify-between gap-2 shadow-sm">
@@ -2659,7 +2842,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
         </div>
 
         {/* Right Column (60% width): 4-STAGE PROFIT LADDER (Dashdark X Style) */}
-        <div className="lg:col-span-7 min-w-0 max-w-full flex flex-col justify-between space-y-2">
+        <div className="lg:col-span-7 min-w-0 max-w-full flex flex-col items-start gap-3">
           {currentSignal.virginCpr?.hasWarning && currentSignal.virginCpr.warningMessage && (
             <div className="px-3 py-1.5 rounded-lg bg-purple-950/70 border border-purple-500/60 text-purple-200 text-[10.5px] font-mono-numbers flex items-center gap-2 shadow-sm min-w-0 max-w-full">
               <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
@@ -2674,26 +2857,55 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
               </span>
             </div>
           )}
-          <ProfitLadderDashdark
-            isShort={isShort}
+          <ProfitLadder
+            side={
+              isTradeForSelected && activeTrade
+                ? activeTrade.signal === 'SHORT'
+                  ? 'SHORT'
+                  : 'LONG'
+                : isShort
+                ? 'SHORT'
+                : 'LONG'
+            }
             entryPrice={effectiveEntry}
             markPrice={livePrice}
-            stopLoss={effectiveStopLoss}
-            tp1={effectiveTp1}
-            tp2={effectiveTp2}
-            tp3={effectiveTp3}
-            tp4={effectiveTp4}
-            activeTrade={activeTrade}
-            activeTargetIndex={activeTargetIndex}
-            unrealizedPnl={liveOpenUnrealisedUsd}
-            isMicro15={isMicro15}
-            lotSize={effectiveLotSize}
-            symbol={selectedSymbol}
-            liveUsdInrRate={liveUsdInrRate}
+            stopLoss={(isTradeForSelected && activeTrade?.initialStopLoss) || effectiveStopLoss}
+            activeStopLoss={
+              (isTradeForSelected && (activeTrade?.hybridRunnerTrailSl || activeTrade?.currentStopLoss)) ||
+              effectiveStopLoss
+            }
+            size={effectiveCoinQty}
+            contracts={
+              (isTradeForSelected ? (activeTrade as any)?.contractsCount ?? (activeTrade as any)?.contracts : undefined) ??
+              effectiveContractsCount
+            }
+            strategyType={isMicro15 ? 'PERP_MICRO_15' : isMicro25 ? 'PERP_CAMARILLA_25' : 'PERP_STANDARD_50'}
+            symbol={normalizePairKey(selectedSymbol)}
+            activePositionSymbol={isTradeForSelected && activeTrade ? activeTrade.symbol : undefined}
+            isTradeActive={isTradeForSelected}
+            unrealizedPnlUsd={isTradeForSelected ? liveOpenUnrealisedUsd : undefined}
+            hitFlags={[
+              Boolean(isTradeForSelected && activeTrade?.tp1Hit),
+              Boolean(isTradeForSelected && activeTrade?.tp2Hit),
+              Boolean(isTradeForSelected && activeTrade?.tp3Hit),
+              Boolean(isTradeForSelected && activeTrade?.tp4Hit),
+            ]}
+            usdInrRate={liveUsdInrRate}
             currencyPrefix={currencyPrefix}
-            sniperStrategyMode={isEma921Mode ? 'EMA_9_21_MOMENTUM_5M' : 'UNIFIED_MTF_PULLBACK'}
-            netBreakevenPrice={effectiveEntry > 0 ? (isShort ? effectiveEntry - (1.34 / Math.max(0.001, effectiveLotSize)) : effectiveEntry + (1.34 / Math.max(0.001, effectiveLotSize))) : undefined}
+            netBreakevenPrice={
+              effectiveEntry > 0
+                ? roundPriceToPairTick(
+                    isShort
+                      ? effectiveEntry - 1.34 / Math.max(1e-9, effectiveCoinQty)
+                      : effectiveEntry + 1.34 / Math.max(1e-9, effectiveCoinQty),
+                    selectedSymbol
+                  )
+                : undefined
+            }
             totalFrictionUsd={1.34}
+            ema9_5m={currentSignal.ema921Cross?.ema9_5m || currentSignal.ema9}
+            ema21_5m={currentSignal.ema921Cross?.ema21_5m || currentSignal.ema21}
+            atr5m={currentSignal.camarilla?.atr5m}
           />
         </div>
       </div>

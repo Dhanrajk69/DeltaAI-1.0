@@ -425,12 +425,14 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
                           ? 'text-slate-500'
                           : sig.outcomePnl > 0
                           ? 'text-emerald-400'
-                          : 'text-rose-400'
+                          : sig.outcomePnl < 0
+                          ? 'text-rose-400'
+                          : 'text-slate-300'
                       }`}
                     >
                       {sig.outcomePnl === null
                         ? '—'
-                        : `${sig.outcomePnl >= 0 ? '+' : '-'}${currencyPrefix}${Math.abs(
+                        : `${sig.outcomePnl > 0 ? '+' : sig.outcomePnl < 0 ? '-' : ''}${currencyPrefix}${Math.abs(
                             isInr ? sig.outcomePnl * exchangeRate : sig.outcomePnl
                           ).toFixed(2)}${sig.hitTarget ? ` (${sig.hitTarget})` : ''}`}
                     </td>
