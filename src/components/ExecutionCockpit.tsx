@@ -166,6 +166,9 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
     autoPilotByPair,
     toggleAutoPilotForPair,
     autoHedgeTriggerR,
+    entryOrderType,
+    setEntryOrderType,
+    postSlCooldownByPair,
   } = useGlobalTrading();
   const cleanPair = normalizePairKey(selectedSymbol);
   const isAutoSniperEnabled = Boolean(autoPilotByPair[cleanPair]);
@@ -384,13 +387,27 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
       Number(matched.entryPrice ?? matched.entry_price ?? activeMarkPrice),
       cleanPair
     );
-    const slDist = Math.max(entryPx * 0.0028, matchedSpec.tickSize);
+    const atr5mVal = Number(currentSignal?.camarilla?.atr5m || 0);
+    const slDist = roundPriceToPairTick(
+      Math.max(1.5 * atr5mVal, entryPx * 0.0045, matchedSpec.tickSize),
+      cleanPair
+    );
+    const resolvedStopLoss =
+      Number(matched.stopLoss ?? 0) > 0
+        ? roundPriceToPairTick(Number(matched.stopLoss), cleanPair)
+        : roundPriceToPairTick(
+            side === 'SHORT' ? entryPx + slDist : Math.max(matchedSpec.tickSize, entryPx - slDist),
+            cleanPair
+          );
 
     const strategyLevels = computeStrategyTargetLadderLevels({
       side,
       entryPrice: entryPx,
       contracts,
       symbol: cleanPair,
+      stopLoss: resolvedStopLoss,
+      slDistance: slDist,
+      atr5m: atr5mVal,
       strategyType: isMicro15 ? 'PERP_MICRO_15' : isMicro25 ? 'PERP_CAMARILLA_25' : 'PERP_STANDARD_50',
       usdInrRate: liveFxRate,
     });
@@ -1236,9 +1253,13 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
           </div>
         )}
 
-        {/* Post-SL (20m) & Post-TP (15m) Cooldown Banner */}
+        {/* Post-SL (30m Per-Pair) & Post-TP (15m) Cooldown Banner */}
         {(() => {
+          const pairSlTs = Number(postSlCooldownByPair?.[cleanPair] || 0);
+          const pairCooldownSec =
+            pairSlTs > 0 ? Math.max(0, Math.ceil((30 * 60 * 1000 - (Date.now() - pairSlTs)) / 1000)) : 0;
           const postSlSec = Math.max(
+            pairCooldownSec,
             currentSignal?.riskChecks?.postSlCooldownRemainingSec || 0,
             postSlCooldownUntilMs && postSlCooldownUntilMs > Date.now()
               ? Math.ceil((postSlCooldownUntilMs - Date.now()) / 1000)
@@ -1250,6 +1271,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
 
           const isSlCooldown = postSlSec > 0 || slBarsRem > 0;
           const remSec = isSlCooldown ? postSlSec : postTpSec;
+          const remMins = Math.max(1, Math.ceil(remSec / 60));
           const mins = Math.floor(remSec / 60);
           const secs = remSec % 60;
           const timeStr = remSec > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${slBarsRem} bars`;
@@ -1262,13 +1284,13 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
                 <div>
                   <strong className="text-amber-100 uppercase font-bold text-[11px] block">
                     {isSlCooldown
-                      ? `20M POST-SL COOLDOWN · ${timeStr} (24H SLs: ${sl24hCount}/3)`
+                      ? `30M POST-SL COOLDOWN (${cleanPair}) · Cooldown: ${remMins}m remaining (24H SLs: ${sl24hCount}/3)`
                       : `15M POST-TP COOLDOWN · ${timeStr}`}
                   </strong>
                   <span className="text-[10px] text-amber-300/90 block">
                     {currentSignal?.riskChecks?.cooldownReason ||
                       (isSlCooldown
-                        ? 'Enforcing 20-minute cooldown (4 x 5m candles) after SL exit to prevent revenge re-entry.'
+                        ? `Enforcing 30-minute per-pair cooldown on ${cleanPair} after SL Hit (${timeStr} left) to prevent revenge re-entry.`
                         : 'Enforcing 15-minute cooldown (3 x 5m candles) after TP exit before next Auto-Pilot entry.')}
                   </span>
                 </div>
@@ -1449,17 +1471,55 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
 
             <div className="p-2 bg-[#131826] rounded-xl border border-slate-800/60 flex flex-col justify-between">
               <div className="flex items-center justify-between">
-                <span className="text-slate-400 text-[9px] uppercase tracking-wider font-semibold">Risk/Reward</span>
-                <span className="text-[8.5px] text-amber-300 font-bold px-1 py-0.2 rounded bg-amber-950/60 border border-amber-800/50">
-                  {isMicro15 ? '+$15 GOAL' : isMicro25 ? '+$25 GOAL' : '+$50 GOAL'}
+                <span className="text-slate-400 text-[9px] uppercase tracking-wider font-semibold">R-Targets</span>
+                <span className="text-[8.5px] text-emerald-300 font-bold px-1 py-0.2 rounded bg-emerald-950/60 border border-emerald-800/50">
+                  1.5R / 2.5R / 3.5R
                 </span>
               </div>
               <div className="mt-1 text-amber-300 font-extrabold text-xs tabular-nums tracking-tight">
-                {isMicroScalp ? '1 : 1.0' : (currentSignal.riskRewardRatio || '1 : 1.0')}
+                1 : 3.5 Max R
               </div>
               <span className="text-[8.5px] text-slate-400 font-mono block mt-0.5">
-                Max Risk ${maxRiskCap.toFixed(0)} (1% Eq)
+                SL ≥ 1.5x ATR / 0.45% · 1% Cap
               </span>
+            </div>
+          </div>
+
+          {/* Entry Order Type Toggle (Maker Limit Pullback vs Market Immediate) */}
+          <div className="px-2.5 py-2 bg-[#0D1322] rounded-xl border border-slate-800/80 flex items-center justify-between gap-2 text-[10.5px]">
+            <div className="min-w-0">
+              <div className="text-slate-200 font-bold uppercase tracking-wider text-[10px] leading-none">
+                Entry Order Type
+              </div>
+              <div className="text-[9.5px] text-slate-400 font-mono mt-0.5 truncate">
+                {entryOrderType === 'maker_limit'
+                  ? 'post_only @ bid/ask or 9-EMA · 15m auto-cancel (-60% fees)'
+                  : 'Immediate taker market fill on 5m signal close'}
+              </div>
+            </div>
+            <div className="inline-flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void setEntryOrderType('maker_limit')}
+                className={`px-2 py-1 rounded text-[10px] font-bold transition cursor-pointer ${
+                  entryOrderType === 'maker_limit'
+                    ? 'bg-emerald-600/90 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Maker Limit
+              </button>
+              <button
+                type="button"
+                onClick={() => void setEntryOrderType('market_immediate')}
+                className={`px-2 py-1 rounded text-[10px] font-bold transition cursor-pointer ${
+                  entryOrderType === 'market_immediate'
+                    ? 'bg-cyan-600/90 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Market
+              </button>
             </div>
           </div>
 

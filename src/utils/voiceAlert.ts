@@ -614,3 +614,19 @@ export function announceLadderStageUpdate(params: {
     { eventKey: params.eventId }
   );
 }
+
+/**
+ * 6. Options 0.50 Delta Auto-Roll Executed
+ * "Options delta roll executed on [PAIR]."
+ */
+export function announceOptionsDeltaRoll(params: {
+  eventId: string;
+  pair: string;
+}): boolean {
+  const pair = formatVoiceSymbol(params.pair);
+  return speakVoiceAlert(`Options delta roll executed on ${pair}.`, {
+    eventKey: params.eventId,
+    urgent: true,
+  });
+}
+

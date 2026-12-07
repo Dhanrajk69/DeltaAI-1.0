@@ -59,6 +59,7 @@ import { ConvictionGauge } from './components/ConvictionGauge';
 import { DashdarkXSidebar } from './components/DashdarkXSidebar';
 import { FlashLiveStream } from './components/FlashLiveStream';
 import { SignalGradeWinRateSparkline } from './components/SignalGradeWinRateSparkline';
+import { SignalPriceActionMiniChart } from './components/SignalPriceActionMiniChart';
 import { DELTA_NAV_ITEMS, DeltaNavId, resolveActiveNavId } from './config/navigation';
 import { ShieldAlert, ShieldCheck, AlertTriangle, X, Flame, Crosshair, Key, Check, Copy, Volume2, VolumeX, Bot, Zap, Sparkles, History, ChevronDown, Clock, TrendingUp, TrendingDown, MoveRight, Brain, LineChart, Bell, BellRing, RefreshCw, Info, Unlock } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -95,6 +96,7 @@ import {
   findInsideVirginCprZone,
   findNearestVirginCprMagnet,
 } from './utils/camarillaUtils';
+import { computeRangeThetaOptionsRecommendation } from './utils/optionsExpiryUtils';
 import {
   getCachedDailyCandles,
   subscribeDailyAnchorUpdates,
@@ -334,11 +336,51 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
   tradeHistory = [],
 }) => {
   const { correlatedSignal, lockedActiveSignal: contextLockedSignal, signalValidity: contextSignalValidity, signalCooldown, refreshVersion, refreshLockedSignal, syncLevelToExecutionPad, aiMatrixScore, btcCorrelation, maSlopeData } = useAiMatrixCorrelation();
-  const { isHydrated } = useControlState();
-  const { autoPilotByPair, toggleAutoPilotForPair } = useGlobalTrading();
+  const { isHydrated, autoRegimeEnabled } = useControlState();
+  const {
+    activeSymbol,
+    autoPilotByPair,
+    toggleAutoPilotForPair,
+    routeToOptionsLab,
+    serverGateEvaluation,
+  } = useGlobalTrading();
+  const portfolioCtx = usePortfolio();
   const { dispatchedHistory } = useTradingIntelligence();
   const { globalLeverage, marginMode, clampLeverage } = useCapitalAllocation();
+
+  const rangeThetaRec = useMemo(() => {
+    if (!autoRegimeEnabled) return null;
+    const adxVal = Number(
+      serverGateEvaluation?.adx15m ?? sniperEngine?.currentSignal?.riskChecks?.adx15m ?? 0
+    );
+    if (!Number.isFinite(adxVal) || adxVal <= 0 || adxVal >= 20) return null;
+    const spotRef = liveMarkPrice > 0 ? liveMarkPrice : Number(sniperEngine?.currentSignal?.entryPrice || 0);
+    if (!Number.isFinite(spotRef) || spotRef <= 0) return null;
+    const walletEq = Number(
+      portfolioCtx?.totalEquity || portfolioCtx?.availableMargin || portfolioCtx?.availableBalance || 135.95
+    );
+    return computeRangeThetaOptionsRecommendation({
+      activePair: activeSymbol || 'BTCUSD',
+      adx14: adxVal,
+      walletEquityUsd: walletEq,
+      spotPrice: spotRef,
+      vwap: Number(sniperEngine?.currentSignal?.vwap || 0) || undefined,
+      centralPivot: Number(sniperEngine?.currentSignal?.camarilla?.pivot || 0) || undefined,
+      camarillaH3: Number(sniperEngine?.currentSignal?.camarilla?.h3 || 0) || undefined,
+      camarillaL3: Number(sniperEngine?.currentSignal?.camarilla?.l3 || 0) || undefined,
+    });
+  }, [
+    autoRegimeEnabled,
+    serverGateEvaluation?.adx15m,
+    sniperEngine?.currentSignal,
+    activeSymbol,
+    liveMarkPrice,
+    portfolioCtx?.totalEquity,
+    portfolioCtx?.availableMargin,
+    portfolioCtx?.availableBalance,
+  ]);
   const [isSignalsOpen, setIsSignalsOpen] = useState<boolean>(false);
+  const [hoveredSignalId, setHoveredSignalId] = useState<string | null>(null);
   const [signalGradeFilter, setSignalGradeFilter] = useState<SignalGradeFilter>('ALL');
   const [isGradeHelpHovered, setIsGradeHelpHovered] = useState<boolean>(false);
   const [isGradeHelpPinned, setIsGradeHelpPinned] = useState<boolean>(false);
@@ -1052,6 +1094,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
     if (!isSignalsOpen) {
       setIsGradeHelpHovered(false);
       setIsGradeHelpPinned(false);
+      setHoveredSignalId(null);
       return;
     }
     setNowTick(Date.now());
@@ -1155,8 +1198,9 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
           Icon: TrendingDown,
         };
       }
+      const isGlobalBullish = overallSentiment === 'BULLISH';
       return {
-        label: 'WEAK BEAR',
+        label: isGlobalBullish ? '5m Pullback' : 'WEAK BEAR',
         confidencePct,
         streakCandles,
         streakDurationFormatted,
@@ -2069,27 +2113,27 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                   )}
                 </div>
               )}
-              <span
-                title={`${
-                  maSlopeData?.contextNote
-                    ? maSlopeData.contextNote
-                    : `Trend Momentum based on 15m MA Slope (${maSlopeData?.slopeFormatted || '0.00%'})`
-                } • Model Certainty: ${trendMomentum.confidencePct}% • Streak: ${trendMomentum.streakCandles} ${
-                  trendMomentum.streakCandles === 1 ? 'candle' : 'candles'
-                } (${trendMomentum.streakDurationFormatted} on 15m — ${trendMomentum.maturityLabel})`}
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold tracking-wide leading-none ${trendMomentum.classes}`}
-              >
-                <trendMomentum.Icon className="w-3 h-3 shrink-0" />
-                <span className="text-slate-400 font-semibold">Trend Momentum:</span>
-                <span>{trendMomentum.label}</span>
-                <span className="font-mono-numbers tabular-nums text-[9.5px] opacity-85 border-l border-current/25 pl-1.5 ml-0.5">
-                  {trendMomentum.confidencePct}%
+              <div className="flex items-center gap-2 bg-slate-900/90 border border-slate-700/70 rounded-lg px-2.5 py-1 shadow-sm">
+                <span className="text-[10px] font-mono font-bold text-cyan-300 tracking-wider">AI MATRIX: {aiMatrixScore.total}/180 ({aiMatrixScore.grade})</span>
+                <div className="w-px h-3.5 bg-slate-700/80" />
+                <span
+                  title={`${
+                    maSlopeData?.contextNote
+                      ? maSlopeData.contextNote
+                      : `Trend Momentum based on 15m MA Slope (${maSlopeData?.slopeFormatted || '0.00%'})`
+                  } • Model Certainty: ${trendMomentum.confidencePct}% • Streak: ${trendMomentum.streakCandles} ${
+                    trendMomentum.streakCandles === 1 ? 'candle' : 'candles'
+                  } (${trendMomentum.streakDurationFormatted} on 15m — ${trendMomentum.maturityLabel})`}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold tracking-wide leading-none ${trendMomentum.classes}`}
+                >
+                  <trendMomentum.Icon className="w-3 h-3 shrink-0" />
+                  <span>{trendMomentum.label}</span>
+                  <span className="font-mono-numbers tabular-nums text-[9px] opacity-85 border-l border-current/25 pl-1 ml-0.5">
+                    {trendMomentum.confidencePct}%
+                  </span>
                 </span>
-                <span className="font-mono-numbers tabular-nums text-[9.5px] opacity-90 border-l border-current/25 pl-1.5 ml-0.5">
-                  {trendMomentum.streakCandles} {trendMomentum.streakCandles === 1 ? 'candle' : 'candles'}
-                </span>
-              </span>
-              <ConvictionGauge convictionPct={aiMatrixScore.convictionPct} />
+                <ConvictionGauge convictionPct={aiMatrixScore.convictionPct} />
+              </div>
               <AnimatePresence mode="wait">
                 {transitionBadge && (
                   <motion.span
@@ -2397,7 +2441,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   exit={{ opacity: 0, y: -4, scale: 0.98 }}
                   transition={{ duration: 0.16, ease: 'easeOut' }}
-                  className="absolute left-0 sm:left-auto sm:right-0 top-full mt-2 w-72 sm:w-80 rounded-xl bg-[#080d1a]/95 border border-cyan-500/35 shadow-2xl backdrop-blur-md p-2.5 z-50"
+                  className="absolute left-0 sm:left-auto sm:right-0 top-full mt-2 w-80 sm:w-[368px] rounded-xl bg-[#080d1a]/95 border border-cyan-500/35 shadow-2xl backdrop-blur-md p-2.5 z-50"
                 >
                   <div className="flex items-center justify-between gap-2 px-1.5 pb-2 mb-1.5 border-b border-slate-800/90">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5 shrink-0">
@@ -2499,6 +2543,25 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                     filter={signalGradeFilter}
                   />
 
+                  {/* Live Price Action vs Recent Signal Entries Mini-Chart */}
+                  <SignalPriceActionMiniChart
+                    symbol={activeSymbol || sniperEngine?.currentSignal?.symbol || 'BTCUSD'}
+                    liveMarkPrice={liveMarkPrice}
+                    candles5m={sniperEngine?.candles5m}
+                    signals={allRecentHistoricalSignals}
+                    filter={signalGradeFilter}
+                    hoveredSignalId={hoveredSignalId}
+                    onHoverSignal={setHoveredSignalId}
+                    onSelectSignal={(sig) => {
+                      syncLevelToExecutionPad({
+                        price: sig.entryPrice,
+                        side: sig.direction,
+                        type: 'ENTRY',
+                      });
+                      setIsSignalsOpen(false);
+                    }}
+                  />
+
                   {recentHistoricalSignals.length === 0 ? (
                     <div className="py-3 px-2 text-center text-[11px] text-slate-400">
                       {signalGradeFilter === 'GRADE_A'
@@ -2530,6 +2593,14 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                             ? { Icon: Bot, iconClass: 'text-emerald-400' }
                             : { Icon: Sparkles, iconClass: 'text-indigo-300' };
                         const SourceIcon = sourceMeta.Icon;
+                        const isHoveredRow = hoveredSignalId === sig.id;
+                        const matchesActivePair =
+                          normalizePairKey(sig.symbol) ===
+                          normalizePairKey(activeSymbol || sniperEngine?.currentSignal?.symbol || 'BTCUSD');
+                        const liveMovePct =
+                          matchesActivePair && liveMarkPrice > 0 && sig.entryPrice > 0
+                            ? ((liveMarkPrice - sig.entryPrice) / sig.entryPrice) * 100 * (isLong ? 1 : -1)
+                            : null;
                         return (
                           <motion.button
                             key={`${sig.id}-${idx}`}
@@ -2542,6 +2613,8 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                               delay: idx * 0.05,
                               ease: [0.16, 1, 0.3, 1],
                             }}
+                            onMouseEnter={() => setHoveredSignalId(sig.id)}
+                            onMouseLeave={() => setHoveredSignalId(null)}
                             onClick={() => {
                               syncLevelToExecutionPad({
                                 price: sig.entryPrice,
@@ -2550,7 +2623,11 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                               });
                               setIsSignalsOpen(false);
                             }}
-                            className="w-full text-left px-2.5 py-2 rounded-lg bg-slate-900/70 hover:bg-slate-800/90 border border-slate-800/90 hover:border-cyan-500/40 transition-colors flex items-center justify-between gap-2 cursor-pointer group"
+                            className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors flex items-center justify-between gap-2 cursor-pointer group ${
+                              isHoveredRow
+                                ? 'bg-slate-800/95 border-cyan-500/60'
+                                : 'bg-slate-900/70 hover:bg-slate-800/90 border-slate-800/90 hover:border-cyan-500/40'
+                            }`}
                           >
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5 text-[11px]">
@@ -2595,8 +2672,18 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                   maximumFractionDigits: 2,
                                 })}
                               </div>
-                              <div className="text-[10px] font-mono-numbers tabular-nums text-slate-400">
-                                {Math.round(sig.convictionPct)}% conv
+                              <div className="text-[10px] font-mono-numbers tabular-nums text-slate-400 flex items-center justify-end gap-1">
+                                <span>{Math.round(sig.convictionPct)}%</span>
+                                {liveMovePct !== null && (
+                                  <span
+                                    className={`font-semibold ${
+                                      liveMovePct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                    }`}
+                                  >
+                                    {liveMovePct >= 0 ? '+' : ''}
+                                    {liveMovePct.toFixed(2)}%
+                                  </span>
+                                )}
                               </div>
                             </div>
                           </motion.button>
@@ -2696,6 +2783,34 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
           </button>
         </div>
       </div>
+
+      {rangeThetaRec && (
+        <div
+          role="status"
+          className="mt-2 px-3 py-2 rounded-lg bg-amber-950/35 border border-amber-500/45 flex flex-wrap items-center justify-between gap-2 text-xs"
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 font-bold text-[10px] uppercase tracking-wider shrink-0">
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+              RANGE_THETA
+            </span>
+            <span className="font-mono text-[11px] text-amber-100 font-semibold">
+              {rangeThetaRec.bannerText}
+            </span>
+            <span className="text-[10px] font-mono text-slate-300 hidden md:inline">
+              · {rangeThetaRec.dteLabel} ({rangeThetaRec.expiryDdMmYy}) · {rangeThetaRec.recommendedLots} lot{rangeThetaRec.recommendedLots > 1 ? 's' : ''} (≤1% risk)
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => routeToOptionsLab(rangeThetaRec)}
+            className="px-2.5 py-1 rounded-md bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-[11px] inline-flex items-center gap-1.5 transition cursor-pointer shrink-0 shadow-sm shadow-cyan-500/20"
+          >
+            <Zap className="w-3 h-3" />
+            <span>Route to Options Lab</span>
+          </button>
+        </div>
+      )}
     </motion.div>
   );
 });
@@ -5554,6 +5669,21 @@ function AppContent() {
     setCurrentTab('strategies');
     setEngineTabRequest({ tab: 'OPTIONS', nonce: Date.now() });
   }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onRouteToOptionsLab = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.underlyingPair) {
+        setSelectedSymbol(detail.underlyingPair);
+      }
+      handleOpenOptionsLab();
+    };
+    window.addEventListener('delta:route-to-options-lab', onRouteToOptionsLab as EventListener);
+    return () => {
+      window.removeEventListener('delta:route-to-options-lab', onRouteToOptionsLab as EventListener);
+    };
+  }, [handleOpenOptionsLab]);
   const handleDeltaNavSelect = useCallback(
     (navId: DeltaNavId) => {
       if (navId === 'settings') {

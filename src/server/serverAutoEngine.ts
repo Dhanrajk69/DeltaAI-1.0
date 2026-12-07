@@ -6,6 +6,9 @@ import {
   computeClosed5mEmaAtr,
   computeClosed5mEmaCrossover,
   computeClosed15mEmaAlignment,
+  computeClosed1hEma20Slope,
+  computeClosed5mVolumeRatio,
+  computeClosedAdx14,
   computeDynamicAtrSlAndContracts,
   computeFeeAdjustedBreakeven,
   computeStep1CushionedStopLoss,
@@ -22,6 +25,10 @@ import {
   normalizeLotSizeByPair,
   computeAutoRiskMarginContracts,
 } from '../utils/pairSpecs';
+import {
+  getSafeOptionsExpiryForIstCutoff,
+  mapPairToOptionsUnderlying,
+} from '../utils/optionsExpiryUtils';
 import type {
   StopLossWatchdogStore,
   SyncNativeStopLossDeps,
@@ -242,6 +249,78 @@ export function setServerAutoEngineStatus(patch: Partial<ServerAutoEngineStatus>
 function isOptionContractSymbol(sym: string): boolean {
   const upper = String(sym || '').trim().toUpperCase();
   return upper.startsWith('C-') || upper.startsWith('P-');
+}
+
+function parseOptionContractSymbol(sym: string): {
+  optionType: 'CALL' | 'PUT';
+  underlying: string;
+  strike: number;
+  expiryDdMmYy: string;
+} | null {
+  const upper = String(sym || '').trim().toUpperCase();
+  const match = upper.match(/^([CP])-([A-Z0-9]+)-(\d+(?:\.\d+)?)-(\d{6})$/);
+  if (!match) return null;
+  const strike = Number(match[3]);
+  if (!Number.isFinite(strike) || strike <= 0) return null;
+  return {
+    optionType: match[1] === 'C' ? 'CALL' : 'PUT',
+    underlying: match[2],
+    strike,
+    expiryDdMmYy: match[4],
+  };
+}
+
+const MAX_OPTIONS_ROLLS_PER_POSITION = 2;
+const lastOptionsRollTsBySymbol: Record<string, number> = {};
+let isRollingOptions = false;
+
+interface PendingMakerEntryRecord {
+  orderId: number | string;
+  productId: number;
+  productSymbol: string;
+  canonicalSymbol: string;
+  symbol: string;
+  side: ProfitLadderSide;
+  limitPrice: number;
+  contracts: number;
+  slDist: number;
+  initialSl: number;
+  strategyMode: string;
+  signalFingerprint: string;
+  candleCloseTs: number;
+  placedAt: number;
+}
+
+const MAKER_LIMIT_AUTO_CANCEL_MS = 15 * 60 * 1000; // 15 minutes (3x 5m candles)
+const POST_SL_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes per-pair post-SL cooldown
+
+function getPendingMakerFilePath(dataDir: string): string {
+  return path.join(dataDir, 'analytics', 'pending-maker-entries.json');
+}
+
+function loadPendingMakerEntries(dataDir: string): Record<string, PendingMakerEntryRecord> {
+  const filePath = getPendingMakerFilePath(dataDir);
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, PendingMakerEntryRecord>;
+    }
+  } catch {}
+  return {};
+}
+
+function savePendingMakerEntriesAtomic(dataDir: string, map: Record<string, PendingMakerEntryRecord>) {
+  const filePath = getPendingMakerFilePath(dataDir);
+  try {
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(map, null, 2), 'utf8');
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    console.warn('[ServerAutoEngine] Failed to persist pending maker entries:', err);
+  }
 }
 
 function getRunnerStateFilePath(dataDir: string): string {
@@ -877,6 +956,13 @@ export function initServerAutoEngine(
         .map(([p]) => normalizePairKey(p));
       const autoHedgeArmed = Boolean(ctrl?.autoHedgeShieldArmed || cfg?.autoHedgeShieldArmed);
       const autoHedgeTriggerR = clampAutoHedgeTriggerR(cfg?.autoHedgeTriggerR ?? -0.35);
+      const optionsAutoRollArmed =
+        typeof cfg?.optionsAutoRollArmed === 'boolean' ? cfg.optionsAutoRollArmed : true;
+      const rawDeltaRollThreshold = Number(cfg?.optionsDeltaRollThreshold ?? 0.5);
+      const optionsDeltaRollThreshold =
+        Number.isFinite(rawDeltaRollThreshold) && rawDeltaRollThreshold >= 0.25 && rawDeltaRollThreshold <= 0.85
+          ? +rawDeltaRollThreshold.toFixed(2)
+          : 0.5;
       const hasAnyArmedPair = armedPairs.length > 0;
       const killSwitch = Boolean(ctrl?.killSwitchActive || cfg?.isKillSwitchActive);
       const threeSlLocked = Boolean(ctrl?.threeSlLocked || (ctrl?.consecutiveSlCount && ctrl.consecutiveSlCount >= 3));
@@ -939,7 +1025,7 @@ export function initServerAutoEngine(
       }
       prevPerpAutoMode = hasAnyArmedPair;
 
-      if ((!hasAnyArmedPair && !autoHedgeArmed) || killSwitch || threeSlLocked) {
+      if ((!hasAnyArmedPair && !autoHedgeArmed && !optionsAutoRollArmed) || killSwitch || threeSlLocked) {
         serverAutoEngineStatus.running = false;
         serverAutoEngineStatus.lastEngineTickAt = Date.now();
         serverAutoEngineStatus.lastCheckMs = startMs;
@@ -954,8 +1040,9 @@ export function initServerAutoEngine(
           ? 'https://cdn-ind.testnet.deltaex.org'
           : 'https://api.india.delta.exchange';
 
-      // 1. Fetch authenticated open live positions from Delta Exchange India
+      // 1. Fetch authenticated open live positions (Perpetuals + Options) from Delta Exchange India
       let openPerpPositions: any[] = [];
+      let openOptionPositions: any[] = [];
       if (tradingMode === 'LIVE' && creds.hasCredentials && deps.fetchSignedGet) {
         try {
           const posRes = await deps.fetchSignedGet(
@@ -971,8 +1058,445 @@ export function initServerAutoEngine(
             const sym = String(p?.product_symbol || p?.symbol || '').toUpperCase();
             return sz > 0 && sym && !isOptionContractSymbol(sym);
           });
+          openOptionPositions = rawPositions.filter((p: any) => {
+            const sz = Math.abs(Number(p?.size || 0));
+            const sym = String(p?.product_symbol || p?.symbol || '').toUpperCase();
+            return sz > 0 && sym && isOptionContractSymbol(sym);
+          });
         } catch (err: any) {
           serverAutoEngineStatus.lastError = `Position check error: ${err?.message || 'unknown'}`;
+        }
+      }
+
+      // 1.1 Headless 0.50 Delta Auto-Roll Monitor for active Short Straddles & Iron Condors
+      if (
+        tradingMode === 'LIVE' &&
+        creds.hasCredentials &&
+        optionsAutoRollArmed &&
+        openOptionPositions.length > 0 &&
+        deps.dispatchOrder &&
+        !isRollingOptions
+      ) {
+        isRollingOptions = true;
+        try {
+          const shortOptionLegs = openOptionPositions.filter((p: any) => Number(p?.size || 0) < 0);
+          const rollCountMap: Record<string, number> = {
+            ...(cfg?.optionsRollCountByGroup && typeof cfg.optionsRollCountByGroup === 'object'
+              ? cfg.optionsRollCountByGroup
+              : {}),
+          };
+          let rollMapChanged = false;
+          const nowRollMs = Date.now();
+
+          for (const shortLeg of shortOptionLegs) {
+            const legSym = String(shortLeg?.product_symbol || shortLeg?.symbol || '').toUpperCase();
+            const parsedLeg = parseOptionContractSymbol(legSym);
+            if (!parsedLeg) continue;
+            if (parsedLeg.underlying !== 'BTC' && parsedLeg.underlying !== 'ETH') continue;
+
+            // Per-leg 60s throttle so exchange settlement finishes before re-evaluating
+            if (nowRollMs - Number(lastOptionsRollTsBySymbol[legSym] || 0) < 60_000) continue;
+
+            // Fetch live Greeks from Delta Exchange India GET /v2/tickers/{symbol}
+            const tkRes = await deltaFetch(
+              `${baseUrl}/v2/tickers/${encodeURIComponent(legSym)}`
+            ).catch(() => null);
+            if (!tkRes || (!tkRes.ok && tkRes.status !== 200)) continue;
+            const tkJson: any = await tkRes.json();
+            const tk = tkJson?.result || tkJson || {};
+            const liveDelta = Number(tk?.greeks?.delta ?? tk?.delta ?? 0);
+            const absDelta = Math.abs(liveDelta);
+            const liveMark = Number(tk?.mark_price ?? shortLeg?.mark_price ?? shortLeg?.entry_price ?? 0);
+            const liveSpot = Number(tk?.spot_price ?? 0);
+
+            if (!Number.isFinite(absDelta) || absDelta < optionsDeltaRollThreshold) {
+              continue;
+            }
+
+            lastOptionsRollTsBySymbol[legSym] = nowRollMs;
+            const groupKey = `${parsedLeg.underlying}_${parsedLeg.expiryDdMmYy}`;
+            const currentRolls = Number(rollCountMap[groupKey] || 0);
+            const absContracts = Math.max(1, Math.round(Math.abs(Number(shortLeg?.size || 1))));
+            const pairCanonical = `${parsedLeg.underlying}USD`;
+
+            // Enforce Max-Roll Safety Cap (maxRollsPerPosition = 2): close strategy cleanly instead of over-rolling
+            if (currentRolls >= MAX_OPTIONS_ROLLS_PER_POSITION) {
+              const groupLegs = openOptionPositions.filter((op: any) => {
+                const opSym = String(op?.product_symbol || op?.symbol || '').toUpperCase();
+                const opParsed = parseOptionContractSymbol(opSym);
+                return (
+                  opParsed &&
+                  opParsed.underlying === parsedLeg.underlying &&
+                  opParsed.expiryDdMmYy === parsedLeg.expiryDdMmYy
+                );
+              });
+
+              for (const gLeg of groupLegs) {
+                const gSym = String(gLeg?.product_symbol || gLeg?.symbol || '').toUpperCase();
+                const gProdId = Number(gLeg?.product_id || 0);
+                const gSigned = Number(gLeg?.size || 0);
+                const gQty = Math.max(1, Math.round(Math.abs(gSigned)));
+                const gMark = Number(gLeg?.mark_price ?? gLeg?.entry_price ?? 1);
+                const closeSide = gSigned < 0 ? 'buy' : 'sell';
+                const guardLimit =
+                  closeSide === 'buy'
+                    ? +(Math.max(0.5, gMark * 1.02)).toFixed(1)
+                    : +(Math.max(0.5, gMark * 0.98)).toFixed(1);
+                if (gProdId > 0) {
+                  await deps.dispatchOrder({
+                    apiKey: creds.apiKey,
+                    apiSecret: creds.apiSecret,
+                    environment: creds.environment,
+                    orderPayload: {
+                      product_id: gProdId,
+                      product_symbol: gSym,
+                      size: gQty,
+                      side: closeSide,
+                      order_type: 'limit_order',
+                      limit_price: String(guardLimit),
+                      reduce_only: true,
+                      time_in_force: 'gtc',
+                      client_order_id: `srv-opt-maxroll-close-${Date.now()}`,
+                    },
+                  });
+                }
+              }
+
+              delete rollCountMap[groupKey];
+              rollMapChanged = true;
+
+              if (deps.appendAuditLog) {
+                deps.appendAuditLog({
+                  type: 'OPTIONS_DELTA_ROLL',
+                  category: 'OPTIONS_AUTO_ROLL',
+                  title: `OPTIONS MAX-ROLL CAP (${MAX_OPTIONS_ROLLS_PER_POSITION}/2) — STRATEGY CLOSED CLEANLY`,
+                  message: `${legSym} hit |Δ|=${absDelta.toFixed(2)} >= ${optionsDeltaRollThreshold.toFixed(2)} after ${currentRolls} rolls. Closed ${groupLegs.length} legs cleanly via reduce_only instead of over-rolling.`,
+                  symbol: pairCanonical,
+                  mode: 'LIVE',
+                  timestamp: Date.now(),
+                });
+              }
+              continue;
+            }
+
+            // Step 1: Close Tested Short Leg (reduce_only buy-to-close limit with 2% slippage guard)
+            const testedProductId = Number(shortLeg?.product_id || tk?.product_id || 0);
+            const closeLimitPrice = +(Math.max(0.5, liveMark * 1.02)).toFixed(1);
+            const closeRes = await deps.dispatchOrder({
+              apiKey: creds.apiKey,
+              apiSecret: creds.apiSecret,
+              environment: creds.environment,
+              orderPayload: {
+                product_id: testedProductId,
+                product_symbol: legSym,
+                size: absContracts,
+                side: 'buy',
+                order_type: 'limit_order',
+                limit_price: String(closeLimitPrice),
+                reduce_only: true,
+                time_in_force: 'gtc',
+                client_order_id: `srv-droll-close-${Date.now()}`,
+              },
+            });
+
+            if (!closeRes?.ok) {
+              console.warn(`[ServerAutoEngine] 0.50 Delta Roll close failed for ${legSym}:`, closeRes?.error || closeRes);
+              continue;
+            }
+
+            // Step 2: Select Safer Target Strike (~0.25 Δ in [0.20, 0.28]) & IST 3:00 PM Safe Expiry
+            const expiryCut = getSafeOptionsExpiryForIstCutoff(nowRollMs);
+            const targetExpiryDdMmYy = expiryCut.isAfter3PmIst
+              ? expiryCut.ddMmYy
+              : parsedLeg.expiryDdMmYy;
+
+            // Detect any existing Iron Condor long protective wing so the rolled short leg NEVER breaches it
+            const sameTypeLongWings = openOptionPositions
+              .filter((op: any) => Number(op?.size || 0) > 0)
+              .map((op: any) => parseOptionContractSymbol(String(op?.product_symbol || op?.symbol || '')))
+              .filter(
+                (p): p is NonNullable<typeof p> =>
+                  p !== null &&
+                  p.underlying === parsedLeg.underlying &&
+                  p.optionType === parsedLeg.optionType &&
+                  p.expiryDdMmYy === targetExpiryDdMmYy
+              );
+            const callWingCap =
+              parsedLeg.optionType === 'CALL' && sameTypeLongWings.length > 0
+                ? Math.min(...sameTypeLongWings.map((w) => w.strike))
+                : Infinity;
+            const putWingFloor =
+              parsedLeg.optionType === 'PUT' && sameTypeLongWings.length > 0
+                ? Math.max(...sameTypeLongWings.map((w) => w.strike))
+                : 0;
+
+            const contractTypeParam =
+              parsedLeg.optionType === 'CALL' ? 'call_options' : 'put_options';
+            const chainRes = await deltaFetch(
+              `${baseUrl}/v2/tickers?contract_types=${contractTypeParam}&underlying_asset_symbols=${encodeURIComponent(parsedLeg.underlying)}`
+            ).catch(() => null);
+            const chainJson: any = chainRes && (chainRes.ok || chainRes.status === 200) ? await chainRes.json() : null;
+            const chainList: any[] = Array.isArray(chainJson?.result) ? chainJson.result : [];
+
+            const parsedCandidates = chainList
+              .map((item: any) => {
+                const sym = String(item?.symbol || '').toUpperCase();
+                const parsed = parseOptionContractSymbol(sym);
+                if (!parsed || parsed.optionType !== parsedLeg.optionType) return null;
+                if (parsed.expiryDdMmYy !== targetExpiryDdMmYy) return null;
+                if (sym === legSym) return null;
+                const d = Math.abs(Number(item?.greeks?.delta ?? item?.delta ?? 0));
+                const mp = Number(item?.mark_price ?? item?.close ?? 0);
+                const pid = Number(item?.product_id || 0);
+                if (!Number.isFinite(d) || d <= 0 || pid <= 0 || mp <= 0) return null;
+                // Strictly OTM & strictly inside Iron Condor protective wing
+                if (parsedLeg.optionType === 'CALL') {
+                  if (liveSpot > 0 && parsed.strike <= liveSpot) return null;
+                  if (parsed.strike >= callWingCap) return null;
+                } else {
+                  if (liveSpot > 0 && parsed.strike >= liveSpot) return null;
+                  if (parsed.strike <= putWingFloor) return null;
+                }
+                return {
+                  symbol: sym,
+                  productId: pid,
+                  strike: parsed.strike,
+                  absDelta: d,
+                  markPrice: mp,
+                  deltaDist: Math.abs(d - 0.25),
+                };
+              })
+              .filter((c): c is NonNullable<typeof c> => Boolean(c));
+
+            const strictBand = parsedCandidates
+              .filter((c) => c.absDelta >= 0.20 && c.absDelta <= 0.28)
+              .sort((a, b) => a.deltaDist - b.deltaDist);
+            const fallbackBand = parsedCandidates
+              .filter((c) => c.absDelta >= 0.14 && c.absDelta <= 0.35)
+              .sort((a, b) => a.deltaDist - b.deltaDist);
+            const targetLeg = strictBand[0] || fallbackBand[0] || null;
+
+            if (!targetLeg) {
+              if (deps.appendAuditLog) {
+                deps.appendAuditLog({
+                  type: 'OPTIONS_DELTA_ROLL',
+                  category: 'OPTIONS_AUTO_ROLL',
+                  title: `OPTIONS 0.50 DELTA ROLL: CLOSED TESTED LEG ${legSym}`,
+                  message: `Tested leg ${legSym} (|Δ|=${absDelta.toFixed(2)}) closed @ $${closeLimitPrice}. No safer 0.20–0.28 Δ strike available inside protective wings; kept flat for safety.`,
+                  symbol: pairCanonical,
+                  mode: 'LIVE',
+                  timestamp: Date.now(),
+                });
+              }
+              continue;
+            }
+
+            // Step 3: Open Rolled Short Leg (same exact quantity) & increment rollCount
+            const openLimitPrice = +(Math.max(0.5, targetLeg.markPrice * 0.98)).toFixed(1);
+            const openRes = await deps.dispatchOrder({
+              apiKey: creds.apiKey,
+              apiSecret: creds.apiSecret,
+              environment: creds.environment,
+              orderPayload: {
+                product_id: targetLeg.productId,
+                product_symbol: targetLeg.symbol,
+                size: absContracts,
+                side: 'sell',
+                order_type: 'limit_order',
+                limit_price: String(openLimitPrice),
+                time_in_force: 'gtc',
+                client_order_id: `srv-droll-open-${Date.now()}`,
+              },
+            });
+
+            if (openRes?.ok) {
+              const nextRolls = currentRolls + 1;
+              const newGroupKey = `${parsedLeg.underlying}_${targetExpiryDdMmYy}`;
+              rollCountMap[groupKey] = nextRolls;
+              rollCountMap[newGroupKey] = nextRolls;
+              rollMapChanged = true;
+
+              if (deps.appendAuditLog) {
+                deps.appendAuditLog({
+                  type: 'OPTIONS_DELTA_ROLL',
+                  category: 'OPTIONS_AUTO_ROLL',
+                  title: `OPTIONS 0.50 DELTA ROLL EXECUTED (${parsedLeg.underlying})`,
+                  message: `Rolled ${absContracts} cts from ${legSym} (|Δ|=${absDelta.toFixed(2)}) -> ${targetLeg.symbol} (|Δ|=${targetLeg.absDelta.toFixed(2)} @ $${openLimitPrice}). Roll ${nextRolls}/${MAX_OPTIONS_ROLLS_PER_POSITION} (${expiryCut.isAfter3PmIst ? '1DTE IST Rollout' : 'Same Expiry'}).`,
+                  symbol: pairCanonical,
+                  oldSymbol: legSym,
+                  newSymbol: targetLeg.symbol,
+                  contracts: absContracts,
+                  rollCount: nextRolls,
+                  mode: 'LIVE',
+                  timestamp: Date.now(),
+                });
+              }
+              serverAutoEngineStatus.lastExecution = {
+                stage: 'OPTIONS_DELTA_ROLL_EXECUTED',
+                symbol: pairCanonical,
+                oldSymbol: legSym,
+                newSymbol: targetLeg.symbol,
+                contracts: absContracts,
+                oldAbsDelta: +absDelta.toFixed(3),
+                newAbsDelta: +targetLeg.absDelta.toFixed(3),
+                rollCount: nextRolls,
+                timestamp: Date.now(),
+              };
+              console.log(
+                `[ServerAutoEngine] OPTIONS 0.50 DELTA ROLL EXECUTED: ${legSym} (|Δ|=${absDelta.toFixed(2)}) -> ${targetLeg.symbol} (|Δ|=${targetLeg.absDelta.toFixed(2)}), qty=${absContracts}, roll ${nextRolls}/${MAX_OPTIONS_ROLLS_PER_POSITION}`
+              );
+            }
+          }
+
+          if (rollMapChanged && deps.saveConfig) {
+            deps.saveConfig({ optionsRollCountByGroup: rollCountMap });
+          }
+        } catch (rollErr: any) {
+          console.warn('[ServerAutoEngine] 0.50 Delta Auto-Roll error:', rollErr?.message || rollErr);
+        } finally {
+          isRollingOptions = false;
+        }
+      }
+
+      // 1.2 Sweep pending Maker Limit Pullback entries: attach SL once filled, or auto-cancel after 15m (3 candles)
+      if (tradingMode === 'LIVE' && creds.hasCredentials) {
+        try {
+          const pendingMap = loadPendingMakerEntries(DATA_DIR);
+          const pendingKeys = Object.keys(pendingMap);
+          if (pendingKeys.length > 0) {
+            let pendingChanged = false;
+            const nowPendingMs = Date.now();
+            for (const pairKey of pendingKeys) {
+              const pending = pendingMap[pairKey];
+              if (!pending) continue;
+              const matchedOpenPos = openPerpPositions.find((p: any) => {
+                const symKey = normalizePairKey(p?.product_symbol || p?.symbol || '');
+                return symKey === pairKey && Math.abs(Number(p?.size || 0)) > 0;
+              });
+
+              if (matchedOpenPos) {
+                const filledEntry = Number(matchedOpenPos.entry_price || pending.limitPrice || 0) || pending.limitPrice;
+                const filledSize = Math.abs(Number(matchedOpenPos.size || pending.contracts || 1));
+                const filledSide: ProfitLadderSide = Number(matchedOpenPos.size || 0) >= 0 ? 'LONG' : 'SHORT';
+                const recalculatedSl = roundPriceToPairTick(
+                  filledSide === 'LONG' ? filledEntry - pending.slDist : filledEntry + pending.slDist,
+                  pairKey
+                );
+
+                if (deps.syncStopLoss && deps.stopLossStore && deps.cancelOrder && deps.fetchSignedGet && deps.dispatchOrder) {
+                  await deps.syncStopLoss({
+                    apiKey: creds.apiKey,
+                    apiSecret: creds.apiSecret,
+                    environment: creds.environment,
+                    productSymbol: pending.productSymbol,
+                    canonicalSymbol: pending.canonicalSymbol,
+                    productId: pending.productId,
+                    positionSide: filledSide,
+                    remainingContracts: filledSize,
+                    stopLossPrice: recalculatedSl,
+                    entryPrice: filledEntry,
+                    store: deps.stopLossStore,
+                    fetchSignedGet: deps.fetchSignedGet,
+                    cancelOrder: deps.cancelOrder,
+                    dispatchOrder: deps.dispatchOrder,
+                  });
+                }
+
+                const posKey = buildPositionKey(pairKey, filledSide, filledEntry);
+                runnerStateMap[posKey] = {
+                  key: posKey,
+                  symbol: pairKey,
+                  side: filledSide,
+                  entryPrice: filledEntry,
+                  initialStopLoss: recalculatedSl,
+                  initialLots: filledSize,
+                  earlyBeRatcheted: false,
+                  tp1Hit: false,
+                  tp2Hit: false,
+                  tp3Hit: false,
+                  tp4Hit: false,
+                  highestStageReached: 0,
+                  slFloor: 0,
+                  activeTrailSl: recalculatedSl,
+                  lastRunner5mBarTime: pending.candleCloseTs,
+                  activeStopOrderId: null,
+                  updatedAt: nowPendingMs,
+                };
+                saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap);
+
+                if (deps.saveConfig) {
+                  deps.saveConfig({
+                    lockedLadderState: {
+                      positionKey: posKey,
+                      highestStepReached: 0,
+                      lockedStopLoss: recalculatedSl,
+                    },
+                  });
+                }
+
+                if (deps.appendAuditLog) {
+                  deps.appendAuditLog({
+                    type: 'TRADE_ENTRY',
+                    category: 'AUTO_PILOT',
+                    title: `MAKER LIMIT FILLED: ${pairKey} ${filledSide} ${filledSize} CTS`,
+                    message: `Maker Limit pullback order #${pending.orderId} filled @ $${filledEntry.toFixed(2)}. Native SL attached @ $${recalculatedSl.toFixed(2)} (60% fee reduction).`,
+                    symbol: pairKey,
+                    side: filledSide,
+                    contracts: filledSize,
+                    price: filledEntry,
+                    stopLoss: recalculatedSl,
+                    mode: 'LIVE',
+                    timestamp: nowPendingMs,
+                  });
+                }
+                delete pendingMap[pairKey];
+                pendingChanged = true;
+              } else if (nowPendingMs - Number(pending.placedAt || 0) >= MAKER_LIMIT_AUTO_CANCEL_MS) {
+                if (deps.cancelOrder) {
+                  try {
+                    await deps.cancelOrder({
+                      apiKey: creds.apiKey,
+                      apiSecret: creds.apiSecret,
+                      environment: creds.environment,
+                      orderId: pending.orderId,
+                      productId: pending.productId,
+                    });
+                  } catch (cancelErr: any) {
+                    console.warn(`[ServerAutoEngine] Pending Maker Limit cancel note for #${pending.orderId}:`, cancelErr?.message || cancelErr);
+                  }
+                }
+                if (deps.appendAuditLog) {
+                  deps.appendAuditLog({
+                    type: 'ORDER_AUTO_CANCELLED',
+                    category: 'AUTO_PILOT',
+                    title: `MAKER LIMIT AUTO-CANCELLED (15M TTL): ${pairKey}`,
+                    message: `Unfilled post-only pullback order #${pending.orderId} (${pending.side} ${pending.contracts} cts @ $${pending.limitPrice}) cancelled after 15m (3 candles).`,
+                    symbol: pairKey,
+                    side: pending.side,
+                    contracts: pending.contracts,
+                    price: pending.limitPrice,
+                    mode: 'LIVE',
+                    timestamp: nowPendingMs,
+                  });
+                }
+                serverAutoEngineStatus.lastExecution = {
+                  stage: 'MAKER_LIMIT_AUTO_CANCELLED',
+                  symbol: pairKey,
+                  side: pending.side,
+                  orderId: pending.orderId,
+                  limitPrice: pending.limitPrice,
+                  timestamp: nowPendingMs,
+                };
+                delete pendingMap[pairKey];
+                pendingChanged = true;
+              }
+            }
+            if (pendingChanged) {
+              savePendingMakerEntriesAtomic(DATA_DIR, pendingMap);
+            }
+          }
+        } catch (err: any) {
+          console.warn('[ServerAutoEngine] Pending Maker Limit sweep error:', err?.message || err);
         }
       }
 
@@ -1020,29 +1544,49 @@ export function initServerAutoEngine(
             let lastProcessedId = String(ctrl.lastProcessedFillId || '');
             let perpAuto = Boolean(ctrl.perpAutoMode);
             let threeLocked = Boolean(ctrl.threeSlLocked);
+            const postSlCooldownByPair: Record<string, number> = {
+              ...(cfg?.postSlCooldownByPair && typeof cfg.postSlCooldownByPair === 'object'
+                ? cfg.postSlCooldownByPair
+                : {}),
+              ...(ctrl.postSlCooldownByPair && typeof ctrl.postSlCooldownByPair === 'object'
+                ? ctrl.postSlCooldownByPair
+                : {}),
+            };
+            let cooldownMapChanged = false;
 
             for (const fill of rawFills) {
               const fillId = String(fill?.id || fill?.fill_id || fill?.order_id || '');
               if (!fillId || processedIds.has(fillId) || fillId === lastProcessedId) continue;
 
               const realizedPnl = Number(fill.realized_pnl || fill.pnl || fill.realizedPnl || 0);
-              const orderType = String(fill.order_type || fill.type || fill.orderType || '').toLowerCase();
-              const isSl = realizedPnl < 0 && (orderType.includes('stop') || orderType.includes('sl') || fill.is_stop_loss || fill.isStopLoss);
-              const isTp = realizedPnl > 0 && (orderType.includes('limit') || orderType.includes('tp') || orderType.includes('take') || fill.is_take_profit);
+              const isSl = realizedPnl < 0;
+              const isTp = realizedPnl > 0;
 
               if (isSl) {
-                const hitTs = Date.now();
-                lastSlTs = hitTs;
+                const fillPair = normalizePairKey(fill.product_symbol || fill.symbol || targetSymbol);
+                const rawFillTs = Number(fill.created_at ? Date.parse(fill.created_at) : Date.now());
+                const hitTs = Number.isFinite(rawFillTs) && rawFillTs > 0 && Math.abs(Date.now() - rawFillTs) < 86_400_000
+                  ? rawFillTs
+                  : Date.now();
+                lastSlTs = Math.max(lastSlTs, hitTs);
+                postSlCooldownByPair[fillPair] = Math.max(Number(postSlCooldownByPair[fillPair] || 0), hitTs);
+                
+                const dailySlCountMap = ctrl.dailySlCountByPair && typeof ctrl.dailySlCountByPair === 'object' ? ctrl.dailySlCountByPair : {};
+                const currentPairSlCount = Number(dailySlCountMap[fillPair] || 0) + 1;
+                dailySlCountMap[fillPair] = currentPairSlCount;
+                ctrl.dailySlCountByPair = dailySlCountMap;
+
+                cooldownMapChanged = true;
                 slTimestamps24h = [...slTimestamps24h.filter((t) => t >= hitTs - 86_400_000), hitTs];
                 currentSlCount = Math.min(3, Math.max(currentSlCount + 1, slTimestamps24h.length));
-                if (currentSlCount >= 3 || slTimestamps24h.length >= 3) {
+                if (currentSlCount >= 3 || slTimestamps24h.length >= 3 || currentPairSlCount >= 3) {
                   threeLocked = true;
                   perpAuto = false;
                 }
                 processedIds.add(fillId);
                 lastProcessedId = fillId;
                 stateChanged = true;
-                console.log(`[ServerAutoEngine] Detected Stop-Loss Fill #${fillId} (PnL: $${realizedPnl}). 24h SLs: ${slTimestamps24h.length}, Consecutive SLs: ${currentSlCount}. 20m cooldown active.`);
+                console.log(`[ServerAutoEngine] Detected Negative PnL Fill #${fillId} on ${fillPair} (PnL: $${realizedPnl}). 30m per-pair cooldown armed (${currentPairSlCount}/3 daily SL).`);
               } else if (isTp) {
                 lastTpTs = Date.now();
                 currentSlCount = 0; // Reset consecutive SL streak on profitable TP fill (24h rolling timestamps kept)
@@ -1057,6 +1601,7 @@ export function initServerAutoEngine(
               ctrl.consecutiveSlCount = currentSlCount;
               ctrl.lastStopLossTs = lastSlTs;
               ctrl.lastTakeProfitTs = lastTpTs;
+              ctrl.postSlCooldownByPair = postSlCooldownByPair;
               ctrl.slTimestamps24h = slTimestamps24h;
               ctrl.lastProcessedFillId = lastProcessedId;
               ctrl.threeSlLocked = threeLocked;
@@ -1066,6 +1611,9 @@ export function initServerAutoEngine(
               const tmpPath = `${ctrlStatePath}.${process.pid}.tmp`;
               fs.writeFileSync(tmpPath, JSON.stringify(ctrl, null, 2), 'utf8');
               fs.renameSync(tmpPath, ctrlStatePath);
+              if (cooldownMapChanged && deps.saveConfig) {
+                deps.saveConfig({ postSlCooldownByPair });
+              }
             }
           }
         } catch (err: any) {
@@ -1073,22 +1621,27 @@ export function initServerAutoEngine(
         }
       }
 
-      // 2. Fetch live 5m & 15m candles from Delta Exchange India
+      // 2. Fetch live 5m, 15m & 1h candles from Delta Exchange India
       let candles5m: any[] = [];
       let candles15m: any[] = [];
+      let candles1h: any[] = [];
       try {
         const nowSec = Math.floor(Date.now() / 1000);
-        const fromSec = nowSec - 86400; // 24h history
+        const fromSec = nowSec - 86400; // 24h history for 5m & 15m
+        const fromSec1h = nowSec - 72 * 3600; // 72h history for 1H EMA-20 slope
         const normalizedCandleSymbol = String(targetSymbol || 'BTCUSD')
           .trim()
           .toUpperCase()
           .replace(/USDT$/i, 'USD');
-        const [res5, res15] = await Promise.all([
+        const [res5, res15, res1h] = await Promise.all([
           deltaFetch(
             `${baseUrl}/v2/history/candles?resolution=5m&symbol=${encodeURIComponent(normalizedCandleSymbol)}&start=${fromSec}&end=${nowSec}`
           ).catch(() => null),
           deltaFetch(
             `${baseUrl}/v2/history/candles?resolution=15m&symbol=${encodeURIComponent(normalizedCandleSymbol)}&start=${fromSec}&end=${nowSec}`
+          ).catch(() => null),
+          deltaFetch(
+            `${baseUrl}/v2/history/candles?resolution=1h&symbol=${encodeURIComponent(normalizedCandleSymbol)}&start=${fromSec1h}&end=${nowSec}`
           ).catch(() => null),
         ]);
 
@@ -1104,6 +1657,13 @@ export function initServerAutoEngine(
           if (Array.isArray(d15?.result)) candles15m = d15.result;
           else if (Array.isArray(d15?.candles)) candles15m = d15.candles;
           else if (Array.isArray(d15)) candles15m = d15;
+        }
+
+        if (res1h && (res1h.ok || res1h.status === 200)) {
+          const d1h: any = await res1h.json();
+          if (Array.isArray(d1h?.result)) candles1h = d1h.result;
+          else if (Array.isArray(d1h?.candles)) candles1h = d1h.candles;
+          else if (Array.isArray(d1h)) candles1h = d1h;
         }
       } catch (err: any) {
         serverAutoEngineStatus.lastError = `Candle fetch error: ${err?.message || 'unknown'}`;
@@ -1960,15 +2520,29 @@ export function initServerAutoEngine(
         ) {
           const ctrlState = loadControlState();
           const nowMs = Date.now();
-          const lastStopLossTs = Number(ctrlState?.lastStopLossTs || 0);
+          const pairCooldownMap: Record<string, number> = {
+            ...(cfg?.postSlCooldownByPair && typeof cfg.postSlCooldownByPair === 'object'
+              ? cfg.postSlCooldownByPair
+              : {}),
+            ...(ctrlState?.postSlCooldownByPair && typeof ctrlState.postSlCooldownByPair === 'object'
+              ? ctrlState.postSlCooldownByPair
+              : {}),
+          };
+          const dailySlMap = ctrlState?.dailySlCountByPair && typeof ctrlState.dailySlCountByPair === 'object' ? ctrlState.dailySlCountByPair : {};
+          const pairDailySlCount = Number(dailySlMap[targetSymbol] || 0);
+          const isPairDailySlHalted = pairDailySlCount >= 3;
+          const pairLastStopLossTs = Number(pairCooldownMap[targetSymbol] || 0);
           const lastTakeProfitTs = Number(ctrlState?.lastTakeProfitTs || 0);
           const slTimestamps24h: number[] = Array.isArray(ctrlState?.slTimestamps24h)
             ? ctrlState.slTimestamps24h.filter((ts: any) => typeof ts === 'number' && ts >= nowMs - 86_400_000)
             : [];
           const consecutiveSlCount = Number(ctrlState?.consecutiveSlCount || 0);
-          const isPostSlCooldown = lastStopLossTs > 0 && nowMs - lastStopLossTs < 20 * 60 * 1000; // 20m (4x 5m bars)
-          const isPostTpCooldown = lastTakeProfitTs > 0 && nowMs - lastTakeProfitTs < 15 * 60 * 1000; // 15m (3x 5m bars)
-          const isDaily3SlHalted = consecutiveSlCount >= 3 || slTimestamps24h.length >= 3;
+          const postSlRemainingMs = pairLastStopLossTs > 0
+            ? Math.max(0, POST_SL_COOLDOWN_MS - (nowMs - pairLastStopLossTs))
+            : 0;
+          const isPostSlCooldown = postSlRemainingMs > 0 || isPairDailySlHalted;
+          const isPostTpCooldown = lastTakeProfitTs > 0 && nowMs - lastTakeProfitTs < 15 * 60 * 1000;
+          const isDaily3SlHalted = consecutiveSlCount >= 3 || slTimestamps24h.length >= 3 || isPairDailySlHalted;
 
           if (isDaily3SlHalted && !ctrlState?.threeSlLocked) {
             try {
@@ -2090,11 +2664,21 @@ export function initServerAutoEngine(
                   );
                   serverAutoEngineStatus.lastProcessedClosedCandleTs = candleCloseTs;
 
-                  // Strict Chop, Stretch & Confluence Risk Gates:
-                  // 1. 15m ADX(14) & 5m ADX(14)
-                  const adx15m = compute15mAdx(candles15m);
-                  const adx5m = compute15mAdx(candles5m);
+                  // Strict Chop, Stretch & MTF Confluence Risk Gates:
+                  // 1. ADX(14) Trend vs Camarilla H3/L3 Mean-Reversion Regime Filter
+                  const adx15mEval = computeClosedAdx14(candles15m);
+                  const adx5mEval = computeClosedAdx14(candles5m);
+                  const adx15m = adx15mEval.isValid ? adx15mEval.adx14 : compute15mAdx(candles15m);
+                  const adx5m = adx5mEval.isValid ? adx5mEval.adx14 : compute15mAdx(candles5m);
                   const adxPassed = adx15m >= 22;
+                  const adxMeanRevRegime = adx15m < 20;
+
+                  // 1b. 1H EMA-20 Slope Alignment & 5m Volume >= 1.2x 20-bar SMA
+                  const ema20_1h = computeClosed1hEma20Slope(candles1h);
+                  const ema1hLongOk = !ema20_1h.isValid || ema20_1h.direction === 'LONG';
+                  const ema1hShortOk = !ema20_1h.isValid || ema20_1h.direction === 'SHORT';
+                  const vol5m = computeClosed5mVolumeRatio(candles5m);
+                  const vol5mPassed = !vol5m.isValid || vol5m.passed;
 
                   // 2. Daily Central Pivot Range (BC <= price <= TC) & Wide CPR > 0.75% Chop Block
                   const cpr = computeDailyCpr(candles15m, cross.closedClose);
@@ -2109,20 +2693,23 @@ export function initServerAutoEngine(
                   let activeStrategyMode = String(ctrlState?.sniperStrategyMode || 'EMA_9_21_MOMENTUM_5M');
 
                   const clampPct = (v: number) => Math.max(12, Math.min(98, Math.round(v)));
-                  let rawMtf50 = 30 + (adx15m >= 24 ? 36 + Math.min(20, (adx15m - 24) * 1.4) : Math.max(0, (adx15m - 14) * 2.2));
+                  let rawMtf50 = 30 + (adx15m >= 22 ? 36 + Math.min(20, (adx15m - 22) * 1.4) : Math.max(0, (adx15m - 14) * 2.2));
                   rawMtf50 += priceAlignedBoth ? 18 : -12;
                   if (cpr.cprWidthPct > 0.75) rawMtf50 -= 14;
 
                   let rawEma15 = 30 + (cpr.cprWidthPct <= 0.45 ? 34 + Math.min(16, (0.45 - cpr.cprWidthPct) * 40) : cpr.cprWidthPct <= 0.75 ? Math.max(0, (0.75 - cpr.cprWidthPct) * 55) : -15);
-                  rawEma15 += adx5m >= 20 ? 22 + Math.min(14, (adx5m - 20) * 1.1) : Math.max(-10, (adx5m - 15) * 2.0);
+                  rawEma15 += adx5m >= 22 ? 22 + Math.min(14, (adx5m - 22) * 1.1) : Math.max(-10, (adx5m - 15) * 2.0);
 
-                  let rawCam25 = 32 + (adx5m < 20 ? 34 + Math.min(20, (20 - adx5m) * 2.2) : -Math.min(16, (adx5m - 20) * 1.1));
+                  let rawCam25 = 32 + (adx15m < 20 ? 40 + Math.min(20, (20 - adx15m) * 2.4) : -Math.min(16, (adx15m - 20) * 1.1));
                   rawCam25 += cpr.cprWidthPct > 0.75 ? 32 + Math.min(16, (cpr.cprWidthPct - 0.75) * 30) : cpr.cprWidthPct > 0.45 ? 18 : -8;
                   if (!priceAlignedBoth) rawCam25 += 12;
 
-                  if (adx15m >= 24 && priceAlignedBoth) {
+                  if (adxMeanRevRegime) {
+                    // Explicit rule: when ADX(14) < 20, switch Auto-Regime to Camarilla H3/L3 mean-reversion mode instead of chasing breakouts
+                    rawCam25 = Math.max(rawCam25, 88, rawMtf50 + 20, rawEma15 + 20);
+                  } else if (adx15m >= 22 && priceAlignedBoth) {
                     rawMtf50 = Math.max(rawMtf50, 82, rawEma15 + 14, rawCam25 + 16);
-                  } else if (cpr.cprWidthPct <= 0.45 && adx5m >= 20) {
+                  } else if (cpr.cprWidthPct <= 0.45 && adx5m >= 22) {
                     rawEma15 = Math.max(rawEma15, 80, rawMtf50 + 14, rawCam25 + 15);
                   } else {
                     rawCam25 = Math.max(rawCam25, 78, rawMtf50 + 14, rawEma15 + 14);
@@ -2131,7 +2718,7 @@ export function initServerAutoEngine(
                   const mtf50Score = clampPct(rawMtf50);
                   const camarilla25Score = clampPct(rawCam25);
                   const ema15Score = clampPct(rawEma15);
-                  const suitabilityStripText = `$50 MTF: ${mtf50Score}% · $25 Cam: ${camarilla25Score}% · $15 EMA: ${ema15Score}%`;
+                  const suitabilityStripText = `MTF Trend: ${mtf50Score}% · Cam H3/L3: ${camarilla25Score}% · EMA Mom: ${ema15Score}%`;
 
                   const getModeScore = (m: string) =>
                     m === 'UNIFIED_MTF_PULLBACK'
@@ -2141,20 +2728,32 @@ export function initServerAutoEngine(
                       : ema15Score;
 
                   let highestMode = 'CAMARILLA_SNAPBACK_25';
-                  let highestReason = `AI SWITCHED → $25 TARGET (${camarilla25Score}% Mean-Rev Score)`;
-                  if (mtf50Score >= ema15Score && mtf50Score >= camarilla25Score) {
+                  let highestReason = adxMeanRevRegime
+                    ? `AUTO-REGIME: ADX(14) ${adx15m.toFixed(1)} < 20 → Camarilla H3/L3 Mean-Reversion`
+                    : `AI SWITCHED → CAMARILLA H3/L3 (${camarilla25Score}% Mean-Rev Score)`;
+                  if (!adxMeanRevRegime && mtf50Score >= ema15Score && mtf50Score >= camarilla25Score) {
                     highestMode = 'UNIFIED_MTF_PULLBACK';
-                    highestReason = `AI SWITCHED → $50 TARGET (${mtf50Score}% Trend Score)`;
-                  } else if (ema15Score >= mtf50Score && ema15Score >= camarilla25Score) {
+                    highestReason = `AI SWITCHED → MTF TREND 1.5R–3.5R (${mtf50Score}% Trend Score)`;
+                  } else if (!adxMeanRevRegime && ema15Score >= mtf50Score && ema15Score >= camarilla25Score) {
                     highestMode = 'EMA_9_21_MOMENTUM_5M';
-                    highestReason = `AI SWITCHED → $15 TARGET (${ema15Score}% Breakout Score)`;
+                    highestReason = `AI SWITCHED → EMA MOMENTUM (${ema15Score}% Breakout Score)`;
                   }
 
                   if (ctrlState?.autoRegimeEnabled !== false) {
                     const curModeScore = getModeScore(activeStrategyMode);
                     const topScore = getModeScore(highestMode);
                     const leadPct = topScore - curModeScore;
-                    if (highestMode !== activeStrategyMode && leadPct >= 10) {
+                    if (adxMeanRevRegime && activeStrategyMode !== 'CAMARILLA_SNAPBACK_25') {
+                      activeStrategyMode = 'CAMARILLA_SNAPBACK_25';
+                      persistControlPatch(
+                        () => ({
+                          sniperStrategyMode: 'CAMARILLA_SNAPBACK_25',
+                          autoRegimeLastRoutedReason: highestReason,
+                        }),
+                        'server-auto-regime-adx-filter'
+                      );
+                      console.log(`[ServerAutoEngine] ${highestReason}`);
+                    } else if (highestMode !== activeStrategyMode && leadPct >= 10) {
                       activeStrategyMode = highestMode;
                       persistControlPatch(
                         () => ({
@@ -2188,7 +2787,7 @@ export function initServerAutoEngine(
                   const longBarExhausted = candleStreak.direction === 'LONG' && candleStreak.consecutiveCount >= 8;
                   const shortBarExhausted = candleStreak.direction === 'SHORT' && candleStreak.consecutiveCount >= 8;
 
-                  // 6. Directional Trigger + Full Confluence (or $25 Target Camarilla Snapback when active)
+                  // 6. Directional Trigger + Full Confluence (1H EMA-20 slope + 5m Vol >= 1.2x SMA20 + ADX(14) >= 22 for trend; Camarilla H3/L3 when ADX < 20)
                   const camSnap = evaluateServerCamarillaSnapback25(
                     candles5m,
                     candles15m,
@@ -2198,21 +2797,83 @@ export function initServerAutoEngine(
                     cross.atr5m
                   );
                   const isCamarilla25Active = activeStrategyMode === 'CAMARILLA_SNAPBACK_25';
+                  const isAutoRegimeOn = ctrlState?.autoRegimeEnabled !== false;
+                  const marketRegime: 'TREND' | 'RANGE_THETA' =
+                    isAutoRegimeOn && adxMeanRevRegime ? 'RANGE_THETA' : 'TREND';
+                  const optionsUnderlying = mapPairToOptionsUnderlying(targetSymbol);
+                  // Suppress directional perpetual breakout chasing when Auto-Regime detects ADX(14) < 20 (RANGE_THETA)
+                  const breakoutChasingSuppressed = marketRegime === 'RANGE_THETA';
+                  // Hard Trend Momentum Veto Gate & Closed Trigger Candle Confirmation
+                   const latestCandle = candles5m[candles5m.length - 1] || {};
+                   const closedOpen = Number(latestCandle.open ?? cross.closedClose);
+                  const trendBearishVeto = ema15m.direction === 'SHORT' || (cross.closedClose < cross.closedEma9 && cross.closedClose < cross.closedEma21) || (candleStreak.direction === 'SHORT' && candleStreak.consecutiveCount >= 2);
+                  const trendBullishVeto = ema15m.direction === 'LONG' || (cross.closedClose > cross.closedEma9 && cross.closedClose > cross.closedEma21) || (candleStreak.direction === 'LONG' && candleStreak.consecutiveCount >= 2);
+
+                  const longCandleConfirmed = cross.closedClose > closedOpen && (cross.closedClose > cross.closedEma9 || camSnap.rejectionPattern?.includes('ENG+') || camSnap.rejectionPattern?.includes('PIN+'));
+                  const shortCandleConfirmed = cross.closedClose < closedOpen && (cross.closedClose < cross.closedEma9 || camSnap.rejectionPattern?.includes('ENG-') || camSnap.rejectionPattern?.includes('PIN-'));
+
+                  const longPassedCount = [
+                    adxPassed,
+                    ema1hLongOk,
+                    vol5mPassed,
+                    outsideCpr,
+                    cprNotWideChop,
+                    ema15mLongOk,
+                    !vwapStretched && !longBarExhausted,
+                  ].filter(Boolean).length;
+
+                  const shortPassedCount = [
+                    adxPassed,
+                    ema1hShortOk,
+                    vol5mPassed,
+                    outsideCpr,
+                    cprNotWideChop,
+                    ema15mShortOk,
+                    !vwapStretched && !shortBarExhausted,
+                  ].filter(Boolean).length;
+
                   const isLongTrigger = isCamarilla25Active
-                    ? camSnap.longSnapback
-                    : cross.longCross && outsideCpr && cprNotWideChop && adxPassed && ema15mLongOk && !vwapStretched && !longBarExhausted;
+                    ? (camSnap.longSnapback && longPassedCount === 7 && !trendBearishVeto && longCandleConfirmed)
+                    : !breakoutChasingSuppressed &&
+                      cross.longCross &&
+                      longPassedCount === 7 &&
+                      !trendBearishVeto &&
+                      longCandleConfirmed;
+
                   const isShortTrigger = isCamarilla25Active
-                    ? camSnap.shortSnapback
-                    : cross.shortCross && outsideCpr && cprNotWideChop && adxPassed && ema15mShortOk && !vwapStretched && !shortBarExhausted;
+                    ? (camSnap.shortSnapback && shortPassedCount === 7 && !trendBullishVeto && shortCandleConfirmed)
+                    : !breakoutChasingSuppressed &&
+                      cross.shortCross &&
+                      shortPassedCount === 7 &&
+                      !trendBullishVeto &&
+                      shortCandleConfirmed;
+
+                  const entryOrderType: 'maker_limit' | 'market_immediate' =
+                    cfg?.entryOrderType === 'market_immediate' ? 'market_immediate' : 'maker_limit';
 
                   serverAutoEngineStatus.lastGateEvaluation = {
                     timestamp: nowMs,
+                    symbol: targetSymbol,
                     candleCloseTs,
                     candleAgeSec: Math.round(candleAgeMs / 1000),
                     activeStrategyMode,
+                    marketRegime,
+                    optionsRecommendedUnderlying: optionsUnderlying,
+                    breakoutChasingSuppressed,
+                    entryOrderType,
                     adx15m,
                     adx5m,
                     adxPassed,
+                    adxRegime: adxMeanRevRegime
+                      ? 'CAMARILLA_MEAN_REVERSION'
+                      : adxPassed
+                      ? 'TREND_FOLLOWING'
+                      : 'TRANSITION',
+                    ema1hDirection: ema20_1h.direction,
+                    ema1hSlopePct: ema20_1h.slopePct,
+                    ema1hValid: ema20_1h.isValid,
+                    vol5mRatio: vol5m.ratio,
+                    vol5mPassed,
                     cprWidthPct: cpr.cprWidthPct,
                     cprNotWideChop,
                     outsideCpr,
@@ -2226,6 +2887,7 @@ export function initServerAutoEngine(
                     camarillaPattern: camSnap.rejectionPattern,
                     rsi5m: camSnap.rsi5m,
                     postSlCooldownRemainingSec: 0,
+                    postSlCooldownPair: targetSymbol,
                     postTpCooldownRemainingSec: 0,
                     sl24hCount: slTimestamps24h.length,
                     triggeredSide: isLongTrigger ? 'LONG' : isShortTrigger ? 'SHORT' : 'NONE',
@@ -2310,7 +2972,7 @@ export function initServerAutoEngine(
                                 };
                             const productId = productMeta.product_id;
 
-                            // Dynamic ATR Stop-Loss + Auto Lot Scaling before dispatching order
+                            // Dynamic ATR Stop-Loss: Math.max(1.5 * atr5m, markPrice * 0.0045) tick-rounded
                             const orderSide = isLongTrigger ? 'buy' : 'sell';
                             const side: ProfitLadderSide = signalSide;
                             const estEntryPrice = cross.closedClose;
@@ -2328,9 +2990,16 @@ export function initServerAutoEngine(
                               symbol: targetSymbol,
                               riskBudgetUsd,
                             });
-                            const slDist = isCamarilla25Active
-                              ? Math.max(camSnap.slDist, estEntryPrice * 0.0018)
-                              : dynamicRisk.slDistance;
+                            const slDist = roundPriceToPairTick(
+                              Math.max(
+                                dynamicRisk.slDistance,
+                                isCamarilla25Active ? camSnap.slDist : 0,
+                                1.5 * safeAtr,
+                                estEntryPrice * 0.0045,
+                                pairSpec.tickSize
+                              ),
+                              targetSymbol
+                            );
 
                             let orderContracts = dynamicRisk.contracts;
                             if (
@@ -2343,7 +3012,7 @@ export function initServerAutoEngine(
                                 10
                               );
                             } else {
-                              // Auto Risk-Margin Default: compute contracts from live Delta India margin, equity, maxRiskPerTradePct, and <=50% margin cap
+                              // Auto Risk-Margin Default: capped strictly at <= 1.0% equity risk & <= 50% margin utilization
                               let liveAvailMarginUsd = 1000;
                               let liveTotalEquityUsd = 1000;
                               if (tradingMode === 'LIVE') {
@@ -2370,6 +3039,7 @@ export function initServerAutoEngine(
                                   }
                                 } catch {}
                               }
+                              const cappedRiskPct = Math.min(1.0, Math.max(0.1, Number(lotConfig.maxRiskPerTradePct || 1.0)));
                               const autoSized = computeAutoRiskMarginContracts({
                                 pair: targetSymbol,
                                 availableMarginUsd: liveAvailMarginUsd,
@@ -2377,7 +3047,7 @@ export function initServerAutoEngine(
                                 markPrice: estEntryPrice,
                                 slDistanceUsd: slDist,
                                 leverage: lotConfig.defaultLeverage || 10,
-                                maxRiskPerTradePct: lotConfig.maxRiskPerTradePct || 1.0,
+                                maxRiskPerTradePct: cappedRiskPct,
                                 maxMarginUtilPct: 50,
                               });
                               orderContracts = autoSized.effectiveContracts;
@@ -2385,116 +3055,219 @@ export function initServerAutoEngine(
 
                             const stratClientTag =
                               activeStrategyMode === 'UNIFIED_MTF_PULLBACK'
-                                ? 'MTF50'
+                                ? 'MTF'
                                 : isCamarilla25Active
-                                ? 'CAM25'
-                                : 'EMA15';
+                                ? 'CAM'
+                                : 'EMA';
 
-                            const orderRes = await deps.dispatchOrder({
-                              apiKey: creds.apiKey,
-                              apiSecret: creds.apiSecret,
-                              environment: creds.environment,
-                              orderPayload: {
+                            // Resolve entry order payload: Maker Limit Pullback (post_only: true) default vs Market Immediate
+                            let orderPayload: Record<string, any>;
+                            let chosenEntryPrice = estEntryPrice;
+                            let isMakerLimitOrder = entryOrderType === 'maker_limit';
+
+                            if (isMakerLimitOrder) {
+                              let bestBid = 0;
+                              let bestAsk = 0;
+                              try {
+                                const tickerRes = await deltaFetch(
+                                  `${baseUrl}/v2/tickers/${encodeURIComponent(productMeta.symbol)}`
+                                ).catch(() => null);
+                                if (tickerRes && (tickerRes.ok || tickerRes.status === 200)) {
+                                  const tkJson: any = await tickerRes.json();
+                                  const tk = tkJson?.result || tkJson || {};
+                                  bestBid = Number(tk?.quotes?.best_bid || tk?.best_bid || 0);
+                                  bestAsk = Number(tk?.quotes?.best_ask || tk?.best_ask || 0);
+                                }
+                              } catch {}
+
+                              const ema9Pullback = Number(cross.closedEma9 || 0);
+                              const tickSz = pairSpec.tickSize;
+                              if (isLongTrigger) {
+                                const refBid = bestBid > 0 ? bestBid : estEntryPrice;
+                                const targetBid = ema9Pullback > 0 ? Math.min(refBid, ema9Pullback) : refBid;
+                                chosenEntryPrice = roundPriceToPairTick(Math.min(refBid, targetBid), targetSymbol);
+                              } else {
+                                const refAsk = bestAsk > 0 ? bestAsk : estEntryPrice;
+                                const targetAsk = ema9Pullback > 0 ? Math.max(refAsk, ema9Pullback) : refAsk;
+                                chosenEntryPrice = roundPriceToPairTick(Math.max(refAsk, targetAsk), targetSymbol);
+                              }
+
+                              orderPayload = {
+                                product_id: productId,
+                                product_symbol: productMeta.symbol,
+                                size: orderContracts,
+                                side: orderSide,
+                                order_type: 'limit_order',
+                                limit_price: String(chosenEntryPrice),
+                                post_only: true,
+                                time_in_force: 'gtc',
+                                client_order_id: `srv-MKR-${stratClientTag}-${Date.now()}`,
+                              };
+                            } else {
+                              orderPayload = {
                                 product_id: productId,
                                 product_symbol: productMeta.symbol,
                                 size: orderContracts,
                                 side: orderSide,
                                 order_type: 'market_order',
-                                client_order_id: `srv-${stratClientTag}-${Date.now()}`,
-                              },
+                                client_order_id: `srv-MKT-${stratClientTag}-${Date.now()}`,
+                              };
+                            }
+
+                            const orderRes = await deps.dispatchOrder({
+                              apiKey: creds.apiKey,
+                              apiSecret: creds.apiSecret,
+                              environment: creds.environment,
+                              orderPayload,
                             });
 
                             if (orderRes?.ok) {
-                              const entryPrice = estEntryPrice;
+                              const entryPrice = chosenEntryPrice;
                               const rawInitialSl = isLongTrigger
                                 ? entryPrice - slDist
                                 : entryPrice + slDist;
                               const initialSl = roundPriceToPairTick(rawInitialSl, targetSymbol);
+                              const coinQty = computePairCoinQty(orderContracts, targetSymbol);
 
-                              // Sync initial Stop-Loss protection
-                              if (deps.syncStopLoss && deps.stopLossStore && deps.cancelOrder && deps.fetchSignedGet) {
-                                await deps.syncStopLoss({
-                                  apiKey: creds.apiKey,
-                                  apiSecret: creds.apiSecret,
-                                  environment: creds.environment,
+                              if (isMakerLimitOrder) {
+                                // Track pending post-only Maker Limit entry for 15-minute (3-candle) auto-cancel & post-fill SL sync
+                                const pendingMap = loadPendingMakerEntries(DATA_DIR);
+                                pendingMap[targetSymbol] = {
+                                  orderId: orderRes.orderId ?? `mkr-${Date.now()}`,
+                                  productId,
                                   productSymbol: productMeta.symbol,
                                   canonicalSymbol: productMeta.canonicalSymbol,
-                                  productId,
-                                  positionSide: side,
-                                  remainingContracts: orderContracts,
-                                  stopLossPrice: initialSl,
-                                  entryPrice,
-                                  store: deps.stopLossStore,
-                                  fetchSignedGet: deps.fetchSignedGet,
-                                  cancelOrder: deps.cancelOrder,
-                                  dispatchOrder: deps.dispatchOrder,
-                                });
-                              }
+                                  symbol: targetSymbol,
+                                  side,
+                                  limitPrice: entryPrice,
+                                  contracts: orderContracts,
+                                  slDist,
+                                  initialSl,
+                                  strategyMode: activeStrategyMode,
+                                  signalFingerprint,
+                                  candleCloseTs,
+                                  placedAt: Date.now(),
+                                };
+                                savePendingMakerEntriesAtomic(DATA_DIR, pendingMap);
 
-                              const posKey = buildPositionKey(targetSymbol, side, entryPrice);
-                              runnerStateMap[posKey] = {
-                                key: posKey,
-                                symbol: targetSymbol,
-                                side,
-                                entryPrice,
-                                initialStopLoss: initialSl,
-                                initialLots: orderContracts,
-                                earlyBeRatcheted: false,
-                                tp1Hit: false,
-                                tp2Hit: false,
-                                tp3Hit: false,
-                                tp4Hit: false,
-                                highestStageReached: 0,
-                                slFloor: 0,
-                                activeTrailSl: initialSl,
-                                lastRunner5mBarTime: candleCloseTs,
-                                activeStopOrderId: null,
-                                updatedAt: Date.now(),
-                              };
-                              saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap);
+                                if (deps.appendAuditLog) {
+                                  deps.appendAuditLog({
+                                    type: 'TRADE_ENTRY_MAKER_PENDING',
+                                    category: 'AUTO_PILOT',
+                                    title: `MAKER LIMIT PULLBACK PLACED: ${targetSymbol} ${side} ${orderContracts} CTS`,
+                                    message: `Post-only limit order placed @ $${entryPrice.toFixed(2)} (${orderContracts} cts / ${coinQty.toFixed(4)} ${pairSpec.baseAsset}). Planned SL: $${initialSl.toFixed(2)} (1.5R/2.5R/3.5R ladder). Auto-cancels in 15m if unfilled.`,
+                                    symbol: targetSymbol,
+                                    side,
+                                    contracts: orderContracts,
+                                    price: entryPrice,
+                                    stopLoss: initialSl,
+                                    mode: 'LIVE',
+                                    timestamp: Date.now(),
+                                  });
+                                }
 
-                              if (deps.saveConfig) {
-                                deps.saveConfig({
-                                  lockedLadderState: {
-                                    positionKey: posKey,
-                                    highestStepReached: 0,
-                                    lockedStopLoss: initialSl,
-                                  },
-                                });
-                              }
-
-                              const coinQty = computePairCoinQty(orderContracts, targetSymbol);
-                              if (deps.appendAuditLog) {
-                                deps.appendAuditLog({
-                                  type: 'TRADE_ENTRY',
-                                  category: 'AUTO_PILOT',
-                                  title: `24/7 AUTO-PILOT ENTRY: ${targetSymbol} ${side} ${orderContracts} CTS`,
-                                  message: `Headless 24/7 order filled: ${orderContracts} cts (${coinQty.toFixed(4)} ${pairSpec.baseAsset}) ${targetSymbol} ${side} @ ~$${entryPrice.toFixed(2)}, SL: $${initialSl.toFixed(2)} [${activeStrategyMode}]`,
+                                serverAutoEngineStatus.lastExecution = {
+                                  stage: 'MAKER_LIMIT_PLACED',
                                   symbol: targetSymbol,
                                   side,
                                   contracts: orderContracts,
-                                  price: entryPrice,
-                                  stopLoss: initialSl,
-                                  mode: 'LIVE',
+                                  entryOrderType: 'maker_limit',
+                                  slDist,
+                                  entryPrice,
+                                  initialSl,
+                                  autoCancelAfterMs: MAKER_LIMIT_AUTO_CANCEL_MS,
+                                  orderId: orderRes.orderId ?? null,
+                                  candleTs: candleCloseTs,
+                                  fingerprint: signalFingerprint,
                                   timestamp: Date.now(),
-                                });
-                              }
+                                };
+                                console.log(`[ServerAutoEngine] Maker Limit Pullback Placed (${signalFingerprint}): ${side} ${orderContracts} cts ${targetSymbol} @ $${entryPrice} (post_only=true, 15m auto-cancel), Planned SL: $${initialSl}`);
+                              } else {
+                                // Market Immediate: Sync initial Stop-Loss protection immediately
+                                if (deps.syncStopLoss && deps.stopLossStore && deps.cancelOrder && deps.fetchSignedGet) {
+                                  await deps.syncStopLoss({
+                                    apiKey: creds.apiKey,
+                                    apiSecret: creds.apiSecret,
+                                    environment: creds.environment,
+                                    productSymbol: productMeta.symbol,
+                                    canonicalSymbol: productMeta.canonicalSymbol,
+                                    productId,
+                                    positionSide: side,
+                                    remainingContracts: orderContracts,
+                                    stopLossPrice: initialSl,
+                                    entryPrice,
+                                    store: deps.stopLossStore,
+                                    fetchSignedGet: deps.fetchSignedGet,
+                                    cancelOrder: deps.cancelOrder,
+                                    dispatchOrder: deps.dispatchOrder,
+                                  });
+                                }
 
-                              serverAutoEngineStatus.lastExecution = {
-                                stage: 'ENTRY_EXECUTED',
-                                symbol: targetSymbol,
-                                side,
-                                contracts: orderContracts,
-                                riskBudgetUsd,
-                                slDist,
-                                entryPrice,
-                                initialSl,
-                                orderId: orderRes.orderId ?? null,
-                                candleTs: candleCloseTs,
-                                fingerprint: signalFingerprint,
-                                timestamp: Date.now(),
-                              };
-                              console.log(`[ServerAutoEngine] Live Automated Entry Executed (${signalFingerprint}): ${side} ${orderContracts} cts ${targetSymbol} @ ~$${entryPrice}, Dynamic SL: $${initialSl} (Dist $${slDist}, Risk Cap $${riskBudgetUsd})`);
+                                const posKey = buildPositionKey(targetSymbol, side, entryPrice);
+                                runnerStateMap[posKey] = {
+                                  key: posKey,
+                                  symbol: targetSymbol,
+                                  side,
+                                  entryPrice,
+                                  initialStopLoss: initialSl,
+                                  initialLots: orderContracts,
+                                  earlyBeRatcheted: false,
+                                  tp1Hit: false,
+                                  tp2Hit: false,
+                                  tp3Hit: false,
+                                  tp4Hit: false,
+                                  highestStageReached: 0,
+                                  slFloor: 0,
+                                  activeTrailSl: initialSl,
+                                  lastRunner5mBarTime: candleCloseTs,
+                                  activeStopOrderId: null,
+                                  updatedAt: Date.now(),
+                                };
+                                saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap);
+
+                                if (deps.saveConfig) {
+                                  deps.saveConfig({
+                                    lockedLadderState: {
+                                      positionKey: posKey,
+                                      highestStepReached: 0,
+                                      lockedStopLoss: initialSl,
+                                    },
+                                  });
+                                }
+
+                                if (deps.appendAuditLog) {
+                                  deps.appendAuditLog({
+                                    type: 'TRADE_ENTRY',
+                                    category: 'AUTO_PILOT',
+                                    title: `24/7 AUTO-PILOT ENTRY: ${targetSymbol} ${side} ${orderContracts} CTS`,
+                                    message: `Headless 24/7 market order filled: ${orderContracts} cts (${coinQty.toFixed(4)} ${pairSpec.baseAsset}) ${targetSymbol} ${side} @ ~$${entryPrice.toFixed(2)}, SL: $${initialSl.toFixed(2)} [${activeStrategyMode}]`,
+                                    symbol: targetSymbol,
+                                    side,
+                                    contracts: orderContracts,
+                                    price: entryPrice,
+                                    stopLoss: initialSl,
+                                    mode: 'LIVE',
+                                    timestamp: Date.now(),
+                                  });
+                                }
+
+                                serverAutoEngineStatus.lastExecution = {
+                                  stage: 'ENTRY_EXECUTED',
+                                  symbol: targetSymbol,
+                                  side,
+                                  contracts: orderContracts,
+                                  entryOrderType: 'market_immediate',
+                                  riskBudgetUsd,
+                                  slDist,
+                                  entryPrice,
+                                  initialSl,
+                                  orderId: orderRes.orderId ?? null,
+                                  candleTs: candleCloseTs,
+                                  fingerprint: signalFingerprint,
+                                  timestamp: Date.now(),
+                                };
+                                console.log(`[ServerAutoEngine] Live Automated Market Entry Executed (${signalFingerprint}): ${side} ${orderContracts} cts ${targetSymbol} @ ~$${entryPrice}, Dynamic SL: $${initialSl} (Dist $${slDist})`);
+                              }
                             }
                           }
                         }
@@ -2511,7 +3284,9 @@ export function initServerAutoEngine(
           } else {
             serverAutoEngineStatus.lastGateEvaluation = {
               timestamp: nowMs,
-              postSlCooldownRemainingSec: isPostSlCooldown ? Math.ceil((20 * 60 * 1000 - (nowMs - lastStopLossTs)) / 1000) : 0,
+              symbol: targetSymbol,
+              postSlCooldownPair: targetSymbol,
+              postSlCooldownRemainingSec: isPostSlCooldown ? Math.ceil(postSlRemainingMs / 1000) : 0,
               postTpCooldownRemainingSec: isPostTpCooldown ? Math.ceil((15 * 60 * 1000 - (nowMs - lastTakeProfitTs)) / 1000) : 0,
               daily3SlHalted: isDaily3SlHalted,
               sl24hCount: slTimestamps24h.length,

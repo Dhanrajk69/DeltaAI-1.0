@@ -384,3 +384,247 @@ export function advanceExpiryCycle(
 
   return cycles.nextWeek;
 }
+
+export type OptionsUnderlyingAsset = 'BTC' | 'ETH';
+export type RangeThetaStrategyChoice = 'Iron Condor' | 'Short Straddle';
+export type MarketRegimeState = 'TREND' | 'RANGE_THETA';
+
+export interface IstCutoffExpiryResult {
+  dteLabel: '0DTE' | '1DTE';
+  expiryInfo: OptionsExpiryInfo;
+  ddMmYy: string;
+  isAfter3PmIst: boolean;
+  istHour: number;
+  istMinute: number;
+}
+
+export interface RangeThetaOptionsRecommendation {
+  marketRegime: 'RANGE_THETA';
+  sourcePair: string;
+  adx14: number;
+  underlying: OptionsUnderlyingAsset;
+  underlyingPair: 'BTCUSDT' | 'ETHUSDT';
+  strategyName: RangeThetaStrategyChoice;
+  dteLabel: '0DTE' | '1DTE';
+  expiryInfo: OptionsExpiryInfo;
+  expiryDdMmYy: string;
+  isAfter3PmIst: boolean;
+  walletEquityUsd: number;
+  spotPrice: number;
+  strikeStep: number;
+  shortCallStrike: number;
+  shortPutStrike: number;
+  longCallStrike?: number;
+  longPutStrike?: number;
+  recommendedLots: number;
+  maxRiskBudgetUsd: number;
+  deltaRollThreshold: number;
+  bannerText: string;
+  rationale: string;
+}
+
+/**
+ * Resolve current IST (UTC+5:30) hour and minute for Delta Exchange India's 5:30 PM IST settlement rules.
+ */
+export function getIstTimeParts(refTime: number = Date.now()): {
+  istHour: number;
+  istMinute: number;
+  isAfter3PmIst: boolean;
+} {
+  const istDate = new Date(refTime + 5.5 * 60 * 60 * 1000);
+  const istHour = istDate.getUTCHours();
+  const istMinute = istDate.getUTCMinutes();
+  return {
+    istHour,
+    istMinute,
+    isAfter3PmIst: istHour >= 15,
+  };
+}
+
+/**
+ * Format UTC timestamp into Delta India contract suffix DDMMYY (e.g. 071226).
+ */
+export function formatExpiryDdMmYy(expiryTimestamp: number): string {
+  const d = new Date(expiryTimestamp);
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const yy = String(d.getUTCFullYear()).slice(-2);
+  return `${dd}${mm}${yy}`;
+}
+
+/**
+ * 5:30 PM IST Expiry Safety:
+ * - Select today's 0DTE expiry ONLY strictly before 3:00 PM IST (istHour < 15) and before 12:00 UTC settlement.
+ * - Automatically switch to next-day 1DTE expiry at or after 3:00 PM IST to avoid settlement gamma risk.
+ */
+export function getSafeOptionsExpiryForIstCutoff(refTime: number = Date.now()): IstCutoffExpiryResult {
+  const { istHour, istMinute, isAfter3PmIst } = getIstTimeParts(refTime);
+  const today = getTodayExpiry(refTime);
+
+  if (!isAfter3PmIst && today) {
+    return {
+      dteLabel: '0DTE',
+      expiryInfo: today,
+      ddMmYy: formatExpiryDdMmYy(today.timestamp),
+      isAfter3PmIst: false,
+      istHour,
+      istMinute,
+    };
+  }
+
+  const now = new Date(refTime);
+  const baseDayOffset = today ? 1 : 1;
+  const tomorrowTimestamp = Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate() + baseDayOffset,
+    DELTA_INDIA_EXPIRY_UTC_HOUR,
+    0,
+    0,
+    0
+  );
+  // Ensure strictly in the future (at least 3h ahead)
+  const safeTs = tomorrowTimestamp > refTime + 3 * 3600_000 ? tomorrowTimestamp : tomorrowTimestamp + 86400_000;
+  const dte = calculateDte(safeTs, refTime);
+  const dateStr = formatExpiryDate(new Date(safeTs));
+  const expiryInfo: OptionsExpiryInfo = {
+    timestamp: safeTs,
+    dateStr,
+    dte: Math.max(1, dte),
+    display: `${dateStr} (${Math.max(1, dte)}d / Next Day)`,
+    type: 'CUSTOM',
+  };
+
+  return {
+    dteLabel: '1DTE',
+    expiryInfo,
+    ddMmYy: formatExpiryDdMmYy(safeTs),
+    isAfter3PmIst: true,
+    istHour,
+    istMinute,
+  };
+}
+
+/**
+ * Map any perpetual pair to Delta Exchange India's liquid Options underlying:
+ * ETHUSD -> ETH; BTCUSD or any non-option altcoin (SOL/XRP/DOGE/AVAX/PAXG) -> BTC.
+ */
+export function mapPairToOptionsUnderlying(symbol?: string): OptionsUnderlyingAsset {
+  const clean = String(symbol || 'BTCUSD')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+  if (clean.startsWith('ETH')) return 'ETH';
+  return 'BTC';
+}
+
+/**
+ * Auto-select Iron Condor vs. Short Straddle when Auto-Regime detects ADX(14) < 20 chop:
+ * - Short Straddle: ADX < 16 AND walletEquity >= $250 AND price within 0.25% of VWAP / Central Pivot
+ * - Iron Condor: Default when 16 <= ADX < 20 OR walletEquity < $250 (1-strike OTM shorts outside H3/L3 + 2-strike protective wings)
+ */
+export function computeRangeThetaOptionsRecommendation(params: {
+  activePair: string;
+  adx14: number;
+  walletEquityUsd: number;
+  spotPrice: number;
+  vwap?: number;
+  centralPivot?: number;
+  camarillaH3?: number;
+  camarillaL3?: number;
+  refTime?: number;
+}): RangeThetaOptionsRecommendation | null {
+  const adx = Number(params.adx14);
+  if (!Number.isFinite(adx) || adx <= 0 || adx >= 20) {
+    return null;
+  }
+
+  const underlying = mapPairToOptionsUnderlying(params.activePair);
+  const underlyingPair: 'BTCUSDT' | 'ETHUSDT' = underlying === 'ETH' ? 'ETHUSDT' : 'BTCUSDT';
+  const safeSpot =
+    Number.isFinite(params.spotPrice) && params.spotPrice > 0
+      ? params.spotPrice
+      : underlying === 'ETH'
+      ? 2400
+      : 85000;
+  const walletEquityUsd = Math.max(0, Number(params.walletEquityUsd || 0));
+  const strikeStep = underlying === 'ETH' ? 20 : 200;
+  const atmStrike = Math.round(safeSpot / strikeStep) * strikeStep;
+
+  const anchorPivot =
+    params.vwap && params.vwap > 0
+      ? params.vwap
+      : params.centralPivot && params.centralPivot > 0
+      ? params.centralPivot
+      : 0;
+  const distToPivotPct =
+    anchorPivot > 0 && safeSpot > 0 ? (Math.abs(safeSpot - anchorPivot) / anchorPivot) * 100 : 999;
+  const isNearPivotOrVwap = distToPivotPct <= 0.25;
+
+  const chooseStraddle = adx < 16 && walletEquityUsd >= 250 && isNearPivotOrVwap;
+  const strategyName: RangeThetaStrategyChoice = chooseStraddle ? 'Short Straddle' : 'Iron Condor';
+
+  const expiryCut = getSafeOptionsExpiryForIstCutoff(params.refTime ?? Date.now());
+
+  // For Iron Condor, sell 1-strike OTM Call/Put outside Camarilla H3/L3, buy 2-strike protective wings
+  const h3Bound =
+    params.camarillaH3 && params.camarillaH3 > safeSpot * 0.9 && params.camarillaH3 < safeSpot * 1.15
+      ? params.camarillaH3
+      : atmStrike;
+  const l3Bound =
+    params.camarillaL3 && params.camarillaL3 > safeSpot * 0.85 && params.camarillaL3 < safeSpot * 1.1
+      ? params.camarillaL3
+      : atmStrike;
+
+  const rawShortCall = chooseStraddle
+    ? atmStrike
+    : Math.max(atmStrike + strikeStep, Math.ceil(h3Bound / strikeStep) * strikeStep);
+  const rawShortPut = chooseStraddle
+    ? atmStrike
+    : Math.min(atmStrike - strikeStep, Math.floor(l3Bound / strikeStep) * strikeStep);
+
+  const shortCallStrike = Math.max(strikeStep, rawShortCall);
+  const shortPutStrike = Math.max(strikeStep, rawShortPut);
+  const longCallStrike = chooseStraddle ? undefined : shortCallStrike + strikeStep * 2;
+  const longPutStrike = chooseStraddle ? undefined : Math.max(strikeStep, shortPutStrike - strikeStep * 2);
+
+  // Size lots so max defined risk stays <= 1% of equity (min 1 lot)
+  const maxRiskBudgetUsd = Math.max(1, +(Math.max(walletEquityUsd, 100) * 0.01).toFixed(2));
+  const contractMult = underlying === 'ETH' ? 0.01 : 0.001;
+  const wingWidthUsd = strikeStep * 2 * contractMult;
+  const estNetRiskPerLotUsd = chooseStraddle
+    ? Math.max(0.5, safeSpot * 0.008 * contractMult)
+    : Math.max(0.15, wingWidthUsd * 0.65);
+  const recommendedLots = Math.max(1, Math.min(50, Math.floor(maxRiskBudgetUsd / estNetRiskPerLotUsd) || 1));
+
+  const bannerText = `RANGE REGIME (ADX ${adx.toFixed(1)} < 20): Perpetual breakout paused -> Recommended: ${underlying} ${expiryCut.dteLabel} ${strategyName}`;
+  const rationale = chooseStraddle
+    ? `ADX ${adx.toFixed(1)} < 16, Equity $${walletEquityUsd.toFixed(0)} >= $250 & Spot within ${distToPivotPct.toFixed(2)}% of VWAP/Pivot -> ATM Short Straddle ($${atmStrike}) with 0.50 Δ auto-roll armed.`
+    : `Low-ADX chop (${adx.toFixed(1)} < 20) -> Defined-risk Iron Condor selling ${shortPutStrike}P/${shortCallStrike}C outside L3/H3 with ${longPutStrike}P/${longCallStrike}C wings (${expiryCut.dteLabel} IST safety).`;
+
+  return {
+    marketRegime: 'RANGE_THETA',
+    sourcePair: String(params.activePair || 'BTCUSD').toUpperCase(),
+    adx14: +adx.toFixed(1),
+    underlying,
+    underlyingPair,
+    strategyName,
+    dteLabel: expiryCut.dteLabel,
+    expiryInfo: expiryCut.expiryInfo,
+    expiryDdMmYy: expiryCut.ddMmYy,
+    isAfter3PmIst: expiryCut.isAfter3PmIst,
+    walletEquityUsd,
+    spotPrice: safeSpot,
+    strikeStep,
+    shortCallStrike,
+    shortPutStrike,
+    longCallStrike,
+    longPutStrike,
+    recommendedLots,
+    maxRiskBudgetUsd,
+    deltaRollThreshold: 0.5,
+    bannerText,
+    rationale,
+  };
+}
+

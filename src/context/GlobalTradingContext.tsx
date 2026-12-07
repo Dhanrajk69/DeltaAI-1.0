@@ -30,8 +30,13 @@ import {
   announceProfitBooked,
   announcePartialProfitBooked,
   announceLadderStageUpdate,
+  announceOptionsDeltaRoll,
   announceTestVoice,
 } from '../utils/voiceAlert';
+import type {
+  MarketRegimeState,
+  RangeThetaOptionsRecommendation,
+} from '../utils/optionsExpiryUtils';
 
 export {
   PAIR_SPECS,
@@ -269,6 +274,31 @@ export interface GlobalTradingContextType {
   newsMacroBlackoutGuard: boolean;
   setNewsMacroBlackoutGuard: (enabled: boolean) => Promise<boolean>;
 
+  // Entry Order Type ('maker_limit' post-only pullback default vs 'market_immediate') persisted in config.json
+  entryOrderType: 'maker_limit' | 'market_immediate';
+  setEntryOrderType: (mode: 'maker_limit' | 'market_immediate') => Promise<boolean>;
+
+  // Per-pair 30-minute Post-SL Cooldown timestamps (canonicalPair -> last SL hit timestamp ms)
+  postSlCooldownByPair: Record<string, number>;
+
+  // Latest headless server engine gate telemetry (1H EMA-20, 5m Vol ratio, ADX(14), Camarilla switch, cooldown)
+  serverGateEvaluation: any | null;
+  cprWidth5m: number;
+  cprWidth4h: number;
+
+  // Auto-Regime Range/Theta Detection & One-Click Options Lab Pre-Fill Routing
+  marketRegime: MarketRegimeState;
+  pendingOptionsLabRoute: RangeThetaOptionsRecommendation | null;
+  routeToOptionsLab: (recommendation: RangeThetaOptionsRecommendation) => void;
+  clearPendingOptionsLabRoute: () => void;
+
+  // Options Lab 0.50 Delta Automated Rolling Controls (persisted in ~/.deltaai-data/config.json)
+  optionsAutoRollArmed: boolean;
+  setOptionsAutoRollArmed: (armed: boolean) => Promise<boolean>;
+  optionsDeltaRollThreshold: number;
+  setOptionsDeltaRollThreshold: (threshold: number) => Promise<boolean>;
+  optionsRollCountByGroup: Record<string, number>;
+
   // Risk- & Margin-Governed Capital Allocation Mode ('risk_margin' default) + Per-Pair Fixed Lots Map
   capitalAllocationMode: 'risk_margin' | 'fixed_lots';
   lotSizeByPair: Record<string, number>;
@@ -343,6 +373,8 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
   const lastAutoPilotToggleTsRef = useRef<number>(0);
   const lastHedgeTriggerUpdateTsRef = useRef<number>(0);
   const lastBlackoutGuardUpdateTsRef = useRef<number>(0);
+  const lastEntryOrderTypeUpdateTsRef = useRef<number>(0);
+  const lastOptionsAutoRollUpdateTsRef = useRef<number>(0);
 
   const [autoPilotByPair, setAutoPilotByPair] = useState<Record<string, boolean>>(() => {
     if (typeof window === 'undefined') return { ...DEFAULT_AUTO_PILOT_BY_PAIR };
@@ -411,6 +443,77 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   });
 
+  const [entryOrderType, setEntryOrderTypeState] = useState<'maker_limit' | 'market_immediate'>(() => {
+    if (typeof window === 'undefined') return 'maker_limit';
+    try {
+      return localStorage.getItem('deltaai_entry_order_type') === 'market_immediate'
+        ? 'market_immediate'
+        : 'maker_limit';
+    } catch {
+      return 'maker_limit';
+    }
+  });
+
+  const [postSlCooldownByPair, setPostSlCooldownByPair] = useState<Record<string, number>>({});
+  const [serverGateEvaluation, setServerGateEvaluation] = useState<any | null>(null);
+  const [pendingOptionsLabRoute, setPendingOptionsLabRoute] =
+    useState<RangeThetaOptionsRecommendation | null>(null);
+
+  const [optionsAutoRollArmed, setOptionsAutoRollArmedState] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      const raw = localStorage.getItem('deltaai_options_auto_roll_armed');
+      return raw === null ? true : raw !== 'false';
+    } catch {
+      return true;
+    }
+  });
+
+  const [optionsDeltaRollThreshold, setOptionsDeltaRollThresholdState] = useState<number>(() => {
+    if (typeof window === 'undefined') return 0.5;
+    try {
+      const raw = Number(localStorage.getItem('deltaai_options_delta_roll_threshold'));
+      if (Number.isFinite(raw) && raw >= 0.25 && raw <= 0.85) return +raw.toFixed(2);
+    } catch {}
+    return 0.5;
+  });
+
+  const [optionsRollCountByGroup, setOptionsRollCountByGroup] = useState<Record<string, number>>({});
+
+  const marketRegime: MarketRegimeState = useMemo(() => {
+    if (!isAutoRegime) return 'TREND';
+    const srvRegime = String(serverGateEvaluation?.marketRegime || '').toUpperCase();
+    if (srvRegime === 'RANGE_THETA') return 'RANGE_THETA';
+    const srvAdx = Number(serverGateEvaluation?.adx15m || 0);
+    if (srvAdx > 0 && srvAdx < 20) return 'RANGE_THETA';
+    return 'TREND';
+  }, [isAutoRegime, serverGateEvaluation]);
+
+  const cprWidth5m = useMemo(() => {
+    return Number(serverGateEvaluation?.cprWidth5m ?? serverGateEvaluation?.cprWidthPct ?? 0.24);
+  }, [serverGateEvaluation]);
+
+  const cprWidth4h = useMemo(() => {
+    return Number(serverGateEvaluation?.cprWidth4h ?? serverGateEvaluation?.cprWidthPct ?? 0.55);
+  }, [serverGateEvaluation]);
+
+  const routeToOptionsLab = useCallback((recommendation: RangeThetaOptionsRecommendation) => {
+    setPendingOptionsLabRoute(recommendation);
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(
+          new CustomEvent('delta:route-to-options-lab', {
+            detail: recommendation,
+          })
+        );
+      } catch {}
+    }
+  }, []);
+
+  const clearPendingOptionsLabRoute = useCallback(() => {
+    setPendingOptionsLabRoute(null);
+  }, []);
+
   const [lastEngineTickAt, setLastEngineTickAt] = useState<number | null>(null);
   const [headlessEngineActive, setHeadlessEngineActive] = useState<boolean>(true);
   const [serverEngineArmedPairs, setServerEngineArmedPairs] = useState<string[]>([]);
@@ -440,6 +543,9 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
         if (tick > 0) setLastEngineTickAt(tick);
         if (typeof data?.headlessActive === 'boolean') setHeadlessEngineActive(data.headlessActive);
         if (Array.isArray(data?.armedPairs)) setServerEngineArmedPairs(data.armedPairs);
+        if (data?.lastGateEvaluation && typeof data.lastGateEvaluation === 'object') {
+          setServerGateEvaluation(data.lastGateEvaluation);
+        }
       } catch {}
     };
 
@@ -552,6 +658,12 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
           } else {
             seedAnnouncedVoiceEvents([eventId]);
           }
+        } else if (
+          logType === 'OPTIONS_DELTA_ROLL' ||
+          titleUpper.includes('0.50 DELTA ROLL') ||
+          titleUpper.includes('DELTA ROLL EXECUTED')
+        ) {
+          announceOptionsDeltaRoll({ eventId, pair });
         } else if (
           logType === 'SL_RATCHET' ||
           logCat === 'PROFIT_LADDER' ||
@@ -750,6 +862,92 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       return res.ok;
     } catch (err) {
       console.warn('[GlobalTradingContext] Failed to sync newsMacroBlackoutGuard to server:', err);
+      return false;
+    }
+  }, []);
+
+  const setEntryOrderType = useCallback(async (mode: 'maker_limit' | 'market_immediate'): Promise<boolean> => {
+    const normalized: 'maker_limit' | 'market_immediate' =
+      mode === 'market_immediate' ? 'market_immediate' : 'maker_limit';
+    lastEntryOrderTypeUpdateTsRef.current = Date.now();
+    setEntryOrderTypeState(normalized);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('deltaai_entry_order_type', normalized);
+      } catch {}
+    }
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        body: JSON.stringify({ entryOrderType: normalized, clientLabel: 'entry-order-type-toggle' }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && data?.settings?.entryOrderType) {
+        const confirmed: 'maker_limit' | 'market_immediate' =
+          data.settings.entryOrderType === 'market_immediate' ? 'market_immediate' : 'maker_limit';
+        setEntryOrderTypeState(confirmed);
+        try {
+          localStorage.setItem('deltaai_entry_order_type', confirmed);
+        } catch {}
+      }
+      return res.ok;
+    } catch (err) {
+      console.warn('[GlobalTradingContext] Failed to sync entryOrderType to server:', err);
+      return false;
+    }
+  }, []);
+
+  const setOptionsAutoRollArmed = useCallback(async (armed: boolean): Promise<boolean> => {
+    const nextVal = Boolean(armed);
+    lastOptionsAutoRollUpdateTsRef.current = Date.now();
+    setOptionsAutoRollArmedState(nextVal);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('deltaai_options_auto_roll_armed', String(nextVal));
+      } catch {}
+    }
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        body: JSON.stringify({
+          optionsAutoRollArmed: nextVal,
+          clientLabel: 'options-auto-roll-toggle',
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && typeof data?.settings?.optionsAutoRollArmed === 'boolean') {
+        setOptionsAutoRollArmedState(data.settings.optionsAutoRollArmed);
+      }
+      return res.ok;
+    } catch (err) {
+      console.warn('[GlobalTradingContext] Failed to sync optionsAutoRollArmed:', err);
+      return false;
+    }
+  }, []);
+
+  const setOptionsDeltaRollThreshold = useCallback(async (threshold: number): Promise<boolean> => {
+    const clamped = +Math.max(0.25, Math.min(0.85, Number(threshold) || 0.5)).toFixed(2);
+    lastOptionsAutoRollUpdateTsRef.current = Date.now();
+    setOptionsDeltaRollThresholdState(clamped);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('deltaai_options_delta_roll_threshold', String(clamped));
+      } catch {}
+    }
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        body: JSON.stringify({
+          optionsDeltaRollThreshold: clamped,
+          clientLabel: 'options-delta-roll-threshold',
+        }),
+      });
+      return res.ok;
+    } catch (err) {
+      console.warn('[GlobalTradingContext] Failed to sync optionsDeltaRollThreshold:', err);
       return false;
     }
   }, []);
@@ -1491,6 +1689,49 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
               } catch {}
             }
           }
+          if (s.entryOrderType === 'maker_limit' || s.entryOrderType === 'market_immediate') {
+            if (Date.now() - lastEntryOrderTypeUpdateTsRef.current >= 2500) {
+              setEntryOrderTypeState(s.entryOrderType);
+              try {
+                localStorage.setItem('deltaai_entry_order_type', s.entryOrderType);
+              } catch {}
+            }
+          }
+          if (s.postSlCooldownByPair && typeof s.postSlCooldownByPair === 'object') {
+            const normalizedCooldowns: Record<string, number> = {};
+            for (const [k, v] of Object.entries(s.postSlCooldownByPair)) {
+              const ts = Number(v);
+              if (Number.isFinite(ts) && ts > 0) {
+                normalizedCooldowns[normalizePairKey(k)] = ts;
+              }
+            }
+            setPostSlCooldownByPair(normalizedCooldowns);
+          }
+          if (typeof s.optionsAutoRollArmed === 'boolean') {
+            if (Date.now() - lastOptionsAutoRollUpdateTsRef.current >= 2500) {
+              setOptionsAutoRollArmedState(s.optionsAutoRollArmed);
+              try {
+                localStorage.setItem('deltaai_options_auto_roll_armed', String(s.optionsAutoRollArmed));
+              } catch {}
+            }
+          }
+          if (typeof s.optionsDeltaRollThreshold === 'number' && Number.isFinite(s.optionsDeltaRollThreshold)) {
+            if (Date.now() - lastOptionsAutoRollUpdateTsRef.current >= 2500) {
+              const clamped = +Math.max(0.25, Math.min(0.85, s.optionsDeltaRollThreshold)).toFixed(2);
+              setOptionsDeltaRollThresholdState(clamped);
+              try {
+                localStorage.setItem('deltaai_options_delta_roll_threshold', String(clamped));
+              } catch {}
+            }
+          }
+          if (s.optionsRollCountByGroup && typeof s.optionsRollCountByGroup === 'object') {
+            const cleaned: Record<string, number> = {};
+            for (const [k, v] of Object.entries(s.optionsRollCountByGroup)) {
+              const cnt = Number(v);
+              if (Number.isFinite(cnt) && cnt >= 0) cleaned[String(k)] = Math.round(cnt);
+            }
+            setOptionsRollCountByGroup(cleaned);
+          }
           if (s.capitalAllocationMode === 'fixed_lots' || s.capitalAllocationMode === 'risk_margin') {
             setCapitalAllocationModeState(s.capitalAllocationMode);
           }
@@ -1822,6 +2063,21 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       setAutoHedgeTriggerR,
       newsMacroBlackoutGuard,
       setNewsMacroBlackoutGuard,
+      entryOrderType,
+      setEntryOrderType,
+      postSlCooldownByPair,
+      serverGateEvaluation,
+      cprWidth5m,
+      cprWidth4h,
+      marketRegime,
+      pendingOptionsLabRoute,
+      routeToOptionsLab,
+      clearPendingOptionsLabRoute,
+      optionsAutoRollArmed,
+      setOptionsAutoRollArmed,
+      optionsDeltaRollThreshold,
+      setOptionsDeltaRollThreshold,
+      optionsRollCountByGroup,
       capitalAllocationMode,
       lotSizeByPair,
       lastEngineTickAt,
@@ -1868,6 +2124,21 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       setAutoHedgeTriggerR,
       newsMacroBlackoutGuard,
       setNewsMacroBlackoutGuard,
+      entryOrderType,
+      setEntryOrderType,
+      postSlCooldownByPair,
+      serverGateEvaluation,
+      cprWidth5m,
+      cprWidth4h,
+      marketRegime,
+      pendingOptionsLabRoute,
+      routeToOptionsLab,
+      clearPendingOptionsLabRoute,
+      optionsAutoRollArmed,
+      setOptionsAutoRollArmed,
+      optionsDeltaRollThreshold,
+      setOptionsDeltaRollThreshold,
+      optionsRollCountByGroup,
       capitalAllocationMode,
       lotSizeByPair,
       lastEngineTickAt,

@@ -604,6 +604,33 @@ function loadCloudConfig(): any {
         const autoPilotByPair = normalizeAutoPilotMap(parsed.autoPilotByPair);
         const autoHedgeTriggerR = clampAutoHedgeTriggerR(parsed.autoHedgeTriggerR ?? -0.35);
         const newsMacroBlackoutGuard = Boolean(parsed.newsMacroBlackoutGuard ?? false);
+        const entryOrderType: 'maker_limit' | 'market_immediate' =
+          parsed.entryOrderType === 'market_immediate' ? 'market_immediate' : 'maker_limit';
+        const optionsAutoRollArmed =
+          typeof parsed.optionsAutoRollArmed === 'boolean' ? parsed.optionsAutoRollArmed : true;
+        const rawDeltaRollThresh = Number(parsed.optionsDeltaRollThreshold ?? 0.5);
+        const optionsDeltaRollThreshold =
+          Number.isFinite(rawDeltaRollThresh) && rawDeltaRollThresh >= 0.25 && rawDeltaRollThresh <= 0.85
+            ? +rawDeltaRollThresh.toFixed(2)
+            : 0.5;
+        const optionsRollCountByGroup: Record<string, number> = {};
+        if (parsed.optionsRollCountByGroup && typeof parsed.optionsRollCountByGroup === 'object') {
+          for (const [k, v] of Object.entries(parsed.optionsRollCountByGroup)) {
+            const cnt = Number(v);
+            if (Number.isFinite(cnt) && cnt >= 0) {
+              optionsRollCountByGroup[String(k)] = Math.round(cnt);
+            }
+          }
+        }
+        const postSlCooldownByPair: Record<string, number> = {};
+        if (parsed.postSlCooldownByPair && typeof parsed.postSlCooldownByPair === 'object') {
+          for (const [k, v] of Object.entries(parsed.postSlCooldownByPair)) {
+            const ts = Number(v);
+            if (Number.isFinite(ts) && ts > 0) {
+              postSlCooldownByPair[normalizePairKey(k)] = ts;
+            }
+          }
+        }
         const autoHedgeShieldArmed = Boolean(
           parsed.autoHedgeShieldArmed ??
           parsed.controlState?.autoHedgeShieldArmed ??
@@ -633,6 +660,11 @@ function loadCloudConfig(): any {
           autoHedgeShieldArmed,
           autoHedgeTriggerR,
           newsMacroBlackoutGuard,
+          entryOrderType,
+          optionsAutoRollArmed,
+          optionsDeltaRollThreshold,
+          optionsRollCountByGroup,
+          postSlCooldownByPair,
           autoRegimeEnabled,
           isKillSwitchActive,
           circuitBreakerTripped,
@@ -662,6 +694,11 @@ function loadCloudConfig(): any {
     autoHedgeShieldArmed: false,
     autoHedgeTriggerR: -0.35,
     newsMacroBlackoutGuard: false,
+    entryOrderType: 'maker_limit',
+    optionsAutoRollArmed: true,
+    optionsDeltaRollThreshold: 0.5,
+    optionsRollCountByGroup: {},
+    postSlCooldownByPair: {},
     autoRegimeEnabled: true,
     isKillSwitchActive: false,
     circuitBreakerTripped: false,
@@ -768,6 +805,61 @@ function saveCloudConfig(partial: any): any {
       cleanUpdates.newsMacroBlackoutGuard !== undefined
         ? Boolean(cleanUpdates.newsMacroBlackoutGuard)
         : Boolean(current.newsMacroBlackoutGuard ?? false),
+    entryOrderType:
+      cleanUpdates.entryOrderType === 'market_immediate'
+        ? 'market_immediate'
+        : cleanUpdates.entryOrderType === 'maker_limit'
+        ? 'maker_limit'
+        : current.entryOrderType === 'market_immediate'
+        ? 'market_immediate'
+        : 'maker_limit',
+    optionsAutoRollArmed:
+      cleanUpdates.optionsAutoRollArmed !== undefined
+        ? Boolean(cleanUpdates.optionsAutoRollArmed)
+        : typeof current.optionsAutoRollArmed === 'boolean'
+        ? current.optionsAutoRollArmed
+        : true,
+    optionsDeltaRollThreshold: (() => {
+      const raw = Number(cleanUpdates.optionsDeltaRollThreshold ?? current.optionsDeltaRollThreshold ?? 0.5);
+      return Number.isFinite(raw) ? +Math.max(0.25, Math.min(0.85, raw)).toFixed(2) : 0.5;
+    })(),
+    optionsRollCountByGroup: (() => {
+      const mergedRolls: Record<string, number> = {
+        ...(current.optionsRollCountByGroup && typeof current.optionsRollCountByGroup === 'object'
+          ? current.optionsRollCountByGroup
+          : {}),
+      };
+      if (cleanUpdates.optionsRollCountByGroup && typeof cleanUpdates.optionsRollCountByGroup === 'object') {
+        for (const [k, v] of Object.entries(cleanUpdates.optionsRollCountByGroup)) {
+          const cnt = Number(v);
+          if (Number.isFinite(cnt) && cnt >= 0) {
+            mergedRolls[String(k)] = Math.round(cnt);
+          } else {
+            delete mergedRolls[String(k)];
+          }
+        }
+      }
+      return mergedRolls;
+    })(),
+    postSlCooldownByPair: (() => {
+      const mergedMap: Record<string, number> = {
+        ...(current.postSlCooldownByPair && typeof current.postSlCooldownByPair === 'object'
+          ? current.postSlCooldownByPair
+          : {}),
+      };
+      if (cleanUpdates.postSlCooldownByPair && typeof cleanUpdates.postSlCooldownByPair === 'object') {
+        for (const [k, v] of Object.entries(cleanUpdates.postSlCooldownByPair)) {
+          const ts = Number(v);
+          const normKey = normalizePairKey(k);
+          if (Number.isFinite(ts) && ts > 0) {
+            mergedMap[normKey] = ts;
+          } else {
+            delete mergedMap[normKey];
+          }
+        }
+      }
+      return mergedMap;
+    })(),
     lotConfig: mergedLotConfig,
     baseUrl: 'https://api.india.delta.exchange',
     wsUrl: 'wss://socket.india.delta.exchange',
@@ -4645,6 +4737,7 @@ export interface ControlState {
   lastEntryCandleTs?: number;
   lastStopLossTs?: number;
   lastTakeProfitTs?: number;
+  postSlCooldownByPair?: Record<string, number>;
   slTimestamps24h?: number[];
   initialBaselineCandleTs?: number;
   lastProcessedClosedCandleTs?: number;
@@ -5089,6 +5182,24 @@ app.post('/api/settings', (req: Request, res: Response) => {
   }
   if (body.newsMacroBlackoutGuard !== undefined) {
     patch.newsMacroBlackoutGuard = Boolean(body.newsMacroBlackoutGuard);
+  }
+  if (body.entryOrderType !== undefined) {
+    patch.entryOrderType = body.entryOrderType === 'market_immediate' ? 'market_immediate' : 'maker_limit';
+  }
+  if (body.optionsAutoRollArmed !== undefined) {
+    patch.optionsAutoRollArmed = Boolean(body.optionsAutoRollArmed);
+  }
+  if (body.optionsDeltaRollThreshold !== undefined) {
+    const raw = Number(body.optionsDeltaRollThreshold);
+    if (Number.isFinite(raw)) {
+      patch.optionsDeltaRollThreshold = +Math.max(0.25, Math.min(0.85, raw)).toFixed(2);
+    }
+  }
+  if (body.optionsRollCountByGroup !== undefined && typeof body.optionsRollCountByGroup === 'object') {
+    patch.optionsRollCountByGroup = body.optionsRollCountByGroup;
+  }
+  if (body.postSlCooldownByPair !== undefined && typeof body.postSlCooldownByPair === 'object') {
+    patch.postSlCooldownByPair = body.postSlCooldownByPair;
   }
   if (patch.isKillSwitchActive === true) {
     patch.autoPilotByPair = { ...DEFAULT_AUTO_PILOT_BY_PAIR };
@@ -8380,6 +8491,25 @@ const handleDeltaSyncSnapshot = async (req: Request, res: Response) => {
   const autoPilotByPair = normalizeAutoPilotMap(cloudCfg.autoPilotByPair);
   const autoHedgeTriggerR = clampAutoHedgeTriggerR(cloudCfg.autoHedgeTriggerR ?? -0.35);
   const newsMacroBlackoutGuard = Boolean(cloudCfg.newsMacroBlackoutGuard ?? false);
+  const entryOrderType: 'maker_limit' | 'market_immediate' =
+    cloudCfg.entryOrderType === 'market_immediate' ? 'market_immediate' : 'maker_limit';
+  const optionsAutoRollArmed =
+    typeof cloudCfg.optionsAutoRollArmed === 'boolean' ? cloudCfg.optionsAutoRollArmed : true;
+  const optionsDeltaRollThreshold = Number.isFinite(Number(cloudCfg.optionsDeltaRollThreshold))
+    ? +Math.max(0.25, Math.min(0.85, Number(cloudCfg.optionsDeltaRollThreshold))).toFixed(2)
+    : 0.5;
+  const optionsRollCountByGroup: Record<string, number> =
+    cloudCfg.optionsRollCountByGroup && typeof cloudCfg.optionsRollCountByGroup === 'object'
+      ? cloudCfg.optionsRollCountByGroup
+      : {};
+  const postSlCooldownByPair: Record<string, number> = {
+    ...(ctrlState.postSlCooldownByPair && typeof ctrlState.postSlCooldownByPair === 'object'
+      ? ctrlState.postSlCooldownByPair
+      : {}),
+    ...(cloudCfg.postSlCooldownByPair && typeof cloudCfg.postSlCooldownByPair === 'object'
+      ? cloudCfg.postSlCooldownByPair
+      : {}),
+  };
   const activeMacroBlackout = evaluateMacroBlackoutWindow(Date.now());
   const isKillSwitchActive = Boolean(
     ctrlState.killSwitchActive ||
@@ -8422,6 +8552,11 @@ const handleDeltaSyncSnapshot = async (req: Request, res: Response) => {
     autoHedgeShieldArmed: Boolean(ctrlState.autoHedgeShieldArmed || cloudCfg.autoHedgeShieldArmed),
     autoHedgeTriggerR,
     newsMacroBlackoutGuard,
+    entryOrderType,
+    optionsAutoRollArmed,
+    optionsDeltaRollThreshold,
+    optionsRollCountByGroup,
+    postSlCooldownByPair,
     activeMacroBlackout,
     isKillSwitchActive,
     activeStrategyMode,
@@ -8442,6 +8577,7 @@ const handleDeltaSyncSnapshot = async (req: Request, res: Response) => {
       totalCycles: Number(engineStatus?.totalCycles || 0),
       armedPairs: Array.isArray(engineStatus?.armedPairs) ? engineStatus.armedPairs : [],
       tradingMode: engineStatus?.tradingMode || 'LIVE',
+      lastGateEvaluation: engineStatus?.lastGateEvaluation || null,
     },
     config: {
       ...safeCfg,
@@ -8449,6 +8585,11 @@ const handleDeltaSyncSnapshot = async (req: Request, res: Response) => {
       autoHedgeShieldArmed: Boolean(ctrlState.autoHedgeShieldArmed || cloudCfg.autoHedgeShieldArmed),
       autoHedgeTriggerR,
       newsMacroBlackoutGuard,
+      entryOrderType,
+      optionsAutoRollArmed,
+      optionsDeltaRollThreshold,
+      optionsRollCountByGroup,
+      postSlCooldownByPair,
       isKillSwitchActive,
       activeStrategyMode,
       capitalAllocationMode: lotConfig.capitalAllocationMode || 'risk_margin',
@@ -10714,6 +10855,72 @@ app.get('/api/delta/options/live-pnl', generalApiLimiter.middleware('options liv
   }
 });
 
+// 2b-iii. Live Option Greeks Proxy (GET /api/delta/options/greeks?symbols=C-BTC-...,P-BTC-...)
+// Queries Delta Exchange India GET /v2/tickers/{symbol} for live greeks.delta, gamma, theta, vega, mark_price.
+app.get('/api/delta/options/greeks', generalApiLimiter.middleware('options greeks query'), async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawSymbols = String(req.query.symbols || '').trim();
+  const symbols = rawSymbols
+    .split(',')
+    .map((s) => s.trim().toUpperCase())
+    .filter((s) => s.startsWith('C-') || s.startsWith('P-'))
+    .slice(0, 20);
+
+  if (symbols.length === 0) {
+    return res.json({ status: 'success', greeksBySymbol: {}, timestamp: Date.now() });
+  }
+
+  const greeksBySymbol: Record<
+    string,
+    {
+      symbol: string;
+      delta: number;
+      absDelta: number;
+      gamma: number;
+      theta: number;
+      vega: number;
+      markPrice: number;
+      spotPrice: number;
+      updatedAt: number;
+    }
+  > = {};
+
+  await Promise.all(
+    symbols.map(async (sym) => {
+      try {
+        const tkRes = await deltaFetch(
+          `https://api.india.delta.exchange/v2/tickers/${encodeURIComponent(sym)}`
+        );
+        if (!tkRes || (!tkRes.ok && tkRes.status !== 200)) return;
+        const json: any = await tkRes.json();
+        const r = json?.result || json || {};
+        const g = r?.greeks || {};
+        const delta = Number(g.delta ?? r.delta ?? 0);
+        if (!Number.isFinite(delta)) return;
+        greeksBySymbol[sym] = {
+          symbol: sym,
+          delta: +delta.toFixed(4),
+          absDelta: +Math.abs(delta).toFixed(4),
+          gamma: Number(g.gamma ?? 0) || 0,
+          theta: Number(g.theta ?? 0) || 0,
+          vega: Number(g.vega ?? 0) || 0,
+          markPrice: Number(r.mark_price ?? r.close ?? 0) || 0,
+          spotPrice: Number(r.spot_price ?? 0) || 0,
+          updatedAt: Date.now(),
+        };
+      } catch {
+        // Non-fatal per-leg fetch
+      }
+    })
+  );
+
+  return res.json({
+    status: 'success',
+    greeksBySymbol,
+    timestamp: Date.now(),
+  });
+});
+
 // 2. Portfolio stats & balances
 app.get('/api/delta/portfolio', generalApiLimiter.middleware('portfolio query'), (_req: Request, res: Response) => {
   portfolio.winRate = computeLedgerWinRate(tradeHistory);
@@ -11538,7 +11745,16 @@ app.post('/api/delta/rescue/validate-and-record', async (req: Request, res: Resp
     | 'OPTIONS_HEDGE_OVERLAY'
     | 'TREND_FLIP_REVERSE';
 
-  if (!['DE_RISK_REANCHOR', 'OPTIONS_HEDGE_OVERLAY', 'TREND_FLIP_REVERSE'].includes(action)) {
+  if (action === 'DE_RISK_REANCHOR') {
+    return res.status(410).json({
+      status: 'error',
+      success: false,
+      code: 'LEGACY_DERISK_REANCHOR_DISABLED',
+      error: 'Legacy DE_RISK_REANCHOR is disabled. AUTO-HEDGE SHIELD (-0.35R) is the sole drawdown protection.',
+    });
+  }
+
+  if (!['OPTIONS_HEDGE_OVERLAY', 'TREND_FLIP_REVERSE'].includes(action)) {
     return res.status(400).json({
       status: 'error',
       success: false,
@@ -11570,14 +11786,6 @@ app.post('/api/delta/rescue/validate-and-record', async (req: Request, res: Resp
   }
 
   const details = body.details && typeof body.details === 'object' ? body.details : {};
-  if (action === 'DE_RISK_REANCHOR' && Number(details.deRiskClosedSize || 0) <= 0) {
-    return res.status(400).json({
-      status: 'error',
-      success: false,
-      code: 'BLIND_AVERAGING_DOWN_BLOCKED',
-      error: 'Anti-Martingale Guard: Blind averaging down blocked. Must close 50% (reduce_only) before placing re-anchor limit order.',
-    });
-  }
 
   if (
     action === 'TREND_FLIP_REVERSE' &&
@@ -11658,16 +11866,12 @@ app.post('/api/delta/rescue/validate-and-record', async (req: Request, res: Resp
   let telegramResult: any = null;
   if (mode === 'LIVE' && !record.telegramSent) {
     const actionLabel =
-      action === 'DE_RISK_REANCHOR'
-        ? '50% De-Risk & Re-Anchor'
-        : action === 'OPTIONS_HEDGE_OVERLAY'
+      action === 'OPTIONS_HEDGE_OVERLAY'
         ? '1:1 Options Hedge Overlay'
         : 'Trend-Flip Reverse';
     const sideBadge = record.side === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
     const detailLine =
-      action === 'DE_RISK_REANCHOR'
-        ? `Closed 50% (<code>${details.deRiskClosedSize || '-'}</code>) · Limit Re-Anchor <b>${escapeTelegramHtml(String(details.reAnchorZoneLabel || 'Liquidity Zone'))}</b> @ <code>$${Number(details.reAnchorPrice || 0).toLocaleString()}</code>`
-        : action === 'OPTIONS_HEDGE_OVERLAY'
+      action === 'OPTIONS_HEDGE_OVERLAY'
         ? `Short 1:1 <code>${escapeTelegramHtml(String(details.optionSymbol || 'Option'))}</code> (<b>${record.contractsMatched}x</b>) · Credit <code>+$${Number(details.optionCreditUsd || 0).toFixed(2)}</code>`
         : `Closed 100% · Flipped <b>${escapeTelegramHtml(String(details.flipDirection || 'REVERSE'))}</b> @ <code>$${Number(details.flipEntryPrice || 0).toLocaleString()}</code>`;
 

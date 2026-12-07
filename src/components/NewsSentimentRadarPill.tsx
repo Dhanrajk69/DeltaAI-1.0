@@ -1,6 +1,7 @@
 import React from 'react';
 import { NewsSentimentRadarData } from '../types';
 import { Radio, TrendingUp, TrendingDown } from 'lucide-react';
+import { useAiMatrixCorrelation } from '../context/AiMatrixCorrelationContext';
 
 interface NewsSentimentRadarPillProps {
   radarData: NewsSentimentRadarData | null;
@@ -9,18 +10,14 @@ interface NewsSentimentRadarPillProps {
 }
 
 export const NewsSentimentRadarPill: React.FC<NewsSentimentRadarPillProps> = ({
-  radarData,
   onOpenModal,
 }) => {
-  const data = radarData || {
-    bullishScore: 72,
-    bearishScore: 28,
-    aggregateScore: 44,
-    overallSentiment: 'BULLISH' as const,
-  };
-
-  const isBull = data.overallSentiment === 'BULLISH';
-  const isBear = data.overallSentiment === 'BEARISH';
+  const { aiMatrixScore } = useAiMatrixCorrelation();
+  const matrixScore = aiMatrixScore?.total ?? 140;
+  const normalizedPct = Math.round((matrixScore - 90) / 0.9);
+  const signedScore = Math.round((matrixScore - 90) * 0.8);
+  const isBull = normalizedPct >= 0;
+  const isBear = !isBull;
 
   return (
     <button
@@ -29,16 +26,14 @@ export const NewsSentimentRadarPill: React.FC<NewsSentimentRadarPillProps> = ({
       className={`btn-delta-sm font-mono-numbers shrink-0 max-w-full ${
         isBull
           ? 'bg-emerald-500/15 border border-emerald-500/40 hover:bg-emerald-500/25 text-emerald-300'
-          : isBear
-          ? 'btn-danger'
-          : 'btn-secondary'
+          : 'btn-danger'
       }`}
       title="Live News Sentiment Radar · Click to inspect crypto headlines and AI sentiment breakdown"
     >
       <div className="flex items-center gap-1">
         <Radio
           className={`w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0 ${
-            isBull ? 'text-emerald-400' : isBear ? 'text-rose-400' : 'text-cyan-400'
+            isBull ? 'text-emerald-400' : 'text-rose-400'
           }`}
         />
         <span className="text-[11px] font-medium text-slate-300 hidden lg:inline">
@@ -51,19 +46,18 @@ export const NewsSentimentRadarPill: React.FC<NewsSentimentRadarPillProps> = ({
       <div className="flex items-center gap-1 whitespace-nowrap">
         {isBull ? (
           <TrendingUp className="w-3 h-3 text-emerald-400 shrink-0" />
-        ) : isBear ? (
+        ) : (
           <TrendingDown className="w-3 h-3 text-rose-400 shrink-0" />
-        ) : null}
+        )}
 
         <span className="font-semibold">
-          {isBull ? `${data.bullishScore}% Bull` : isBear ? `${data.bearishScore}% Bear` : 'Neutral'}
+          {isBull ? `${normalizedPct}% Bull` : `${Math.abs(normalizedPct)}% Bear`}
         </span>
 
         <span className="text-[10px] text-slate-400 hidden sm:inline">
-          ({data.aggregateScore >= 0 ? '+' : ''}{data.aggregateScore})
+          ({signedScore >= 0 ? '+' : ''}{signedScore})
         </span>
       </div>
     </button>
   );
 };
-

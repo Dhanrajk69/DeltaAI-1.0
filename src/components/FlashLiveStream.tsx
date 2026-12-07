@@ -957,35 +957,7 @@ export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
         });
       }
 
-      // 0. 24/7 Headless Server Engine Live Heartbeat
-      const armedFromServer =
-        serverEngineArmedPairs.length > 0
-          ? serverEngineArmedPairs
-          : Object.entries(autoPilotByPair || {})
-              .filter(([_, armed]) => armed)
-              .map(([p]) => p);
-      const tickLabel =
-        heartbeatAgeSec !== null ? `Tick ${heartbeatAgeSec}s ago` : '5s VM Worker Synced';
-      items.push({
-        id: 'live-pulse-headless-server-engine',
-        category: 'POSITION_AUDIT',
-        tag: isServerHeartbeatFresh
-          ? 'SERVER ENGINE: 24/7 HEADLESS ACTIVE'
-          : 'SERVER ENGINE: SYNCING',
-        badgeBg: isServerHeartbeatFresh
-          ? 'bg-emerald-950/90 border-emerald-500/75'
-          : 'bg-amber-950/90 border-amber-500/75',
-        badgeColor: isServerHeartbeatFresh
-          ? 'text-emerald-300 font-bold'
-          : 'text-amber-300 font-bold',
-        headline:
-          armedFromServer.length > 0
-            ? `Armed: ${armedFromServer.join(', ')} · Runs 24/7 With Browser Closed (${tickLabel})`
-            : `Standby · 4-Stage Ladder & Auto-Hedge Guard Active 24/7 (${tickLabel})`,
-        timestamp: lastEngineTickAt || 0,
-        symbol: selectedSymbol,
-        side: 'LONG',
-      });
+
 
       // 1. AI Pulse & Market Regime
       const sentScore = Math.round(newsRadarData?.aggregateScore ?? 0);
@@ -1199,30 +1171,7 @@ export const FlashLiveStream: React.FC<FlashLiveStreamProps> = React.memo(
                 LIVE PULSE
               </span>
             </div>
-            <span
-              title={
-                lastEngineTickAt
-                  ? `Node.js 24/7 headless worker last ticked ${heartbeatAgeSec ?? 0}s ago (${new Date(lastEngineTickAt).toLocaleTimeString()}). Auto-Pilot, Profit Ladder & Auto-Hedge continue even when this browser tab is closed.`
-                  : 'Node.js 24/7 headless worker runs continuously on the server independent of browser tabs.'
-              }
-              className={`hidden md:inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[9.5px] font-bold tracking-wide whitespace-nowrap shrink-0 ${
-                isServerHeartbeatFresh
-                  ? 'bg-emerald-950/75 border-emerald-500/45 text-emerald-300'
-                  : 'bg-amber-950/75 border-amber-500/45 text-amber-300'
-              }`}
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  isServerHeartbeatFresh ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
-                }`}
-              />
-              {isServerHeartbeatFresh
-                ? 'SERVER ENGINE: 24/7 HEADLESS ACTIVE'
-                : 'SERVER ENGINE: RECONNECTING'}
-              {heartbeatAgeSec !== null && isServerHeartbeatFresh ? (
-                <span className="text-emerald-400/80 font-normal">· {heartbeatAgeSec}s</span>
-              ) : null}
-            </span>
+
             {imminentCatalysts.length > 0 && (
               <span
                 title={`HIGH IMPACT catalyst within 2 hours: ${imminentCatalysts[0].title}`}

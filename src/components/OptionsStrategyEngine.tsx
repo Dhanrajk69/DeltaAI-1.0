@@ -21,8 +21,14 @@ import { useCapitalAllocation } from '../context/CapitalAllocationContext';
 import { useAiMatrixCorrelation } from '../context/AiMatrixCorrelationContext';
 import { useLayoutPriority } from '../context/LayoutPriorityContext';
 import { useControlState } from '../context/ControlStateContext';
+import { useGlobalTrading } from '../context/GlobalTradingContext';
 import { CollapsibleTierPanel } from './CollapsibleTierPanel';
-import { getTodayExpiry, getNextValidDailyExpiry, OptionsExpiryInfo } from '../utils/optionsExpiryUtils';
+import {
+  getTodayExpiry,
+  getNextValidDailyExpiry,
+  OptionsExpiryInfo,
+  RangeThetaOptionsRecommendation,
+} from '../utils/optionsExpiryUtils';
 import { useVoiceAlerts } from '../hooks/useVoiceAlerts';
 import { BtcStrategyReportModal } from './BtcStrategyReportModal';
 import { 
@@ -223,6 +229,96 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
 
   const [isReportModalOpen, setIsReportModalOpen] = useState<boolean>(false);
 
+  // Global Options 0.50 Delta Auto-Roll + Range/Theta One-Click Route State
+  const {
+    optionsAutoRollArmed,
+    setOptionsAutoRollArmed,
+    optionsDeltaRollThreshold,
+    optionsRollCountByGroup,
+    pendingOptionsLabRoute,
+    clearPendingOptionsLabRoute,
+  } = useGlobalTrading();
+  const [activeRoutedSetup, setActiveRoutedSetup] = useState<RangeThetaOptionsRecommendation | null>(null);
+  const [liveGreeksBySymbol, setLiveGreeksBySymbol] = useState<
+    Record<
+      string,
+      {
+        delta: number;
+        absDelta: number;
+        gamma: number;
+        theta: number;
+        vega: number;
+        markPrice: number;
+        iv: number;
+      }
+    >
+  >({});
+
+  // Hydrate pre-filled Iron Condor / Short Straddle whenever user clicks [Route to Options Lab]
+  useEffect(() => {
+    if (!pendingOptionsLabRoute) return;
+    setActiveRoutedSetup(pendingOptionsLabRoute);
+    if (onSelectSymbol && pendingOptionsLabRoute.underlyingPair && selectedSymbol !== pendingOptionsLabRoute.underlyingPair) {
+      onSelectSymbol(pendingOptionsLabRoute.underlyingPair);
+    }
+    setSelectedStrategyName(pendingOptionsLabRoute.strategyName);
+    setSelectedExpiryCycle(pendingOptionsLabRoute.expiryInfo);
+    setBasketLots(pendingOptionsLabRoute.recommendedLots);
+    setViewMode('PREVIEW');
+    clearPendingOptionsLabRoute();
+  }, [
+    pendingOptionsLabRoute,
+    onSelectSymbol,
+    selectedSymbol,
+    setSelectedStrategyName,
+    setSelectedExpiryCycle,
+    setBasketLots,
+    clearPendingOptionsLabRoute,
+  ]);
+
+  // Poll live option Greeks (GET /api/delta/options/greeks) for every active option leg
+  const trackedOptionSymbolsKey = useMemo(() => {
+    const syms = new Set<string>();
+    const activeLegs = activePosition?.legs || [];
+    for (const l of activeLegs) {
+      const sym = String(l?.symbol || '').trim();
+      if (/^[CP]-/i.test(sym)) syms.add(sym);
+    }
+    for (const p of liveOptionPositions || []) {
+      const sym = String((p as any)?.symbol || (p as any)?.product_symbol || '').trim();
+      if (/^[CP]-/i.test(sym)) syms.add(sym);
+    }
+    return Array.from(syms).sort().join(',');
+  }, [activePosition?.legs, liveOptionPositions]);
+
+  useEffect(() => {
+    if (!trackedOptionSymbolsKey) return;
+    let cancelled = false;
+    const fetchGreeks = async () => {
+      try {
+        const res = await fetch(
+          `/api/delta/options/greeks?symbols=${encodeURIComponent(trackedOptionSymbolsKey)}`,
+          { cache: 'no-store' }
+        );
+        if (!res.ok) return;
+        const json = await res.json();
+        if (!cancelled && json?.greeksBySymbol && typeof json.greeksBySymbol === 'object') {
+          setLiveGreeksBySymbol(json.greeksBySymbol);
+        }
+      } catch {
+        // Keep last known live Greeks on transient hiccup
+      }
+    };
+    void fetchGreeks();
+    const timer = setInterval(() => {
+      void fetchGreeks();
+    }, 6000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [trackedOptionSymbolsKey]);
+
   // ═══════════════════════════════════════════════════════════
   // VOICE ALERT SYNCHRONIZATION WITH ACTIVE CORRELATED STRATEGY
   // Reads correlatedStrategyName directly from active engine state
@@ -349,13 +445,45 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     const maxPreviewLegs = tmpl.name === 'Iron Condor' || tmpl.name === 'Iron Butterfly' ? 4 : 2;
     const isRatio = /Ratio/i.test(tmpl.name);
     const unifiedLots = Math.max(1, Math.round(basketLots));
+    const useRoutedOverride =
+      Boolean(activeRoutedSetup) &&
+      activeRoutedSetup!.strategyName === tmpl.name;
+    const effectiveExpiryForPreview = useRoutedOverride
+      ? activeRoutedSetup!.expiryInfo
+      : selectedExpiryCycle;
     const rawLegs = generateLegsForStrategy
-      ? generateLegsForStrategy(tmpl.name, curMarket.markPrice, selectedExpiryCycle)
+      ? generateLegsForStrategy(tmpl.name, curMarket.markPrice, effectiveExpiryForPreview)
           .slice(0, maxPreviewLegs)
-          .map((l) => ({
-            ...l,
-            contracts: isRatio ? Math.max(1, Math.round(l.contracts || 1)) : unifiedLots,
-          }))
+          .map((l) => {
+            let nextStrike = l.strike;
+            let nextLots = isRatio ? Math.max(1, Math.round(l.contracts || 1)) : unifiedLots;
+            let nextSym = l.symbol;
+            if (useRoutedOverride && activeRoutedSetup) {
+              nextLots = activeRoutedSetup.recommendedLots;
+              if (activeRoutedSetup.strategyName === 'Iron Condor') {
+                if (l.action === 'SELL' && l.type === 'PUT') nextStrike = activeRoutedSetup.shortPutStrike;
+                if (l.action === 'SELL' && l.type === 'CALL') nextStrike = activeRoutedSetup.shortCallStrike;
+                if (l.action === 'BUY' && l.type === 'PUT' && activeRoutedSetup.longPutStrike) {
+                  nextStrike = activeRoutedSetup.longPutStrike;
+                }
+                if (l.action === 'BUY' && l.type === 'CALL' && activeRoutedSetup.longCallStrike) {
+                  nextStrike = activeRoutedSetup.longCallStrike;
+                }
+              } else if (activeRoutedSetup.strategyName === 'Short Straddle') {
+                if (l.type === 'PUT') nextStrike = activeRoutedSetup.shortPutStrike;
+                if (l.type === 'CALL') nextStrike = activeRoutedSetup.shortCallStrike;
+              }
+              nextSym = `${l.type === 'CALL' ? 'C' : 'P'}-${activeRoutedSetup.underlying}-${nextStrike}-${activeRoutedSetup.expiryDdMmYy}`;
+            }
+            return {
+              ...l,
+              strike: nextStrike,
+              contracts: nextLots,
+              symbol: nextSym,
+              expiry: useRoutedOverride ? activeRoutedSetup!.expiryInfo.display : l.expiry,
+              dte: useRoutedOverride ? activeRoutedSetup!.expiryInfo.dte : l.dte,
+            };
+          })
       : (pos?.legs || []);
     const legs = decorateLegsWithTpSl ? decorateLegsWithTpSl(rawLegs) : rawLegs;
     return {
@@ -395,9 +523,11 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
       expiryStatus: 'Healthy',
       openedAt: Date.now(),
       status: 'CLOSED_INTELLIGENCE',
-      aiVerdict: `STAGED STRUCTURE (${tmpl.name.toUpperCase()} · 1:1 BALANCED ${unifiedLots} CTS/LEG) — Awaiting Execution. Theoretical payoff figures activate once position is live.`,
+      aiVerdict: useRoutedOverride && activeRoutedSetup
+        ? `RANGE_THETA PRE-FILLED (${activeRoutedSetup.underlying} ${activeRoutedSetup.dteLabel} ${activeRoutedSetup.strategyName.toUpperCase()} · ${activeRoutedSetup.recommendedLots} LOTS ≤1% RISK) — Ready for one-click confirmation.`
+        : `STAGED STRUCTURE (${tmpl.name.toUpperCase()} · 1:1 BALANCED ${unifiedLots} CTS/LEG) — Awaiting Execution. Theoretical payoff figures activate once position is live.`,
     };
-  }, [selectedTemplate, generateLegsForStrategy, decorateLegsWithTpSl, viewMode === 'PREVIEW' ? curMarket.markPrice : 0, selectedSymbol, pos, selectedExpiryCycle, basketLots, effectiveGlobalLeverage, marginMode]);
+  }, [selectedTemplate, generateLegsForStrategy, decorateLegsWithTpSl, viewMode === 'PREVIEW' ? curMarket.markPrice : 0, selectedSymbol, pos, selectedExpiryCycle, basketLots, effectiveGlobalLeverage, marginMode, activeRoutedSetup]);
 
   const displayPosition = pos ? pos : previewPosition;
 
@@ -812,6 +942,41 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                 </span>
               </div>
 
+              {/* Automated 0.50 Delta Auto-Roll Toggle (Persisted to ~/.deltaai-data/config.json) */}
+              <div
+                className={`flex items-center gap-2 px-3 h-9 rounded-lg border font-mono-numbers transition ${
+                  optionsAutoRollArmed
+                    ? 'bg-emerald-950/35 border-emerald-500/45'
+                    : 'bg-slate-900 border-slate-800'
+                }`}
+                title={`Headless Server 0.50 Delta Auto-Roll: Automatically buys back tested short option legs (|Δ| >= ${optionsDeltaRollThreshold.toFixed(2)}) via reduce_only and rolls to ~0.25 Δ OTM without breaching Iron Condor wings (max 2 rolls per position)`}
+              >
+                <span className="text-[11px] text-slate-200 font-sans font-semibold">
+                  AUTO-ROLL @ {optionsDeltaRollThreshold.toFixed(2)} Δ:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void setOptionsAutoRollArmed(!optionsAutoRollArmed)}
+                  className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                    optionsAutoRollArmed ? 'bg-emerald-500 cursor-pointer' : 'bg-slate-700 cursor-pointer'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
+                      optionsAutoRollArmed ? 'translate-x-4' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+                <span className={`text-[11px] font-bold ${optionsAutoRollArmed ? 'text-emerald-300' : 'text-slate-500'}`}>
+                  {optionsAutoRollArmed ? 'ARMED' : 'OFF'}
+                </span>
+                {Object.keys(optionsRollCountByGroup || {}).length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-slate-800/90 border border-slate-700 text-[9.5px] text-cyan-300 font-mono">
+                    Rolls: {Object.values(optionsRollCountByGroup).reduce((acc, v) => acc + Number(v || 0), 0)}/2
+                  </span>
+                )}
+              </div>
+
               <button
                 type="button"
                 onClick={() => setShowExactOutputModal(true)}
@@ -832,6 +997,58 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
               </button>
             </div>
           </div>
+
+          {/* Pre-Filled Range/Theta Regime Setup Banner (One-Click Confirmation) */}
+          {activeRoutedSetup && (
+            <div className="p-3 rounded-xl bg-amber-950/35 border border-amber-500/45 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px] uppercase tracking-wider">
+                    RANGE_THETA PRE-FILLED
+                  </span>
+                  <span className="font-bold text-white">
+                    {activeRoutedSetup.underlying} {activeRoutedSetup.dteLabel} {activeRoutedSetup.strategyName}
+                  </span>
+                  <span className="font-mono text-[11px] text-cyan-300">
+                    ({activeRoutedSetup.expiryDdMmYy} · {activeRoutedSetup.recommendedLots} lot{activeRoutedSetup.recommendedLots > 1 ? 's' : ''} · ≤1% risk)
+                  </span>
+                  {activeRoutedSetup.deltaRollThreshold > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-mono text-[10px] font-bold">
+                      {activeRoutedSetup.deltaRollThreshold.toFixed(2)} Δ Roll Armed
+                    </span>
+                  )}
+                </div>
+                <div className="font-mono text-[11px] text-slate-300">
+                  {activeRoutedSetup.strategyName === 'Iron Condor'
+                    ? `Short Put $${activeRoutedSetup.shortPutStrike.toLocaleString()} / Long Put $${(activeRoutedSetup.longPutStrike || 0).toLocaleString()} · Short Call $${activeRoutedSetup.shortCallStrike.toLocaleString()} / Long Call $${(activeRoutedSetup.longCallStrike || 0).toLocaleString()}`
+                    : `Short ATM Put $${activeRoutedSetup.shortPutStrike.toLocaleString()} + Short ATM Call $${activeRoutedSetup.shortCallStrike.toLocaleString()}`}
+                  {' · '}
+                  <span className="text-amber-200">{activeRoutedSetup.rationale}</span>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={isExecuting}
+                  onClick={() => {
+                    executeStrategy(activeRoutedSetup.strategyName, 'MANUAL');
+                    setActiveRoutedSetup(null);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-[11px] inline-flex items-center gap-1.5 transition cursor-pointer shadow-sm shadow-emerald-500/20"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>Confirm &amp; Execute {activeRoutedSetup.strategyName}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveRoutedSetup(null)}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold transition cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Institutional Sniper Confluence & Hard Filter Status Banner */}
           <div className="flex flex-col gap-2 p-3 rounded-xl bg-slate-900/90 border border-slate-800 text-xs font-mono-numbers">
@@ -2590,6 +2807,20 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                       : +(entryPremDisplay * 1.30).toFixed(2));
                   const tpRuleLabel = leg.action === 'BUY' ? '+25%' : '-40%';
 
+                  const liveGreekEntry = leg.symbol ? liveGreeksBySymbol[leg.symbol] : undefined;
+                  const effectiveDelta = liveGreekEntry ? liveGreekEntry.delta : leg.delta || 0;
+                  const effectiveAbsDelta = liveGreekEntry ? liveGreekEntry.absDelta : Math.abs(effectiveDelta);
+                  const effectiveGamma = liveGreekEntry ? liveGreekEntry.gamma : leg.gamma || 0;
+                  const effectiveTheta = liveGreekEntry ? liveGreekEntry.theta : leg.theta || 0;
+                  const effectiveVega = liveGreekEntry ? liveGreekEntry.vega : leg.vega || 0;
+                  const effectiveIv = liveGreekEntry && liveGreekEntry.iv > 0 ? +(liveGreekEntry.iv * (liveGreekEntry.iv <= 3 ? 100 : 1)).toFixed(1) : leg.iv;
+                  const shortDeltaBadgeClass =
+                    effectiveAbsDelta >= optionsDeltaRollThreshold
+                      ? 'bg-rose-500/20 border-rose-500/60 text-rose-300 animate-pulse'
+                      : effectiveAbsDelta >= 0.35
+                      ? 'bg-amber-500/15 border-amber-500/45 text-amber-300'
+                      : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300';
+
                   return (
                     <tr key={leg.id} className="hover:bg-slate-900/40 transition">
                       <td className="py-2 px-2 text-slate-400 text-[11px] font-semibold">
@@ -2626,11 +2857,27 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                         </span>
                       </td>
                       <td className="py-2 px-2">
-                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                          leg.action === 'BUY' ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' : 'bg-rose-950 text-rose-300 border border-rose-800'
-                        }`}>
-                          {leg.action}
-                        </span>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                            leg.action === 'BUY' ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' : 'bg-rose-950 text-rose-300 border border-rose-800'
+                          }`}>
+                            {leg.action}
+                          </span>
+                          {leg.action === 'SELL' && (
+                            <span
+                              title={
+                                effectiveAbsDelta >= optionsDeltaRollThreshold
+                                  ? `0.50 Delta Breach (|Δ| = ${effectiveAbsDelta.toFixed(2)}) — Auto-Roll triggering`
+                                  : effectiveAbsDelta >= 0.35
+                                  ? `Approaching 0.50 Delta Roll Trigger (|Δ| = ${effectiveAbsDelta.toFixed(2)})`
+                                  : `Safe Short Leg Delta (|Δ| = ${effectiveAbsDelta.toFixed(2)} < 0.35)`
+                              }
+                              className={`px-1.5 py-0.5 rounded border text-[9.5px] font-mono font-bold tabular-nums ${shortDeltaBadgeClass}`}
+                            >
+                              |Δ| {effectiveAbsDelta.toFixed(2)}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-2 px-2 text-right font-bold text-white">
                         ${leg.strike.toLocaleString()}
@@ -2651,20 +2898,28 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                       </td>
                       {greeksViewMode === 'GREEKS' && (
                         <>
-                          <td className="py-2 px-2 text-right text-cyan-400">
-                            {leg.delta > 0 ? `+${leg.delta.toFixed(2)}` : leg.delta.toFixed(2)}
+                          <td className="py-2 px-2 text-right font-mono tabular-nums">
+                            <span
+                              className={
+                                leg.action === 'SELL'
+                                  ? `px-1.5 py-0.5 rounded border text-[10px] font-bold ${shortDeltaBadgeClass}`
+                                  : 'text-cyan-400'
+                              }
+                            >
+                              {effectiveDelta > 0 ? `+${effectiveDelta.toFixed(2)}` : effectiveDelta.toFixed(2)}
+                            </span>
                           </td>
                           <td className="py-2 px-2 text-right text-indigo-300">
-                            {(leg.gamma || 0).toFixed(4)}
+                            {effectiveGamma.toFixed(4)}
                           </td>
                           <td className="py-2 px-2 text-right text-emerald-400">
-                            {leg.theta > 0 ? `+${leg.theta.toFixed(2)}` : leg.theta.toFixed(2)}
+                            {effectiveTheta > 0 ? `+${effectiveTheta.toFixed(2)}` : effectiveTheta.toFixed(2)}
                           </td>
                           <td className="py-2 px-2 text-right text-amber-400">
-                            {leg.vega.toFixed(2)}
+                            {effectiveVega.toFixed(2)}
                           </td>
                           <td className="py-2 px-2 text-right text-slate-300">
-                            {leg.iv}%
+                            {effectiveIv}%
                           </td>
                         </>
                       )}

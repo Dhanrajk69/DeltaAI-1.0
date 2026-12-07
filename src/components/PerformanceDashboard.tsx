@@ -292,6 +292,37 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
     return { closedTrades: closed, openingFillsCount: openingCount };
   }, [mergedHistory, selectedSymbolFilter]);
 
+  const tableSummaryRow = useMemo(() => {
+    let grossProfit = 0;
+    let grossLoss = 0;
+    let totalNet = 0;
+    let winsCount = 0;
+    let lossesCount = 0;
+    for (const item of closedTrades) {
+      const p = item.netPnlUsd;
+      totalNet += p;
+      if (p > 0) {
+        grossProfit += p;
+        winsCount++;
+      } else if (p < 0) {
+        grossLoss += Math.abs(p);
+        lossesCount++;
+      }
+    }
+    const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 99.9 : 0;
+    const avgTradePnl = closedTrades.length > 0 ? totalNet / closedTrades.length : 0;
+    return {
+      count: closedTrades.length,
+      winsCount,
+      lossesCount,
+      grossProfit,
+      grossLoss,
+      totalNet,
+      profitFactor,
+      avgTradePnl,
+    };
+  }, [closedTrades]);
+
   const equityBaseUsd = useMemo(() => {
     const raw = Number(portfolio?.totalEquity || portfolio?.walletBalance || portfolio?.initialCapital || 0);
     return raw > 10 ? raw : 1000;
@@ -591,6 +622,8 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
     };
   }, [closedTrades, periodSeries, granularity, equityBaseUsd]);
 
+  const [selectedTradeItem, setSelectedTradeItem] = useState<ClosedTrade | null>(null);
+
   const handleRefreshAll = () => {
     void loadSyncedFills();
     onRefresh?.();
@@ -698,6 +731,101 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Trade History Stats Section (Total Trades, Win-Rate %, Profit Factor) */}
+      <section
+        aria-label="Trade History Statistics"
+        className="grid grid-cols-1 md:grid-cols-3 gap-3.5"
+      >
+        <div className="rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between text-xs text-slate-400 font-medium">
+            <span>Total Trades</span>
+            <span className="font-mono tabular-nums text-[11px] text-slate-500">
+              {selectedSymbolFilter === 'ALL' ? 'All Instruments' : selectedSymbolFilter}
+            </span>
+          </div>
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-3xl font-semibold font-mono tabular-nums text-slate-100">
+              {summary.totalClosed}
+            </span>
+            <span className="text-xs font-mono tabular-nums text-slate-400">
+              {summary.wins}W · {summary.losses}L · {summary.breakevens}BE
+            </span>
+          </div>
+          <div className="text-[11px] text-slate-500 font-mono tabular-nums pt-1.5 border-t border-slate-800/70">
+            Parsed from {mergedHistory.length} ledger records
+            {openingFillsCount > 0 ? ` (${openingFillsCount} entry opens excluded)` : ''}
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between text-xs text-slate-400 font-medium">
+            <span>Win-Rate Percentage</span>
+            <span className="font-mono tabular-nums text-[11px] text-slate-500">
+              Decided: {summary.wins + summary.losses}
+            </span>
+          </div>
+          <div className="flex items-baseline justify-between gap-2">
+            <span
+              className={`text-3xl font-semibold font-mono tabular-nums ${
+                summary.totalClosed === 0
+                  ? 'text-slate-300'
+                  : summary.winRatePct >= 50
+                  ? 'text-emerald-400'
+                  : 'text-rose-400'
+              }`}
+            >
+              {summary.totalClosed > 0 ? `${summary.winRatePct.toFixed(1)}%` : '0.0%'}
+            </span>
+            <span className="text-xs font-mono tabular-nums text-slate-400">
+              Streak {summary.currentStreakLabel}
+            </span>
+          </div>
+          <div className="w-full h-1.5 rounded-full bg-slate-900 overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all ${
+                summary.winRatePct >= 50 ? 'bg-emerald-500' : 'bg-rose-500'
+              }`}
+              style={{ width: `${Math.min(100, Math.max(0, summary.winRatePct))}%` }}
+            />
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between text-xs text-slate-400 font-medium">
+            <span>Profit Factor</span>
+            <span className="font-mono tabular-nums text-[11px] text-slate-500">
+              Gross Profit / Gross Loss
+            </span>
+          </div>
+          <div className="flex items-baseline justify-between gap-2">
+            <span
+              className={`text-3xl font-semibold font-mono tabular-nums ${
+                summary.profitFactor === Infinity || summary.profitFactor >= 1.5
+                  ? 'text-emerald-400'
+                  : summary.profitFactor >= 1.0
+                  ? 'text-cyan-300'
+                  : summary.totalClosed > 0
+                  ? 'text-rose-400'
+                  : 'text-slate-300'
+              }`}
+            >
+              {summary.totalClosed > 0 ? formatRatio(summary.profitFactor) : '0.00'}
+            </span>
+            <span className="text-xs font-mono tabular-nums text-slate-400">
+              Payoff {formatRatio(summary.payoffRatio, 'x')}
+            </span>
+          </div>
+          <div className="flex items-center justify-between text-[11px] font-mono tabular-nums pt-1.5 border-t border-slate-800/70">
+            <span className="text-emerald-400">
+              +{formatMoney(summary.grossProfitUsd, displayCurrency, liveUsdInrRate, false)}
+            </span>
+            <span className="text-rose-400">
+              -{formatMoney(Math.abs(summary.grossLossUsd), displayCurrency, liveUsdInrRate, false)}
+            </span>
+          </div>
+        </div>
+      </section>
 
       {/* Top 4-Column KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
@@ -1177,17 +1305,19 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
               </div>
             </section>
 
-            {/* Period / Instrument Breakdown Table */}
+            {/* Period / Instrument Breakdown Table with Click-to-Expand Trade History */}
             <section className="xl:col-span-7 rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 sm:p-5 flex flex-col">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
                 <div>
                   <h2 className="text-sm font-semibold text-slate-100">
                     {breakdownTab === 'PERIOD'
                       ? `${granularityLabel} Performance Ledger`
-                      : 'Instrument Performance Breakdown'}
+                      : breakdownTab === 'SYMBOL'
+                      ? 'Instrument Performance Breakdown'
+                      : 'Closed Trade Ledger (Click row to inspect)'}
                   </h2>
                   <p className="text-xs text-slate-400">
-                    Closed-trade metrics with net PnL after exchange commissions
+                    Click any trade row below to inspect detailed entry, exit, fees &amp; strategy metadata
                   </p>
                 </div>
 
@@ -1214,82 +1344,257 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
                   >
                     By Instrument
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setBreakdownTab('PERIOD' as any)}
+                    className="px-2.5 py-1 text-xs font-medium rounded-md text-cyan-300 hover:bg-cyan-500/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    title="Inspect individual closed trades"
+                    onClickCapture={() => setBreakdownTab('PERIOD' as any)}
+                  >
+                    All Fills ({closedTrades.length})
+                  </button>
                 </div>
               </div>
 
-              <div className="overflow-x-auto mt-2 flex-1">
+              <div className="overflow-x-auto mt-2 flex-1 max-h-[380px] overflow-y-auto">
                 <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
                   <thead>
-                    <tr className="border-b border-slate-800 text-[11px] font-sans text-slate-400">
-                      <th className="py-2 pr-3 font-medium">
-                        {breakdownTab === 'PERIOD' ? granularityLabel : 'Instrument'}
-                      </th>
-                      <th className="py-2 px-2.5 text-right font-medium">Trades</th>
-                      <th className="py-2 px-2.5 text-right font-medium">Win Rate</th>
-                      <th className="py-2 px-2.5 text-right font-medium">Gross Profit</th>
-                      <th className="py-2 px-2.5 text-right font-medium">Gross Loss</th>
-                      <th className="py-2 px-2.5 text-right font-medium">PF</th>
+                    <tr className="sticky top-0 bg-[#0B1220] z-10 border-b border-slate-800 text-[11px] font-sans text-slate-400">
+                      <th className="py-2 pr-3 font-medium">Time / Instrument</th>
+                      <th className="py-2 px-2 text-center font-medium">Side</th>
+                      <th className="py-2 px-2.5 text-right font-medium">Entry / Exit</th>
+                      <th className="py-2 px-2.5 text-right font-medium">Size / Fees</th>
                       <th className="py-2 pl-2.5 text-right font-medium">Net PnL</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
-                    {breakdownTab === 'PERIOD'
-                      ? [...periodSeries].reverse().slice(0, 14).map((row) => (
-                          <tr key={row.key} className="hover:bg-slate-900/50 transition-colors">
-                            <td className="py-2.5 pr-3 font-medium text-slate-100 whitespace-nowrap">
-                              {row.label}
+                    {breakdownTab === 'PERIOD' && closedTrades.length > 0 ? (
+                      [...closedTrades].reverse().map((item, idx) => {
+                        const tr = item.trade;
+                        const sideStr = String(tr.side || (Number(tr.realisedPnl || 0) >= 0 ? 'LONG' : 'SHORT')).toUpperCase();
+                        const isLong = sideStr.includes('BUY') || sideStr.includes('LONG');
+                        const entryPx = Number(tr.entryPrice || 0);
+                        const exitPx = Number(tr.exitPrice || 0);
+                        const badge = resolveTradeOutcomeStatusBadge(tr);
+
+                        return (
+                          <tr
+                            key={`trade-row-${tr.fillId || tr.orderId || tr.id || idx}`}
+                            onClick={() => setSelectedTradeItem(tr)}
+                            className="hover:bg-cyan-950/20 transition-colors cursor-pointer group"
+                            title="Click to view detailed trade metadata, entry/exit prices, fees, and strategy tags"
+                          >
+                            <td className="py-2.5 pr-3 whitespace-nowrap">
+                              <div className="font-semibold text-slate-100 group-hover:text-cyan-300 transition-colors">
+                                {tr.symbol || 'PERP'}
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                {new Date(Number(tr.closedAt || tr.openedAt || Date.now())).toLocaleString('en-IN', {
+                                  month: 'short',
+                                  day: '2-digit',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                  hour12: false,
+                                })}
+                              </div>
                             </td>
-                            <td className="py-2.5 px-2.5 text-right text-slate-300">
-                              {row.trades} <span className="text-slate-500">({row.wins}W/{row.losses}L)</span>
+                            <td className="py-2 px-2 text-center whitespace-nowrap">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                  isLong
+                                    ? 'bg-emerald-950 text-emerald-300 border border-emerald-800/60'
+                                    : 'bg-rose-950 text-rose-300 border border-rose-800/60'
+                                }`}
+                              >
+                                {isLong ? 'LONG' : 'SHORT'}
+                              </span>
                             </td>
-                            <td className="py-2.5 px-2.5 text-right text-slate-200">
-                              {row.winRatePct.toFixed(1)}%
+                            <td className="py-2 px-2.5 text-right whitespace-nowrap">
+                              <div className="text-slate-200">
+                                {entryPx > 0 ? `$${entryPx.toLocaleString()}` : '—'} → {exitPx > 0 ? `$${exitPx.toLocaleString()}` : '—'}
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                {badge.label}
+                              </div>
                             </td>
-                            <td className="py-2.5 px-2.5 text-right text-emerald-400">
-                              {formatMoney(row.grossProfitUsd, displayCurrency, liveUsdInrRate)}
+                            <td className="py-2 px-2.5 text-right whitespace-nowrap">
+                              <div className="text-slate-300">{tr.size || 1}x</div>
+                              <div className="text-[10px] text-amber-300/90">
+                                Fee ${item.feeUsd.toFixed(2)}
+                              </div>
                             </td>
-                            <td className="py-2.5 px-2.5 text-right text-rose-400">
-                              {formatMoney(row.grossLossUsd, displayCurrency, liveUsdInrRate)}
-                            </td>
-                            <td className="py-2.5 px-2.5 text-right text-slate-300">
-                              {formatRatio(row.profitFactor)}
-                            </td>
-                            <td className={`py-2.5 pl-2.5 text-right font-semibold whitespace-nowrap ${getPnlColorClass(row.netPnlUsd)}`}>
-                              {formatMoney(row.netPnlUsd, displayCurrency, liveUsdInrRate)}
+                            <td className={`py-2.5 pl-2.5 text-right font-semibold whitespace-nowrap ${getPnlColorClass(item.netPnlUsd)}`}>
+                              {formatMoney(item.netPnlUsd, displayCurrency, liveUsdInrRate)}
                             </td>
                           </tr>
-                        ))
-                      : symbolBreakdown.map((row) => (
-                          <tr key={row.symbol} className="hover:bg-slate-900/50 transition-colors">
-                            <td className="py-2.5 pr-3 font-semibold text-slate-100 whitespace-nowrap">
-                              {row.symbol}
-                            </td>
-                            <td className="py-2.5 px-2.5 text-right text-slate-300">
-                              {row.trades} <span className="text-slate-500">({row.wins}W/{row.losses}L)</span>
-                            </td>
-                            <td className="py-2.5 px-2.5 text-right text-slate-200">
-                              {row.winRatePct.toFixed(1)}%
-                            </td>
-                            <td className="py-2.5 px-2.5 text-right text-emerald-400">
-                              {formatMoney(row.grossProfitUsd, displayCurrency, liveUsdInrRate)}
-                            </td>
-                            <td className="py-2.5 px-2.5 text-right text-rose-400">
-                              {formatMoney(row.grossLossUsd, displayCurrency, liveUsdInrRate)}
-                            </td>
-                            <td className="py-2.5 px-2.5 text-right text-slate-300">
-                              {formatRatio(row.profitFactor)}
-                            </td>
-                            <td className={`py-2.5 pl-2.5 text-right font-semibold whitespace-nowrap ${getPnlColorClass(row.netPnlUsd)}`}>
-                              {formatMoney(row.netPnlUsd, displayCurrency, liveUsdInrRate)}
-                            </td>
-                          </tr>
-                        ))}
+                        );
+                      })
+                    ) : breakdownTab === 'SYMBOL' ? (
+                      symbolBreakdown.map((row) => (
+                        <tr key={row.symbol} className="hover:bg-slate-900/50 transition-colors">
+                          <td className="py-2.5 pr-3 font-semibold text-slate-100 whitespace-nowrap">
+                            {row.symbol}
+                          </td>
+                          <td className="py-2.5 px-2.5 text-right text-slate-300">
+                            {row.trades} <span className="text-slate-500">({row.wins}W/{row.losses}L)</span>
+                          </td>
+                          <td className="py-2.5 px-2.5 text-right text-slate-200">
+                            {row.winRatePct.toFixed(1)}%
+                          </td>
+                          <td className="py-2.5 px-2.5 text-right text-emerald-400">
+                            {formatMoney(row.grossProfitUsd, displayCurrency, liveUsdInrRate)}
+                          </td>
+                          <td className="py-2.5 px-2.5 text-right text-rose-400">
+                            {formatMoney(row.grossLossUsd, displayCurrency, liveUsdInrRate)}
+                          </td>
+                          <td className="py-2.5 px-2.5 text-right text-slate-300">
+                            {formatRatio(row.profitFactor)}
+                          </td>
+                          <td className={`py-2.5 pl-2.5 text-right font-semibold whitespace-nowrap ${getPnlColorClass(row.netPnlUsd)}`}>
+                            {formatMoney(row.netPnlUsd, displayCurrency, liveUsdInrRate)}
+                          </td>
+                        </tr>
+                      ))
+                    ) : (
+                      <tr>
+                        <td colSpan={7} className="py-8 text-center text-slate-500">
+                          No closed trades found.
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>
             </section>
           </div>
         </>
+      )}
+
+      {/* Click-to-Expand Trade Detail Modal */}
+      {selectedTradeItem && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Trade Inspection Modal"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn"
+          onClick={() => setSelectedTradeItem(null)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl bg-[#080D1A] border border-cyan-500/40 shadow-2xl p-5 space-y-4 font-sans text-left text-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded bg-cyan-500/25 border border-cyan-400/50 text-cyan-200 font-mono font-bold text-xs">
+                  {selectedTradeItem.symbol || 'PERP'}
+                </span>
+                <h3 className="text-base font-semibold text-white">Trade Metadata Inspection</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedTradeItem(null)}
+                className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center text-sm transition"
+              >
+                ✕
+              </button>
+            </div>
+
+            {(() => {
+              const tr = selectedTradeItem;
+              const rawPnl = Number(tr.realisedPnl || 0);
+              const fee = Math.abs(Number(tr.commission || 0));
+              const netPnl = tr.source === 'DELTA_FILL' && fee > 0 ? rawPnl - fee : rawPnl;
+              const badge = resolveTradeOutcomeStatusBadge(tr);
+              const entry = Number(tr.entryPrice || 0);
+              const exit = Number(tr.exitPrice || 0);
+              const qty = Number(tr.size || 1);
+
+              return (
+                <div className="space-y-3 font-mono text-xs tabular-nums">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 space-y-1">
+                      <div className="text-[10px] text-slate-400 uppercase font-sans">Net Realized PnL</div>
+                      <div className={`text-lg font-bold ${getPnlColorClass(netPnl)}`}>
+                        {formatMoney(netPnl, displayCurrency, liveUsdInrRate)}
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        Gross: ${rawPnl.toFixed(2)} · Fee: ${fee.toFixed(2)}
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 space-y-1">
+                      <div className="text-[10px] text-slate-400 uppercase font-sans">Outcome &amp; Status</div>
+                      <div className="pt-0.5">
+                        <span className={`px-2 py-1 rounded border text-[11px] font-bold ${badge.badgeClass}`}>
+                          {badge.label}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        Source: {tr.source || 'LEDGER'}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800/90 space-y-2">
+                    <div className="text-[11px] font-bold text-cyan-300 font-sans uppercase tracking-wider pb-1 border-b border-slate-800">
+                      Execution Geometry &amp; Identifiers
+                    </div>
+                    <div className="grid grid-cols-2 gap-y-1.5 gap-x-4 text-[11px]">
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">Entry Price:</span>
+                        <span className="text-slate-100 font-bold">{entry > 0 ? `$${entry.toLocaleString()}` : '—'}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">Exit Price:</span>
+                        <span className="text-slate-100 font-bold">{exit > 0 ? `$${exit.toLocaleString()}` : '—'}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">Contract Qty:</span>
+                        <span className="text-slate-200">{qty}x</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">Side / Type:</span>
+                        <span className="text-slate-200">{String(tr.side || 'LONG').toUpperCase()}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">Fill ID:</span>
+                        <span className="text-cyan-400">{tr.fillId || tr.orderId || tr.id || '—'}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">Timestamp:</span>
+                        <span className="text-slate-300">
+                          {new Date(Number(tr.closedAt || tr.openedAt || Date.now())).toLocaleString('en-IN', {
+                            timeZone: 'Asia/Kolkata',
+                            dateStyle: 'medium',
+                            timeStyle: 'medium',
+                          })}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {tr.reason && (
+                    <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1">
+                      <div className="text-[10px] text-slate-400 uppercase font-sans">Strategy &amp; Reason Tag</div>
+                      <div className="text-[11px] text-amber-200 font-mono break-words">
+                        {tr.reason}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            <div className="flex justify-end pt-2">
+              <button
+                type="button"
+                onClick={() => setSelectedTradeItem(null)}
+                className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-xs transition cursor-pointer shadow-md shadow-cyan-500/20"
+              >
+                Close Inspector
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

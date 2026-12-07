@@ -192,7 +192,7 @@ export const HYBRID_RUNNER_MODE_FULL = 'MODE: RUNNER (9 EMA TRAIL + OPPOSITE CRO
 export const HYBRID_RUNNER_MODE_SHORT = '100% Runner · 9 EMA Trail + Opposite Cross Exit';
 export const HYBRID_RUNNER_ATR_MULTIPLIER = 0.15;
 
-const PERP_R_MULTIPLES: readonly [number, number, number, number] = [1.0, 1.5, 2.25, 3.0];
+const PERP_R_MULTIPLES: readonly [number, number, number, number] = [1.5, 2.5, 3.5, 4.5];
 const OPTIONS_MILESTONE_PCTS: readonly [number, number, number, number] = [25, 50, 70, 85];
 const LARGE_LOT_PCTS: readonly [number, number, number, number] = [25, 25, 25, 25];
 
@@ -725,9 +725,10 @@ export function computePerpContractValue(symbol?: string): number {
 
 /**
  * Dynamic ATR Stop-Loss + Auto Lot Scaling:
- * - Minimum SL distance = Math.max(2.2 * atr5m, markPrice * 0.0085 + $50) (scaled for non-BTC altcoins)
+ * - Initial SL distance = Math.max(1.5 * atr5m, markPrice * 0.0045) (tick-rounded per pair)
+ *   so normal 5m candle noise does not stop out valid trades.
  * - Auto Lot Scaling = Math.max(1, Math.floor(riskBudgetUsd / (slDistance * contractValue)))
- *   so wider SLs never increase total USD risk exposure beyond budget.
+ *   so wider SLs never increase total USD risk exposure beyond 1.0% equity risk budget.
  */
 export function computeDynamicAtrSlAndContracts(params: {
   entryPrice: number;
@@ -744,15 +745,16 @@ export function computeDynamicAtrSlAndContracts(params: {
   contractValue: number;
 } {
   const { entryPrice, side, atr5m = 0, symbol = 'BTCUSD', riskBudgetUsd = 15, maxContracts } = params;
+  const spec = getPairSpec(symbol);
   const refEntry = Number.isFinite(entryPrice) && entryPrice > 0 ? entryPrice : 80000;
-  const sym = String(symbol || 'BTCUSD').toUpperCase();
-  const isBtc = sym.includes('BTC') || refEntry >= 15000;
-  const safeAtr5m = Number.isFinite(atr5m) && atr5m > 0 ? atr5m : refEntry * 0.004;
-  const fixedBuffer = isBtc ? 50 : Math.min(50, refEntry * 0.0006);
-  const rawMinDist = Math.max(2.2 * safeAtr5m, refEntry * 0.0085 + fixedBuffer);
-  const slDistance = roundPrice(rawMinDist, refEntry, sym);
-  const stopLoss = roundPrice(side === 'LONG' ? refEntry - slDistance : refEntry + slDistance, refEntry, sym);
-  const contractValue = computePerpContractValue(sym);
+  const safeAtr5m = Number.isFinite(atr5m) && atr5m > 0 ? atr5m : refEntry * 0.003;
+  const rawMinDist = Math.max(1.5 * safeAtr5m, refEntry * 0.0045, spec.tickSize);
+  const slDistance = roundPriceToPairTick(rawMinDist, spec.pair);
+  const stopLoss = roundPriceToPairTick(
+    Math.max(spec.tickSize, side === 'LONG' ? refEntry - slDistance : refEntry + slDistance),
+    spec.pair
+  );
+  const contractValue = spec.contractSize;
   const perContractRiskUsd = Math.max(1e-6, slDistance * contractValue);
   let contracts = Math.max(1, Math.floor(Math.max(1, riskBudgetUsd) / perContractRiskUsd));
   if (typeof maxContracts === 'number' && Number.isFinite(maxContracts) && maxContracts >= 1) {
@@ -848,6 +850,217 @@ export function computeClosed15mEmaAlignment(rawCandles15m: any[]): {
     ema9: roundPrice(ema9, closes[closes.length - 1]),
     ema21: roundPrice(ema21, closes[closes.length - 1]),
     direction: ema9 > ema21 ? 'LONG' : ema9 < ema21 ? 'SHORT' : 'NEUTRAL',
+  };
+}
+
+/**
+ * Computes closed 1H EMA(20) slope alignment for HTF trend confluence.
+ * - LONG requires positive 1H EMA-20 slope (ema20Curr > ema20Prev) and price not deeply below EMA-20.
+ * - SHORT requires negative 1H EMA-20 slope (ema20Curr < ema20Prev) and price not deeply above EMA-20.
+ */
+export function computeClosed1hEma20Slope(rawCandles1h: any[]): {
+  isValid: boolean;
+  ema20Curr: number;
+  ema20Prev: number;
+  slopePct: number;
+  close1h: number;
+  direction: 'LONG' | 'SHORT' | 'NEUTRAL';
+} {
+  if (!Array.isArray(rawCandles1h) || rawCandles1h.length < 22) {
+    return { isValid: false, ema20Curr: 0, ema20Prev: 0, slopePct: 0, close1h: 0, direction: 'NEUTRAL' };
+  }
+  const normalized = rawCandles1h
+    .map((c) => ({
+      time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
+      close: Number(c?.close ?? c?.c ?? 0),
+    }))
+    .filter((c) => c.time > 0 && Number.isFinite(c.close) && c.close > 0)
+    .sort((a, b) => a.time - b.time);
+
+  const closed = normalized.length >= 2 ? normalized.slice(0, -1) : normalized;
+  if (closed.length < 21) {
+    return { isValid: false, ema20Curr: 0, ema20Prev: 0, slopePct: 0, close1h: 0, direction: 'NEUTRAL' };
+  }
+
+  const closes = closed.map((b) => b.close);
+  const period = 20;
+  let ema = 0;
+  for (let i = 0; i < period; i++) ema += closes[i];
+  ema /= period;
+  const k = 2 / (period + 1);
+  let prevEma = ema;
+  for (let i = period; i < closes.length; i++) {
+    prevEma = ema;
+    ema = closes[i] * k + ema * (1 - k);
+  }
+
+  const close1h = closes[closes.length - 1];
+  const slopePct = prevEma > 0 ? +(((ema - prevEma) / prevEma) * 100).toFixed(4) : 0;
+  let direction: 'LONG' | 'SHORT' | 'NEUTRAL' = 'NEUTRAL';
+  if (ema > prevEma && close1h >= ema * 0.9985) {
+    direction = 'LONG';
+  } else if (ema < prevEma && close1h <= ema * 1.0015) {
+    direction = 'SHORT';
+  }
+
+  return {
+    isValid: ema > 0 && prevEma > 0,
+    ema20Curr: roundPrice(ema, close1h),
+    ema20Prev: roundPrice(prevEma, close1h),
+    slopePct,
+    close1h,
+    direction,
+  };
+}
+
+/**
+ * Computes closed 5m Volume vs 20-bar Volume SMA ratio.
+ * Trend-following entries require latest closed 5m volume >= 1.2x SMA(20).
+ */
+export function computeClosed5mVolumeRatio(rawCandles5m: any[]): {
+  isValid: boolean;
+  latestVolume: number;
+  sma20Volume: number;
+  ratio: number;
+  passed: boolean;
+} {
+  if (!Array.isArray(rawCandles5m) || rawCandles5m.length < 22) {
+    return { isValid: false, latestVolume: 0, sma20Volume: 0, ratio: 0, passed: true };
+  }
+  const normalized = rawCandles5m
+    .map((c) => ({
+      time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
+      volume: Number(c?.volume ?? c?.v ?? 0),
+    }))
+    .filter((c) => c.time > 0 && Number.isFinite(c.volume) && c.volume >= 0)
+    .sort((a, b) => a.time - b.time);
+
+  const closed = normalized.length >= 2 ? normalized.slice(0, -1) : normalized;
+  if (closed.length < 21) {
+    return { isValid: false, latestVolume: 0, sma20Volume: 0, ratio: 0, passed: true };
+  }
+
+  const latestVolume = closed[closed.length - 1].volume;
+  const baseline20 = closed.slice(-21, -1);
+  const sma20Volume = baseline20.reduce((sum, b) => sum + b.volume, 0) / baseline20.length;
+  if (sma20Volume <= 0) {
+    return { isValid: false, latestVolume, sma20Volume: 0, ratio: 1, passed: true };
+  }
+  const ratio = +(latestVolume / sma20Volume).toFixed(2);
+  return {
+    isValid: true,
+    latestVolume: +latestVolume.toFixed(2),
+    sma20Volume: +sma20Volume.toFixed(2),
+    ratio,
+    passed: ratio >= 1.2,
+  };
+}
+
+/**
+ * Computes Wilder ADX(14) on closed candles and classifies the market regime:
+ * - ADX(14) >= 22 -> TREND_FOLLOWING (allow breakout/momentum trend entries)
+ * - ADX(14) < 20  -> CAMARILLA_MEAN_REVERSION (Auto-Regime switches to Camarilla H3/L3 snapback)
+ * - 20 <= ADX < 22 -> TRANSITION
+ */
+export function computeClosedAdx14(rawCandles: any[]): {
+  isValid: boolean;
+  adx14: number;
+  plusDi: number;
+  minusDi: number;
+  regime: 'TREND_FOLLOWING' | 'CAMARILLA_MEAN_REVERSION' | 'TRANSITION';
+} {
+  if (!Array.isArray(rawCandles) || rawCandles.length < 20) {
+    return { isValid: false, adx14: 0, plusDi: 0, minusDi: 0, regime: 'TRANSITION' };
+  }
+  const normalized = rawCandles
+    .map((c) => ({
+      time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
+      high: Number(c?.high ?? c?.h ?? 0),
+      low: Number(c?.low ?? c?.l ?? 0),
+      close: Number(c?.close ?? c?.c ?? 0),
+    }))
+    .filter((c) => c.time > 0 && c.high > 0 && c.low > 0 && c.close > 0)
+    .sort((a, b) => a.time - b.time);
+
+  const closed = normalized.length >= 2 ? normalized.slice(0, -1) : normalized;
+  if (closed.length < 18) {
+    return { isValid: false, adx14: 0, plusDi: 0, minusDi: 0, regime: 'TRANSITION' };
+  }
+
+  const period = 14;
+  const trList: number[] = [];
+  const plusDmList: number[] = [];
+  const minusDmList: number[] = [];
+
+  for (let i = 1; i < closed.length; i++) {
+    const curr = closed[i];
+    const prev = closed[i - 1];
+    const tr = Math.max(
+      curr.high - curr.low,
+      Math.abs(curr.high - prev.close),
+      Math.abs(curr.low - prev.close)
+    );
+    const upMove = curr.high - prev.high;
+    const downMove = prev.low - curr.low;
+    trList.push(tr);
+    plusDmList.push(upMove > downMove && upMove > 0 ? upMove : 0);
+    minusDmList.push(downMove > upMove && downMove > 0 ? downMove : 0);
+  }
+
+  if (trList.length < period) {
+    return { isValid: false, adx14: 0, plusDi: 0, minusDi: 0, regime: 'TRANSITION' };
+  }
+
+  let smoothTr = 0;
+  let smoothPlusDm = 0;
+  let smoothMinusDm = 0;
+  for (let i = 0; i < period; i++) {
+    smoothTr += trList[i];
+    smoothPlusDm += plusDmList[i];
+    smoothMinusDm += minusDmList[i];
+  }
+
+  const dxList: number[] = [];
+  let lastPlusDi = 0;
+  let lastMinusDi = 0;
+
+  for (let i = period; i < trList.length; i++) {
+    smoothTr = smoothTr - smoothTr / period + trList[i];
+    smoothPlusDm = smoothPlusDm - smoothPlusDm / period + plusDmList[i];
+    smoothMinusDm = smoothMinusDm - smoothMinusDm / period + minusDmList[i];
+    const plusDi = smoothTr > 0 ? (smoothPlusDm / smoothTr) * 100 : 0;
+    const minusDi = smoothTr > 0 ? (smoothMinusDm / smoothTr) * 100 : 0;
+    const diSum = plusDi + minusDi;
+    const dx = diSum > 0 ? (Math.abs(plusDi - minusDi) / diSum) * 100 : 0;
+    dxList.push(dx);
+    lastPlusDi = plusDi;
+    lastMinusDi = minusDi;
+  }
+
+  let adx14 = 0;
+  if (dxList.length >= period) {
+    let adx = dxList.slice(0, period).reduce((a, b) => a + b, 0) / period;
+    for (let i = period; i < dxList.length; i++) {
+      adx = (adx * (period - 1) + dxList[i]) / period;
+    }
+    adx14 = +adx.toFixed(1);
+  } else if (dxList.length > 0) {
+    adx14 = +(dxList.reduce((a, b) => a + b, 0) / dxList.length).toFixed(1);
+  }
+
+  const regime =
+    adx14 >= 22
+      ? 'TREND_FOLLOWING'
+      : adx14 < 20
+      ? 'CAMARILLA_MEAN_REVERSION'
+      : 'TRANSITION';
+
+  return {
+    isValid: adx14 > 0,
+    adx14,
+    plusDi: +lastPlusDi.toFixed(1),
+    minusDi: +lastMinusDi.toFixed(1),
+    regime,
   };
 }
 
@@ -1161,14 +1374,13 @@ export function resolveStrategyTargetUsd(
 }
 
 /**
- * Unified Strategy-Target Ladder Formula (applies across $15, $25, and $50 modes):
- * - strategyTargetUsd: 15 | 25 | 50
- * - btcQty = Math.max(1, contracts) * 0.001
- * - fullTargetMove = strategyTargetUsd / btcQty
- * - STEP 01 (TP1 · 50% of Strategy Target): 0.50 * fullTargetMove -> Lock Breakeven + Fees
- * - STEP 02 (TP2 · 75% of Strategy Target): 0.75 * fullTargetMove -> Lock SL to TP1
- * - STEP 03 (TP3 · 100% Exact Strategy Target): 1.00 * fullTargetMove -> Lock SL to TP2 Floor
- * - STEP 04 (Runner · 25% Qty Trail): Trails remaining 25% runner behind 9-EMA with TP3 (100% target) as guaranteed floor
+ * R-Multiple & ATR Ladder Target Formula (1.5R / 2.5R / 3.5R):
+ * - Replaces unrealistic fixed-$50 division by small contract counts.
+ * - slDistance = Math.max(1.5 * atr5m, entryPrice * 0.0045) (tick-rounded per pair)
+ * - STEP 01 (TP1 · 1.5R): Entry ± 1.5 * slDistance -> Lock SL to Entry ± (Fees + 0.10%)
+ * - STEP 02 (TP2 · 2.5R): Entry ± 2.5 * slDistance -> Lock SL to TP1 / Exact BE+
+ * - STEP 03 (TP3 · 3.5R): Entry ± 3.5 * slDistance -> Lock SL to TP2 Floor
+ * - STEP 04 (Runner · 25% Qty Trail): Uncapped 9-EMA trail above TP3
  */
 export function computeStrategyTargetLadderLevels(params: {
   side: ProfitLadderSide;
@@ -1178,6 +1390,9 @@ export function computeStrategyTargetLadderLevels(params: {
   strategyTargetUsd?: number;
   usdInrRate?: number;
   symbol?: string;
+  stopLoss?: number;
+  slDistance?: number;
+  atr5m?: number;
 }) {
   const isShort = params.side === 'SHORT';
   const spec = getPairSpec(params.symbol);
@@ -1189,12 +1404,27 @@ export function computeStrategyTargetLadderLevels(params: {
     params.strategyTargetUsd
   );
   const coinQty = computePairCoinQty(safeContracts, spec.pair);
-  const fullTargetMove = strategyTargetUsd / Math.max(1e-9, coinQty);
 
-  const tp1Move = 0.5 * fullTargetMove;
-  const tp2Move = 0.75 * fullTargetMove;
-  const tp3Move = 1.0 * fullTargetMove;
-  const tp4Move = 1.25 * fullTargetMove;
+  // Authoritative ATR + 0.45% anti-noise SL distance (never dividing fixed $50 by tiny contract counts)
+  const rawSl = Number.isFinite(params.stopLoss) && (params.stopLoss || 0) > 0 ? Number(params.stopLoss) : 0;
+  const slScaleValid = rawSl > 0 && rawSl / safeEntry >= 0.4 && rawSl / safeEntry <= 2.5;
+  const explicitSlDist =
+    Number.isFinite(params.slDistance) && (params.slDistance || 0) > 0
+      ? Number(params.slDistance)
+      : slScaleValid
+      ? Math.abs(safeEntry - rawSl)
+      : 0;
+  const safeAtr5m = Number.isFinite(params.atr5m) && (params.atr5m || 0) > 0 ? Number(params.atr5m) : 0;
+  const atrFloorDist = Math.max(1.5 * safeAtr5m, safeEntry * 0.0045, spec.tickSize);
+  const effectiveSlDist = roundPriceToPairTick(
+    Math.max(explicitSlDist, atrFloorDist),
+    spec.pair
+  );
+
+  const tp1Move = 1.5 * effectiveSlDist;
+  const tp2Move = 2.5 * effectiveSlDist;
+  const tp3Move = 3.5 * effectiveSlDist;
+  const tp4Move = 4.5 * effectiveSlDist;
 
   const tp1 = roundPriceToPairTick(
     Math.max(spec.tickSize, isShort ? safeEntry - tp1Move : safeEntry + tp1Move),
@@ -1217,10 +1447,10 @@ export function computeStrategyTargetLadderLevels(params: {
     Number.isFinite(params.usdInrRate) && (params.usdInrRate || 0) > 0
       ? Number(params.usdInrRate)
       : 85.0;
-  const tp1Usd = +(0.5 * strategyTargetUsd).toFixed(2);
-  const tp2Usd = +(0.75 * strategyTargetUsd).toFixed(2);
-  const tp3Usd = +(1.0 * strategyTargetUsd).toFixed(2);
-  const tp4Usd = +(1.0 * strategyTargetUsd).toFixed(2);
+  const tp1Usd = +(Math.abs(tp1 - safeEntry) * coinQty).toFixed(2);
+  const tp2Usd = +(Math.abs(tp2 - safeEntry) * coinQty).toFixed(2);
+  const tp3Usd = +(Math.abs(tp3 - safeEntry) * coinQty).toFixed(2);
+  const tp4Usd = +(Math.abs(tp4 - safeEntry) * coinQty).toFixed(2);
 
   return {
     strategyTargetUsd,
@@ -1229,7 +1459,8 @@ export function computeStrategyTargetLadderLevels(params: {
     tickSize: spec.tickSize,
     coinQty,
     btcQty: coinQty,
-    fullTargetMove: roundPriceToPairTick(fullTargetMove, spec.pair),
+    slDistance: effectiveSlDist,
+    fullTargetMove: roundPriceToPairTick(tp3Move, spec.pair),
     tp1Move: roundPriceToPairTick(tp1Move, spec.pair),
     tp2Move: roundPriceToPairTick(tp2Move, spec.pair),
     tp3Move: roundPriceToPairTick(tp3Move, spec.pair),
@@ -1479,26 +1710,23 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
   );
 
   const rawSlIn = Number.isFinite(input.stopLoss) && input.stopLoss > 0 ? input.stopLoss : 0;
-  const slMatchesEntryScale =
-    safeEntry > 0 && rawSlIn > 0 && rawSlIn / safeEntry >= 0.4 && rawSlIn / safeEntry <= 2.5;
-  const rawRiskDist = slMatchesEntryScale ? Math.abs(safeEntry - rawSlIn) : 0;
+  const rawRiskDist = rawSlIn > 0 ? Math.abs(safeEntry - rawSlIn) : 0;
 
-  // Authoritative risk distance floor: max(|entry - SL|, entry * 0.0025), capped cleanly in standby
+  // Authoritative risk distance: locked to exact |entry - SL| when stopLoss is provided
+  const safeAtrFloor = typeof atr5m === 'number' && Number.isFinite(atr5m) && atr5m > 0 ? 1.5 * atr5m : 0;
   const riskDistance = roundPriceToPairTick(
-    Math.max(rawRiskDist, safeEntry * 0.0025, pairSpec.tickSize),
+    rawRiskDist > 0 ? rawRiskDist : Math.max(safeAtrFloor, safeEntry * 0.0045, pairSpec.tickSize),
     pairSpec.pair
   );
-  const effectiveSl = roundPriceToPairTick(
+  const effectiveSl = rawSlIn > 0 ? roundPriceToPairTick(rawSlIn, pairSpec.pair) : roundPriceToPairTick(
     Math.max(pairSpec.tickSize, isShort ? safeEntry + riskDistance : safeEntry - riskDistance),
     pairSpec.pair
   );
 
-  // Unified Strategy-Target Ladder Calculation using exact PAIR_SPECS[pair].contractSize & tickSize:
-  // coinQty = Math.max(1, contracts) * PAIR_SPECS[pair].contractSize
-  // fullTargetMove = strategyTargetUsd / coinQty
-  // TP1 = 0.50 * fullTargetMove (50% of Strategy Target)
-  // TP2 = 0.75 * fullTargetMove (75% of Strategy Target)
-  // TP3 = 1.00 * fullTargetMove (100% Exact Strategy Target)
+  // R-Multiple & ATR Ladder Targets (1.5R / 2.5R / 3.5R):
+  // TP1 = Entry ± 1.5 * riskDistance
+  // TP2 = Entry ± 2.5 * riskDistance
+  // TP3 = Entry ± 3.5 * riskDistance
   const strategyLevels = computeStrategyTargetLadderLevels({
     side,
     entryPrice: safeEntry,
@@ -1506,6 +1734,9 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
     strategyType,
     usdInrRate: safeUsdInr,
     symbol: pairSpec.pair,
+    stopLoss: effectiveSl,
+    slDistance: riskDistance,
+    atr5m,
   });
 
   const { tp1, tp2, tp3, tp4, targetProfitUsds, coinQty } = strategyLevels;
@@ -1524,7 +1755,7 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
   // Favorable price movement from entry (positive = in profit, negative = moving toward SL)
   const favorableMove = isTradeActive ? (isShort ? safeEntry - safeMark : safeMark - safeEntry) : 0;
   const fullTargetDist = Math.max(1e-9, Math.abs(tp3 - safeEntry));
-  const currentRMultiple = fullTargetDist > 0 ? +(favorableMove / fullTargetDist).toFixed(2) : 0;
+  const currentRMultiple = riskDistance > 0 ? +(favorableMove / riskDistance).toFixed(2) : 0;
 
   // Live PnL USD: prefer authoritative exchange/engine unrealizedPnlUsd when trade is active; fallback to price delta * size
   const computedLivePnlUsd = isTradeActive
@@ -1644,12 +1875,12 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
     safeMark,
     isShort,
     sizingPlans,
-    rMultiples: [0.5, 0.75, 1.0, 1.0],
-    milestonePcts: [50, 75, 100, 100],
+    rMultiples: [1.5, 2.5, 3.5, 4.5],
+    milestonePcts: [150, 250, 350, 450],
     shortTitles: [
-      'TP1 · 50% of Strategy Target',
-      'TP2 · 75% of Strategy Target',
-      'TP3 · 100% Exact Strategy Target',
+      'TP1 · 1.5R Target',
+      'TP2 · 2.5R Target',
+      'TP3 · 3.5R Target',
       'Runner · 25% Qty Trail',
     ],
     hitFlags,
@@ -1964,4 +2195,9 @@ function resolveActiveStepIndex(
   if (active) return active.stepNumber;
   if (steps.every((s) => s.status === 'COMPLETED')) return 4;
   return 1;
+}
+
+export function computeCanonicalCprWidthPct(tc: number, bc: number, pivot: number): number {
+  if (!pivot || pivot <= 0) return 0;
+  return +((Math.abs(tc - bc) / pivot) * 100).toFixed(3);
 }

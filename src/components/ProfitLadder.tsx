@@ -264,7 +264,7 @@ const LadderStepCard: React.FC<LadderStepCardProps> = React.memo(({
       ? `${step.milestonePct}% Max`
       : isRunnerCard
       ? 'UNCAPPED'
-      : `TP${step.stepNumber} · ${step.milestonePct}% Target`;
+      : `TP${step.stepNumber} · ${step.rMultiple.toFixed(1)}R`;
 
   if (isRunnerCard) {
     const floorPrice = step.guaranteedFloorPrice ?? step.targetPrice;
@@ -321,7 +321,7 @@ const LadderStepCard: React.FC<LadderStepCardProps> = React.memo(({
           <div className="min-w-0 flex-1 space-y-1 font-mono tabular-nums">
             <div className="h-[31px] flex flex-col justify-center rounded-md bg-slate-950/90 border border-slate-800/90 px-2 min-w-0 overflow-hidden">
               <div className="text-[8.5px] uppercase tracking-wider text-slate-400 leading-none whitespace-nowrap truncate">
-                GUARANTEED FLOOR: TP3 (100%)
+                GUARANTEED FLOOR: TP3 (3.5R)
               </div>
               <div className="text-[11px] font-bold text-teal-300 mt-0.5 leading-none truncate whitespace-nowrap">
                 ${formatLadderPriceValue(floorPrice, symbol)}

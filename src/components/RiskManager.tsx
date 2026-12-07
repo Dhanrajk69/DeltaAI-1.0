@@ -161,6 +161,8 @@ export const RiskManager: React.FC<RiskManagerProps> = ({
     setAutoHedgeTriggerR,
     newsMacroBlackoutGuard,
     setNewsMacroBlackoutGuard,
+    entryOrderType,
+    setEntryOrderType,
   } = useGlobalTrading();
   const {
     autoHedgeShieldArmed,
@@ -1903,6 +1905,46 @@ export const RiskManager: React.FC<RiskManagerProps> = ({
                 Automatically pauses <strong className="text-amber-300">new Auto-Pilot entries</strong> 15 minutes before &amp; after{' '}
                 <strong className="text-rose-400">HIGH IMPACT</strong> FOMC, CPI, NFP, and PCE releases while keeping open-trade{' '}
                 <strong className="text-emerald-400">4-Stage SL Ratcheting &amp; Auto-Hedge</strong> active.
+              </p>
+            </div>
+
+            {/* Entry Order Type Toggle (Maker Limit Pullback vs Market Immediate) */}
+            <div className="p-3 bg-slate-950 border border-emerald-900/50 rounded-lg space-y-2">
+              <div className="text-xs font-bold text-white flex items-center justify-between gap-2">
+                <span>Entry Order Type (Fee Drag Control)</span>
+                <span className="text-[10px] font-mono-numbers text-emerald-300 font-bold">
+                  {entryOrderType === 'maker_limit' ? 'POST-ONLY · -60% FEES' : 'TAKER MARKET'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void setEntryOrderType('maker_limit');
+                    showFeedback('Entry Order Type set to Maker Limit Pullback (post_only=true, 15m auto-cancel — persisted to config.json).');
+                  }}
+                  className={`btn-delta-sm justify-center font-semibold ${
+                    entryOrderType === 'maker_limit' ? 'btn-toggle-active' : 'btn-secondary'
+                  }`}
+                >
+                  Maker Limit Pullback
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void setEntryOrderType('market_immediate');
+                    showFeedback('Entry Order Type set to Market Immediate (persisted to config.json).');
+                  }}
+                  className={`btn-delta-sm justify-center font-semibold ${
+                    entryOrderType === 'market_immediate' ? 'btn-toggle-active' : 'btn-secondary'
+                  }`}
+                >
+                  Market Immediate
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Places entries as <strong className="text-emerald-300">post_only limit_order</strong> at best bid/ask or 9-EMA pullback and auto-cancels unfilled orders after{' '}
+                <strong className="text-slate-200 font-mono-numbers">15m (3 candles)</strong>.
               </p>
             </div>
           </div>

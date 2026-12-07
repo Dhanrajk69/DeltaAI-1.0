@@ -994,6 +994,8 @@ export function useSniperScalpingEngine({
     }
   }, [setIsSignalStandby, onRefreshAiAnalysis, selectedSymbol, timeframe]);
 
+
+
   // Clear post-exit standby when user switches symbol, direction, exposure mode, signal source, or refreshes AI analysis
   const prevAiRef = useRef<AiAnalysisResult | null>(aiAnalysis);
   const aiAnalysisVersionRef = useRef<number>(0);
@@ -3635,6 +3637,17 @@ export function useSniperScalpingEngine({
     dailyHistoryEpoch,
   ]);
 
+  // Auto-refresh AI Command Signal when age exceeds 30 minutes (> 30m)
+  useEffect(() => {
+    if (!currentSignal?.timestamp) return;
+    const interval = setInterval(() => {
+      if (Date.now() - currentSignal.timestamp > 30 * 60 * 1000) {
+        refreshSignalSnapshot();
+      }
+    }, 15000);
+    return () => clearInterval(interval);
+  }, [currentSignal?.timestamp, refreshSignalSnapshot]);
+
   // Automated High-Conviction Confluence Notification Trigger
   const lastNotifiedConfluenceRef = useRef<string>('');
   useEffect(() => {
@@ -6153,65 +6166,8 @@ export function useSniperScalpingEngine({
     rescueTargetPosition ? rescueTargetPosition.unrealizedPnlUsd < 0 : false,
   ]);
 
-  const rescueRecommendation: PerpetualRescueRecommendation | null = useMemo(() => {
-    if (!rescueTargetPosition) return null;
-    const tracker = candleHistoryRef.current[rescueTargetPosition.symbol] || candleHistoryRef.current[selectedSymbol];
-    const simClose = simulatedCandleCloses[selectedSymbol] || simulatedCandleCloses[rescueTargetPosition.symbol];
-    const closed5mVal =
-      simClose && simClose > 0
-        ? simClose
-        : tracker?.lastClosedCandle?.close && tracker.lastClosedCandle.close > 0
-        ? tracker.lastClosedCandle.close
-        : undefined;
-    const aiMatrixPctVal = Math.min(
-      99,
-      Math.round(currentSignal.confidence || 0)
-    );
-    const eqUsd =
-      typeof totalEquity === 'number' && totalEquity > 0
-        ? totalEquity
-        : Math.max(availableBalance + (marginUsed || 0), 100);
-
-    return buildPerpetualRescueRecommendation({
-      mode: tradingMode,
-      tradeId: rescueTargetPosition.tradeId,
-      positionId: rescueTargetPosition.positionId,
-      symbol: rescueTargetPosition.symbol,
-      side: rescueTargetPosition.side,
-      entryPrice: rescueTargetPosition.entryPrice,
-      markPrice: rescueTargetPosition.markPrice,
-      stopLoss: rescueTargetPosition.stopLoss,
-      lotSize: rescueTargetPosition.lotSize,
-      contracts: rescueTargetPosition.contracts,
-      unrealizedPnlUsd: rescueTargetPosition.unrealizedPnlUsd,
-      usdInrRate: usdInrRef.current > 0 ? usdInrRef.current : 85,
-      totalEquityUsd: eqUsd,
-      candles4h,
-      candles5m,
-      lastClosed5mClose: closed5mVal,
-      camarilla: rescueTargetPosition.camarilla,
-      fibonacci: currentSignal.fibonacci,
-      aiMatrixPct: aiMatrixPctVal,
-      fallbackChange24h: curMarket.change24h,
-      optionQuote: rescueOptionQuote,
-      executedRecord: activeExecutedRescueRecord,
-    });
-  }, [
-    rescueTargetPosition,
-    selectedSymbol,
-    simulatedCandleCloses,
-    currentSignal.confidence,
-    currentSignal.fibonacci,
-    totalEquity,
-    availableBalance,
-    marginUsed,
-    tradingMode,
-    candles4h,
-    candles5m,
-    curMarket.change24h,
-    rescueOptionQuote,
-    activeExecutedRescueRecord,
-  ]);
+  // Legacy Perpetual Drawdown Rescue (DE_RISK_REANCHOR) disabled: AUTO-HEDGE SHIELD (-0.35R) is the sole drawdown protection.
+  const rescueRecommendation = null as PerpetualRescueRecommendation | null;
 
   const executePerpetualRescueAction = useCallback(
     async (
@@ -6460,85 +6416,9 @@ export function useSniperScalpingEngine({
         const details: Record<string, any> = {};
 
         if (actionType === 'DE_RISK_REANCHOR') {
-          const plan = rec.projectedDeRiskReAnchor;
-          if (!plan.trend4hValid) {
-            throw new Error(`4h Trend Guard Blocked Re-Anchor: ${plan.trend4hReason}`);
-          }
-          if (!plan.within2PctRisk) {
-            throw new Error(`Equity Risk Cap Exceeded: ${plan.equityRiskPct.toFixed(2)}% > 2.0%`);
-          }
-
-          // Step 1: Immediately close 50% of losing perpetual contracts (reduce_only: true) BEFORE placing limit re-entry
-          const reduceRes: any = await onExecuteOrder({
-            symbol: rec.deltaSymbol,
-            side: closingSide,
-            size: plan.closeSizeCoin,
-            contracts: plan.closeContracts,
-            orderType: 'MARKET',
-            reduce_only: true,
-            reduceOnly: true,
-            stopLoss: rec.stopLoss,
-            leverage: activeLeverage,
-            marginMode: capitalAlloc.marginMode,
-            strategy: 'Perpetual Drawdown Rescue · 50% De-Risk Close',
-            strategyTag: 'PERPETUAL_RESCUE_DERISK',
-            isRescueOrder: true,
-            disableEquityCap: true,
-            mode: tradingMode,
-          });
-          didExecuteReduceOnlyClose = true;
-
-          const closeFillPx = Number(reduceRes?.average_fill_price || reduceRes?.order?.average_fill_price || rec.markPrice);
-          const halfLossUsd = +((rec.side === 'LONG' ? closeFillPx - rec.entryPrice : rec.entryPrice - closeFillPx) * plan.closeSizeCoin).toFixed(2);
-
-          // Step 2: Place passive LIMIT re-entry at nearest Camarilla L3/L4 or 0.618 Golden Pocket
-          const reAnchorRes: any = await onExecuteOrder({
-            symbol: rec.deltaSymbol,
-            side: rec.side === 'LONG' ? 'BUY' : 'SELL',
-            size: +(plan.reAnchorContracts * rec.contractValue).toFixed(6),
-            contracts: plan.reAnchorContracts,
-            orderType: 'LIMIT',
-            limitPrice: plan.reAnchorPrice,
-            limit_price: String(plan.reAnchorPrice),
-            entryPrice: plan.reAnchorPrice,
-            stopLoss: rec.stopLoss,
-            leverage: activeLeverage,
-            marginMode: capitalAlloc.marginMode,
-            strategy: `Perpetual Drawdown Rescue · Re-Anchor ${plan.reAnchorZoneLabel}`,
-            strategyTag: 'PERPETUAL_RESCUE_REANCHOR',
-            isRescueOrder: true,
-            isRescueReAnchor: true,
-            rescueDeRiskExecuted: true,
-            rescueTradeKey: rec.tradeKey,
-            rescueTradeId: rec.tradeId,
-            rescuePositionCircuitKey: positionCircuitKey,
-            forceManualOverride: triggerSource === 'MANUAL',
-            disableEquityCap: true,
-            mode: tradingMode,
-          });
-
-          adjustedBePrice = plan.projectedAdjustedBe;
-          equityRiskPct = plan.equityRiskPct;
-          contractsMatched = plan.reAnchorContracts;
-          details.deRiskClosedSize = plan.closeSizeCoin;
-          details.deRiskRealizedPnlUsd = halfLossUsd;
-          details.reAnchorZoneLabel = plan.reAnchorZoneLabel;
-          details.reAnchorPrice = plan.reAnchorPrice;
-          details.reAnchorOrderId = reAnchorRes?.order_id || reAnchorRes?.orderId;
-
-          const remainingAfter50 = Math.max(rec.contractValue, +(rec.lotSize - plan.closeSizeCoin).toFixed(6));
-          if (activeTrade) {
-            setActiveTrade({
-              ...activeTrade,
-              lotSize: remainingAfter50,
-              remainingSize: remainingAfter50,
-              bookedProfitUsd: +((activeTrade.bookedProfitUsd || 0) + halfLossUsd).toFixed(2),
-              adjustedBreakEvenPrice: adjustedBePrice,
-              netBreakevenPrice: adjustedBePrice,
-              adjustmentCount: 1,
-              aiVerdict: `RESCUE EXECUTED (50% De-Risk + Limit Re-Anchor @ $${plan.reAnchorPrice.toLocaleString()} ${plan.reAnchorZoneLabel}). Adjusted BE: $${adjustedBePrice.toLocaleString()} [1/1 LOCKED].`,
-            });
-          }
+          throw new Error(
+            'Legacy DE_RISK_REANCHOR is disabled. AUTO-HEDGE SHIELD (-0.35R) is the sole drawdown protection.'
+          );
         } else if (actionType === 'OPTIONS_HEDGE_OVERLAY') {
           const hedgePlan = rec.projectedOptionsHedge;
           // Fetch freshest nearest same-day quote on execution
@@ -6827,9 +6707,7 @@ export function useSniperScalpingEngine({
         );
 
         const friendlyLabel =
-          actionType === 'DE_RISK_REANCHOR'
-            ? '50% De-Risk & Re-Anchor'
-            : actionType === 'OPTIONS_HEDGE_OVERLAY'
+          actionType === 'OPTIONS_HEDGE_OVERLAY'
             ? '1:1 Options Hedge Overlay'
             : 'Trend-Flip Reverse';
 
@@ -7128,6 +7006,7 @@ export function useSniperScalpingEngine({
     postSlCooldownBarsRemaining: currentSignal.postSlCooldownBarsRemaining ?? 0,
     regimeRouter: currentSignal.regimeRouter,
     regimeStatusLabel: currentSignal.regimeStatusLabel,
+    candles5m,
   }), [
     currentSignal,
     activeTrade,
@@ -7190,6 +7069,7 @@ export function useSniperScalpingEngine({
     pendingLimitOrder,
     cancelPendingLimitOrder,
     utcDayTradesCount,
+    candles5m,
   ]);
 }
 

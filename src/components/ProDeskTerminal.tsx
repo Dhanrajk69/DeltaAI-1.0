@@ -8,7 +8,6 @@ import {
   AiAnalysisResult,
   BacktestTradeOverlay,
   NewsSentimentRadarData,
-  PerpetualRescueRecommendation,
 } from '../types';
 import { InteractiveChart } from './InteractiveChart';
 import { WsConnectionStatus } from '../hooks/useDeltaWebSocket';
@@ -38,6 +37,7 @@ import {
   resolveTradeOutcomeStatusBadge,
 } from '../utils/formatters.ts';
 import { fetchDeltaTradeHistory, getStoredDeltaCredentials } from '../services/deltaExchangeService';
+import { computeRangeThetaOptionsRecommendation } from '../utils/optionsExpiryUtils';
 import {
   Crosshair,
   Layers,
@@ -57,7 +57,6 @@ import {
   AlertTriangle,
   Radio,
   Trash2,
-  Lock,
   RefreshCw,
   Compass,
 } from 'lucide-react';
@@ -166,7 +165,16 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     autoPilotByPair,
     toggleAutoPilotForPair,
     autoHedgeTriggerR,
+    entryOrderType,
+    postSlCooldownByPair,
+    serverGateEvaluation,
+    routeToOptionsLab,
   } = useGlobalTrading();
+  const [cooldownClockMs, setCooldownClockMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setCooldownClockMs(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, []);
   const {
     isHydrated,
     autoHedgeShieldArmed,
@@ -299,9 +307,6 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     return merged.slice(0, 60);
   }, [rawSniperLogs, serverControlAuditLog]);
   const isAutoPilotArmed = Boolean(autoPilotByPair[canonicalSelectedPair]);
-  const rescueRec: PerpetualRescueRecommendation | null = sniperEngine?.rescueRecommendation ?? null;
-  const isExecutingRescue = Boolean(sniperEngine?.isExecutingRescue);
-  const isAutoRescueEnabled = Boolean(sniperEngine?.isAutoRescueEnabled);
   const activeStrategyMode =
     sniperEngine?.sniperStrategyMode ||
     currentSignal?.sniperStrategyMode ||
@@ -548,10 +553,26 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
         entryPrice: effectiveEntry,
         contracts: activeLadderContracts,
         symbol: canonicalSelectedPair,
+        stopLoss: effectiveStopLoss,
+        slDistance: Math.max(
+          Math.abs(effectiveEntry - effectiveStopLoss),
+          1.5 * Number(currentSignal?.camarilla?.atr5m || 0),
+          effectiveEntry * 0.0045
+        ),
+        atr5m: currentSignal?.camarilla?.atr5m,
         strategyType: activeLadderStrategyType,
         usdInrRate: liveUsdInrRate,
       }),
-    [signalDirection, effectiveEntry, activeLadderContracts, canonicalSelectedPair, activeLadderStrategyType, liveUsdInrRate]
+    [
+      signalDirection,
+      effectiveEntry,
+      effectiveStopLoss,
+      activeLadderContracts,
+      canonicalSelectedPair,
+      currentSignal?.camarilla?.atr5m,
+      activeLadderStrategyType,
+      liveUsdInrRate,
+    ]
   );
   const effectiveTp1 = strategyLadderLevels.tp1;
   const effectiveTp2 = strategyLadderLevels.tp2;
@@ -589,32 +610,95 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     [totalUpnlUsd, liveUsdInrRate]
   );
 
-  // Institutional Risk Checklist for Sniper $15 Micro Rail
+  // Institutional Risk Checklist for RISK GATES & ANTI-CHASE GUARD
   const riskGates = useMemo(() => {
     const rc = currentSignal?.riskChecks;
-    const slPct = effectiveEntry > 0 ? (Math.abs(effectiveEntry - effectiveStopLoss) / effectiveEntry) * 100 : 0.85;
-    const isSlBufferValid = slPct >= 0.80;
+    const srvGate =
+      serverGateEvaluation &&
+      (!serverGateEvaluation.symbol ||
+        normalizePairKey(serverGateEvaluation.symbol) === canonicalSelectedPair)
+        ? serverGateEvaluation
+        : null;
+
+    const atr5mVal = Number(currentSignal?.camarilla?.atr5m || 0);
+    const minNoiseSlDist = Math.max(1.5 * atr5mVal, effectiveEntry * 0.0045);
+    const actualSlDist = Math.max(Math.abs(effectiveEntry - effectiveStopLoss), minNoiseSlDist);
+    const slPct = effectiveEntry > 0 ? (actualSlDist / effectiveEntry) * 100 : 0.45;
+    const isSlBufferValid = slPct >= 0.44;
+
     const isAntiExhaustionClear =
       !rc?.vwapStretchBlocked &&
       !rc?.barExhaustionBlocked &&
       !currentSignal?.antiChaseBlocked &&
       !currentSignal?.l3h3ChopBlocked;
-    const is15mTrendValid = rc?.ema15mAligned ?? true;
-    const adxVal = rc?.adx15m ?? 0;
-    const isAdxValid = (rc?.adxPassed ?? true) && !rc?.cprWideChopBlocked;
-    const postSlRem = rc?.postSlCooldownRemainingSec ?? 0;
+
+    // 1H EMA-20 slope + 5m Volume >= 1.2x SMA20 confluence
+    const ema1hDir = String(srvGate?.ema1hDirection || signalDirection || 'NEUTRAL').toUpperCase();
+    const ema1hAligned =
+      !srvGate?.ema1hValid || ema1hDir === signalDirection || ema1hDir === 'NEUTRAL';
+    const vol5mRatio = typeof srvGate?.vol5mRatio === 'number' ? srvGate.vol5mRatio : null;
+    const vol5mPassed = srvGate?.vol5mPassed !== false;
+    const isConfluenceValid = ema1hAligned && vol5mPassed && (rc?.ema15mAligned ?? true);
+
+    // ADX(14) >= 22 Trend vs < 20 Camarilla H3/L3 Mean-Reversion filter
+    const adxVal = Number(srvGate?.adx15m ?? rc?.adx15m ?? 0);
+    const isAdxMeanRev = adxVal > 0 && adxVal < 20;
+    const isAdxTrendReady = adxVal >= 22;
+    const isAdxValid = (isAdxTrendReady || isAdxMeanRev || adxVal === 0) && !rc?.cprWideChopBlocked;
+
+    // 30-minute per-pair Post-SL Cooldown (persisted in ~/.deltaai-data/config.json)
+    const pairSlTs = Number(postSlCooldownByPair?.[canonicalSelectedPair] || 0);
+    const pairSlRemSec =
+      pairSlTs > 0 ? Math.max(0, Math.ceil((30 * 60 * 1000 - (cooldownClockMs - pairSlTs)) / 1000)) : 0;
+    const srvSlRemSec =
+      srvGate?.postSlCooldownPair === canonicalSelectedPair
+        ? Number(srvGate?.postSlCooldownRemainingSec || 0)
+        : 0;
+    const postSlRem = Math.max(pairSlRemSec, srvSlRemSec, rc?.postSlCooldownRemainingSec ?? 0);
+    const postSlRemMins = Math.max(1, Math.ceil(postSlRem / 60));
     const postTpRem = rc?.postTpCooldownRemainingSec ?? 0;
-    const sl24h = rc?.sl24hCount ?? 0;
+    const sl24h = Number(srvGate?.sl24hCount ?? rc?.sl24hCount ?? 0);
     const isCooldownClear = !rc?.daily3SlHalted && postSlRem <= 0 && postTpRem <= 0;
+
     const isFeedHealthy = activeSymbolGap <= 2500;
     const isAuthReady = tradingMode === 'PAPER' || !isLiveUnverified;
 
     return [
       {
         id: 'sl-buffer',
-        label: 'Dynamic SL (>=0.85% / 2.2x ATR + $50)',
-        detail: `${slPct.toFixed(2)}% ($${Math.abs(effectiveEntry - effectiveStopLoss).toFixed(0)})`,
+        label: 'ATR SL Floor & R-Targets (1.5R/2.5R/3.5R)',
+        detail: `${slPct.toFixed(2)}% SL · 1.5R/2.5R/3.5R`,
         passed: isSlBufferValid,
+      },
+      {
+        id: '1h-vol-confluence',
+        label: '1H EMA-20 Slope & 5m Vol >= 1.2x SMA',
+        detail: `1H ${ema1hDir} · Vol ${vol5mRatio !== null ? `${vol5mRatio.toFixed(2)}x` : '>=1.2x'}`,
+        passed: isConfluenceValid,
+      },
+      {
+        id: 'adx-cpr',
+        label: 'ADX(14) Regime (>=22 Trend / <20 Range Theta)',
+        detail: rc?.cprWideChopBlocked
+          ? `Wide CPR Chop (${cpr5mWidthPct.toFixed(2)}%)`
+          : isAdxMeanRev && autoRegimeEnabled
+          ? `ADX ${adxVal.toFixed(1)} < 20 → RANGE_THETA (Options Lab)`
+          : isAdxMeanRev
+          ? `ADX ${adxVal.toFixed(1)} < 20 → Camarilla H3/L3`
+          : `ADX ${adxVal > 0 ? adxVal.toFixed(1) : '--'} · ${isAdxTrendReady ? 'Trend Active' : cpr5mRegime}`,
+        passed: isAdxValid,
+      },
+      {
+        id: 'cooldown-guard',
+        label: `30m Per-Pair Post-SL Cooldown (${canonicalSelectedPair})`,
+        detail: rc?.daily3SlHalted
+          ? `Halted (${sl24h}/3 SLs in 24h)`
+          : postSlRem > 0
+          ? `Cooldown: ${postSlRemMins}m remaining`
+          : postTpRem > 0
+          ? `Post-TP (${Math.ceil(postTpRem / 60)}m)`
+          : `Ready (0m · ${sl24h}/3 SLs)`,
+        passed: isCooldownClear,
       },
       {
         id: 'anti-exhaustion',
@@ -631,44 +715,19 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
         passed: isAntiExhaustionClear,
       },
       {
-        id: '15m-alignment',
-        label: '15m EMA 9/21 Trend Confluence',
-        detail: is15mTrendValid
-          ? `Aligned (${rc?.ema15mDirection || signalDirection})`
-          : `Vetoed vs 15m ${rc?.ema15mDirection || 'TREND'}`,
-        passed: is15mTrendValid,
-      },
-      {
-        id: 'adx-cpr',
-        label: 'ADX(14) >= 22 & CPR <= 0.75%',
-        detail: rc?.cprWideChopBlocked
-          ? `Wide CPR Chop (${cpr5mWidthPct.toFixed(2)}%)`
-          : `ADX ${adxVal > 0 ? adxVal.toFixed(1) : '--'} · ${cpr5mRegime} (${cpr5mWidthPct.toFixed(2)}%)`,
-        passed: isAdxValid,
-      },
-      {
-        id: 'cooldown-guard',
-        label: '20m SL / 15m TP & 24h 3-SL Gate',
-        detail: rc?.daily3SlHalted
-          ? `Halted (${sl24h}/3 SLs in 24h)`
-          : postSlRem > 0
-          ? `Post-SL Cooldown (${Math.ceil(postSlRem / 60)}m)`
-          : postTpRem > 0
-          ? `Post-TP Cooldown (${Math.ceil(postTpRem / 60)}m)`
-          : `Ready (${sl24h}/3 SLs 24h)`,
-        passed: isCooldownClear,
-      },
-      {
-        id: 'ws-conduit',
-        label: 'Delta India Feed Latency',
-        detail: `${activeSymbolGap}ms (${wsStatus})`,
-        passed: isFeedHealthy,
+        id: 'entry-order-mode',
+        label: 'Entry Execution Mode (Fee Drag)',
+        detail:
+          entryOrderType === 'maker_limit'
+            ? 'Maker Limit (post_only · 15m TTL)'
+            : 'Market Immediate (Taker)',
+        passed: true,
       },
       {
         id: 'exchange-gate',
-        label: tradingMode === 'LIVE' ? 'Delta India Live API Gate' : 'Paper Simulation Engine',
-        detail: isAuthReady ? 'Verified & Ready' : 'API Key Required',
-        passed: isAuthReady,
+        label: tradingMode === 'LIVE' ? 'Delta India Feed & Live API Gate' : 'Paper Simulation Engine',
+        detail: isAuthReady ? `${activeSymbolGap}ms · Verified` : 'API Key Required',
+        passed: isAuthReady && isFeedHealthy,
       },
     ];
   }, [
@@ -676,12 +735,16 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     effectiveStopLoss,
     currentSignal,
     activeSymbolGap,
-    wsStatus,
     tradingMode,
     isLiveUnverified,
     cpr5mRegime,
     cpr5mWidthPct,
     signalDirection,
+    canonicalSelectedPair,
+    postSlCooldownByPair,
+    cooldownClockMs,
+    serverGateEvaluation,
+    entryOrderType,
   ]);
 
   const handleQuickChartTrade = (side: 'LONG' | 'SHORT') => {
@@ -1339,263 +1402,6 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                     )}
                   </div>
 
-                  {/* PERPETUAL DRAWDOWN RESCUE CARD (-0.50R Trigger · Single-Adjustment Lock) */}
-                  {rescueRec && rescueRec.shouldSurface && (
-                    <div
-                      data-testid="perpetual-drawdown-rescue-card"
-                      className={`rounded-xl p-3 space-y-2.5 border shadow-[0_0_24px_rgba(245,158,11,0.14)] min-w-0 max-w-full ${
-                        rescueRec.isLocked
-                          ? 'bg-[#09111E] border-cyan-500/50'
-                          : 'bg-gradient-to-b from-amber-950/55 via-[#09101D] to-[#060B14] border-amber-400/70'
-                      }`}
-                    >
-                      {/* Card Header */}
-                      <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <ShieldAlert
-                            className={`w-4 h-4 shrink-0 ${
-                              rescueRec.isLocked ? 'text-cyan-400' : 'text-amber-400 animate-pulse'
-                            }`}
-                          />
-                          <span
-                            className="text-[11px] font-extrabold uppercase tracking-wider text-white truncate"
-                            title="Perpetual Drawdown Rescue"
-                          >
-                            Perpetual Drawdown Rescue
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5 shrink-0 font-mono-numbers">
-                          <button
-                            type="button"
-                            onClick={() => sniperEngine?.setIsAutoRescueEnabled?.(!isAutoRescueEnabled)}
-                            className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold border transition cursor-pointer ${
-                              isAutoRescueEnabled
-                                ? 'bg-amber-500/25 border-amber-400 text-amber-200'
-                                : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
-                            }`}
-                            title="Toggle automated rescue execution on trigger"
-                          >
-                            {isAutoRescueEnabled ? 'AUTO ON' : 'AUTO OFF'}
-                          </button>
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold border ${
-                              rescueRec.isLocked
-                                ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-200'
-                                : 'bg-rose-500/25 border-rose-400/70 text-rose-200'
-                            }`}
-                          >
-                            {rescueRec.rMultiple.toFixed(2)}R
-                          </span>
-                        </div>
-                      </div>
-
-                      {/* Adjusted Break-Even & Safety Guard Strip */}
-                      <div className="grid grid-cols-3 gap-1.5 text-[10.5px] font-mono-numbers">
-                        <div className="rounded-lg bg-slate-950/90 border border-slate-800 px-2 py-1.5">
-                          <div className="text-[9px] uppercase text-slate-400">Entry · {rescueRec.deltaSymbol}</div>
-                          <div className="font-bold text-slate-200 mt-0.5">
-                            ${rescueRec.entryPrice.toLocaleString(undefined, { maximumFractionDigits: 2 })}
-                          </div>
-                        </div>
-                        <div className="rounded-lg bg-amber-950/40 border border-amber-400/50 px-2 py-1.5">
-                          <div className="text-[9px] uppercase text-amber-300">Adjusted Break-Even</div>
-                          <div className="font-extrabold text-amber-200 mt-0.5">
-                            ${rescueRec.adjustedBreakEvenPrice.toLocaleString(undefined, { maximumFractionDigits: 2 })}
-                          </div>
-                        </div>
-                        <div className="rounded-lg bg-slate-950/90 border border-slate-800 px-2 py-1.5">
-                          <div className="text-[9px] uppercase text-slate-400">Adjustment Lock</div>
-                          <div
-                            className={`font-extrabold mt-0.5 inline-flex items-center gap-1 ${
-                              rescueRec.isLocked ? 'text-cyan-300' : 'text-emerald-300'
-                            }`}
-                          >
-                            <Lock className="w-3 h-3 shrink-0" />
-                            <span>{rescueRec.adjustmentCount}/1 USED</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Anti-Martingale & Risk Envelope Telemetry Line */}
-                      {(() => {
-                        const rescuePnlDual = deriveDualCurrencyPnl(
-                          Number(rescueRec.unrealizedPnlUsd) || 0,
-                          liveUsdInrRate || 85
-                        );
-                        return (
-                          <div className="flex flex-wrap items-center justify-between gap-1.5 px-2 py-1 rounded-md bg-slate-950/80 border border-slate-800/90 text-[10px] font-mono-numbers text-slate-300 min-w-0">
-                            <span>
-                              uPnL:{' '}
-                              <strong className={getPnlColorClass(rescuePnlDual.rawPnlUsd)}>
-                                {rescuePnlDual.usdText}
-                              </strong>{' '}
-                              <span className={getPnlColorClass(rescuePnlDual.rawPnlUsd)}>
-                                ({rescuePnlDual.inrText})
-                              </span>
-                            </span>
-                            <span className="text-cyan-300 font-semibold">
-                              &lt;=2% Eq Risk · 1:1 ({rescueRec.contracts}x)
-                            </span>
-                          </div>
-                        );
-                      })()}
-
-                      {rescueRec.isLocked && rescueRec.executedRecord ? (
-                        <div className="rounded-lg bg-cyan-950/35 border border-cyan-500/40 p-2.5 text-[11px] space-y-1 min-w-0 max-w-full">
-                          <div className="flex flex-wrap items-center justify-between gap-1.5 font-bold text-cyan-200">
-                            <span>Single-Adjustment Lock Active (1/1)</span>
-                            <span className="font-mono-numbers text-[10px] text-cyan-300">
-                              {rescueRec.executedRecord.action.replace(/_/g, ' ')}
-                            </span>
-                          </div>
-                          <p className="text-[10.5px] text-slate-300 leading-snug break-words">
-                            Adjusted BE locked at{' '}
-                            <span className="font-mono-numbers font-bold text-amber-200">
-                              ${rescueRec.executedRecord.adjustedBreakEvenPrice.toLocaleString()}
-                            </span>
-                            {rescueRec.executedRecord.details?.reAnchorPrice
-                              ? ` · 50% Re-Anchor Limit @ $${Number(rescueRec.executedRecord.details.reAnchorPrice).toLocaleString()} (${rescueRec.executedRecord.details.reAnchorZoneLabel})`
-                              : rescueRec.executedRecord.details?.optionSymbol
-                              ? ` · 1:1 Short ${rescueRec.executedRecord.details.optionSymbol} (+$${Number(rescueRec.executedRecord.details.optionCreditUsd || 0).toFixed(2)})`
-                              : rescueRec.executedRecord.details?.flipDirection
-                              ? ` · Reversed ${rescueRec.executedRecord.details.flipDirection} @ $${Number(rescueRec.executedRecord.details.flipEntryPrice || 0).toLocaleString()}`
-                              : ''}
-                            . Blind averaging down disabled.
-                          </p>
-                        </div>
-                      ) : (
-                        <div className="space-y-1.5 min-w-0">
-                          {/* Action 1: [50% De-Risk & Re-Anchor] */}
-                          <button
-                            type="button"
-                            disabled={isExecutingRescue || !rescueRec.projectedDeRiskReAnchor.enabled}
-                            onClick={() => sniperEngine?.executePerpetualRescueAction?.('DE_RISK_REANCHOR')}
-                            className={`w-full min-w-0 text-left rounded-lg p-2 border transition ${
-                              rescueRec.projectedDeRiskReAnchor.enabled && !isExecutingRescue
-                                ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/60 text-white cursor-pointer'
-                                : 'bg-slate-900/70 border-slate-800 text-slate-400 cursor-not-allowed opacity-75'
-                            }`}
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
-                              <span className="text-[11px] font-extrabold text-amber-200">
-                                1. [50% De-Risk &amp; Re-Anchor]
-                              </span>
-                              <span
-                                className={`text-[9.5px] font-mono-numbers font-bold px-1.5 py-0.5 rounded shrink-0 ${
-                                  rescueRec.projectedDeRiskReAnchor.trend4hValid
-                                    ? 'bg-emerald-500/20 text-emerald-300'
-                                    : 'bg-rose-500/20 text-rose-300'
-                                }`}
-                              >
-                                {rescueRec.projectedDeRiskReAnchor.trend4hValid ? '4h VALID' : '4h INVALID'}
-                              </span>
-                            </div>
-                            <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono-numbers text-slate-300 min-w-0">
-                              <span className="break-words min-w-0">
-                                Close {rescueRec.projectedDeRiskReAnchor.closeContracts}x (RO) · Limit{' '}
-                                {rescueRec.projectedDeRiskReAnchor.reAnchorZoneLabel} @ $
-                                {rescueRec.projectedDeRiskReAnchor.reAnchorPrice.toLocaleString()}
-                              </span>
-                              <span className="text-amber-200 font-bold shrink-0">
-                                BE ${rescueRec.projectedDeRiskReAnchor.projectedAdjustedBe.toLocaleString()}
-                              </span>
-                            </div>
-                          </button>
-
-                          {/* Action 2: [Options Hedge Overlay (1:1)] */}
-                          <button
-                            type="button"
-                            disabled={isExecutingRescue || !rescueRec.projectedOptionsHedge.enabled}
-                            onClick={() => sniperEngine?.executePerpetualRescueAction?.('OPTIONS_HEDGE_OVERLAY')}
-                            className={`w-full min-w-0 text-left rounded-lg p-2 border transition ${
-                              rescueRec.projectedOptionsHedge.enabled && !isExecutingRescue
-                                ? 'bg-violet-500/15 hover:bg-violet-500/25 border-violet-400/60 text-white cursor-pointer'
-                                : 'bg-slate-900/70 border-slate-800 text-slate-400 cursor-not-allowed opacity-75'
-                            }`}
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
-                              <span className="text-[11px] font-extrabold text-violet-200">
-                                2. [Options Hedge Overlay (1:1)]
-                              </span>
-                              <span className="text-[9.5px] font-mono-numbers font-bold px-1.5 py-0.5 rounded bg-violet-500/25 text-violet-200 shrink-0">
-                                1:1 · {rescueRec.projectedOptionsHedge.matchedContracts}x SHORT{' '}
-                                {rescueRec.projectedOptionsHedge.optionType}
-                              </span>
-                            </div>
-                            <div className="mt-1 flex items-center justify-between gap-2 text-[10px] font-mono-numbers text-slate-300 min-w-0">
-                              <span
-                                className="truncate min-w-0"
-                                title={
-                                  rescueRec.projectedOptionsHedge.optionQuote?.symbol ||
-                                  `Same-Day ${rescueRec.projectedOptionsHedge.optionType}`
-                                }
-                              >
-                                {rescueRec.projectedOptionsHedge.optionQuote?.symbol ||
-                                  `Same-Day ${rescueRec.projectedOptionsHedge.optionType}`}{' '}
-                                (Credit +$
-                                {(
-                                  rescueRec.projectedOptionsHedge.optionQuote?.estimatedPremiumCreditUsd ??
-                                  rescueRec.projectedOptionsHedge.beImprovementUsdPerCoin *
-                                    rescueRec.projectedOptionsHedge.matchedCoinSize
-                                ).toFixed(2)}
-                                )
-                              </span>
-                              <span className="text-emerald-300 font-bold shrink-0">
-                                BE ${rescueRec.projectedOptionsHedge.projectedAdjustedBe.toLocaleString()}
-                              </span>
-                            </div>
-                          </button>
-
-                          {/* Action 3: [Trend-Flip Reverse] */}
-                          <button
-                            type="button"
-                            disabled={isExecutingRescue || !rescueRec.projectedTrendFlip.enabled}
-                            onClick={() => sniperEngine?.executePerpetualRescueAction?.('TREND_FLIP_REVERSE')}
-                            className={`w-full min-w-0 text-left rounded-lg p-2 border transition ${
-                              rescueRec.projectedTrendFlip.enabled && !isExecutingRescue
-                                ? 'bg-rose-500/20 hover:bg-rose-500/30 border-rose-400/70 text-white cursor-pointer'
-                                : 'bg-slate-900/70 border-slate-800 text-slate-400 cursor-not-allowed opacity-75'
-                            }`}
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
-                              <span className="text-[11px] font-extrabold text-rose-200 inline-flex items-center gap-1">
-                                <RefreshCw className="w-3 h-3 shrink-0" />
-                                <span>3. [Trend-Flip Reverse]</span>
-                              </span>
-                              <span
-                                className={`text-[9.5px] font-mono-numbers font-bold px-1.5 py-0.5 rounded shrink-0 ${
-                                  rescueRec.projectedTrendFlip.enabled
-                                    ? 'bg-emerald-500/20 text-emerald-300'
-                                    : 'bg-slate-800 text-slate-300'
-                                }`}
-                              >
-                                AI {rescueRec.projectedTrendFlip.aiMatrixPct}% ·{' '}
-                                {rescueRec.projectedTrendFlip.candleClosedBeyondOpposite
-                                  ? `5m ${rescueRec.projectedTrendFlip.oppositeLevelLabel} OK`
-                                  : `WAIT ${rescueRec.projectedTrendFlip.oppositeLevelLabel}`}
-                              </span>
-                            </div>
-                            <div className="mt-1 flex items-center justify-between gap-2 text-[10px] font-mono-numbers text-slate-300 min-w-0">
-                              <span className="truncate min-w-0" title={rescueRec.projectedTrendFlip.reason}>
-                                {rescueRec.projectedTrendFlip.reason}
-                              </span>
-                              <span className="text-rose-200 font-bold shrink-0">
-                                -&gt; {rescueRec.projectedTrendFlip.newDirection}
-                              </span>
-                            </div>
-                          </button>
-
-                          <div className="text-[9.5px] text-slate-400 flex flex-wrap items-center justify-between gap-1 pt-0.5 px-0.5">
-                            <span>Anti-Martingale: Blind mid-candle adds blocked</span>
-                            <span className="font-mono-numbers shrink-0">
-                              {tradingMode === 'LIVE' ? 'TG Alert: Armed' : 'TG: LIVE-Only'}
-                            </span>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
                   {/* 4-Stage Profit Ladder */}
                   <ProfitLadder
                     side={
@@ -1657,6 +1463,55 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                         {riskGates.filter((g) => g.passed).length}/{riskGates.length} PASSED
                       </span>
                     </div>
+
+                    {(() => {
+                      if (!autoRegimeEnabled) return null;
+                      const liveAdxVal = Number(
+                        serverGateEvaluation?.adx15m ?? currentSignal?.riskChecks?.adx15m ?? 0
+                      );
+                      if (!Number.isFinite(liveAdxVal) || liveAdxVal <= 0 || liveAdxVal >= 20) return null;
+                      const spotRef = liveMarkPrice > 0 ? liveMarkPrice : effectiveEntry;
+                      if (!Number.isFinite(spotRef) || spotRef <= 0) return null;
+                      const rec = computeRangeThetaOptionsRecommendation({
+                        activePair: canonicalSelectedPair,
+                        adx14: liveAdxVal,
+                        walletEquityUsd: terminalTotalEquityUsd,
+                        spotPrice: spotRef,
+                        vwap: Number(currentSignal?.vwap || 0) || undefined,
+                        centralPivot: Number(currentSignal?.camarilla?.pivot || 0) || undefined,
+                        camarillaH3: Number(currentSignal?.camarilla?.h3 || 0) || undefined,
+                        camarillaL3: Number(currentSignal?.camarilla?.l3 || 0) || undefined,
+                      });
+                      if (!rec) return null;
+                      return (
+                        <div className="rounded-lg bg-amber-950/35 border border-amber-500/45 px-2.5 py-2 space-y-1.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="text-[10.5px] font-mono text-amber-100 leading-snug">
+                              <span className="inline-block mr-1.5 px-1.5 py-0.2 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 font-bold text-[9.5px] uppercase">
+                                Low ADX Chop · Theta Harvest
+                              </span>
+                              {rec.bannerText}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="text-[9.5px] font-mono text-slate-300">
+                              {rec.dteLabel} ({rec.expiryDdMmYy}) · {rec.recommendedLots} lot{rec.recommendedLots > 1 ? 's' : ''} · {rec.strategyName === 'Short Straddle' ? '0.50 Δ Roll Armed' : 'Defined-Risk Wings'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRightRailTab('OPTIONS_LAB');
+                                routeToOptionsLab(rec);
+                              }}
+                              className="px-2 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-[10px] inline-flex items-center gap-1 transition cursor-pointer shrink-0"
+                            >
+                              <Zap className="w-3 h-3" />
+                              <span>Route to Options Lab</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     <div className="space-y-1.5 min-w-0">
                       {riskGates.map((gate) => (
@@ -1905,6 +1760,8 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                                 side: pos.side === 'SHORT' ? 'SHORT' : 'LONG',
                                 entryPrice: Number(pos.entryPrice || 0),
                                 contracts: rowContracts,
+                                symbol: normalizePairKey(rowSymUp),
+                                stopLoss: displayRowSl ?? undefined,
                                 strategyType: activeLadderStrategyType,
                                 usdInrRate: liveUsdInrRate,
                               })
