@@ -1444,7 +1444,12 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                   />
                 </button>
               )}
-              <span className={`badge-delta font-mono-numbers ${!isHydrated ? 'badge-delta-standby animate-pulse' : isLiveUnverified ? 'badge-delta-paper' : isAutoSniperEnabled ? 'badge-delta-live' : 'badge-delta-standby'}`}>
+              <span className={`badge-delta font-mono-numbers ${!isHydrated ? 'badge-delta-standby animate-pulse' : isLiveUnverified ? 'badge-delta-paper' : isAutoSniperEnabled && !activeTrade && (
+                  currentSignal?.riskChecks?.gate8Passed === false ||
+                  !(currentSignal?.riskChecks?.tradeApproved || (tradingMode === 'PAPER' && bypassHtfFilter)) ||
+                  Boolean(currentSignal?.timestamp && Date.now() - currentSignal.timestamp > 15 * 60 * 1000) ||
+                  currentSignal?.regimeRouter?.isNoTrade
+                ) ? 'badge-delta-danger' : isAutoSniperEnabled ? 'badge-delta-live' : 'badge-delta-standby'}`}>
                 {!isHydrated
                   ? 'SYNCING...'
                   : isLiveUnverified
@@ -1457,7 +1462,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                     !(currentSignal?.riskChecks?.tradeApproved || (tradingMode === 'PAPER' && bypassHtfFilter)) ||
                     Boolean(currentSignal?.timestamp && Date.now() - currentSignal.timestamp > 15 * 60 * 1000) ||
                     currentSignal?.regimeRouter?.isNoTrade
-                  ? 'ARMED · WAITING FOR GATE'
+                  ? 'AUTO-PILOT: STANDBY (GATE_BLOCKED)'
                   : 'ARMED'}
               </span>
             </div>
