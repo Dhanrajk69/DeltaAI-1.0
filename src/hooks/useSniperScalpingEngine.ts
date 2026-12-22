@@ -6919,12 +6919,12 @@ export function useSniperScalpingEngine({
     if (!isAutoSniperEnabled) return null;
     if (activeTrade || perpOnlyPositions.length > 0) return 'ARMED · MANAGING OPEN LEG';
     if (currentSignal?.riskChecks?.gate8Passed === false) {
-      return 'ARMED · WAITING FOR GATE';
+      return 'AUTO-PILOT: STANDBY (GATE_BLOCKED)';
     }
     const approved = currentSignal?.riskChecks?.tradeApproved === true;
     const stale = Boolean(currentSignal?.timestamp && Date.now() - currentSignal.timestamp > 15 * 60 * 1000);
     if (!approved || stale || currentSignal?.regimeRouter?.isNoTrade) {
-      return 'ARMED · WAITING FOR GATE';
+      return 'AUTO-PILOT: STANDBY (GATE_BLOCKED)';
     }
     return 'ARMED · SCANNING 8/8 READY';
   }, [killSwitchActive, threeSlLocked, consecutiveStopsCount, isAutoSniperEnabled, activeTrade, perpOnlyPositions.length, currentSignal]);
