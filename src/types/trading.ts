@@ -61,6 +61,13 @@ export interface PortfolioTelemetryState {
   totalFeesUsd: number;
   totalFills30d: number;
   winRatePct: number;
+  todayReconciledRealizedUsd: number;
+  todayReconciledNetUsd: number;
+  todayReconciledFillsCount: number;
+  todayReconciledWins: number;
+  todayReconciledLosses: number;
+  todayReconciledBreakeven: number;
+  todayReconciledDateKey: string;
   historicalPnl: HistoricalPnlData;
 }
 
@@ -72,8 +79,11 @@ export interface HistoricalPnlDailyBucket {
   netPnlUsd: number;
   netPnlInr: number;
   tradesCount: number;
+  fillsCount?: number;
   wins: number;
   losses: number;
+  breakeven?: number;
+  winRate?: number;
 }
 
 export interface HistoricalPnlSummary {
@@ -85,6 +95,7 @@ export interface HistoricalPnlSummary {
   totalTrades: number;
   wins: number;
   losses: number;
+  breakeven?: number;
   winRatePct: number;
   daysCount: number;
   updatedAt: number;
@@ -122,7 +133,8 @@ export interface PortfolioContextType extends PortfolioTelemetryState {
     diagnosticError?: DeltaWalletDiagnosticError | null;
   }) => void;
   refreshLiveWalletAndPositions: (
-    creds?: { apiKey?: string; apiSecret?: string; environment?: 'PROD' | 'TESTNET' } | null
+    creds?: { apiKey?: string; apiSecret?: string; environment?: 'PROD' | 'TESTNET' } | null,
+    options?: { forceRefresh?: boolean }
   ) => Promise<{
     walletResponse: DeltaLiveWalletResponse;
     positionsResponse: DeltaLivePositionsResponse;

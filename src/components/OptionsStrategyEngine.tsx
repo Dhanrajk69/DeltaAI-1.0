@@ -1,65 +1,78 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { getSideColorClasses } from '../utils/themeColors';
-import { 
-  MarketTicker, 
-  TradingMode, 
-  OptionStrategyName, 
-  OptionStrategyCategory, 
+import {
+  MarketTicker,
+  TradingMode,
+  OptionStrategyName,
   OptionStrategyPosition,
   OptionLeg,
+  OptionProfitTargetBasis,
+  OptionsPayoffMetrics,
   AiAnalysisResult,
   SniperSignal,
   CorrelatedSignal,
 } from '../types';
+import { computeOptionsPayoffMetrics } from '../utils/optionsStrategyPayoffEngine';
 import { useOptionsStrategyEngine } from '../hooks/useOptionsStrategyEngine';
 import { OptionsPayoffChart } from './OptionsPayoffChart';
 import { OptionsLivePriceTracker } from './OptionsLivePriceTracker';
+import { OptionsLabRiskGatesCompact } from './OptionsLabRiskGatesCompact';
 import { getMarketTicker, resolveLiveUsdInrRate, formatInrFirstPnl } from '../utils/marketUtils';
-import { ProfitLadder } from './ProfitLadder';
 import { usePortfolio } from '../context/PortfolioContext';
 import { useCapitalAllocation } from '../context/CapitalAllocationContext';
 import { useAiMatrixCorrelation } from '../context/AiMatrixCorrelationContext';
 import { useLayoutPriority } from '../context/LayoutPriorityContext';
 import { useControlState } from '../context/ControlStateContext';
 import { useGlobalTrading } from '../context/GlobalTradingContext';
-import { CollapsibleTierPanel } from './CollapsibleTierPanel';
 import {
-  getTodayExpiry,
-  getNextValidDailyExpiry,
   OptionsExpiryInfo,
   RangeThetaOptionsRecommendation,
+  LiveIronCondorSetup,
+  LiveDebitSpreadSetup,
+  selectLiveIronCondorFromChain,
+  selectLiveDebitSpreadFromChain,
+  mapPairToOptionsUnderlying,
+  MIN_SAFE_OPTION_DTE_DAYS,
+  calculateExactDteDays,
+  getNextSafeMinDteExpiry,
+  OPTIONS_LAB_CPR_THRESHOLDS,
+  resolveOptionsLabTargetExpiry,
+  isOptionsLabExpiryAllowed,
+  OPTIONS_NO_SL_LABEL,
+  OPTIONS_SINGLE_STRATEGY_LOCK_MSG,
 } from '../utils/optionsExpiryUtils';
+import { OPTIONS_LAB_CONTEXT } from '../utils/strategyContext';
+import { cancelLegacyDeltaOptionStopLosses, getStoredDeltaCredentials } from '../services/deltaExchangeService';
 import { useVoiceAlerts } from '../hooks/useVoiceAlerts';
 import { BtcStrategyReportModal } from './BtcStrategyReportModal';
-import { 
-  Layers, 
-  ShieldCheck, 
-  Zap, 
-  TrendingUp, 
-  TrendingDown, 
-  Activity, 
-  RefreshCw, 
-  CheckCircle2, 
-  AlertTriangle, 
-  Flame, 
-  Sliders, 
-  BarChart3, 
-  Compass, 
-  Lock, 
-  ArrowRight, 
-  Clock, 
-  Cpu, 
+import { PortalPopover } from './PortalPopover';
+import {
+  ShieldCheck,
+  Zap,
+  TrendingUp,
+  TrendingDown,
+  Activity,
+  RefreshCw,
+  CheckCircle2,
+  AlertTriangle,
+  Sliders,
+  Compass,
+  Clock,
+  Cpu,
   Info,
-  ChevronRight,
   ChevronDown,
   ChevronUp,
   ShieldAlert,
-  Percent,
   Play,
   Check,
-  Target,
   XCircle,
-  FileText
+  FileText,
+  Minus,
+  Plus,
+  Lock,
+  Brain,
+  BarChart2,
+  Layers,
 } from 'lucide-react';
 
 interface OptionsStrategyEngineProps {
@@ -80,6 +93,8 @@ interface OptionsStrategyEngineProps {
   onPlaySound?: () => void;
   isExchangeHydrated?: boolean;
   appBootTimestamp?: number;
+  showPageHeader?: boolean;
+  sidebarCompact?: boolean;
 }
 
 export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React.memo(({
@@ -92,40 +107,49 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
   exchangeRate = 1,
   aiAnalysis,
   onRefreshAiAnalysis,
-  isAiLoading = false,
   isLiveApiAuthenticated = false,
-  onOpenSettings,
   sniperSignal,
   correlatedSignal,
   onPlaySound,
   isExchangeHydrated = true,
   appBootTimestamp,
+  showPageHeader = false,
+  sidebarCompact = false,
 }) => {
+  // Isolated LIVE-ready Options Lab mode (no forced PAPER lock; follows global tradingMode when API is connected)
+  const optionsLabMode: 'PAPER' | 'LIVE' =
+    tradingMode === 'LIVE' && isLiveApiAuthenticated ? 'LIVE' : 'PAPER';
   const isLiveUnverified = tradingMode === 'LIVE' && !isLiveApiAuthenticated;
+
+  const [isStrategyDropdownOpen, setIsStrategyDropdownOpen] = useState(false);
+  const [isUnderlyingDropdownOpen, setIsUnderlyingDropdownOpen] = useState(false);
+  const [isExpiryDropdownOpen, setIsExpiryDropdownOpen] = useState(false);
+  const strategyButtonRef = useRef<HTMLButtonElement | null>(null);
+  const underlyingButtonRef = useRef<HTMLButtonElement | null>(null);
+  const expiryButtonRef = useRef<HTMLButtonElement | null>(null);
 
   // Dynamically resolve live USD/INR exchange rate synchronized globally via shared PortfolioContext
   const portfolioTelemetry = usePortfolio();
   const {
-    defaultLotSize,
-    lotSizingMode,
-    maxRiskPerTradePct,
     globalLeverage,
-    maxLeverageCap,
     marginMode,
-    leverageSyncLocked,
-    setLotSizingMode,
     clampLeverage,
   } = useCapitalAllocation();
   const effectiveGlobalLeverage = clampLeverage(globalLeverage);
-  const { maSlopeData, lockedActiveSignal, signalValidity, refreshLockedSignal } = useAiMatrixCorrelation();
+  const {
+    maSlopeData,
+    lockedActiveSignal,
+    signalValidity,
+    refreshLockedSignal,
+    correlatedSignal: ctxCorrelatedSignal,
+  } = useAiMatrixCorrelation();
   const liveUsdInrRate = portfolioTelemetry.usdInrRate || resolveLiveUsdInrRate(markets, 85.0).rate;
-  const fxSource: 'DELTA_LIVE_FEED' = 'DELTA_LIVE_FEED';
 
   const controlState = useControlState();
   const optionsEngine = useOptionsStrategyEngine({
     markets,
     selectedSymbol,
-    tradingMode,
+    tradingMode: optionsLabMode,
     availableBalance: portfolioTelemetry.availableMargin || portfolioTelemetry.availableBalance,
     isLiveApiAuthenticated,
     isExchangeHydrated,
@@ -135,7 +159,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     aiAnalysis,
     onRefreshAiAnalysis,
     sniperSignal,
-    correlatedSignal,
+    correlatedSignal: correlatedSignal ?? ctxCorrelatedSignal,
     lockedActiveSignal,
     signalValidity,
     positions: portfolioTelemetry.positions,
@@ -152,7 +176,6 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     selectedStrategyName,
     setSelectedStrategyName,
     activePosition,
-    archivedPositions,
     hasPhantomLocalPosition,
     clearPhantomLocalPosition,
     allStrategies,
@@ -163,82 +186,94 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     closeStrategyPosition,
     generateLegsForStrategy,
     decorateLegsWithTpSl,
-    aiDirective,
-    applyAiRecommendedStrategy,
     isAutoPilotEnabled,
     setIsAutoPilotEnabled,
     isAutoPilotPaused,
     autoPilotPauseReason,
     autoPilotSubStatus,
-    autoCooldownRemaining,
-    postCloseCooldownRemaining,
-    isSinglePositionLocked,
-    autoPilotLockReason,
-    preTradeRiskChecks,
     sessionRealisedPnlUsd,
     standardExpiries,
     selectedExpiryCycle,
     setSelectedExpiryCycle,
     intradayMode,
-    setIntradayMode,
     signalOptionsCorrelation,
     applyCorrelatedIntradayStrategy,
-    deltaMarketStructure,
     intradayCalibration,
     liveOptionPositions,
     closeSingleOptionLeg,
     autoPilotGates,
-    resolvedStrategy,
     hasTimeframeConflict,
     conflictMessage,
     forceSpotDirection,
     setForceSpotDirection,
-    autoHandoffEnabled,
-    setAutoHandoffEnabled,
-    isRegimeHandoffActive,
-    cprStrengthRatio,
-    isCprStretched,
-    cpr4hWidthPct,
-    isWide4hCpr,
-    optionsSpreadSlotOccupied,
-    accountMarginUtilizationPct,
-    activeEngineMode,
     effectiveResolvedStrategy,
     executionLane,
     nextAutoScanSec,
-    equitySizingSummary,
     basketLots,
     autoBasketLots,
     isCustomBasketLots,
     setBasketLots,
     resetBasketLotsToAuto,
     netSpreadMarginPerLotUsd,
-    isBalancedOneToOne,
     liveAvailableEquityUsd,
     nearMissReason,
     regimeRouter,
-    regimeStatusLabel,
     maxNetDebitAllowedUsd,
     estimatedNetDebitUsd,
     utcDayTradesCount,
-    postSlCooldownBarsRemaining,
     institutionalSniperResult,
+    isNeutralThetaStrategy,
+    isRangeThetaCprApproved,
+    adx15mValue,
     isHardNoTradeBlocked,
     hardNoTradeReasons,
+    optionsLabCprRouting,
+    targetBasis,
+    setTargetBasis,
+    alternativeTargetValue,
+    setAlternativeTargetValue,
+    emergencyPolicy,
+    setEmergencyPolicy,
+    emergencyRiskEvaluation,
+    optionsLockSnapshot,
+    recoveryRequired,
+    isRecoveringExit,
+    retryRecoveryExit,
+    currentPayoffMetrics,
+    currentGreeksReport,
+    currentScenarioMatrix,
+    currentLiquidityReport,
+    optionsAnalytics,
+    optionsTradeDnaHistory,
+    aiAnalystReport,
+    isLoadingAiAnalyst,
+    runOptionsAiAnalysis,
+    accountTotalMarginUsedUsd,
+    accountTotalWalletEquityUsd,
   } = optionsEngine;
 
   const [isReportModalOpen, setIsReportModalOpen] = useState<boolean>(false);
 
-  // Global Options 0.50 Delta Auto-Roll + Range/Theta One-Click Route State
+  // Global Options 0.50 Delta Auto-Roll + Auto-Theta (ADX < 18) + Range/Theta One-Click Route State
   const {
     optionsAutoRollArmed,
     setOptionsAutoRollArmed,
+    autoThetaOptionsEnabled,
+    setAutoThetaOptionsEnabled,
     optionsDeltaRollThreshold,
+    optionsProfitTargetPct,
+    setOptionsProfitTargetPct,
     optionsRollCountByGroup,
     pendingOptionsLabRoute,
     clearPendingOptionsLabRoute,
   } = useGlobalTrading();
+  const [isCancellingOptionSl, setIsCancellingOptionSl] = useState<boolean>(false);
   const [activeRoutedSetup, setActiveRoutedSetup] = useState<RangeThetaOptionsRecommendation | null>(null);
+  const [liveIronCondorSetup, setLiveIronCondorSetup] = useState<LiveIronCondorSetup | null>(null);
+  const [liveDebitSpreadSetup, setLiveDebitSpreadSetup] = useState<LiveDebitSpreadSetup | null>(null);
+  const [isLoadingLiveChain, setIsLoadingLiveChain] = useState<boolean>(false);
+  const [liveChainError, setLiveChainError] = useState<string | null>(null);
+  const [manualCircuitBreakerOverride, setManualCircuitBreakerOverride] = useState<boolean>(false);
   const [liveGreeksBySymbol, setLiveGreeksBySymbol] = useState<
     Record<
       string,
@@ -249,23 +284,243 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
         theta: number;
         vega: number;
         markPrice: number;
+        bestBid?: number;
+        bestAsk?: number;
         iv: number;
       }
     >
   >({});
 
-  // Hydrate pre-filled Iron Condor / Short Straddle whenever user clicks [Route to Options Lab]
+  // Synced Options Auto-Pilot & 24/7 Auto-CPR Live state (backend checks optionsAutoPilotArmed || autoThetaOptionsEnabled)
+  const isOptionsAutoArmed = Boolean(
+    !isLiveUnverified && (isAutoPilotEnabled || autoThetaOptionsEnabled)
+  );
+
+  const handleToggleOptionsAutoPilot = useCallback(() => {
+    if (isLiveUnverified) return;
+    const nextArmed = !isOptionsAutoArmed;
+    if (nextArmed && (controlState.killSwitchActive || controlState.threeSlLocked)) {
+      setIsAutoPilotEnabled(true);
+      return;
+    }
+    setIsAutoPilotEnabled(nextArmed);
+    void setAutoThetaOptionsEnabled(nextArmed);
+  }, [
+    isLiveUnverified,
+    isOptionsAutoArmed,
+    controlState.killSwitchActive,
+    controlState.threeSlLocked,
+    setIsAutoPilotEnabled,
+    setAutoThetaOptionsEnabled,
+  ]);
+
+  const handleToggleAutoCprLive = useCallback(() => {
+    const nextVal = !autoThetaOptionsEnabled;
+    if (nextVal && (controlState.killSwitchActive || controlState.threeSlLocked)) {
+      setIsAutoPilotEnabled(true);
+      return;
+    }
+    void setAutoThetaOptionsEnabled(nextVal);
+    if (!isLiveUnverified) {
+      setIsAutoPilotEnabled(nextVal);
+    }
+  }, [
+    autoThetaOptionsEnabled,
+    isLiveUnverified,
+    controlState.killSwitchActive,
+    controlState.threeSlLocked,
+    setAutoThetaOptionsEnabled,
+    setIsAutoPilotEnabled,
+  ]);
+
+  // Auto-disable manual circuit breaker override whenever Auto-Pilot is turned ON
+  useEffect(() => {
+    if (isOptionsAutoArmed && manualCircuitBreakerOverride) {
+      setManualCircuitBreakerOverride(false);
+    }
+  }, [isOptionsAutoArmed, manualCircuitBreakerOverride]);
+
+  const effectiveHardNoTradeBlocked =
+    isHardNoTradeBlocked && !(manualCircuitBreakerOverride && !isOptionsAutoArmed);
+
+  const fetchLiveIronCondorChain = useCallback(
+    async (
+      underlyingInput?: 'BTC' | 'ETH',
+      preferredExpiryDdMmYy?: string,
+      equityOverrideUsd?: number,
+      spotOverride?: number,
+      strategyOverride?: OptionStrategyName
+    ) => {
+      const targetUnderlying = underlyingInput || mapPairToOptionsUnderlying(selectedSymbol);
+      const targetStrat = strategyOverride || selectedStrategyName;
+      setIsLoadingLiveChain(true);
+      setLiveChainError(null);
+      try {
+        const res = await fetch(
+          `/api/delta/options/chain?underlying=${encodeURIComponent(targetUnderlying)}`,
+          { cache: 'no-store' }
+        );
+        const json = await res.json();
+        if (!res.ok || json?.status !== 'success' || !Array.isArray(json?.tickers)) {
+          throw new Error(json?.error || 'Live option chain unavailable');
+        }
+        const equityUsd =
+          Number(equityOverrideUsd || 0) > 0
+            ? Number(equityOverrideUsd)
+            : Number(liveAvailableEquityUsd || 0);
+        const spotRef =
+          Number(json?.spotPrice || 0) > 0
+            ? Number(json.spotPrice)
+            : Number(spotOverride || optionsEngine.curMarket?.markPrice || 0);
+
+        if (targetStrat === 'Bull Call Spread' || targetStrat === 'Bear Put Spread') {
+          const debitSetup = selectLiveDebitSpreadFromChain({
+            tickers: json.tickers,
+            underlying: targetUnderlying,
+            strategyName: targetStrat,
+            preferredExpiryDdMmYy,
+            walletEquityUsd: equityUsd,
+            fallbackSpotPrice: spotRef,
+            maxBidAskSpreadPct: OPTIONS_LAB_CPR_THRESHOLDS.maxBidAskSpreadPct,
+          });
+          if (!debitSetup) {
+            setLiveDebitSpreadSetup(null);
+            throw new Error(
+              `No liquid ${targetUnderlying} ${targetStrat} strikes passing <= ${OPTIONS_LAB_CPR_THRESHOLDS.maxBidAskSpreadPct}% Bid-Ask Spread & >=2 DTE`
+            );
+          }
+          setLiveDebitSpreadSetup(debitSetup);
+          setBasketLots(debitSetup.lots);
+          return debitSetup;
+        }
+
+        const setup = selectLiveIronCondorFromChain({
+          tickers: json.tickers,
+          underlying: targetUnderlying,
+          preferredExpiryDdMmYy,
+          walletEquityUsd: equityUsd,
+          fallbackSpotPrice: spotRef,
+          r1: optionsLabCprRouting.r1,
+          s1: optionsLabCprRouting.s1,
+          maxBidAskSpreadPct: OPTIONS_LAB_CPR_THRESHOLDS.maxBidAskSpreadPct,
+        });
+        if (!setup) {
+          setLiveIronCondorSetup(null);
+          throw new Error(
+            `No liquid ${targetUnderlying} 4-leg Iron Condor wings passing <= ${OPTIONS_LAB_CPR_THRESHOLDS.maxBidAskSpreadPct}% Bid-Ask Spread & >=2 DTE`
+          );
+        }
+        setLiveIronCondorSetup(setup);
+        setBasketLots(setup.lots);
+        return setup;
+      } catch (err: any) {
+        setLiveChainError(err?.message || 'Failed to load live option chain');
+        return null;
+      } finally {
+        setIsLoadingLiveChain(false);
+      }
+    },
+    [
+      selectedSymbol,
+      selectedStrategyName,
+      liveAvailableEquityUsd,
+      optionsEngine.curMarket?.markPrice,
+      optionsLabCprRouting.r1,
+      optionsLabCprRouting.s1,
+      setBasketLots,
+    ]
+  );
+
+  const buildOptionLegsFromLiveIronCondor = useCallback(
+    (setup: LiveIronCondorSetup): OptionLeg[] => {
+      return setup.legs.map((leg, idx) => {
+        const entryPrem = leg.midPrice > 0 ? leg.midPrice : leg.limitPrice > 0 ? leg.limitPrice : leg.markPrice;
+        const markPrem = leg.midPrice > 0 ? leg.midPrice : leg.markPrice > 0 ? leg.markPrice : leg.limitPrice;
+        return {
+          id: `ic-live-${idx + 1}-${leg.symbol}`,
+          symbol: leg.symbol,
+          type: leg.optionType,
+          action: leg.action,
+          strike: leg.strike,
+          expiry: setup.expiryDisplay,
+          dte: Math.max(MIN_SAFE_OPTION_DTE_DAYS, selectedExpiryCycle?.dte ?? MIN_SAFE_OPTION_DTE_DAYS),
+          contracts: setup.lots,
+          contractValue: setup.contractMultiplier,
+          premiumEntry: entryPrem,
+          premiumCurrent: markPrem,
+          entryPremium: entryPrem,
+          markPremium: markPrem,
+          bestBid: leg.bestBid,
+          bestAsk: leg.bestAsk,
+          iv: 50,
+          delta: leg.delta,
+          gamma: 0,
+          theta: 0,
+          vega: 0,
+          pnlUsd: 0,
+        };
+      });
+    },
+    [selectedExpiryCycle?.dte]
+  );
+
+  const buildOptionLegsFromLiveDebitSpread = useCallback(
+    (setup: LiveDebitSpreadSetup): OptionLeg[] => {
+      return setup.legs.map((leg, idx) => {
+        const entryPrem = leg.midPrice > 0 ? leg.midPrice : leg.limitPrice > 0 ? leg.limitPrice : leg.markPrice;
+        const markPrem = leg.midPrice > 0 ? leg.midPrice : leg.markPrice > 0 ? leg.markPrice : leg.limitPrice;
+        return {
+          id: `ds-live-${idx + 1}-${leg.symbol}`,
+          symbol: leg.symbol,
+          type: leg.optionType,
+          action: leg.action,
+          strike: leg.strike,
+          expiry: setup.expiryDisplay,
+          dte: Math.max(MIN_SAFE_OPTION_DTE_DAYS, selectedExpiryCycle?.dte ?? MIN_SAFE_OPTION_DTE_DAYS),
+          contracts: setup.lots,
+          contractValue: setup.contractMultiplier,
+          premiumEntry: entryPrem,
+          premiumCurrent: markPrem,
+          entryPremium: entryPrem,
+          markPremium: markPrem,
+          bestBid: leg.bestBid,
+          bestAsk: leg.bestAsk,
+          iv: 50,
+          delta: leg.delta,
+          gamma: 0,
+          theta: 0,
+          vega: 0,
+          pnlUsd: 0,
+        };
+      });
+    },
+    [selectedExpiryCycle?.dte]
+  );
+
+  // Hydrate pre-filled 4-Leg Iron Condor & immediately fetch live Delta Exchange India option chain
   useEffect(() => {
     if (!pendingOptionsLabRoute) return;
     setActiveRoutedSetup(pendingOptionsLabRoute);
     if (onSelectSymbol && pendingOptionsLabRoute.underlyingPair && selectedSymbol !== pendingOptionsLabRoute.underlyingPair) {
       onSelectSymbol(pendingOptionsLabRoute.underlyingPair);
     }
-    setSelectedStrategyName(pendingOptionsLabRoute.strategyName);
-    setSelectedExpiryCycle(pendingOptionsLabRoute.expiryInfo);
+    setSelectedStrategyName('Iron Condor');
+    const routedDteSafe =
+      pendingOptionsLabRoute.expiryInfo &&
+      calculateExactDteDays(pendingOptionsLabRoute.expiryInfo.timestamp) >= MIN_SAFE_OPTION_DTE_DAYS;
+    setSelectedExpiryCycle(routedDteSafe ? pendingOptionsLabRoute.expiryInfo : getNextSafeMinDteExpiry());
     setBasketLots(pendingOptionsLabRoute.recommendedLots);
     setViewMode('PREVIEW');
     clearPendingOptionsLabRoute();
+    void fetchLiveIronCondorChain(
+      pendingOptionsLabRoute.underlying,
+      routedDteSafe ? pendingOptionsLabRoute.expiryDdMmYy : undefined,
+      liveAvailableEquityUsd > 0 ? liveAvailableEquityUsd : pendingOptionsLabRoute.walletEquityUsd,
+      (optionsEngine.curMarket?.markPrice || 0) > 0
+        ? optionsEngine.curMarket!.markPrice
+        : pendingOptionsLabRoute.spotPrice,
+      'Iron Condor'
+    );
   }, [
     pendingOptionsLabRoute,
     onSelectSymbol,
@@ -274,6 +529,54 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     setSelectedExpiryCycle,
     setBasketLots,
     clearPendingOptionsLabRoute,
+    fetchLiveIronCondorChain,
+    liveAvailableEquityUsd,
+    optionsEngine.curMarket?.markPrice,
+  ]);
+
+  // Auto-populate liquidity-filtered live Delta India option strikes for Iron Condor, Bull Call Spread, & Bear Put Spread
+  useEffect(() => {
+    if (activePosition?.status === 'ACTIVE') return;
+    const isLiveChainSupported =
+      selectedStrategyName === 'Iron Condor' ||
+      selectedStrategyName === 'Bull Call Spread' ||
+      selectedStrategyName === 'Bear Put Spread';
+    if (!isLiveChainSupported) return;
+    const expectedUnderlying = mapPairToOptionsUnderlying(selectedSymbol);
+
+    if (
+      selectedStrategyName === 'Iron Condor' &&
+      liveIronCondorSetup &&
+      liveIronCondorSetup.underlying === expectedUnderlying &&
+      Date.now() - liveIronCondorSetup.fetchedAt < 60_000
+    ) {
+      return;
+    }
+    if (
+      (selectedStrategyName === 'Bull Call Spread' || selectedStrategyName === 'Bear Put Spread') &&
+      liveDebitSpreadSetup &&
+      liveDebitSpreadSetup.underlying === expectedUnderlying &&
+      liveDebitSpreadSetup.strategyName === selectedStrategyName &&
+      Date.now() - liveDebitSpreadSetup.fetchedAt < 60_000
+    ) {
+      return;
+    }
+
+    void fetchLiveIronCondorChain(
+      expectedUnderlying,
+      activeRoutedSetup?.expiryDdMmYy,
+      undefined,
+      undefined,
+      selectedStrategyName
+    );
+  }, [
+    selectedStrategyName,
+    selectedSymbol,
+    activePosition?.status,
+    activeRoutedSetup?.expiryDdMmYy,
+    liveIronCondorSetup,
+    liveDebitSpreadSetup,
+    fetchLiveIronCondorChain,
   ]);
 
   // Poll live option Greeks (GET /api/delta/options/greeks) for every active option leg
@@ -319,15 +622,10 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     };
   }, [trackedOptionSymbolsKey]);
 
-  // ═══════════════════════════════════════════════════════════
   // VOICE ALERT SYNCHRONIZATION WITH ACTIVE CORRELATED STRATEGY
-  // Reads correlatedStrategyName directly from active engine state
-  // and announces specific directional spread (e.g. Bear Put Spread)
-  // ═══════════════════════════════════════════════════════════
-  const { announceOptionsStrategy, speakMessage } = useVoiceAlerts();
+  const { announceOptionsStrategy } = useVoiceAlerts();
 
   const correlatedStrategyName = signalOptionsCorrelation?.recommendedStrategy || intradayCalibration?.strategyName || selectedStrategyName;
-  const activeAnnouncedStrategy = intradayMode ? correlatedStrategyName : selectedStrategyName;
 
   const handleAnnounceDirectionalStrategy = useCallback(
     (customStrategyName?: OptionStrategyName) => {
@@ -359,23 +657,17 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
 
   const handleCloseActiveStrategy = () => {
     const activePos = !isLiveUnverified && activePosition && activePosition.status === 'ACTIVE' ? activePosition : null;
-    // 1. Calculate and bank the current net PnL
     const netRealisedUsd = +(activeUnrealisedUsd + activeRealisedUsd).toFixed(2);
-    
-    // 2. Wipe position state (Auto-Pilot stays armed and enters 15m cooldown)
+
     closeStrategyPosition();
     setOptionsPnl(0, sessionRealisedPnlUsd);
     setShowConfirmExitModal(false);
 
-    // 3. Audit Log Entry
     const logMessage = `[MANUAL_CLOSE] ${activePos?.strategyName || 'Options Strategy'} (${activePos?.legs?.length || 2} Legs) closed at market. Final Net Realized PnL: +$${netRealisedUsd.toFixed(2)} (≈ +₹${(netRealisedUsd * liveUsdInrRate).toFixed(2)}). Margins released.`;
-    onSendNotification("STRATEGY CLOSED", logMessage, "TRADE");
+    onSendNotification('STRATEGY CLOSED', logMessage, 'TRADE');
   };
 
-  // ═══════════════════════════════════════════════════════════
   // GLOBAL PNL SYNCHRONIZATION WITH PORTFOLIOCONTEXT
-  // Synchronizes open options spread unrealized PnL & closed payoffs to PortfolioContext.
-  // ═══════════════════════════════════════════════════════════
   useEffect(() => {
     if (isLiveUnverified) {
       setOptionsPnl(0, 0);
@@ -397,20 +689,24 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
   ]);
 
   const { reportActivePositionSource } = useLayoutPriority();
+  const isLiveOptionsActive = Boolean(
+    !isLiveUnverified && activePosition && activePosition.status === 'ACTIVE'
+  );
   useEffect(() => {
-    const isLiveActive = Boolean(!isLiveUnverified && activePosition && activePosition.status === 'ACTIVE');
-    reportActivePositionSource('options-lab', isLiveActive ? 1 : 0);
+    reportActivePositionSource('options-lab', isLiveOptionsActive ? 1 : 0);
+  }, [isLiveOptionsActive, reportActivePositionSource]);
+  useEffect(() => {
     return () => {
       reportActivePositionSource('options-lab', 0);
     };
-  }, [activePosition, isLiveUnverified, reportActivePositionSource]);
+  }, [reportActivePositionSource]);
 
-  const [activeCategoryFilter, setActiveCategoryFilter] = useState<OptionStrategyCategory | 'ALL'>('ALL');
   const [showExactOutputModal, setShowExactOutputModal] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<'ACTIVE' | 'PREVIEW'>('ACTIVE');
-  const [isStrategySelectorExpanded, setIsStrategySelectorExpanded] = useState<boolean>(false);
-  const [greeksViewMode, setGreeksViewMode] = useState<'BASIC' | 'GREEKS'>('BASIC');
   const [showConfirmExitModal, setShowConfirmExitModal] = useState<boolean>(false);
+  const [activeDiagnosticTab, setActiveDiagnosticTab] = useState<
+    'GREEKS' | 'LIQUIDITY' | 'DNA' | 'AI_ANALYST' | 'PREFLIGHT' | 'PRESETS' | 'AUDIT' | null
+  >(null);
 
   // Live market ticker with automatic pair resolution
   const curMarket = getMarketTicker(markets, selectedSymbol);
@@ -432,10 +728,6 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
 
   const selectedTemplate = allStrategies.find((s) => s.name === selectedStrategyName) || allStrategies[10];
 
-  const filteredStrategies = allStrategies.filter((s) => 
-    activeCategoryFilter === 'ALL' ? true : s.category === activeCategoryFilter
-  );
-
   const pos = !isLiveUnverified && activePosition && activePosition.status === 'ACTIVE' ? activePosition : null;
 
   // Synthesize position for selected strategy preview when in PREVIEW mode
@@ -451,7 +743,21 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     const effectiveExpiryForPreview = useRoutedOverride
       ? activeRoutedSetup!.expiryInfo
       : selectedExpiryCycle;
-    const rawLegs = generateLegsForStrategy
+    const useLiveChainIronCondor =
+      tmpl.name === 'Iron Condor' &&
+      Boolean(liveIronCondorSetup) &&
+      liveIronCondorSetup!.underlying === mapPairToOptionsUnderlying(selectedSymbol);
+    const useLiveChainDebitSpread =
+      (tmpl.name === 'Bull Call Spread' || tmpl.name === 'Bear Put Spread') &&
+      Boolean(liveDebitSpreadSetup) &&
+      liveDebitSpreadSetup!.underlying === mapPairToOptionsUnderlying(selectedSymbol) &&
+      liveDebitSpreadSetup!.strategyName === tmpl.name;
+
+    const rawLegs = useLiveChainIronCondor && liveIronCondorSetup
+      ? buildOptionLegsFromLiveIronCondor(liveIronCondorSetup)
+      : useLiveChainDebitSpread && liveDebitSpreadSetup
+      ? buildOptionLegsFromLiveDebitSpread(liveDebitSpreadSetup)
+      : generateLegsForStrategy
       ? generateLegsForStrategy(tmpl.name, curMarket.markPrice, effectiveExpiryForPreview)
           .slice(0, maxPreviewLegs)
           .map((l) => {
@@ -491,31 +797,63 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
       strategyName: tmpl.name,
       category: tmpl.category,
       symbol: selectedSymbol,
-      underlyingPrice: curMarket.markPrice,
-      entryUnderlyingPrice: curMarket.markPrice,
+      underlyingPrice:
+        useLiveChainIronCondor && liveIronCondorSetup
+          ? liveIronCondorSetup.spotPrice
+          : useLiveChainDebitSpread && liveDebitSpreadSetup
+          ? liveDebitSpreadSetup.spotPrice
+          : curMarket.markPrice,
+      entryUnderlyingPrice:
+        useLiveChainIronCondor && liveIronCondorSetup
+          ? liveIronCondorSetup.spotPrice
+          : useLiveChainDebitSpread && liveDebitSpreadSetup
+          ? liveDebitSpreadSetup.spotPrice
+          : curMarket.markPrice,
       marketOutlook: tmpl.marketOutlook,
       volatilityOutlook: tmpl.volatilityOutlook,
       confidence: 92,
       signalStrength: 'Strong',
-      lotSize: unifiedLots,
+      lotSize:
+        useLiveChainIronCondor && liveIronCondorSetup
+          ? liveIronCondorSetup.lots
+          : useLiveChainDebitSpread && liveDebitSpreadSetup
+          ? liveDebitSpreadSetup.lots
+          : unifiedLots,
       leverage: effectiveGlobalLeverage,
       marginMode,
-      maxProfitTargetPercent: tmpl.defaultMaxProfitTarget,
+      maxProfitTargetPercent: optionsProfitTargetPct,
       currentProfitPercent: 0,
-      netPremiumCollectedOrPaid: 0,
+      netPremiumCollectedOrPaid:
+        useLiveChainIronCondor && liveIronCondorSetup
+          ? liveIronCondorSetup.netCreditUsd
+          : useLiveChainDebitSpread && liveDebitSpreadSetup
+          ? -liveDebitSpreadSetup.netDebitUsd
+          : 0,
       unrealisedPnlUsd: 0,
       realisedPnlUsd: 0,
-      maxRiskUsd: 0,
-      maxProfitUsd: 0,
+      maxRiskUsd:
+        useLiveChainIronCondor && liveIronCondorSetup
+          ? liveIronCondorSetup.maxDefinedLossUsd
+          : useLiveChainDebitSpread && liveDebitSpreadSetup
+          ? liveDebitSpreadSetup.maxDefinedLossUsd
+          : 0,
+      maxProfitUsd:
+        useLiveChainIronCondor && liveIronCondorSetup
+          ? liveIronCondorSetup.netCreditUsd
+          : useLiveChainDebitSpread && liveDebitSpreadSetup
+          ? liveDebitSpreadSetup.maxProfitUsd
+          : 0,
       legs,
       greeks: pos?.greeks || {
-        netDelta: 0,
-        netGamma: 0,
-        netTheta: 0,
-        netVega: 0,
-        averageIv: 49.5,
-        thetaStatus: 'Neutral',
-        vegaStatus: 'Healthy',
+        netDelta: currentGreeksReport.netDelta ?? 0,
+        netGamma: currentGreeksReport.netGamma ?? 0,
+        netTheta: currentGreeksReport.netTheta ?? 0,
+        netVega: currentGreeksReport.netVega ?? 0,
+        averageIv: currentGreeksReport.averageIvPct ?? 0,
+        thetaStatus: currentGreeksReport.thetaStatus === 'Unavailable' ? 'Neutral' : currentGreeksReport.thetaStatus,
+        vegaStatus: currentGreeksReport.vegaStatus === 'Unavailable' ? 'Healthy' : currentGreeksReport.vegaStatus,
+        dataConfidence: currentGreeksReport.dataConfidence,
+        missingGreeksLegs: currentGreeksReport.missingGreeksLegs,
       },
       riskStatus: 'Normal',
       marginStatus: 'Safe',
@@ -523,2540 +861,2431 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
       expiryStatus: 'Healthy',
       openedAt: Date.now(),
       status: 'CLOSED_INTELLIGENCE',
-      aiVerdict: useRoutedOverride && activeRoutedSetup
-        ? `RANGE_THETA PRE-FILLED (${activeRoutedSetup.underlying} ${activeRoutedSetup.dteLabel} ${activeRoutedSetup.strategyName.toUpperCase()} · ${activeRoutedSetup.recommendedLots} LOTS ≤1% RISK) — Ready for one-click confirmation.`
-        : `STAGED STRUCTURE (${tmpl.name.toUpperCase()} · 1:1 BALANCED ${unifiedLots} CTS/LEG) — Awaiting Execution. Theoretical payoff figures activate once position is live.`,
+      aiVerdict: useLiveChainIronCondor && liveIronCondorSetup
+        ? `LIVE CHAIN 4-LEG IRON CONDOR (${liveIronCondorSetup.underlying} ${liveIronCondorSetup.expiryDdMmYy} · ${liveIronCondorSetup.lots} LOTS · Max Spread ${liveIronCondorSetup.maxLegSpreadPct}% · Net Credit $${liveIronCondorSetup.netCreditUsd.toFixed(2)}) — Ready for 2-Wave Maker Atomic deployment.`
+        : useLiveChainDebitSpread && liveDebitSpreadSetup
+        ? `LIVE CHAIN ${liveDebitSpreadSetup.strategyName.toUpperCase()} (${liveDebitSpreadSetup.underlying} ${liveDebitSpreadSetup.expiryDdMmYy} · ${liveDebitSpreadSetup.lots} LOTS · Max Spread ${liveDebitSpreadSetup.maxLegSpreadPct}% · Net Debit $${liveDebitSpreadSetup.netDebitUsd.toFixed(2)}) — Ready for 2-Wave Maker Atomic deployment.`
+        : `STAGED STRUCTURE (${tmpl.name.toUpperCase()} · 1:1 BALANCED ${unifiedLots} CTS/LEG) — Awaiting Execution.`,
     };
-  }, [selectedTemplate, generateLegsForStrategy, decorateLegsWithTpSl, viewMode === 'PREVIEW' ? curMarket.markPrice : 0, selectedSymbol, pos, selectedExpiryCycle, basketLots, effectiveGlobalLeverage, marginMode, activeRoutedSetup]);
+  }, [selectedTemplate, generateLegsForStrategy, decorateLegsWithTpSl, viewMode === 'PREVIEW' ? curMarket.markPrice : 0, selectedSymbol, pos, selectedExpiryCycle, basketLots, effectiveGlobalLeverage, marginMode, optionsProfitTargetPct, activeRoutedSetup, liveIronCondorSetup, liveDebitSpreadSetup, buildOptionLegsFromLiveIronCondor, buildOptionLegsFromLiveDebitSpread]);
 
-  const displayPosition = pos ? pos : previewPosition;
+  const displayPosition = useMemo(() => {
+    const base = pos && viewMode === 'ACTIVE' ? pos : previewPosition;
+    return {
+      ...base,
+      maxProfitTargetPercent: optionsProfitTargetPct,
+      targetBasis,
+      targetBasisValue: alternativeTargetValue,
+      usedMarginUsd: base.usedMarginUsd ?? estimatedNetDebitUsd,
+    };
+  }, [pos, viewMode, previewPosition, optionsProfitTargetPct, targetBasis, alternativeTargetValue, estimatedNetDebitUsd]);
+
+  const unifiedPayoffMetrics = useMemo<OptionsPayoffMetrics>(() => {
+    const legs = (displayPosition?.legs || []).map((l) => ({
+      id: l.id,
+      symbol: l.symbol,
+      type: l.type,
+      action: l.action,
+      strike: l.strike,
+      contracts: l.contracts,
+      contractValue:
+        Number(l.contractValue) > 0
+          ? Number(l.contractValue)
+          : /ETH/i.test(String(l.symbol || selectedSymbol))
+          ? 0.01
+          : 0.001,
+      entryPremium: Number(l.entryPremium ?? l.premiumEntry ?? l.markPremium ?? l.premiumCurrent ?? 0),
+      markPremium: Number(l.markPremium ?? l.premiumCurrent ?? l.entryPremium ?? l.premiumEntry ?? 0),
+      bestBid: l.bestBid,
+      bestAsk: l.bestAsk,
+      feePaidUsd: l.feesUsd,
+      pnlSource: l.pnlSource,
+    }));
+    return computeOptionsPayoffMetrics({
+      legs,
+      currentSpot: pos && viewMode === 'ACTIVE' ? (pos.underlyingPrice || curMarket.markPrice) : curMarket.markPrice,
+      targetPct: optionsProfitTargetPct,
+      targetBasis,
+      alternativeTargetValue,
+      marginRequiredUsd: pos?.usedMarginUsd ?? estimatedNetDebitUsd,
+      availableMarginUsd: liveAvailableEquityUsd,
+    });
+  }, [
+    displayPosition?.legs,
+    selectedSymbol,
+    pos,
+    viewMode,
+    curMarket.markPrice,
+    optionsProfitTargetPct,
+    targetBasis,
+    alternativeTargetValue,
+    estimatedNetDebitUsd,
+    liveAvailableEquityUsd,
+  ]);
+
+  const handleCancelLegacyOptionSl = useCallback(async () => {
+    if (isCancellingOptionSl) return;
+    setIsCancellingOptionSl(true);
+    try {
+      const creds = getStoredDeltaCredentials();
+      const legSymbols = (pos?.legs || [])
+        .map((l) => l.symbol)
+        .filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+      const res = await cancelLegacyDeltaOptionStopLosses(
+        {
+          mode: optionsLabMode,
+          ...(legSymbols.length > 0 ? { symbols: legSymbols } : {}),
+        },
+        creds
+      );
+      if (res.ok) {
+        const msg =
+          res.message ||
+          (res.cancelledCount > 0
+            ? `Cancelled ${res.cancelledCount} legacy option SL order(s) — SL: NONE enforced.`
+            : '0 legacy option SL orders found — SL: NONE verified.');
+        onSendNotification('Option SL Cleanup', msg, 'RISK');
+      } else {
+        onSendNotification('Option SL Cleanup Failed', res.error || 'Could not cancel legacy option SL orders.', 'RISK');
+      }
+    } finally {
+      setIsCancellingOptionSl(false);
+    }
+  }, [isCancellingOptionSl, pos, optionsLabMode, onSendNotification]);
 
   // Real-time INR-first PnL telemetry calculations (Zero Pre-Execution Projection when pos === null)
   const isStrategyActive = pos !== null && pos.legs && pos.legs.length > 0;
-  
+
   const rawActiveUnrealisedUsd = !isLiveUnverified && pos ? pos.unrealisedPnlUsd : 0;
   const rawActiveRealisedUsd = isLiveUnverified ? 0 : pos ? pos.realisedPnlUsd : sessionRealisedPnlUsd;
-  
+
   const activeUnrealisedUsd = isStrategyActive ? rawActiveUnrealisedUsd : 0;
   const activeRealisedUsd = isStrategyActive ? rawActiveRealisedUsd : (sessionRealisedPnlUsd || 0);
 
   const totalNetPnlUsd = +(activeUnrealisedUsd + activeRealisedUsd).toFixed(4);
-  const maxProfitUsdVal = !isLiveUnverified && pos ? pos.maxProfitUsd : 0;
   const maxRiskUsdVal = !isLiveUnverified && pos ? pos.maxRiskUsd : 0;
 
   const liveMtmFormatted = formatInrFirstPnl(activeUnrealisedUsd, liveUsdInrRate, { showPlusSign: true });
   const netPnlFormatted = formatInrFirstPnl(totalNetPnlUsd, liveUsdInrRate, { showPlusSign: true });
-  const unrealisedFormatted = formatInrFirstPnl(activeUnrealisedUsd, liveUsdInrRate, { showPlusSign: true });
   const activeFeesAndCashflowsUsd = !isLiveUnverified
     ? pos?.totalFeesAndCashflowsUsd ??
       optionsEngine.liveFeesAndCashflowsUsd ??
       portfolioTelemetry.totalFeesAndCashflowsUsd ??
       0
     : 0;
-  const cashflowsFormatted = formatInrFirstPnl(activeFeesAndCashflowsUsd, liveUsdInrRate, {
-    showPlusSign: true,
-    showApproxSymbol: false,
-  });
   const auditCashflowsFormatted = formatInrFirstPnl(
     portfolioTelemetry.totalFeesAndCashflowsUsd ?? activeFeesAndCashflowsUsd,
     liveUsdInrRate,
     { showPlusSign: true, showApproxSymbol: false }
   );
-  const realisedFormatted = formatInrFirstPnl(activeRealisedUsd, liveUsdInrRate, { showPlusSign: true });
-  const maxProfitFormatted = formatInrFirstPnl(maxProfitUsdVal, liveUsdInrRate, { showPlusSign: true });
-  const maxRiskFormatted = formatInrFirstPnl(-Math.abs(maxRiskUsdVal), liveUsdInrRate, { showPlusSign: true });
 
-  // Category badge colors
-  const getCategoryBadge = (cat: OptionStrategyCategory) => {
-    switch (cat) {
-      case 'DIRECTIONAL':
-        return 'bg-blue-950/80 border-blue-600/70 text-blue-300';
-      case 'INCOME':
-        return 'bg-emerald-950/80 border-emerald-600/70 text-emerald-300';
-      case 'VOL_SELLING':
-        return 'bg-purple-950/80 border-purple-600/70 text-purple-300';
-      case 'VOL_BUYING':
-        return 'bg-amber-950/80 border-amber-600/70 text-amber-300';
-      case 'ADVANCED':
-        return 'bg-cyan-950/80 border-cyan-600/70 text-cyan-300';
-      default:
-        return 'bg-slate-900 border-slate-700 text-slate-300';
+  const underlyingCode = mapPairToOptionsUnderlying(selectedSymbol);
+  const isLiveIronCondorPreview =
+    !(pos && viewMode === 'ACTIVE') &&
+    selectedStrategyName === 'Iron Condor' &&
+    Boolean(liveIronCondorSetup) &&
+    liveIronCondorSetup!.underlying === underlyingCode;
+  const isLiveDebitSpreadPreview =
+    !(pos && viewMode === 'ACTIVE') &&
+    (selectedStrategyName === 'Bull Call Spread' || selectedStrategyName === 'Bear Put Spread') &&
+    Boolean(liveDebitSpreadSetup) &&
+    liveDebitSpreadSetup!.underlying === underlyingCode &&
+    liveDebitSpreadSetup!.strategyName === selectedStrategyName;
+
+  const resolvedExpiryPolicy = useMemo(
+    () => optionsEngine.resolvedExpiryPolicy || resolveOptionsLabTargetExpiry(Date.now()),
+    [optionsEngine.resolvedExpiryPolicy, standardExpiries]
+  );
+
+  const isSingleStrategyLocked = Boolean(
+    optionsEngine.isSinglePositionLocked ||
+      (pos && pos.status === 'ACTIVE') ||
+      (liveOptionPositions && liveOptionPositions.length > 0)
+  );
+
+  // Default 0-DTE when >= 12h remain before today's 12:00 UTC settlement; automatically roll to 2-DTE when < 12h remain
+  const expiryOptions = useMemo(() => {
+    const targetExp = resolvedExpiryPolicy.expiry;
+    const raw = [
+      { label: resolvedExpiryPolicy.rolledTo2Dte ? '2-DTE' : '0-DTE', cycle: targetExp },
+      { label: 'Wk', cycle: standardExpiries.currentWeek },
+      { label: '2W', cycle: standardExpiries.nextWeek },
+      { label: 'Mo', cycle: standardExpiries.monthly },
+    ]
+      .filter((item): item is { label: string; cycle: OptionsExpiryInfo } => item.cycle !== null)
+      .filter((item) => isOptionsLabExpiryAllowed(item.cycle.timestamp));
+    return raw.filter((item, idx, arr) => arr.findIndex((other) => other.cycle.dateStr === item.cycle.dateStr) === idx);
+  }, [standardExpiries, resolvedExpiryPolicy]);
+
+  const isSelectedExpiryTooClose = useMemo(
+    () => !isOptionsLabExpiryAllowed(selectedExpiryCycle.timestamp),
+    [selectedExpiryCycle.timestamp]
+  );
+
+  const preFlightPassedCount = useMemo(() => {
+    if (!autoPilotGates) return 0;
+    return [
+      Boolean(autoPilotGates.freshSignal),
+      Boolean(autoPilotGates.convictionSynergy),
+      Boolean(autoPilotGates.trendAligned),
+      Boolean(autoPilotGates.zeroPositions),
+      Boolean(autoPilotGates.cooldownClear && autoPilotGates.equityMarginSafe),
+    ].filter(Boolean).length;
+  }, [autoPilotGates]);
+
+  const totalRollCount = useMemo(
+    () => Object.values(optionsRollCountByGroup || {}).reduce((acc, v) => acc + Number(v || 0), 0),
+    [optionsRollCountByGroup]
+  );
+
+  const strikeBounds = useMemo(() => {
+    const strikes = (displayPosition.legs || []).map((l) => Number(l.strike || 0)).filter((s) => s > 0);
+    if (strikes.length === 0) return null;
+    return { min: Math.min(...strikes), max: Math.max(...strikes) };
+  }, [displayPosition.legs]);
+
+  const handleDeployPrimaryStrategy = () => {
+    if (isSingleStrategyLocked) {
+      onSendNotification('Single Strategy Lock Active', OPTIONS_SINGLE_STRATEGY_LOCK_MSG, 'RISK');
+      return;
+    }
+    const targetExpiry = isSelectedExpiryTooClose ? resolvedExpiryPolicy.expiry : selectedExpiryCycle;
+    if (isSelectedExpiryTooClose) {
+      setSelectedExpiryCycle(targetExpiry);
+    }
+    if (selectedStrategyName === 'Iron Condor' && liveIronCondorSetup && liveIronCondorSetup.underlying === underlyingCode) {
+      const customLegs = buildOptionLegsFromLiveIronCondor(liveIronCondorSetup);
+      void executeStrategy('Iron Condor', 'MANUAL', {
+        legs: customLegs,
+        lots: liveIronCondorSetup.lots,
+        expiryInfo: targetExpiry,
+        maxRiskUsd: liveIronCondorSetup.maxDefinedLossUsd,
+        netCreditUsd: liveIronCondorSetup.netCreditUsd,
+      });
+    } else if (
+      (selectedStrategyName === 'Bull Call Spread' || selectedStrategyName === 'Bear Put Spread') &&
+      liveDebitSpreadSetup &&
+      liveDebitSpreadSetup.underlying === underlyingCode &&
+      liveDebitSpreadSetup.strategyName === selectedStrategyName
+    ) {
+      const customLegs = buildOptionLegsFromLiveDebitSpread(liveDebitSpreadSetup);
+      void executeStrategy(selectedStrategyName, 'MANUAL', {
+        legs: customLegs,
+        lots: liveDebitSpreadSetup.lots,
+        expiryInfo: targetExpiry,
+        maxRiskUsd: liveDebitSpreadSetup.maxDefinedLossUsd,
+      });
+    } else if (activeRoutedSetup && selectedStrategyName === 'Iron Condor') {
+      const safeExpiry = isOptionsLabExpiryAllowed(activeRoutedSetup.expiryInfo.timestamp)
+        ? activeRoutedSetup.expiryInfo
+        : resolvedExpiryPolicy.expiry;
+      void executeStrategy('Iron Condor', 'MANUAL', {
+        lots: activeRoutedSetup.recommendedLots,
+        expiryInfo: safeExpiry,
+      });
+    } else {
+      void executeStrategy(selectedStrategyName, 'MANUAL', { expiryInfo: targetExpiry });
+    }
+    if (activeRoutedSetup) {
+      setActiveRoutedSetup(null);
     }
   };
 
-  return (
-    <div className="flex flex-col gap-4 w-full min-w-0 max-w-full">
-      {/* TIER 3A: Macro-Options Synergy & Live Positions Audit (Collapsible) */}
-      <CollapsibleTierPanel
-        id="options-macro-synergy"
-        title="Macro-Options Synergy & Live Positions Audit"
-        tierLabel="TIER 3 · DIAGNOSTIC"
-        className="order-[80]"
-        bodyClassName="p-3.5 space-y-3"
-        icon={<Target className="w-4 h-4 text-cyan-400" />}
-        defaultExpandedWhenIdle={false}
-        summary={
-          <>
-            <span className="px-1.5 py-0.5 rounded bg-emerald-950/70 border border-emerald-500/30 text-emerald-300 font-bold">
-              BIAS: MODERATELY BULLISH (82%)
-            </span>
-            <span className="text-slate-600">·</span>
-            <span className="text-cyan-300 font-semibold">
-              {portfolioTelemetry.positions.length > 0
-                ? `${portfolioTelemetry.positions.length} Active (${liveOptionPositions?.length || 0} Opt Legs)`
-                : `0 Active · Margin ${currencyPrefix}${(portfolioTelemetry.availableMargin * exchangeRate).toFixed(2)}`}
-            </span>
-          </>
-        }
-        headerActions={
-          <button
-            type="button"
-            onClick={() => portfolioTelemetry.syncNow()}
-            disabled={portfolioTelemetry.isSyncingLive}
-            title="Sync Live Delta Exchange India Positions & Wallet Now"
-            className="btn-delta-sm btn-toggle-active"
-          >
-            <RefreshCw className={`w-3 h-3 ${portfolioTelemetry.isSyncingLive ? 'animate-spin' : ''}`} />
-            <span>Sync</span>
-          </button>
-        }
+  const hasPhantomWarning =
+    hasPhantomLocalPosition ||
+    (optionsLabMode === 'LIVE' &&
+      Boolean(pos) &&
+      portfolioTelemetry.positions.length === 0 &&
+      (liveOptionPositions?.length || 0) === 0 &&
+      Boolean(pos?.legs.some((l) => !l.orderId)));
+
+  const toggleDiagnosticTab = (
+    tab: 'GREEKS' | 'LIQUIDITY' | 'DNA' | 'AI_ANALYST' | 'PREFLIGHT' | 'PRESETS' | 'AUDIT'
+  ) => {
+    setActiveDiagnosticTab((prev) => (prev === tab ? null : tab));
+  };
+
+  if (sidebarCompact) {
+    const activeSpot =
+      pos && viewMode === 'ACTIVE'
+        ? pos.underlyingPrice || curMarket.markPrice
+        : curMarket.markPrice;
+    const isPosActive = Boolean(pos && viewMode === 'ACTIVE');
+
+    return (
+      <div
+        id="options-sidebar-compact"
+        className="w-full min-w-0 max-w-full space-y-3 overflow-x-hidden"
       >
-        {/* Global Macro Correlation Bar */}
-        <div className="rounded-xl bg-slate-950/70 border border-slate-800/80 p-3 flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono min-w-0 max-w-full">
-          <div className="flex flex-wrap gap-x-4 gap-y-1 min-w-0 max-w-full">
-            <span className="text-slate-400">DXY: <span className="text-white">104.25 (-0.32%)</span> · Risk-On Tailwinds</span>
-            <span className="text-slate-400">10Y Yield: <span className="text-white">4.38% (-2 bps)</span> · Neutral</span>
-            <span className="text-slate-400">S&P500: <span className="text-emerald-400">+0.45%</span> · Nasdaq: <span className="text-emerald-400">+0.62%</span></span>
-            <span className="text-slate-400">DVOL: <span className="text-white">54.2%</span> · IV/RV: <span className="text-rose-400">+5.6%</span></span>
-          </div>
-          <span className="badge-delta badge-delta-live whitespace-normal break-words">
-            GLOBAL BIAS: MODERATELY BULLISH (82% Alignment)
-          </span>
-        </div>
-
-        {/* Macro-Options Synergy Card & Live Positions Audit */}
-        <div className="rounded-xl bg-slate-950/70 border border-slate-800/80 p-3 flex items-center justify-between gap-3 flex-wrap min-w-0 max-w-full">
-        <div className="flex items-center gap-2.5 flex-wrap min-w-0 max-w-full">
-          <h3 className="panel-delta-title">
-            <Target className="w-4 h-4 text-cyan-400 shrink-0" />
-            <span>Macro-Options Synergy</span>
-          </h3>
-          <p className="text-xs text-slate-300 break-words min-w-0">
-            Correlation: <span className="text-emerald-400 font-bold">BTCUSDT BULLISH MOMENTUM (+1.82%)</span> aligned with <span className="text-cyan-300 font-semibold">Global Risk-On Tailwinds (DXY 104.25 -0.32%)</span>.
-          </p>
-        </div>
-        <div className="flex items-center gap-2 flex-wrap min-w-0 max-w-full">
-          <div className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-cyan-500/30 text-cyan-300 text-[11px] font-mono font-bold flex flex-col gap-0.5 min-w-0 max-w-full">
-            <div className="flex items-start gap-1.5 min-w-0">
-              <ShieldCheck className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
-              <span className="break-words min-w-0">
-                {portfolioTelemetry.positions.length > 0
-                  ? `LIVE POSITIONS AUDIT: ${portfolioTelemetry.positions.length} Active (${liveOptionPositions?.length || 0} Option Legs) · Val: ${currencyPrefix}${(portfolioTelemetry.openPositionValueUsd * exchangeRate).toFixed(2)} · Net UPNL: ${portfolioTelemetry.totalPortfolioUnrealizedPnlUsd > 0 ? '+' : portfolioTelemetry.totalPortfolioUnrealizedPnlUsd < 0 ? '-' : ''}₹${Math.abs(portfolioTelemetry.totalPortfolioUnrealizedPnlUsd * liveUsdInrRate).toFixed(2)} (${portfolioTelemetry.totalPortfolioUnrealizedPnlUsd > 0 ? '+' : portfolioTelemetry.totalPortfolioUnrealizedPnlUsd < 0 ? '-' : ''}$${Math.abs(portfolioTelemetry.totalPortfolioUnrealizedPnlUsd).toFixed(4)})`
-                  : `LIVE POSITIONS AUDIT: 0 Active Positions · Avail Margin: ${currencyPrefix}${(portfolioTelemetry.availableMargin * exchangeRate).toFixed(2)}`}
-              </span>
-            </div>
-            {portfolioTelemetry.positions.length > 0 && (
-              <div className="text-[10px] text-slate-400 pl-5 font-normal">
-                Cashflows &amp; Fees (incl. GST):{' '}
-                <span className={`${auditCashflowsFormatted.sentimentClass} font-semibold`}>
-                  {auditCashflowsFormatted.usdText} / {auditCashflowsFormatted.inrText}
-                </span>
-              </div>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => portfolioTelemetry.syncNow()}
-            disabled={portfolioTelemetry.isSyncingLive}
-            title="Sync Live Delta Exchange India Positions & Wallet Now (Auto-Polls Every 3s)"
-            className="btn-delta-sm btn-toggle-active"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${portfolioTelemetry.isSyncingLive ? 'animate-spin' : ''}`} />
-            <span>{portfolioTelemetry.isSyncingLive ? 'Syncing...' : 'Sync Now'}</span>
-          </button>
-          {(hasPhantomLocalPosition ||
-            (tradingMode === 'LIVE' &&
-              pos &&
-              portfolioTelemetry.positions.length === 0 &&
-              (liveOptionPositions?.length || 0) === 0 &&
-              pos.legs.some((l) => !l.orderId))) && (
-            <button
-              type="button"
-              onClick={() => clearPhantomLocalPosition()}
-              title="Local Options position has no verified Delta Exchange Order ID while LIVE POSITIONS AUDIT reports 0 active positions. Click to clear phantom local state."
-              className="btn-delta-sm btn-danger"
-            >
-              <AlertTriangle className="w-3.5 h-3.5" />
-              <span>Clear Phantom Position</span>
-            </button>
-          )}
-          </div>
-        </div>
-      </CollapsibleTierPanel>
-
-      {/* Critical Timeframe Conflict Banner (Always High Visibility right under Cockpit Header) */}
-      {hasTimeframeConflict && !forceSpotDirection && (
-        <div className="order-[12] p-3.5 rounded-xl bg-amber-950/80 border border-amber-500/50 text-amber-200 flex flex-wrap items-center justify-between gap-3 shadow-lg min-w-0 max-w-full">
-          <div className="flex items-center gap-2.5 min-w-[240px] flex-1">
-            <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 animate-bounce" />
-            <div className="min-w-0 flex-1">
-              <span className="font-extrabold block text-xs tracking-wide break-words">
-                {conflictMessage}
-              </span>
-              <span className="text-[11px] text-amber-300/95 font-mono break-words block">
-                Auto-Pilot is in GATE HOLD. Spot signal and Macro / 1H Higher-Timeframe bias are in conflict.
-              </span>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setForceSpotDirection(true)}
-            className="btn-delta btn-primary shrink-0"
-          >
-            Force Spot Direction
-          </button>
-        </div>
-      )}
-
-      {/* COCKPIT HEADER & TIER 1 LIVE TELEMETRY */}
-      <div className="order-[10] relative overflow-hidden panel-delta panel-delta-body border-cyan-500/40">
-        <div className="absolute -right-20 -top-20 h-64 w-64 rounded-full bg-cyan-500/10 blur-3xl pointer-events-none" />
-        <div className="absolute -left-20 -bottom-20 h-64 w-64 rounded-full bg-emerald-500/10 blur-3xl pointer-events-none" />
-
-        <div className="relative z-10 flex flex-col gap-4 min-w-0 max-w-full">
-          <div className="flex flex-col gap-3 border-b border-slate-800/80 pb-3.5 min-w-0 max-w-full">
-            {/* Row 1: Title & Live Telemetry Badges (full width, never crushed by toolbar) */}
-            <div className="flex items-start gap-3 w-full min-w-0">
-              <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-gradient-to-br from-cyan-500/20 to-blue-600/20 border border-cyan-500/40 text-cyan-400 shrink-0 mt-0.5">
-                <Sliders className="h-5 w-5 animate-pulse" />
-              </div>
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex flex-wrap items-center gap-2 min-w-0">
-                  <h2 className="text-sm font-extrabold uppercase tracking-wider text-slate-100 inline-flex flex-wrap items-center gap-1.5 leading-snug">
-                    <span>OPTIONS STRATEGY LAB</span>
-                    <span className="text-cyan-400">· {isAutoPilotEnabled ? 'AUTO-PILOT DISPATCH' : 'MANUAL STAGING'}</span>
-                  </h2>
-                  <span className="text-[11px] font-mono-numbers text-slate-400 tabular-nums">
-                    · Lev {effectiveGlobalLeverage}x ({marginMode}) · UTC {utcDayTradesCount}/3
-                    {postSlCooldownBarsRemaining > 0 ? ` · Cooldown ${postSlCooldownBarsRemaining}b` : ''}
-                  </span>
-                </div>
-                <div className={`text-[11px] font-mono-numbers leading-snug break-words tabular-nums ${
-                  regimeRouter?.isNoTrade ? 'text-amber-300 font-semibold' : 'text-slate-300'
-                }`}>
-                  {regimeStatusLabel ||
-                    (regimeRouter?.isNoTrade
-                      ? 'NO TRADE (CHOP / LOW VOLATILITY)'
-                      : `Defined-Risk Debit Spreads (${effectiveResolvedStrategy})`)}
-                  {' · '}
-                  <span className="text-slate-400">
-                    Max Net Debit ≤ 1% Equity (${maxNetDebitAllowedUsd.toFixed(2)}) · Est. ${estimatedNetDebitUsd.toFixed(2)} · 1.5x–2.2x Target · Auto-Close 4h Pre-Expiry
-                  </span>
-                </div>
-                {pos && pos.legs && pos.legs.length > 0 && (
-                  <div className="text-[11px] font-mono-numbers text-emerald-300 break-words tabular-nums">
-                    ACTIVE POSITION: {pos.strategyName} ({pos.legs.map((l) => `$${Number(l.strike || 0).toLocaleString()}${l.type === 'PUT' ? 'P' : 'C'}`).join(' / ')}) · Entry Spot ${pos.entryUnderlyingPrice.toLocaleString()}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Row 2: Dedicated Execution & Controls Toolbar */}
-            <div className="flex flex-wrap items-center gap-2 w-full min-w-0 pt-2.5 border-t border-slate-800/60">
-              {onSelectSymbol && (
-                <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-lg px-2.5 h-9">
-                  <span className="text-[11px] text-slate-400">Pair:</span>
-                  <select
-                    value={selectedSymbol}
-                    onChange={(e) => onSelectSymbol(e.target.value)}
-                    className="bg-transparent text-xs font-bold text-white font-mono-numbers focus:outline-none cursor-pointer"
-                  >
-                    {Object.keys(markets).map((sym) => (
-                      <option key={sym} value={sym} className="bg-slate-900 text-white">
-                        {sym} · ${(markets[sym]?.markPrice || 0).toLocaleString()}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <div className="flex items-center gap-1.5 rounded-lg bg-slate-900 border border-slate-800 px-2.5 h-9 text-xs font-mono-numbers">
-                <span className="text-slate-400">Spot:</span>
-                <span className={`font-bold transition-all duration-300 px-1.5 py-0.5 rounded border ${
-                  priceFlash === 'UP' 
-                    ? 'bg-emerald-950 border-emerald-500 text-emerald-400' 
-                    : priceFlash === 'DOWN' 
-                    ? 'bg-rose-950 border-rose-500 text-rose-400' 
-                    : 'bg-slate-950 border-slate-800 text-white'
-                }`}>
-                  ${livePrice.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                </span>
-              </div>
-
-              {/* Unified Strategy Lots (All Legs Equal 1:1) Stepper in Header */}
-              <div
-                className="flex items-center gap-1.5 rounded-lg bg-slate-900 border border-cyan-500/40 px-2.5 h-9 text-xs font-mono-numbers"
-                title={`Unified 1:1 Matched Basket Lots across all ${displayPosition.legs.length} legs (~$${netSpreadMarginPerLotUsd.toFixed(2)}/lot net spread margin · Auto=${autoBasketLots} lots)`}
-              >
-                <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300">
-                  Strategy Lots (All Legs Equal):
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setBasketLots((prev) => Math.max(1, prev - 1))}
-                  disabled={basketLots <= 1}
-                  className="h-6 w-6 rounded bg-slate-950 border border-slate-700 hover:border-cyan-400 text-cyan-300 font-bold flex items-center justify-center disabled:opacity-40 cursor-pointer"
-                  aria-label="Decrease Strategy Lots (All Legs Equal)"
-                >
-                  −
-                </button>
-                <input
-                  type="number"
-                  min={1}
-                  max={500}
-                  step={1}
-                  value={basketLots}
-                  onChange={(e) => {
-                    const parsed = parseInt(e.target.value, 10);
-                    if (Number.isFinite(parsed) && parsed >= 1) {
-                      setBasketLots(parsed);
-                    }
-                  }}
-                  aria-label="Strategy Lots (All Legs Equal)"
-                  className="w-12 h-6 rounded bg-slate-950 border border-slate-700 text-center text-xs font-extrabold text-emerald-300 focus:outline-none focus:border-cyan-400 tabular-nums"
-                />
-                <button
-                  type="button"
-                  onClick={() => setBasketLots((prev) => Math.min(500, prev + 1))}
-                  className="h-6 w-6 rounded bg-slate-950 border border-slate-700 hover:border-cyan-400 text-cyan-300 font-bold flex items-center justify-center cursor-pointer"
-                  aria-label="Increase Strategy Lots (All Legs Equal)"
-                >
-                  +
-                </button>
-                <span className="px-1.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/50 text-[10px] font-extrabold text-emerald-300">
-                  1:1
-                </span>
-                {isCustomBasketLots && (
-                  <button
-                    type="button"
-                    onClick={resetBasketLotsToAuto}
-                    title={`Reset to auto-calculated basket lots (${autoBasketLots} lots)`}
-                    className="px-1.5 py-0.5 rounded bg-cyan-950 border border-cyan-600/60 text-[9px] font-bold text-cyan-300 hover:bg-cyan-900 cursor-pointer"
-                  >
-                    AUTO ({autoBasketLots})
-                  </button>
-                )}
-              </div>
-
-              {/* Auto-Pilot [ON / OFF] Toggle Switch (matching Sniper Scalper) */}
-              <div
-                className="flex flex-wrap items-center gap-2 px-3 min-h-9 py-1 bg-slate-900 border border-slate-800 rounded-lg font-mono-numbers max-w-full"
-                title={
-                  isLiveUnverified
-                    ? 'Connect Delta Exchange API Keys in Settings to trade live'
-                    : 'Auto-Pilot Options Strategy Execution (23-Module AI Command Center · ≥75% Conviction · 60s Cooldown)'
-                }
-              >
-                <span className="text-[11px] text-slate-300 font-sans font-medium">Auto-Pilot:</span>
-                <button
-                  type="button"
-                  onClick={() => setIsAutoPilotEnabled(!isAutoPilotEnabled)}
-                  disabled={isLiveUnverified}
-                  title={
-                    isLiveUnverified
-                      ? 'Connect Delta Exchange API Keys in Settings to trade live'
-                      : 'Toggle Options Strategy Lab Auto-Pilot [ON / OFF]'
-                  }
-                  className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                    isLiveUnverified
-                      ? 'bg-slate-800 opacity-50 cursor-not-allowed'
-                      : isAutoPilotEnabled
-                      ? 'bg-emerald-500 cursor-pointer'
-                      : 'bg-slate-700 cursor-pointer'
-                  }`}
-                >
-                  <span
-                    className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
-                      isAutoPilotEnabled && !isLiveUnverified ? 'translate-x-4' : 'translate-x-0'
-                    }`}
-                  />
-                </button>
-                <span className={`badge-delta ${
-                  isLiveUnverified
-                    ? 'badge-delta-paper'
-                    : !isAutoPilotEnabled
-                    ? 'badge-delta-standby'
-                    : 'badge-delta-live'
-                }`}>
-                  {isLiveUnverified
-                    ? 'KEYS REQ'
-                    : !isAutoPilotEnabled
-                    ? 'OFF'
-                    : autoPilotSubStatus || 'ARMED'}
-                </span>
-                {(isAutoPilotEnabled || isSinglePositionLocked || Boolean(autoPilotLockReason)) && !isLiveUnverified && (
-                  <span
-                    className={`badge-delta ${
-                      !isAutoPilotEnabled
-                        ? 'badge-delta-standby'
-                        : isAutoPilotPaused
-                        ? 'badge-delta-warning'
-                        : 'badge-delta-live'
-                    }`}
-                    title={autoPilotPauseReason || 'All 5 Pre-Trade Gates Passed — Execution Ready'}
-                  >
-                    {isAutoPilotEnabled && (
-                      <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isAutoPilotPaused ? 'bg-amber-400 animate-pulse' : 'bg-emerald-400 animate-ping'}`} />
-                    )}
-                    <span>
-                      {!isAutoPilotEnabled
-                        ? (autoPilotLockReason || 'MANUAL STAGING')
-                        : isAutoPilotPaused
-                        ? (autoPilotPauseReason || 'ARMED (WAITING FOR FRESH SIGNAL)')
-                        : 'ARMED · READY (1/1 MAX)'}
-                    </span>
-                  </span>
-                )}
-              </div>
-
-              <div
-                className="flex items-center gap-2 px-3 h-9 bg-slate-900 border border-slate-800 rounded-lg font-mono-numbers"
-                title="Smart Regime Auto-Handoff: Automatically routes high volatility / Wide CPR (>= 80th percentile) trends to Options Debit Spreads"
-              >
-                <span className="text-[11px] text-slate-300 font-sans font-medium">Auto-Handoff:</span>
-                <button
-                  type="button"
-                  onClick={() => setAutoHandoffEnabled(!autoHandoffEnabled)}
-                  className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                    autoHandoffEnabled ? 'bg-cyan-500 cursor-pointer' : 'bg-slate-700 cursor-pointer'
-                  }`}
-                >
-                  <span
-                    className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
-                      autoHandoffEnabled ? 'translate-x-4' : 'translate-x-0'
-                    }`}
-                  />
-                </button>
-                <span className={`text-[11px] font-bold ${autoHandoffEnabled ? 'text-cyan-300' : 'text-slate-500'}`}>
-                  {autoHandoffEnabled ? 'ARMED' : 'OFF'}
-                </span>
-              </div>
-
-              {/* Automated 0.50 Delta Auto-Roll Toggle (Persisted to ~/.deltaai-data/config.json) */}
-              <div
-                className={`flex items-center gap-2 px-3 h-9 rounded-lg border font-mono-numbers transition ${
-                  optionsAutoRollArmed
-                    ? 'bg-emerald-950/35 border-emerald-500/45'
-                    : 'bg-slate-900 border-slate-800'
-                }`}
-                title={`Headless Server 0.50 Delta Auto-Roll: Automatically buys back tested short option legs (|Δ| >= ${optionsDeltaRollThreshold.toFixed(2)}) via reduce_only and rolls to ~0.25 Δ OTM without breaching Iron Condor wings (max 2 rolls per position)`}
-              >
-                <span className="text-[11px] text-slate-200 font-sans font-semibold">
-                  AUTO-ROLL @ {optionsDeltaRollThreshold.toFixed(2)} Δ:
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void setOptionsAutoRollArmed(!optionsAutoRollArmed)}
-                  className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                    optionsAutoRollArmed ? 'bg-emerald-500 cursor-pointer' : 'bg-slate-700 cursor-pointer'
-                  }`}
-                >
-                  <span
-                    className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
-                      optionsAutoRollArmed ? 'translate-x-4' : 'translate-x-0'
-                    }`}
-                  />
-                </button>
-                <span className={`text-[11px] font-bold ${optionsAutoRollArmed ? 'text-emerald-300' : 'text-slate-500'}`}>
-                  {optionsAutoRollArmed ? 'ARMED' : 'OFF'}
-                </span>
-                {Object.keys(optionsRollCountByGroup || {}).length > 0 && (
-                  <span className="px-1.5 py-0.5 rounded bg-slate-800/90 border border-slate-700 text-[9.5px] text-cyan-300 font-mono">
-                    Rolls: {Object.values(optionsRollCountByGroup).reduce((acc, v) => acc + Number(v || 0), 0)}/2
-                  </span>
-                )}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setShowExactOutputModal(true)}
-                className="btn-delta btn-secondary"
-              >
-                <Info className="h-3.5 w-3.5 text-cyan-400" />
-                <span>Strategy Spec</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setIsReportModalOpen(true)}
-                className="btn-delta btn-secondary"
-                title="View Institutional Intraday Sniper Strategy & Confluence Report"
-              >
-                <FileText className="h-3.5 w-3.5 text-cyan-400" />
-                <span>Strategy Report</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Pre-Filled Range/Theta Regime Setup Banner (One-Click Confirmation) */}
-          {activeRoutedSetup && (
-            <div className="p-3 rounded-xl bg-amber-950/35 border border-amber-500/45 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="space-y-1 min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold text-[10px] uppercase tracking-wider">
-                    RANGE_THETA PRE-FILLED
-                  </span>
-                  <span className="font-bold text-white">
-                    {activeRoutedSetup.underlying} {activeRoutedSetup.dteLabel} {activeRoutedSetup.strategyName}
-                  </span>
-                  <span className="font-mono text-[11px] text-cyan-300">
-                    ({activeRoutedSetup.expiryDdMmYy} · {activeRoutedSetup.recommendedLots} lot{activeRoutedSetup.recommendedLots > 1 ? 's' : ''} · ≤1% risk)
-                  </span>
-                  {activeRoutedSetup.deltaRollThreshold > 0 && (
-                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-mono text-[10px] font-bold">
-                      {activeRoutedSetup.deltaRollThreshold.toFixed(2)} Δ Roll Armed
-                    </span>
-                  )}
-                </div>
-                <div className="font-mono text-[11px] text-slate-300">
-                  {activeRoutedSetup.strategyName === 'Iron Condor'
-                    ? `Short Put $${activeRoutedSetup.shortPutStrike.toLocaleString()} / Long Put $${(activeRoutedSetup.longPutStrike || 0).toLocaleString()} · Short Call $${activeRoutedSetup.shortCallStrike.toLocaleString()} / Long Call $${(activeRoutedSetup.longCallStrike || 0).toLocaleString()}`
-                    : `Short ATM Put $${activeRoutedSetup.shortPutStrike.toLocaleString()} + Short ATM Call $${activeRoutedSetup.shortCallStrike.toLocaleString()}`}
-                  {' · '}
-                  <span className="text-amber-200">{activeRoutedSetup.rationale}</span>
-                </div>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  disabled={isExecuting}
-                  onClick={() => {
-                    executeStrategy(activeRoutedSetup.strategyName, 'MANUAL');
-                    setActiveRoutedSetup(null);
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-[11px] inline-flex items-center gap-1.5 transition cursor-pointer shadow-sm shadow-emerald-500/20"
-                >
-                  <Play className="w-3.5 h-3.5" />
-                  <span>Confirm &amp; Execute {activeRoutedSetup.strategyName}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveRoutedSetup(null)}
-                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold transition cursor-pointer"
-                >
-                  Dismiss
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Institutional Sniper Confluence & Hard Filter Status Banner */}
-          <div className="flex flex-col gap-2 p-3 rounded-xl bg-slate-900/90 border border-slate-800 text-xs font-mono-numbers">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <div className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-cyan-950/80 border border-cyan-500/50 text-cyan-300 font-bold">
-                  <span>CONFLUENCE:</span>
-                  <span className="text-white text-xs">{institutionalSniperResult?.confluence?.totalScore ?? '—'}/16</span>
-                </div>
-                <span className={`px-2 py-0.5 rounded border font-extrabold text-[10px] ${
-                  institutionalSniperResult?.confluence?.grade === 'A+'
-                    ? 'bg-emerald-950 border-emerald-400 text-emerald-300'
-                    : institutionalSniperResult?.confluence?.grade === 'A'
-                    ? 'bg-cyan-950 border-cyan-400 text-cyan-300'
-                    : institutionalSniperResult?.confluence?.grade === 'B'
-                    ? 'bg-amber-950 border-amber-400 text-amber-300'
-                    : 'bg-rose-950 border-rose-400 text-rose-300'
-                }`}>
-                  GRADE {institutionalSniperResult?.confluence?.grade || 'STANDBY'}
-                </span>
-                <span className="text-slate-400 text-[11px]">
-                  {institutionalSniperResult?.dailyCpr?.widthRegime || 'NORMAL'} CPR ({(institutionalSniperResult?.dailyCpr?.widthPct || 0).toFixed(2)}%) · Bias: {institutionalSniperResult?.marketStructure4H || 'NEUTRAL'}
-                </span>
-              </div>
-
-              {isHardNoTradeBlocked ? (
-                <span className="px-2 py-0.5 rounded bg-rose-950/90 border border-rose-500/80 text-rose-300 font-bold flex items-center gap-1 text-[10px]">
-                  <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
-                  NO TRADE — HARD FILTER ACTIVE
-                </span>
-              ) : (
-                <span className="px-2 py-0.5 rounded bg-emerald-950/80 border border-emerald-500/60 text-emerald-300 font-bold flex items-center gap-1 text-[10px]">
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                  FILTERS CLEARED (SCORE ≥ 10/16)
-                </span>
-              )}
-            </div>
-
-            {isHardNoTradeBlocked && hardNoTradeReasons.length > 0 && (
-              <div className="p-2.5 rounded-lg bg-rose-950/70 border border-rose-500/60 text-rose-200 text-[11px] flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                <div>
-                  <strong className="text-rose-100 uppercase tracking-wide block">Options Execution Locked by Institutional Sniper Circuit Breaker:</strong>
-                  <div className="text-[10.5px] text-rose-300/90 space-y-0.5 mt-0.5">
-                    {hardNoTradeReasons.map((reason, idx) => (
-                      <div key={idx}>• {reason}</div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {isRegimeHandoffActive && (
-            <div className="p-3.5 rounded-xl bg-cyan-950/50 border border-cyan-500/40 text-cyan-200 flex items-center justify-between gap-3 flex-wrap">
-              <div className="flex items-center gap-2.5">
-                <Zap className="w-5 h-5 text-cyan-400 shrink-0" />
-                <div>
-                  <span className="font-extrabold block text-xs tracking-wide text-cyan-300">
-                    UNIFIED REGIME ROUTER: High Vol / Wide CPR (P{Math.round(regimeRouter?.cprPercentile ?? 80)}) → {effectiveResolvedStrategy}
-                  </span>
-                  <span className="text-[11px] text-cyan-200/90 font-mono-numbers tabular-nums">
-                    ~0.50–0.55 Long + ~0.25–0.30 Short Delta · Max Net Debit ≤ 1% Equity (${maxNetDebitAllowedUsd.toFixed(2)}) · 1.5x–2.2x Debit Ladder · Auto-Close 4h Pre-Expiry
-                  </span>
-                </div>
-              </div>
-              <span className="text-[11px] font-mono-numbers font-bold text-cyan-300 tabular-nums">
-                Slot: {optionsSpreadSlotOccupied ? '1/1 Active' : '0/1 Ready'}
-              </span>
-            </div>
-          )}
-
-          {/* Pre-Flight Analysis Checklist (Tier 3 Collapsible when Auto-Pilot is Armed) */}
-          {isAutoPilotEnabled && !isLiveUnverified && autoPilotGates && (
-            <CollapsibleTierPanel
-              id="options-preflight-checklist"
-              title="Pre-Flight Analysis Checklist"
-              tierLabel="TIER 3 · PRE-FLIGHT"
-              className="order-5"
-              icon={<Cpu className="w-4 h-4 text-cyan-400" />}
-              accentClass="border-cyan-500/35"
-              bodyClassName="p-3.5 font-mono-numbers"
-              defaultExpandedWhenIdle={!pos}
-              summary={
-                <>
-                  <span className={autoPilotGates.allPassed ? 'text-emerald-400 font-bold' : 'text-amber-300 font-bold'}>
-                    {autoPilotGates.allPassed ? 'GATES READY' : 'GATE HOLD'}
-                  </span>
-                  <span className="text-slate-600">·</span>
-                  <span>{effectiveResolvedStrategy}</span>
-                  <span className="text-slate-600">·</span>
-                  <span>Scan: {nextAutoScanSec}s</span>
-                  <span className="text-slate-600">·</span>
-                  <span>Debit ≤ 1%: ${estimatedNetDebitUsd.toFixed(2)}/${maxNetDebitAllowedUsd.toFixed(2)}</span>
-                </>
-              }
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 mb-2.5 border-b border-slate-800 text-xs font-bold text-cyan-300">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Cpu className="w-4 h-4 text-cyan-400" />
-                  <span>Pre-Flight Analysis Checklist</span>
-                  <span className="text-[11px] font-normal text-slate-400 tabular-nums">
-                    · {regimeRouter?.isNoTrade ? 'NO TRADE (CHOP / LOW VOLATILITY)' : effectiveResolvedStrategy} · UTC {utcDayTradesCount}/3
-                  </span>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 text-[10px] tabular-nums">
-                  <span className="text-slate-400">Next Scan: {nextAutoScanSec}s</span>
-                  <span className="text-slate-600">·</span>
-                  <span className="text-cyan-300">CPR P{Math.round(regimeRouter?.cprPercentile ?? 50)} ({regimeRouter?.cprWidthPct?.toFixed(2) ?? '0.00'}%)</span>
-                  <span className="text-slate-600">·</span>
-                  <span className={autoPilotGates.allPassed ? 'text-emerald-400 font-extrabold flex items-center gap-1' : 'text-amber-400 font-semibold flex items-center gap-1'}>
-                    {autoPilotGates.allPassed ? <CheckCircle2 className="w-4 h-4 text-emerald-400" /> : <AlertTriangle className="w-4 h-4 text-amber-400" />}
-                    {autoPilotGates.allPassed ? 'ALL GATES PASSED' : autoPilotGates.isAnalyzingAutoPilot ? 'SCANNING...' : 'GATE HOLD'}
-                  </span>
-                </div>
-              </div>
-              <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5 text-xs">
-                <div className={`p-2.5 rounded-lg border ${autoPilotGates.freshSignal ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-300' : 'bg-slate-900 border-slate-800 text-slate-400'}`}>
-                  <span className="text-[10px] text-slate-400 block uppercase">1. Fresh Signal ({nextAutoScanSec}s)</span>
-                  <span className="font-bold flex items-center gap-1.5 mt-1 text-[11px]">
-                    {autoPilotGates.isAnalyzingAutoPilot ? <Clock className="w-3.5 h-3.5 animate-spin text-amber-400" /> : autoPilotGates.freshSignal ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <XCircle className="w-3.5 h-3.5 text-rose-400" />}
-                    {autoPilotGates.isAnalyzingAutoPilot ? 'Scanning...' : autoPilotGates.freshSignal ? 'Fresh ✓' : 'Refreshing / Wait'}
-                  </span>
-                </div>
-
-                <div className={`p-2.5 rounded-lg border ${autoPilotGates.convictionSynergy ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-300' : 'bg-slate-900 border-slate-800 text-slate-400'}`}>
-                  <span className="text-[10px] text-slate-400 block uppercase">2. Conviction ≥{autoPilotGates.requiredConviction || 78}%</span>
-                  <span className="font-bold flex items-center gap-1.5 mt-1 text-[11px]">
-                    {autoPilotGates.convictionSynergy ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <XCircle className="w-3.5 h-3.5 text-rose-400" />}
-                    {signalOptionsCorrelation?.convictionPct || 0}% ({signalOptionsCorrelation?.synergyScore || 0}% Syn)
-                  </span>
-                </div>
-
-                <div className={`p-2.5 rounded-lg border ${autoPilotGates.trendAligned ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-300' : 'bg-slate-900 border-slate-800 text-slate-400'}`}>
-                  <span className="text-[10px] text-slate-400 block uppercase">3. Regime / Trend</span>
-                  <span className="font-bold flex items-center gap-1.5 mt-1 text-[11px]">
-                    {autoPilotGates.trendAligned ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <XCircle className="w-3.5 h-3.5 text-rose-400" />}
-                    {executionLane === 'NEUTRAL_THETA_HARVEST'
-                      ? 'Theta Neutral ✓'
-                      : autoPilotGates.trendAligned
-                      ? 'Aligned ✓'
-                      : 'Misaligned'}
-                  </span>
-                </div>
-
-                <div className={`p-2.5 rounded-lg border ${autoPilotGates.zeroPositions ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-300' : 'bg-slate-900 border-slate-800 text-slate-400'}`}>
-                  <span className="text-[10px] text-slate-400 block uppercase">4. Zero Positions</span>
-                  <span className="font-bold flex items-center gap-1.5 mt-1 text-[11px]">
-                    {autoPilotGates.zeroPositions ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <XCircle className="w-3.5 h-3.5 text-rose-400" />}
-                    {autoPilotGates.zeroPositions ? '0 Open ✓' : 'Position Active'}
-                  </span>
-                </div>
-
-                <div className={`p-2.5 rounded-lg border ${(autoPilotGates.cooldownClear && autoPilotGates.equityMarginSafe) ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-300' : 'bg-slate-900 border-slate-800 text-slate-400'}`}>
-                  <span className="text-[10px] text-slate-400 block uppercase">5. Cooldown & 35% Cap</span>
-                  <span className="font-bold flex items-center gap-1.5 mt-1 text-[11px]">
-                    {(autoPilotGates.cooldownClear && autoPilotGates.equityMarginSafe) ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <XCircle className="w-3.5 h-3.5 text-rose-400" />}
-                    {!autoPilotGates.cooldownClear ? 'In Cooldown' : autoPilotGates.equityMarginSafe ? 'Ready ✓' : 'Margin Low'}
-                  </span>
-                </div>
-              </div>
-              {nearMissReason && !autoPilotGates.allPassed && (
-                <div className="mt-2 pt-2 border-t border-slate-800/80 text-[10px] text-amber-300/90 flex items-center justify-between gap-2">
-                  <span>Near-Miss Telemetry: {nearMissReason}</span>
-                  <span className="text-slate-400">Strategy: {effectiveResolvedStrategy}</span>
-                </div>
-              )}
-            </CollapsibleTierPanel>
-          )}
-
-          {/* ═══════════════════════════════════════════════════════════
-              DEDICATED REAL-TIME OPTIONS PnL TELEMETRY CARD (INR-FIRST)
-              Primary PnL in bold green/red Indian Rupees (₹) + secondary USD (≈ $...)
-              ═══════════════════════════════════════════════════════════ */}
-          <div className="rounded-xl border-2 border-emerald-500/50 bg-gradient-to-r from-[#060d17] via-[#091322] to-[#060d17] p-4 shadow-xl font-mono-numbers">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5 mb-3">
-              <div className="flex items-center gap-2">
-                <span className="h-2.5 w-2.5 rounded-full bg-emerald-400 animate-ping" />
-                <span className="text-xs font-extrabold uppercase tracking-wider text-white">
-                  REAL-TIME OPTIONS STRATEGY PnL TELEMETRY (USD-FIRST)
-                </span>
-                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-950/90 border border-emerald-700 text-emerald-300">
-                  $ USD PRIMARY · ₹ INR EQUIVALENT
-                </span>
-              </div>
-              <div className="flex items-center gap-2 text-[10px]">
-                <span className="px-2 py-0.5 rounded bg-cyan-950/90 border border-cyan-700/80 text-cyan-300 font-bold">
-                  LIVE USD/INR: ₹{liveUsdInrRate.toFixed(2)} ({fxSource === 'DELTA_LIVE_FEED' ? 'DELTA INDIA LIVE FEED' : 'ACTIVE FX RATE'})
-                </span>
-                {pos && (
-                  <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300 font-semibold">
-                    {pos.strategyName} ({pos.legs.map((l) => `$${Number(l.strike || 0).toLocaleString()}${l.type === 'PUT' ? 'P' : 'C'}`).join(' / ')}) · {pos.legs.length} Legs
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
-              {/* 1. Total Net Strategy PnL */}
-              <div className="rounded-lg bg-slate-950/90 border border-slate-800 p-3">
-                <div className="flex items-center justify-between text-[10px] text-slate-400 uppercase">
-                  <span>Live MTM</span>
-                  <div className="flex items-center gap-2">
-                    <span className="text-cyan-400 font-bold">LIVE MTM</span>
-                    {pos && (
-                      <button
-                        type="button"
-                        onClick={() => setShowConfirmExitModal(true)}
-                        className="btn-delta-sm btn-danger"
-                      >
-                        ✕ Close
-                      </button>
-                    )}
-                  </div>
-                </div>
-                <div className="flex items-baseline gap-1.5 mt-1 font-mono-numbers">
-                  <span className={`text-lg font-extrabold tracking-tight ${liveMtmFormatted.sentimentClass}`}>
-                    {liveMtmFormatted.usdText}
-                  </span>
-                  <span className="text-xs text-slate-400 font-medium">/ {liveMtmFormatted.inrText}</span>
-                </div>
-                <div className="mt-1 flex items-center justify-between text-[10px]">
-                  {pos ? (
-                    (pos.currentProfitPercent || 0) < 0 ? (
-                      <>
-                        <span className="text-slate-400">Current Drawdown</span>
-                        <span className="font-bold text-rose-400 font-mono">
-                          {pos.currentProfitPercent.toFixed(1)}% · SL Buffer: Safe
-                        </span>
-                      </>
-                    ) : (pos.currentProfitPercent || 0) >= (pos.maxProfitTargetPercent || 65) ? (
-                      <>
-                        <span className="text-slate-400">Target Trajectory</span>
-                        <span className="font-bold text-emerald-400 font-mono">
-                          ✓ ACHIEVED (+{pos.currentProfitPercent.toFixed(1)}%)
-                        </span>
-                      </>
-                    ) : (pos.currentProfitPercent || 0) > 0 ? (
-                      <>
-                        <span className="text-slate-400">Target Trajectory</span>
-                        <span className="font-bold text-emerald-400 font-mono">
-                          +{pos.currentProfitPercent.toFixed(1)}% / {pos.maxProfitTargetPercent}% target
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <span className="text-slate-400">Target Trajectory</span>
-                        <span className="font-bold text-slate-300 font-mono">
-                          0.0% / {pos.maxProfitTargetPercent}% target
-                        </span>
-                      </>
-                    )
-                  ) : (
-                    <>
-                      <span className="text-slate-400">Target Trajectory</span>
-                      <span className="font-bold text-slate-400">Standby ($0.00)</span>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {/* 2. Unrealised Open Multi-Leg PnL */}
-              <div className="rounded-lg bg-slate-950/90 border border-slate-800 p-3">
-                <div className="flex items-center justify-between text-[10px] text-slate-400 uppercase">
-                  <span>Unrealised Multi-Leg</span>
-                  <span className="text-slate-500">{pos ? 'OPEN LEGS' : 'STANDBY'}</span>
-                </div>
-                <div className="flex items-baseline gap-1.5 mt-1 font-mono-numbers">
-                  <span className={`text-lg font-extrabold tracking-tight ${unrealisedFormatted.sentimentClass}`}>
-                    {unrealisedFormatted.inrText}
-                  </span>
-                  <span className="text-xs text-slate-400 font-medium">/ {unrealisedFormatted.usdText}</span>
-                </div>
-                <div className="mt-1 text-[10px] text-slate-400 font-mono-numbers">
-                  Cashflows &amp; Fees (incl. GST):{' '}
-                  <span className={`${pos ? cashflowsFormatted.sentimentClass : 'text-slate-300'} font-semibold`}>
-                    {pos ? `${cashflowsFormatted.usdText} / ${cashflowsFormatted.inrText}` : '$0.00 / ₹0.00'}
-                  </span>
-                </div>
-                <div className="mt-0.5 flex items-center justify-between text-[10px] text-slate-400">
-                  <span>Daily Decay</span>
-                  <span className={`font-mono font-semibold ${pos && pos.greeks.netTheta > 0 ? 'text-emerald-400' : pos && pos.greeks.netTheta < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
-                    {pos ? (
-                      pos.greeks.netTheta > 0
-                        ? `Θ +$${pos.greeks.netTheta.toFixed(2)}/d (+₹${(pos.greeks.netTheta * liveUsdInrRate).toFixed(2)}/d)`
-                        : pos.greeks.netTheta < 0
-                        ? `Θ -$${Math.abs(pos.greeks.netTheta).toFixed(2)}/d (-₹${(Math.abs(pos.greeks.netTheta) * liveUsdInrRate).toFixed(2)}/d)`
-                        : 'Θ $0.00/d (₹0.00/d)'
-                    ) : '---'}
-                  </span>
-                </div>
-              </div>
-
-              {/* 3. Realised / Rolled Strategy PnL */}
-              <div className="rounded-lg bg-slate-950/90 border border-slate-800 p-3">
-                <div className="flex items-center justify-between text-[10px] text-slate-400 uppercase">
-                  <span>Realised / Rolled</span>
-                  <span className="text-amber-400 font-bold">BOOKED</span>
-                </div>
-                <div className="flex items-baseline gap-1.5 mt-1 font-mono-numbers">
-                  <span className={`text-lg font-extrabold tracking-tight ${realisedFormatted.sentimentClass}`}>
-                    {realisedFormatted.usdText}
-                  </span>
-                  <span className="text-xs text-slate-400 font-medium">/ {realisedFormatted.inrText}</span>
-                </div>
-                <div className="mt-1 flex items-center justify-between text-[10px] text-slate-400">
-                  <span>Session Status</span>
-                  <span className="text-slate-300 font-mono">Locked</span>
-                </div>
-              </div>
-
-              {/* 4. Max Profit Potential & Dynamic Projected Payoff */}
-              <div className="rounded-lg bg-slate-950/90 border border-slate-800 p-3 flex flex-col justify-between">
-                <div className="flex items-center justify-between text-[10px] text-slate-400 uppercase">
-                  <span>Max Profit Potential</span>
-                  <span className={pos ? 'text-emerald-400 font-bold' : 'text-slate-500 font-bold'}>
-                    {pos ? 'DEFINED RISK' : 'STANDBY'}
-                  </span>
-                </div>
-                {pos ? (
-                  <>
-                    <div className="flex items-baseline gap-1.5 mt-1 font-mono-numbers">
-                      <span className={`text-lg font-extrabold tracking-tight ${(pos.currentProfitPercent || 0) >= (pos.maxProfitTargetPercent || 65) ? 'text-emerald-400' : 'text-amber-300'}`}>
-                        {maxProfitFormatted.usdText}
-                      </span>
-                      <span className="text-xs text-slate-400 font-medium">/ {maxProfitFormatted.inrText}</span>
-                    </div>
-                    <div className="mt-1 flex items-center justify-between text-[10px]">
-                      <span className="text-slate-400">Max Risk</span>
-                      <span className="text-rose-400 font-semibold font-mono">
-                        {maxRiskFormatted.usdText} ({maxRiskFormatted.inrText})
-                      </span>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="flex items-baseline gap-1.5 mt-1 font-mono-numbers">
-                      <span className="text-lg font-extrabold tracking-tight text-slate-500">
-                        ---
-                      </span>
-                    </div>
-                    <div className="mt-1 flex items-center justify-between text-[10px] text-slate-500">
-                      <span>Awaiting Execution</span>
-                      <span>Payoff: ---</span>
-                    </div>
-                  </>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* EXACT DASHBOARD OUTPUT CARD (Prompt Specified Output Structure) */}
-          {pos && (
-            <div className="rounded-lg border border-slate-800 bg-[#060a12]/90 p-4 shadow-inner space-y-3 font-mono-numbers">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/60 pb-2 text-xs">
-                <div className="flex items-center gap-2">
-                  <span className="text-slate-400 uppercase font-bold tracking-wider">Strategy:</span>
-                  <span className="text-cyan-400 font-extrabold text-sm">{pos.strategyName}</span>
-                  <span className="text-slate-600">|</span>
-                  <span className="text-slate-400">Confidence:</span>
-                  <span className="text-emerald-400 font-bold">{pos.confidence}% ({pos.signalStrength})</span>
-                </div>
-                <div className="flex items-center gap-3 flex-wrap">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-slate-400">Max Profit Target:</span>
-                    <span className="text-amber-400 font-bold">{pos.maxProfitTargetPercent}%</span>
-                  </div>
-                  <span className="text-slate-600">|</span>
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-slate-400">Current Profit:</span>
-                    <span
-                      className={`font-extrabold ${
-                        (pos.unrealisedPnlUsd || 0) > 0
-                          ? 'text-emerald-400'
-                          : (pos.unrealisedPnlUsd || 0) < 0
-                          ? 'text-rose-400'
-                          : 'text-slate-300'
-                      }`}
-                    >
-                      {unrealisedFormatted.usdText}{' '}
-                      <span className="text-slate-400 font-normal">
-                        ({unrealisedFormatted.inrText} · {pos.currentProfitPercent}%)
-                      </span>
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Compact Status Badges Ribbon (Theta, Vega, Risk, Margin, Rolling, Expiry) */}
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px] pt-1">
-                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-950/90 border font-mono font-semibold ${
-                  pos.greeks.thetaStatus === 'Positive' ? 'text-emerald-400 border-emerald-900/50' : 'text-amber-400 border-amber-900/50'
-                }`}>
-                  <span className="text-slate-500 font-bold">Θ</span>
-                  {pos.greeks.netTheta >= 0
-                    ? `+$${pos.greeks.netTheta.toFixed(2)}/d (+₹${(pos.greeks.netTheta * liveUsdInrRate).toFixed(2)}/d)`
-                    : `-$${Math.abs(pos.greeks.netTheta).toFixed(2)}/d (-₹${(Math.abs(pos.greeks.netTheta) * liveUsdInrRate).toFixed(2)}/d)`}
-                </span>
-                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-950/90 border font-mono font-semibold ${
-                  pos.greeks.vegaStatus === 'Healthy' ? 'text-emerald-400 border-emerald-900/50' : 'text-rose-400 border-rose-900/50'
-                }`}>
-                  <span className="text-slate-500 font-bold">ν</span>
-                  {pos.greeks.averageIv}% IV
-                </span>
-                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-950/90 border font-mono font-semibold ${
-                  pos.riskStatus === 'Normal' ? 'text-emerald-400 border-emerald-900/50' : 'text-rose-400 border-rose-900/50'
-                }`}>
-                  <span className="text-slate-500 font-bold">Risk:</span>
-                  {pos.riskStatus}
-                </span>
-                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-950/90 border font-mono font-semibold ${
-                  pos.marginStatus === 'Safe' ? 'text-emerald-400 border-emerald-900/50' : 'text-amber-400 border-amber-900/50'
-                }`}>
-                  <span className="text-slate-500 font-bold">Margin:</span>
-                  {pos.marginStatus}
-                </span>
-                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-950/90 border font-mono font-semibold ${
-                  pos.rollingRequired ? 'text-amber-400 border-amber-800 bg-amber-950/30' : 'text-slate-300 border-slate-800'
-                }`}>
-                  <span className="text-slate-500 font-bold">Roll:</span>
-                  {pos.rollingRequired ? 'Review' : 'None'}
-                </span>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-950/90 border border-slate-800 font-mono font-semibold text-emerald-400">
-                  <span className="text-slate-500 font-bold">Expiry:</span>
-                  {pos.expiryStatus}
-                </span>
-              </div>
-            </div>
-          )}
-
-          {/* Boundaries & Constraints Notice */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-900/60 border border-slate-800 px-3 py-2 text-[11px] text-slate-400">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0" />
-              <span>
-                <strong className="text-slate-200">System Boundaries:</strong> Position sizing (
-                <span className="text-emerald-400 font-mono-numbers font-bold">
-                  {pos?.legs?.[0]?.contracts || basketLots} Lots · 1:1 Equal Across All {displayPosition.legs.length} Legs
-                </span>
-                ) &amp; Leverage (
-                <span className="text-cyan-400 font-mono-numbers">{clampLeverage(pos?.leverage || effectiveGlobalLeverage)}x {pos?.marginMode || marginMode}</span>) strictly synced from Global Risk Settings (Cap {maxLeverageCap}x · Net Spread Margin ~${netSpreadMarginPerLotUsd.toFixed(2)}/lot).
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="text-emerald-400 font-bold">● Active Delta WebSocket Feed</span>
-              <span>· Automatic Greek Rebalancing</span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* ═══════════════════════════════════════════════════════════
-          23-MODULE AI INSTITUTIONAL COMMAND CENTER OPTIONS DIRECTIVE CONDUIT
-          Bull Call Spread on bullish flow · Bear Put Spread on bearish pressure · Iron Condor on range-bound IV harvest
-          ═══════════════════════════════════════════════════════════ */}
-      {aiDirective && (() => {
-        const hasLivePos = Boolean(pos && pos.legs && pos.legs.length > 0);
-        const activeStrat = hasLivePos && pos
-          ? pos.strategyName
-          : signalOptionsCorrelation?.hasActiveSignal
-          ? signalOptionsCorrelation.recommendedStrategy
-          : intradayMode
-          ? intradayCalibration.strategyName
-          : aiDirective.recommendedStrategy;
-        const strikeOptCode = activeStrat.toLowerCase().includes('put') ? 'P' : 'C';
-        const dynLongStrike =
-          signalOptionsCorrelation?.suggestedStrikes?.longStrike ||
-          intradayCalibration?.strikes?.longCallStrike ||
-          intradayCalibration?.strikes?.longPutStrike;
-        const dynShortStrike =
-          signalOptionsCorrelation?.suggestedStrikes?.shortStrike ||
-          intradayCalibration?.strikes?.shortCallStrike ||
-          intradayCalibration?.strikes?.shortPutStrike;
-        const strikeTag =
-          hasLivePos && pos
-            ? `(${pos.legs
-                .map((l) => `$${Number(l.strike || 0).toLocaleString()}${l.type === 'PUT' ? 'P' : 'C'}`)
-                .join(' / ')})`
-            : dynLongStrike && dynShortStrike
-            ? `($${dynLongStrike.toLocaleString()}${strikeOptCode} / $${dynShortStrike.toLocaleString()}${strikeOptCode})`
-            : '';
-
-        return (
-          <div className="order-[44] rounded-lg border border-cyan-500/40 bg-[#090d18] px-3.5 py-2.5 shadow-md flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 font-mono-numbers">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <div className="w-7 h-7 rounded bg-cyan-950 border border-cyan-700 flex items-center justify-center text-cyan-400 shrink-0">
-                <Cpu className="w-4 h-4" />
-              </div>
-              <div className="flex items-center gap-2 flex-wrap text-xs">
-                <span className="font-extrabold text-cyan-300 tracking-wide">
-                  CONVICTION: {signalOptionsCorrelation?.hasActiveSignal ? signalOptionsCorrelation.convictionPct : aiDirective.confidence}% ·{' '}
-                  <span className="text-cyan-400 font-bold">
-                    {activeStrat.toUpperCase()} ACTIVE {strikeTag}
-                  </span>
-                </span>
-                <span className="text-slate-600">·</span>
-                <span className="text-[11px] text-purple-300 font-mono">
-                  REGIME: {(signalOptionsCorrelation?.hasActiveSignal ? signalOptionsCorrelation.regime : intradayMode ? intradayCalibration.regimeName : aiDirective.regime).toUpperCase()}
-                </span>
-                {optionsEngine.isSignalOverdue && (
-                  <span className="px-2 py-0.5 rounded text-[10px] font-extrabold bg-rose-950/90 border border-rose-500/80 text-rose-200 animate-pulse">
-                    ⚠ SPOT SIGNAL OVERDUE
-                  </span>
-                )}
-                {isAutoPilotEnabled && (
-                  <span
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
-                      optionsEngine.isSignalOverdue
-                        ? 'bg-rose-950 border-rose-700 text-rose-300'
-                        : 'bg-emerald-950 border-emerald-700 text-emerald-300'
-                    }`}
-                  >
-                    {optionsEngine.isSignalOverdue
-                      ? 'AUTO-PILOT PAUSED (STALE SIGNAL)'
-                      : autoCooldownRemaining > 0
-                      ? `COOLDOWN ${autoCooldownRemaining}s`
-                      : 'DISPATCH READY'}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
-              {optionsEngine.isSignalOverdue && (
-                <button
-                  type="button"
-                  onClick={() => refreshLockedSignal()}
-                  className="btn-delta-sm btn-danger"
-                  title="Refresh overdue spot signal before staging options"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>REFRESH SIGNAL</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  let targetStrat: OptionStrategyName = aiDirective.recommendedStrategy;
-                  if (signalOptionsCorrelation?.hasActiveSignal) {
-                    targetStrat = signalOptionsCorrelation.recommendedStrategy;
-                    setSelectedStrategyName(targetStrat);
-                    applyCorrelatedIntradayStrategy();
-                  } else if (intradayMode) {
-                    targetStrat = intradayCalibration.strategyName;
-                    setSelectedStrategyName(targetStrat);
-                    applyCorrelatedIntradayStrategy();
-                  } else {
-                    applyAiRecommendedStrategy();
-                  }
-                  handleAnnounceDirectionalStrategy(targetStrat);
-                  optionsEngine.executeStrategy(targetStrat, 'MANUAL');
-                }}
-                disabled={isExecuting || isLiveUnverified || isHardNoTradeBlocked}
-                className="btn-delta btn-primary uppercase"
-                title={isHardNoTradeBlocked ? 'Execution locked: Hard No-Trade Filter active' : 'Stage and execute AI-calibrated options structure'}
-              >
-                <Zap className="w-3.5 h-3.5" />
-                <span>STAGE {activeStrat.toUpperCase()}</span>
-              </button>
-            </div>
-          </div>
-        );
-      })()}
-
-      {/* ═══════════════════════════════════════════════════════════
-          TIER 3C: INTRADAY SCALP & AI SIGNAL CORRELATION COCKPIT (COLLAPSIBLE)
-          ═══════════════════════════════════════════════════════════ */}
-      <CollapsibleTierPanel
-        id="options-intraday-scalp-presets"
-        title="Intraday Scalp Presets & AI Signal Correlation"
-        tierLabel="TIER 3 · SETUP"
-        className="order-[82]"
-        bodyClassName="p-4 space-y-4"
-        icon={<Zap className="w-4 h-4 text-amber-400" />}
-        defaultExpandedWhenIdle={!pos}
-        summary={
-          <>
-            <span className="px-1.5 py-0.5 rounded bg-cyan-950/70 border border-cyan-500/35 text-cyan-300 font-bold">
-              {optionsEngine.intradayMode ? '0-DTE SCALP' : 'MULTI-DAY'}
-            </span>
-            <span className="text-slate-600">·</span>
-            <span className="text-slate-200 font-semibold">
-              {signalOptionsCorrelation?.recommendedStrategy || intradayCalibration?.strategyName || selectedTemplate.name}
-            </span>
-            <span className="text-slate-600">·</span>
-            <span className="text-emerald-300 font-bold">
-              {signalOptionsCorrelation?.synergyScore || 85}% Match
-            </span>
-            <span className="text-slate-600">·</span>
-            <span>Cutoff: {optionsEngine.squareOffTime}</span>
-          </>
-        }
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-400 shrink-0">
-              <Zap className="w-4 h-4" />
-            </div>
-            <div>
-              <h3 className="panel-delta-title">
-                <span>Intraday Scalp Engine</span>
-                <span className="text-[10px] text-cyan-400 font-mono">· 0-DTE DELTA EXCHANGE</span>
-              </h3>
-              <p className="text-[10px] text-slate-400">
-                12:00 UTC (17:30 IST) settlement alignment with dynamic spot scalp & AI matrix signal correlation
-              </p>
-            </div>
-          </div>
-          <div className="inline-flex items-center gap-1 p-1 bg-slate-900/90 rounded-lg border border-slate-800/80">
-            <button
-              type="button"
-              onClick={() => optionsEngine.setIntradayMode(false)}
-              className={`btn-delta-sm ${!optionsEngine.intradayMode ? 'btn-toggle-active' : 'btn-secondary'}`}
-            >
-              DAILY / MULTI-DAY
-            </button>
-            <button
-              type="button"
-              onClick={() => optionsEngine.setIntradayMode(true)}
-              className={`btn-delta-sm ${optionsEngine.intradayMode ? 'btn-toggle-active' : 'btn-secondary'}`}
-            >
-              ⚡ INTRADAY SCALP (0-DTE)
-            </button>
-          </div>
-        </div>
-
-        {/* TOP LIVE DELTA EXCHANGE CALIBRATION INDICATOR BADGE & HEDGE STATUS */}
-        {deltaMarketStructure && intradayCalibration && (
-          <div className="rounded-lg border border-cyan-500/40 bg-gradient-to-r from-slate-950 via-[#0a1120] to-slate-950 p-3 shadow-md space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-cyan-950/90 text-cyan-300 border border-cyan-700/60 font-mono text-[11px] font-extrabold tracking-wide">
-                  <Activity className="w-3.5 h-3.5 text-cyan-400" />
-                  <span>Spot: ${(pos?.underlyingPrice || deltaMarketStructure.spotPrice).toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}</span>
-                </span>
-                <span className="text-slate-600 font-mono">|</span>
-                <span className="font-mono text-[11px] text-amber-300 font-bold">
-                  POC: ${deltaMarketStructure.pocAnchor.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}
-                </span>
-                <span className="text-slate-600 font-mono">|</span>
-                <span className="font-mono text-[11px] text-rose-300 font-bold">
-                  4h Ceiling: ${deltaMarketStructure.ceiling4h.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
-                </span>
-                <span className="text-slate-600 font-mono">|</span>
-                <span className="font-mono text-[11px] text-emerald-300 font-bold">
-                  5m Floor: ${deltaMarketStructure.floor5m.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
-                </span>
-              </div>
-
-              {/* Active Strategy Tag */}
-              <div className="flex items-center gap-1.5">
-                <span className="px-2.5 py-1 rounded bg-cyan-950/80 border border-cyan-400 text-cyan-200 font-mono font-extrabold text-[11px] shadow-sm tracking-wide">
-                  {pos && pos.legs && pos.legs.length > 0
-                    ? `${pos.strategyName} (${pos.legs
-                        .map((l) => `$${Number(l.strike || 0).toLocaleString()}${l.type === 'PUT' ? 'P' : 'C'}`)
-                        .join(' / ')})`
-                    : intradayCalibration.strategyTag}
-                </span>
-              </div>
-            </div>
-
-            {/* Auto-Pilot Dispatch Link & Portfolio Hedge Status */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="px-2 py-0.5 rounded bg-emerald-950/80 border border-emerald-500/50 text-emerald-300 text-[10px] font-mono font-bold flex items-center gap-1.5">
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>{intradayCalibration.hedgeStatus}</span>
-                </span>
-                <span className="text-[10px] text-slate-400 font-mono">
-                  · Profit Target: +₹{intradayCalibration.profitTargetInr.toLocaleString()} (+${intradayCalibration.profitTargetUsd.toFixed(2)}) · Inv: {intradayCalibration.invalidationRule}
-                </span>
-              </div>
-
-              <div className="flex items-center gap-2 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedStrategyName(intradayCalibration.strategyName);
-                    applyCorrelatedIntradayStrategy();
-                    handleAnnounceDirectionalStrategy(intradayCalibration.strategyName);
-                    optionsEngine.executeStrategy(intradayCalibration.strategyName, 'MANUAL');
-                  }}
-                  disabled={isExecuting || isLiveUnverified || isHardNoTradeBlocked}
-                  className="btn-delta-sm btn-secondary uppercase"
-                  title={isHardNoTradeBlocked ? 'Execution locked: Hard No-Trade Filter active' : 'Stage calibrated intraday strikes and dispatch order'}
-                >
-                  <Zap className="w-3 h-3 text-cyan-400" />
-                  <span>Stage Calibrated Strikes</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setIsAutoPilotEnabled(!isAutoPilotEnabled)}
-                  disabled={isLiveUnverified}
-                  className={`btn-delta-sm uppercase ${
-                    isAutoPilotEnabled ? 'btn-toggle-active' : 'btn-secondary'
-                  }`}
-                  title={
-                    !isAutoPilotEnabled
-                      ? 'Click to Arm Auto-Pilot (persists until manually turned OFF or Kill Switch / 3-SL Lock triggers)'
-                      : autoPilotPauseReason
-                      ? `${autoPilotSubStatus || 'ARMED'}: ${autoPilotPauseReason}`
-                      : 'Auto-Pilot Armed & Scanning (All gates clear)'
-                  }
-                >
-                  <span className={`w-2 h-2 rounded-full ${
-                    !isAutoPilotEnabled
-                      ? 'bg-slate-500'
-                      : isAutoPilotPaused
-                      ? 'bg-amber-400 animate-pulse'
-                      : 'bg-emerald-400 animate-ping'
-                  }`} />
-                  <span>
-                    {!isAutoPilotEnabled ? 'ARM AUTO-PILOT' : (autoPilotSubStatus || 'ARMED')}
-                  </span>
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {optionsEngine.intradayMode && (
-          <div className="space-y-3.5">
-            {/* Square-Off Banner */}
-            <div className={`p-2.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 font-mono-numbers ${
-                !optionsEngine.squareOffTime.includes('h') && parseInt(optionsEngine.squareOffTime.split('m')[0] || '99', 10) < 15
-                ? 'bg-rose-950/40 border-rose-500/50 text-rose-300 animate-pulse' 
-                : 'bg-emerald-950/30 border-emerald-500/40 text-emerald-300'
-            }`}>
-              <div className="flex items-center gap-2 text-xs">
-                <Clock className="w-4 h-4 shrink-0 text-cyan-400" />
-                <span className="text-[11px] font-bold uppercase tracking-wider">
-                  Mandatory Intraday Square-Off Cutoff (12:00 UTC / 17:30 IST Settlement):
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-slate-400">Time Remaining:</span>
-                <span className="text-sm font-extrabold px-2 py-0.5 rounded bg-slate-900/80 border border-slate-700 text-cyan-300">
-                  {optionsEngine.squareOffTime}
-                </span>
-              </div>
-            </div>
-
-            {/* AI SIGNAL ↔ 0-DTE OPTIONS CORRELATION COCKPIT */}
-            {signalOptionsCorrelation && (() => {
-              const genTs = signalOptionsCorrelation.signalTimestamp || Date.now();
-              const genClock = new Date(genTs).toLocaleTimeString('en-GB', {
-                hour12: false,
-                hour: '2-digit',
-                minute: '2-digit',
-                second: '2-digit',
-              });
-              const freshness = signalOptionsCorrelation.freshnessStatus || signalValidity?.status || 'FRESH';
-              const isOverdue = Boolean(signalOptionsCorrelation.isOverdue || optionsEngine.isSignalOverdue || freshness === 'OVERDUE');
-              const isAging = !isOverdue && freshness === 'AGING';
-
-              return (
-                <div className={`rounded-lg border p-3.5 space-y-3 shadow-lg ${
-                  isOverdue
-                    ? 'border-rose-500/60 bg-gradient-to-br from-rose-950/25 via-[#0a1122] to-slate-950'
-                    : 'border-cyan-500/40 bg-gradient-to-br from-slate-950 via-[#0a1122] to-slate-950'
-                }`}>
-                  {/* Header & Match Status */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-900/40 pb-2.5">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="relative flex h-2.5 w-2.5">
-                        <span className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${isOverdue ? 'bg-rose-400' : 'bg-cyan-400'}`}></span>
-                        <span className={`relative inline-flex rounded-full h-2.5 w-2.5 ${isOverdue ? 'bg-rose-500' : 'bg-cyan-500'}`}></span>
-                      </span>
-                      <span className="text-xs font-extrabold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5">
-                        <Target className="w-3.5 h-3.5 text-cyan-400" />
-                        AI Signal ↔ 0-DTE Options Correlation
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold bg-cyan-950 text-cyan-300 border border-cyan-800">
-                        {signalOptionsCorrelation.signalSource}
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-slate-900 text-slate-300 border border-slate-700">
-                        Gen: {genClock}
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[9px] font-extrabold border font-mono ${
-                          signalValidity?.breachType === 'TP1_COMPLETED' || signalValidity?.breachType === 'TP4_COMPLETED'
-                            ? 'bg-emerald-950/85 border-emerald-500/70 text-emerald-300'
-                            : isOverdue
-                            ? 'bg-rose-950/90 border-rose-500/80 text-rose-200 animate-pulse'
-                            : isAging
-                            ? 'bg-amber-950/80 border-amber-500/60 text-amber-300'
-                            : 'bg-emerald-950/80 border-emerald-500/60 text-emerald-300'
-                        }`}
-                        title={signalOptionsCorrelation.overdueReason || signalValidity?.reason || 'Locked spot signal freshness'}
-                      >
-                        {signalValidity?.breachType === 'SL_INVALIDATED'
-                          ? `✕ SL HIT · SETUP INVALIDATED${(signalValidity?.cooldownRemainingSec || 0) > 0 ? ` (${signalValidity.cooldownRemainingSec}s)` : ''}`
-                          : signalValidity?.breachType === 'TP1_COMPLETED' || signalValidity?.breachType === 'TP4_COMPLETED'
-                          ? `✓ TP1 REACHED · SETUP COMPLETED${(signalValidity?.cooldownRemainingSec || 0) > 0 ? ` (${signalValidity.cooldownRemainingSec}s)` : ''}`
-                          : isOverdue
-                          ? '⚠ OVERDUE · STALE SETUP'
-                          : isAging
-                          ? '◐ AGING'
-                          : '● FRESH'}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      {isOverdue && (
-                        <button
-                          type="button"
-                          onClick={() => refreshLockedSignal()}
-                          className="btn-delta-sm btn-danger"
-                          title="Re-anchor locked spot signal & options strikes to live market price"
-                        >
-                          <RefreshCw className="w-3 h-3" />
-                          <span>Refresh Signal</span>
-                        </button>
-                      )}
-                      <span className="text-[10px] text-slate-400 font-mono-numbers">Synergy:</span>
-                      <div className="badge-delta badge-delta-live font-mono-numbers">
-                        <CheckCircle2 className="w-3 h-3" />
-                        <span>{signalOptionsCorrelation.synergyScore}% MATCH</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {isOverdue && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-rose-950/60 border border-rose-500/60 text-[11px] text-rose-200">
-                      <div className="flex items-center gap-2">
-                        <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
-                        <span>
-                          <strong>Auto-Pilot Paused:</strong> Underlying spot signal is marked <strong>OVERDUE / STALE</strong>
-                          {signalOptionsCorrelation.overdueReason ? ` (${signalOptionsCorrelation.overdueReason})` : ''}. Refresh signal before automated dispatch resumes.
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => refreshLockedSignal()}
-                        className="btn-delta-sm btn-danger uppercase shrink-0"
-                      >
-                        <RefreshCw className="w-3 h-3" />
-                        <span>Refresh Signal</span>
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Signal Ingestion Telemetry Card */}
-                  <div className="flex flex-wrap items-center justify-between gap-3 p-2.5 rounded bg-slate-900/80 border border-slate-800 font-mono-numbers text-xs">
-                    <div className="flex items-center gap-2">
-                      <span className="text-[10px] font-bold text-slate-400 uppercase">Signal:</span>
-                      <span className="font-extrabold text-white">{signalOptionsCorrelation.signalSymbol}</span>
-                      <span className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase flex items-center gap-1 ${getSideColorClasses(signalOptionsCorrelation.signalSide).badge}`}>
-                        {signalOptionsCorrelation.signalSide === 'LONG' ? <TrendingUp className="w-3 h-3" /> : signalOptionsCorrelation.signalSide === 'SHORT' ? <TrendingDown className="w-3 h-3" /> : <Activity className="w-3 h-3" />}
-                        <span>{signalOptionsCorrelation.signalSide}</span>
-                      </span>
-                      <span className="text-[10px] text-slate-400">({signalOptionsCorrelation.convictionPct}% Conviction)</span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-3 text-[11px]">
-                      <div>
-                        <span className="text-slate-400 text-[10px]">Entry: </span>
-                        <span className="font-bold text-white">${signalOptionsCorrelation.entryPrice.toLocaleString()}</span>
-                      </div>
-                      <div>
-                        <span className="text-slate-400 text-[10px]">Spot SL: </span>
-                        <span className="font-bold text-rose-400">${signalOptionsCorrelation.stopLoss.toLocaleString()}</span>
-                      </div>
-                      <div>
-                        <span className="text-slate-400 text-[10px]">Spot TP1: </span>
-                        <span className="font-bold text-emerald-400">${signalOptionsCorrelation.tp1.toLocaleString()}</span>
-                      </div>
-                      <div>
-                        <span className="text-slate-400 text-[10px]">R:R: </span>
-                        <span className="font-bold text-cyan-300">1:{signalOptionsCorrelation.riskRewardRatio}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 4-Pillar Correlation Metrics Grid */}
-                  <div className="grid grid-cols-1 md:grid-cols-4 gap-2 font-mono-numbers">
-                    <div className="p-2.5 rounded bg-slate-900/60 border border-slate-800/90 flex flex-col justify-between">
-                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1">
-                        <Layers className="w-3 h-3 text-cyan-400" />
-                        Delta Sync
-                      </span>
-                      <div className="mt-1">
-                        <span className={`text-base font-extrabold ${
-                          signalOptionsCorrelation.targetNetDelta > 0 ? 'text-emerald-400' : signalOptionsCorrelation.targetNetDelta < 0 ? 'text-rose-400' : 'text-amber-400'
-                        }`}>
-                          {signalOptionsCorrelation.targetNetDelta > 0 ? '+' : ''}{signalOptionsCorrelation.targetNetDelta.toFixed(2)} Δ
-                        </span>
-                        <p className="text-[9px] text-slate-400 truncate mt-0.5">
-                          {signalOptionsCorrelation.signalSide === 'LONG' ? 'Bullish Delta Push' : signalOptionsCorrelation.signalSide === 'SHORT' ? 'Bearish Downward Delta' : 'Delta-Neutral Harvest'}
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="p-2.5 rounded bg-slate-900/60 border border-slate-800/90 flex flex-col justify-between">
-                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1">
-                        <ShieldCheck className="w-3 h-3 text-emerald-400" />
-                        Strike Shield
-                      </span>
-                      <div className="mt-1">
-                        <span className="text-base font-extrabold text-emerald-300">
-                          ${signalOptionsCorrelation.strikeShieldDistance.toLocaleString()}
-                        </span>
-                        <span className="text-[10px] text-emerald-400 font-bold ml-1">({signalOptionsCorrelation.strikeShieldPct}%)</span>
-                        <p className="text-[9px] text-slate-400 truncate mt-0.5">
-                          Buffer vs Spot Invalidation
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="p-2.5 rounded bg-slate-900/60 border border-slate-800/90 flex flex-col justify-between">
-                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1">
-                        <Flame className="w-3 h-3 text-amber-400" />
-                        0-DTE Theta Velocity
-                      </span>
-                      <div className="mt-1">
-                        <span className="text-base font-extrabold text-amber-300">
-                          +${signalOptionsCorrelation.thetaVelocityHourly.toFixed(2)}/hr
-                        </span>
-                        <p className="text-[9px] text-slate-400 truncate mt-0.5">
-                          ~₹{Math.round(signalOptionsCorrelation.thetaVelocityHourly * liveUsdInrRate)}/hr decaying
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="p-2.5 rounded bg-slate-900/60 border border-slate-800/90 flex flex-col justify-between">
-                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1">
-                        <Cpu className="w-3 h-3 text-purple-400" />
-                        Regime Alignment
-                      </span>
-                      <div className="mt-1">
-                        <span className="text-xs font-extrabold text-cyan-300 truncate block">
-                          {signalOptionsCorrelation.recommendedStrategy}
-                        </span>
-                        <p className="text-[9px] text-slate-400 truncate mt-0.5">
-                          12:00 UTC (17:30 IST) Cycle Anchored
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Correlated Blueprint & Rationale */}
-                  <div className="p-2.5 rounded bg-cyan-950/20 border border-cyan-800/40 text-xs space-y-1.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[10px] font-bold uppercase text-slate-400">Blueprint Structure:</span>
-                        <span className="font-extrabold text-cyan-300">{signalOptionsCorrelation.recommendedStrategy}</span>
-                        <span className="text-[10px] font-mono text-slate-400">({signalOptionsCorrelation.actionSummary})</span>
-                      </div>
-                      <span className="text-[10px] font-bold text-emerald-400">12:00 UTC (17:30 IST) Expiry Validated</span>
-                    </div>
-                    <p className="text-[11px] text-slate-300 leading-relaxed font-sans">
-                      {signalOptionsCorrelation.rationale}
-                    </p>
-                    {signalOptionsCorrelation.virginCprAnchor && (
-                      <div className={`mt-1.5 px-2.5 py-1.5 rounded border text-[10.5px] font-mono-numbers flex flex-wrap items-center justify-between gap-2 ${
-                        signalOptionsCorrelation.virginCprAnchor.hasWall
-                          ? 'bg-purple-950/50 border-purple-500/50 text-purple-200'
-                          : 'bg-slate-900/70 border-slate-800 text-slate-400'
-                      }`}>
-                        <span className="flex items-center gap-1.5 font-bold">
-                          <Compass className="w-3.5 h-3.5 text-purple-400 shrink-0" />
-                          <span>VIRGIN CPR STRIKE ANCHOR:</span>
-                        </span>
-                        <span className="text-[10px] font-semibold">
-                          {signalOptionsCorrelation.virginCprAnchor.summary}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Stage & Execute Action Buttons */}
-                  <div className="flex flex-col sm:flex-row items-center gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedStrategyName(signalOptionsCorrelation.recommendedStrategy);
-                        applyCorrelatedIntradayStrategy();
-                        handleAnnounceDirectionalStrategy(signalOptionsCorrelation.recommendedStrategy);
-                        optionsEngine.executeStrategy(signalOptionsCorrelation.recommendedStrategy, 'MANUAL');
-                      }}
-                      disabled={isExecuting || isLiveUnverified || isHardNoTradeBlocked}
-                      className="w-full sm:w-auto btn-delta btn-secondary uppercase"
-                      title={isHardNoTradeBlocked ? 'Execution locked: Hard No-Trade Filter active' : 'Load and stage this correlated structure into the options engine'}
-                    >
-                      <Sliders className="w-3.5 h-3.5 text-cyan-400" />
-                      <span>Stage {signalOptionsCorrelation.recommendedStrategy}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const targetStrat = intradayMode ? correlatedStrategyName : signalOptionsCorrelation.recommendedStrategy;
-                        handleAnnounceDirectionalStrategy(targetStrat);
-                        optionsEngine.executeStrategy(targetStrat, 'MANUAL');
-                      }}
-                      disabled={isExecuting || isLiveUnverified || isHardNoTradeBlocked}
-                      className={`w-full sm:flex-1 btn-delta-lg uppercase ${
-                        isHardNoTradeBlocked
-                          ? 'btn-danger opacity-75'
-                          : isOverdue
-                          ? 'btn-danger'
-                          : 'btn-primary'
-                      }`}
-                    >
-                      <Zap className="w-4 h-4" />
-                      <span>
-                        {isHardNoTradeBlocked
-                          ? 'NO TRADE — HARD FILTER ACTIVE'
-                          : isOverdue
-                          ? `MANUAL OVERRIDE: EXECUTE DESPITE OVERDUE SIGNAL`
-                          : isAutoPilotEnabled
-                          ? `AUTO-PILOT DISPATCH ACTIVE (${signalOptionsCorrelation.recommendedStrategy.toUpperCase()})`
-                          : `EXECUTE UNIFIED STRATEGY NOW`}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-              );
-            })()}
-
-            {/* Quick 1-Click Execution Presets */}
-            <div className="space-y-1.5 pt-1">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Quick Intraday 0-DTE Presets:</span>
-              <div className="flex flex-col md:flex-row md:flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const isDirectional = signalOptionsCorrelation?.signalSide === 'SHORT' || signalOptionsCorrelation?.signalSide === 'LONG';
-                    const targetStrat = isDirectional ? correlatedStrategyName : 'Short Straddle';
-                    handleAnnounceDirectionalStrategy(targetStrat);
-                    optionsEngine.executeStrategy(targetStrat, 'MANUAL');
-                  }}
-                  disabled={isExecuting || isLiveUnverified || isHardNoTradeBlocked}
-                  className="w-full md:w-auto md:flex-1 md:min-w-[140px] btn-delta btn-secondary uppercase"
-                  title={isHardNoTradeBlocked ? 'Execution locked: Hard No-Trade Filter active' : undefined}>
-                  ⚡ 0-DTE STRADDLE (THETA)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const targetStrat = signalOptionsCorrelation?.signalSide === 'SHORT' ? 'Bear Put Spread' : 'Bull Call Spread';
-                    handleAnnounceDirectionalStrategy(targetStrat);
-                    optionsEngine.executeStrategy(targetStrat, 'MANUAL');
-                  }}
-                  disabled={isExecuting || isLiveUnverified || isHardNoTradeBlocked}
-                  className="w-full md:w-auto md:flex-1 md:min-w-[140px] btn-delta btn-toggle-active uppercase"
-                  title={isHardNoTradeBlocked ? 'Execution locked: Hard No-Trade Filter active' : undefined}>
-                  ⚡ MOMENTUM SPREAD
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const targetStrat: OptionStrategyName = signalOptionsCorrelation?.signalSide === 'SHORT' ? 'Bear Call Spread' : 'Iron Condor';
-                    handleAnnounceDirectionalStrategy(targetStrat);
-                    optionsEngine.executeStrategy(targetStrat, 'MANUAL');
-                  }}
-                  disabled={isExecuting || isLiveUnverified || isHardNoTradeBlocked}
-                  className="w-full md:w-auto md:flex-1 md:min-w-[140px] btn-delta btn-primary uppercase"
-                  title={isHardNoTradeBlocked ? 'Execution locked: Hard No-Trade Filter active' : undefined}>
-                  ⚡ CPR CREDIT SPREAD
-                </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[10px] font-mono-numbers bg-slate-950/60 p-2 rounded border border-slate-800">
-              <div>Theta Harvest: <span className="text-emerald-400 font-bold">+$16.80/hr (~₹{Math.round(16.80 * liveUsdInrRate)}/hr)</span></div>
-              <div>Gamma Risk Buffer: <span className="text-cyan-400 font-bold">PROTECTED VIA SPREAD WINGS</span></div>
-            </div>
-          </div>
-        )}
-      </CollapsibleTierPanel>
-      
-      {/* ═══════════════════════════════════════════════════════════
-          TIER 1B: ANALYSIS MODE SWITCHER (ACTIVE TRADE vs STRATEGY PREVIEW)
-          ═══════════════════════════════════════════════════════════ */}
-      <div className="order-[20] panel-delta panel-delta-body flex flex-wrap items-center justify-between gap-3 font-mono-numbers">
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
-            <Sliders className="w-3.5 h-3.5 text-cyan-400" />
-            <span>Target View:</span>
-          </span>
-          <div className="flex items-center gap-1.5 flex-wrap">
-            {pos && (
-              <button
-                type="button"
-                onClick={() => setViewMode('ACTIVE')}
-                className={`btn-delta-sm ${viewMode === 'ACTIVE' ? 'btn-toggle-active' : 'btn-secondary'}`}
-              >
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                <span>Active Position: {pos.strategyName}</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setViewMode('PREVIEW')}
-              className={`btn-delta-sm ${viewMode === 'PREVIEW' || !pos ? 'btn-toggle-active' : 'btn-secondary'}`}
-            >
-              <Compass className="w-3.5 h-3.5" />
-              <span>Strategy Preview: {selectedTemplate.name}</span>
-            </button>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-3 text-xs text-slate-400 flex-wrap">
-          <span>
-            Viewing:{' '}
-            <strong className="text-cyan-300">
-              {displayPosition.strategyName}{' '}
-              {displayPosition.legs.length > 0
-                ? `(${displayPosition.legs.map((l) => `$${Number(l.strike || 0).toLocaleString()}${l.type === 'PUT' ? 'P' : 'C'}`).join(' / ')})`
-                : ''}
-            </strong>
-          </span>
-          <span>·</span>
-          <span>
-            Entry Spot: <strong className="text-white">${displayPosition.entryUnderlyingPrice.toLocaleString()}</strong>
-          </span>
-          <span>·</span>
-          <span>Category: <strong className="text-slate-200">{displayPosition.category.replace('_', ' ')}</strong></span>
-          <span>·</span>
-          <span>Legs: <strong className="text-emerald-400">{displayPosition.legs.length} Contracts</strong></span>
-        </div>
-      </div>
-
-      {/* ═══════════════════════════════════════════════════════════
-          TIER 1B: LIVE PRICE & TAKE PROFIT POSITION VISUAL TRACKER (PROFIT LADDER)
-          ═══════════════════════════════════════════════════════════ */}
-      <div className="order-[22] min-w-0 max-w-full">
-        <OptionsLivePriceTracker 
-          position={displayPosition} 
-          currentSpot={pos && viewMode === 'ACTIVE' ? (pos.underlyingPrice || curMarket.markPrice) : curMarket.markPrice} 
+        {/* 1. Live Price & Take Profit Tracker */}
+        <OptionsLivePriceTracker
+          position={displayPosition}
+          currentSpot={activeSpot}
           currencyPrefix={currencyPrefix}
           usdInrRate={liveUsdInrRate}
-          isPositionActive={Boolean(pos && viewMode === 'ACTIVE')}
+          isPositionActive={isPosActive}
+          onUpdateProfitTargetPct={(pct) => void setOptionsProfitTargetPct(pct)}
+          payoffMetrics={unifiedPayoffMetrics}
+          compact
         />
-      </div>
 
-      {/* ═══════════════════════════════════════════════════════════
-          TIER 2A: OPTIONS STRATEGY PAYOFF CHART (INTERACTIVE MULTI-LEG)
-          ═══════════════════════════════════════════════════════════ */}
-      <div className="order-[40] min-w-0 max-w-full">
+        {/* 2. Options Lab Risk Gates */}
+        <OptionsLabRiskGatesCompact
+          cprWidthPct={Number(optionsLabCprRouting?.cprWidthPct ?? 0)}
+          allowCprAutoPilot={Boolean(optionsLabCprRouting?.allowAutoPilot)}
+          isLiveUnverified={Boolean(isLiveUnverified)}
+          isHardNoTradeBlocked={Boolean(isHardNoTradeBlocked)}
+          hardNoTradeReasons={hardNoTradeReasons}
+          tradingMode={optionsLabMode}
+          legsCount={displayPosition?.legs?.length ?? 0}
+          basketLots={basketLots}
+          expiryLabel={resolvedExpiryPolicy.dteLabel}
+          rolledTo2Dte={Boolean(resolvedExpiryPolicy.rolledTo2Dte)}
+          marginRequiredUsd={unifiedPayoffMetrics.marginRequiredUsd}
+          availableMarginUsd={unifiedPayoffMetrics.availableMarginUsd}
+          accountMarginUtilPct={emergencyRiskEvaluation.accountMarginUtilPct}
+          marginExhaustionCeilingPct={emergencyPolicy.marginExhaustionCeilingPct}
+          emergencySeverity={emergencyRiskEvaluation.severity}
+          emergencyTriggered={Boolean(emergencyRiskEvaluation.triggered)}
+          emergencyReasons={emergencyRiskEvaluation.reasons}
+          lockLifecycleState={optionsLockSnapshot?.lifecycleState || 'IDLE'}
+        />
+
+        {/* 3. Payoff Curve */}
         <OptionsPayoffChart
           strategyName={displayPosition.strategyName}
           legs={displayPosition.legs}
-          currentSpot={pos && viewMode === 'ACTIVE' ? (pos.underlyingPrice || curMarket.markPrice) : curMarket.markPrice}
+          currentSpot={activeSpot}
           entrySpot={displayPosition.entryUnderlyingPrice}
           unrealisedPnl={displayPosition.unrealisedPnlUsd}
           currentProfitPercent={displayPosition.currentProfitPercent}
           currencyPrefix={currencyPrefix}
           usdInrRate={liveUsdInrRate}
-          isPositionActive={Boolean(pos && viewMode === 'ACTIVE')}
+          isPositionActive={isPosActive}
+          configuredTargetUsd={unifiedPayoffMetrics.configuredTargetUsd}
+          targetBasisLabel={unifiedPayoffMetrics.targetBasis}
+          payoffMetrics={unifiedPayoffMetrics}
+          compact
         />
       </div>
+    );
+  }
 
-      {/* ═══════════════════════════════════════════════════════════
-          TIER 3D: STRATEGY SELECTION & 12 STRATEGIES CATALOG (COLLAPSIBLE)
-          ═══════════════════════════════════════════════════════════ */}
-      <CollapsibleTierPanel
-        id="options-strategy-selector-12"
-        title="Strategy Selector (12 Strategies) & Order Staging"
-        tierLabel="TIER 3 · SETUP"
-        className="order-[84]"
-        bodyClassName="p-4 space-y-3"
-        icon={<Compass className="h-4 w-4 text-cyan-400" />}
-        defaultExpandedWhenIdle={!pos}
-        summary={
-          <>
-            <span className="px-1.5 py-0.5 rounded bg-cyan-950/70 border border-cyan-500/35 text-cyan-300 font-bold">
-              STAGED: {selectedTemplate.name}
-            </span>
-            <span className="text-slate-600">·</span>
-            <span>{basketLots} cts × {displayPosition.legs.length}L</span>
-            <span className="text-slate-600">·</span>
-            <span>Exp: {selectedExpiryCycle.dateStr}</span>
-          </>
-        }
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-2.5">
-          <div className="flex items-center gap-2 flex-wrap">
-            <Compass className="h-4 w-4 text-cyan-400" />
-            <h3 className="panel-delta-title">
-              STRATEGY SELECTOR (12 STRATEGIES)
-            </h3>
-            <span className="badge-delta badge-delta-armed font-mono">
-              STAGED: {selectedTemplate.name}
-            </span>
+  return (
+    <div className="w-full max-w-[1440px] mx-auto space-y-5 min-w-0">
+      {/* TOP PRIORITY OPTIONS LAB AUTO-PILOT CONTROL BAR */}
+      <div className="bg-[#141E30] border border-[#10B981]/40 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-md font-mono-numbers">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-[#0E1626] border border-[#10B981]/40 flex items-center justify-center text-[#10B981] shrink-0">
+            <Zap className="w-4 h-4 animate-pulse" />
           </div>
-
-          <div className="flex items-center gap-2 flex-wrap">
-            {isStrategySelectorExpanded && (
-              <div className="hidden sm:flex flex-wrap items-center gap-1 text-xs">
-                {(['ALL', 'DIRECTIONAL', 'INCOME', 'VOL_SELLING', 'VOL_BUYING', 'ADVANCED'] as const).map((cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => setActiveCategoryFilter(cat)}
-                    className={`btn-delta-sm ${activeCategoryFilter === cat ? 'btn-toggle-active' : 'btn-secondary'}`}
-                  >
-                    {cat === 'ALL' ? 'All 12' : cat.replace('_', ' ')}
-                  </button>
-                ))}
-              </div>
-            )}
-            <button
-              type="button"
-              onClick={() => setIsStrategySelectorExpanded(!isStrategySelectorExpanded)}
-              className="btn-delta-sm btn-secondary"
-            >
-              <span>{isStrategySelectorExpanded ? 'Hide Catalog' : 'Change Strategy (12)'}</span>
-              {isStrategySelectorExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-            </button>
+          <div className="min-w-0">
+            <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#10B981] leading-tight">
+              Options Lab Auto-Pilot &amp; 24/7 Auto-CPR
+            </div>
+            <div className="text-[10px] text-[#94A3B8] truncate">
+              {isLiveUnverified ? 'Connect Exchange Keys in Settings' : isOptionsAutoArmed ? 'Live Autonomous Execution ARMED' : 'Standby · Click to Arm'}
+            </div>
           </div>
         </div>
 
-        {/* Collapsible 12 Strategies Grid */}
-        {isStrategySelectorExpanded && (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
-            {filteredStrategies.map((strat) => {
-              const isSelected = strat.name === selectedStrategyName;
-              const isActive = pos?.strategyName === strat.name && pos?.status === 'ACTIVE';
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={isLiveUnverified}
+            onClick={handleToggleOptionsAutoPilot}
+            title={
+              isLiveUnverified
+                ? 'Connect Delta Exchange API Keys in Settings to arm Live Options Auto-Pilot'
+                : autoPilotPauseReason ||
+                  'Toggle Options Lab Auto-Pilot & 24/7 Auto-CPR simultaneous multi-leg execution'
+            }
+            className={`px-3 py-2 rounded-lg text-xs font-extrabold font-mono uppercase tracking-wide inline-flex items-center gap-2 border transition cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed shadow-sm ${
+              isOptionsAutoArmed
+                ? isAutoPilotPaused
+                  ? 'bg-[#2A1708] border-[#F59E0B] text-[#F59E0B]'
+                  : 'bg-[#0E2E20] border-[#10B981] text-[#10B981]'
+                : 'bg-[#1B283E] border-[#38BDF8]/50 text-[#38BDF8] hover:border-[#38BDF8]'
+            }`}
+          >
+            {isOptionsAutoArmed && !isAutoPilotPaused && (
+              <span className="h-2 w-2 rounded-full bg-[#10B981] shrink-0 animate-ping" />
+            )}
+            <Zap className="w-4 h-4 shrink-0" />
+            <span>
+              AUTO-PILOT:{' '}
+              {isLiveUnverified
+                ? 'KEYS'
+                : !isOptionsAutoArmed
+                ? 'OFF'
+                : isAutoPilotPaused && autoPilotSubStatus
+                ? autoPilotSubStatus
+                : 'ARMED'}
+            </span>
+          </button>
 
+          <label
+            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#0E1626] border border-[#23324B] cursor-pointer select-none whitespace-nowrap"
+            title="24/7 Headless Isolated CPR Options Engine (0-DTE >=12h else auto 2-DTE · NO SL · Simultaneous All-Leg Profit Target Close or Hold to Expiry · 1 Active Strategy Lock)."
+          >
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoThetaOptionsEnabled}
+              aria-label="Toggle 24/7 Auto-CPR Live"
+              onClick={handleToggleAutoCprLive}
+              className={`relative inline-flex h-4 w-8 shrink-0 rounded-full border-2 border-transparent transition-colors cursor-pointer ${
+                autoThetaOptionsEnabled
+                  ? 'bg-[#10B981]'
+                  : 'bg-[#23324B]'
+              }`}
+            >
+              <span
+                className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-[#E2E8F0] transition ${
+                  autoThetaOptionsEnabled ? 'translate-x-4' : 'translate-x-0'
+                }`}
+              />
+            </button>
+            <span className="text-[11px] font-bold text-[#E2E8F0]">24/7 Auto-CPR Live</span>
+          </label>
+        </div>
+      </div>
+
+      {showPageHeader && (
+        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+          <div className="space-y-1 min-w-0">
+            <h1 className="text-2xl sm:text-[26px] font-semibold tracking-tight text-[#F8FAFC] leading-tight font-display">
+              Options Strategy Lab
+            </h1>
+            <p className="text-sm text-[#94A3B8]">
+              0-DTE (auto 2-DTE &lt;12h) defined-risk options · SL: NONE · Simultaneous all-leg Profit Target ({optionsProfitTargetPct >= 100 ? '100% / Expiry' : `+${optionsProfitTargetPct}%`}).
+            </p>
+          </div>
+          <div className="segmented-track self-start lg:self-auto shrink-0">
+            {(
+              [
+                { name: 'Iron Condor' as OptionStrategyName, label: 'Iron Condor' },
+                { name: 'Short Strangle' as OptionStrategyName, label: 'Strangle' },
+                { name: 'Bull Put Spread' as OptionStrategyName, label: 'Bull Put Spread' },
+              ] as const
+            ).map((item) => {
+              const isSelected = selectedStrategyName === item.name;
               return (
-                <div
-                  key={strat.name}
+                <button
+                  key={item.name}
+                  type="button"
                   onClick={() => {
-                    setSelectedStrategyName(strat.name);
-                    setIsStrategySelectorExpanded(false);
+                    setSelectedStrategyName(item.name);
+                    setViewMode('PREVIEW');
                   }}
-                  className={`cursor-pointer rounded-lg border p-2.5 transition flex flex-col justify-between ${
-                    isSelected
-                      ? 'border-cyan-500 bg-cyan-950/20 shadow-md ring-1 ring-cyan-500/50'
-                      : 'border-slate-800 bg-slate-950/60 hover:border-slate-700 hover:bg-slate-900/40'
-                  }`}
+                  className={isSelected ? 'segmented-tab-active' : 'segmented-tab'}
                 >
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between gap-1">
-                      <span className={`rounded border px-1.5 py-0.5 text-[9px] font-extrabold uppercase ${getCategoryBadge(strat.category)}`}>
-                        {strat.category.replace('_', ' ')}
-                      </span>
-                      {isActive && (
-                        <span className="flex items-center gap-1 text-[10px] font-bold text-emerald-400 animate-pulse">
-                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                          ACTIVE
-                        </span>
-                      )}
-                    </div>
-
-                    <h4 className="text-xs font-bold text-white flex items-center justify-between">
-                      <span>{strat.name}</span>
-                      {isSelected && <Check className="h-3.5 w-3.5 text-cyan-400" />}
-                    </h4>
-
-                    <div className="text-[10px] space-y-0.5 text-slate-400 font-mono-numbers">
-                      <div className="flex justify-between">
-                        <span>Outlook:</span>
-                        <span className="text-slate-200 font-semibold">{strat.marketOutlook}</span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span>Target:</span>
-                        <span className="text-amber-400 font-bold">{strat.defaultMaxProfitTarget}%</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="mt-2 pt-1.5 border-t border-slate-800/80 flex items-center justify-between text-[10px]">
-                    <span className="text-slate-500 truncate max-w-[140px]">{strat.profitSource}</span>
-                    <span className="text-cyan-400 font-bold">Select →</span>
-                  </div>
-                </div>
+                  {item.label}
+                </button>
               );
             })}
           </div>
-        )}
+        </div>
+      )}
 
-        {/* Selected Strategy Execution Action Bar */}
-        <div className="rounded-lg border border-slate-800 bg-slate-950/80 p-3.5 flex flex-col md:flex-row items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="h-8 w-8 rounded bg-cyan-950 border border-cyan-800 flex items-center justify-center text-cyan-400 shrink-0">
-              <Zap className="h-4 w-4" />
+      {/* CRITICAL RECOVERY_REQUIRED BANNER (Holds 1/1 Single-Strategy Lock Until Coordinated Exit Reconciles Flat) */}
+      {recoveryRequired && (
+        <div
+          role="alert"
+          className="rounded-xl bg-[#2A0E14] border border-[#F87171] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 font-mono-numbers"
+        >
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2 text-[#F87171] font-extrabold text-xs uppercase tracking-wider">
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              <span>RECOVERY REQUIRED · 1/1 STRATEGY LOCK HELD ({optionsLockSnapshot?.mode || optionsLabMode})</span>
             </div>
-            <div>
-              <div className="text-xs font-bold text-white flex items-center gap-2 flex-wrap">
-                <span>{isAutoPilotEnabled ? 'Auto-Pilot Active:' : 'Manual Order Staging:'}</span>
-                <span className="text-cyan-400">{selectedTemplate.name}</span>
-                <span className="text-slate-500">({selectedTemplate.category})</span>
-                {!isAutoPilotEnabled && (
-                  <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-300 font-mono-numbers">
-                    AUTO-PILOT OFF · MANUAL STAGE ONLY
-                  </span>
-                )}
+            <p className="text-xs text-[#FECACA] break-words">
+              {optionsLockSnapshot?.lastError ||
+                'Multi-leg exit or rollback left residual exposure or pending exchange reconciliation. Retry coordinated exit before opening new trades.'}
+            </p>
+            {optionsLockSnapshot?.strategyGroupId && (
+              <div className="text-[10.5px] text-[#FCA5A5]">
+                Group: {optionsLockSnapshot.strategyGroupId} · Lifecycle: {optionsLockSnapshot.lifecycleState}
               </div>
-              <div className="text-[11px] text-slate-400">
-                Rule: {selectedTemplate.profitManagementSummary}
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={isRecoveringExit}
+            onClick={() => void retryRecoveryExit()}
+            className="px-3.5 py-2 rounded-lg bg-[#F87171] hover:bg-[#FCA5A5] disabled:opacity-50 text-[#1C1C1C] font-extrabold text-xs uppercase tracking-wide inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRecoveringExit ? 'animate-spin' : ''}`} />
+            <span>{isRecoveringExit ? 'Reconciling...' : 'Retry Coordinated Exit'}</span>
+          </button>
+        </div>
+      )}
+
+      {/* EMERGENCY STRATEGY RISK BANNER (Deterministic, AI-Independent) */}
+      {emergencyRiskEvaluation.triggered && !recoveryRequired && (
+        <div className="rounded-xl bg-[#2A1708] border border-[#F59E0B] p-3.5 flex flex-wrap items-center justify-between gap-3 font-mono-numbers">
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
+            <div className="text-xs text-[#FDE68A] space-y-0.5">
+              <div className="font-bold uppercase">
+                Strategy Emergency Risk Monitor ({emergencyRiskEvaluation.severity})
               </div>
+              <div className="text-[11px]">{emergencyRiskEvaluation.reasons.join(' · ')}</div>
             </div>
           </div>
+          <button
+            type="button"
+            onClick={() => {
+              const el = document.getElementById('options-risk-gates-panel');
+              el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }}
+            className="px-2.5 py-1 rounded bg-[#0E1626] border border-[#F59E0B]/60 text-[#F59E0B] text-[10.5px] font-bold cursor-pointer"
+          >
+            Inspect Risk Rules
+          </button>
+        </div>
+      )}
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Unified Strategy Lots (All Legs Equal) Stepper in Execution Bar */}
-            <div className="flex items-center gap-1.5 p-1.5 bg-slate-900/95 rounded-xl border border-emerald-500/40 text-xs font-mono-numbers">
-              <span className="text-[10px] uppercase font-bold text-emerald-300 px-1.5 flex items-center gap-1">
-                <Layers className="w-3 h-3 text-emerald-400" />
-                <span>Strategy Lots (All Legs Equal):</span>
+      {/* ROW 1: 3 Equal-Width Primary Summary Cards */}
+      <section aria-label="Options Primary Summary" className="grid grid-cols-1 md:grid-cols-3 gap-4 font-mono-numbers">
+        <div className="panel-delta p-5 flex flex-col justify-between gap-3">
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] font-medium font-sans">
+            <span>
+              {isLiveIronCondorPreview
+                ? 'Net Credit (Preview)'
+                : isLiveDebitSpreadPreview
+                ? 'Net Debit (Preview)'
+                : pos && viewMode === 'ACTIVE'
+                ? 'Active Live MTM'
+                : 'Estimated Margin'}
+            </span>
+            <span className="text-[11px] font-mono text-[#38BDF8]">{optionsLabMode} · {underlyingCode}</span>
+          </div>
+          <div
+            className={`text-3xl font-semibold tabular-nums ${
+              isLiveIronCondorPreview
+                ? 'text-[#10B981]'
+                : pos && viewMode === 'ACTIVE'
+                ? liveMtmFormatted.sentimentClass
+                : 'text-[#38BDF8]'
+            }`}
+          >
+            {isLiveIronCondorPreview && liveIronCondorSetup
+              ? `+$${liveIronCondorSetup.netCreditUsd.toFixed(2)}`
+              : isLiveDebitSpreadPreview && liveDebitSpreadSetup
+              ? `$${liveDebitSpreadSetup.netDebitUsd.toFixed(2)}`
+              : pos && viewMode === 'ACTIVE'
+              ? liveMtmFormatted.usdText
+              : `$${estimatedNetDebitUsd.toFixed(2)}`}
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-[#64748B] pt-2 border-t border-[#23324B]/80">
+            <span className="truncate">{selectedStrategyName}</span>
+            <span>Spot ${curMarket.markPrice.toLocaleString()}</span>
+          </div>
+        </div>
+
+        <div className="panel-delta p-5 flex flex-col justify-between gap-3">
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] font-medium font-sans">
+            <span>CPR Regime &amp; Routing</span>
+            <span className="text-[11px] font-mono text-[#94A3B8]">
+              Width {optionsLabCprRouting.cprWidthPct.toFixed(2)}%
+            </span>
+          </div>
+          <div
+            className={`text-2xl sm:text-3xl font-semibold tracking-tight ${
+              optionsLabCprRouting.regime === 'NARROW_BREAKOUT' && optionsLabCprRouting.allowAutoPilot
+                ? 'text-[#38BDF8]'
+                : optionsLabCprRouting.regime === 'WIDE_RANGE'
+                ? 'text-[#10B981]'
+                : 'text-[#F59E0B]'
+            }`}
+          >
+            {optionsLabCprRouting.regime === 'NARROW_BREAKOUT'
+              ? 'Narrow Breakout'
+              : optionsLabCprRouting.regime === 'WIDE_RANGE'
+              ? 'Wide Range'
+              : 'Neutral CPR'}
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-[#64748B] pt-2 border-t border-[#23324B]/80 tabular-nums">
+            <span>BC ${optionsLabCprRouting.bc.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>
+            <span>TC ${optionsLabCprRouting.tc.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>
+          </div>
+        </div>
+
+        <div className="panel-delta p-5 flex flex-col justify-between gap-3">
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] font-medium font-sans">
+            <span>Profit Target &amp; Expiry Policy</span>
+            <span className="text-[11px] font-mono text-[#10B981]">{resolvedExpiryPolicy.dteLabel}</span>
+          </div>
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-3xl font-semibold tabular-nums text-[#10B981]">
+              +{optionsProfitTargetPct}%
+            </span>
+            <span className="text-xs font-semibold text-[#38BDF8]">{OPTIONS_NO_SL_LABEL}</span>
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-[#64748B] pt-2 border-t border-[#23324B]/80 tabular-nums">
+            <span>Lev {effectiveGlobalLeverage}x · {marginMode}</span>
+            <span>UTC {utcDayTradesCount}/3</span>
+          </div>
+        </div>
+      </section>
+
+      {/* ROW 2: 4 Equal-Width Secondary Metric Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 font-mono-numbers">
+        <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 space-y-2 flex flex-col justify-between">
+          <div className="text-xs font-medium text-[#94A3B8] font-sans">Max Risk (1% Cap)</div>
+          <div
+            className={`text-2xl font-semibold tabular-nums ${
+              (isLiveIronCondorPreview && liveIronCondorSetup?.exceedsOnePctRiskCap) ||
+              (isLiveDebitSpreadPreview && liveDebitSpreadSetup?.exceedsOnePctRiskCap)
+                ? 'text-[#F59E0B]'
+                : 'text-[#F87171]'
+            }`}
+          >
+            {isLiveIronCondorPreview && liveIronCondorSetup
+              ? `-$${liveIronCondorSetup.maxDefinedLossUsd.toFixed(2)}`
+              : isLiveDebitSpreadPreview && liveDebitSpreadSetup
+              ? `-$${liveDebitSpreadSetup.maxDefinedLossUsd.toFixed(2)}`
+              : pos && viewMode === 'ACTIVE' && maxRiskUsdVal > 0
+              ? `-$${Math.abs(maxRiskUsdVal).toFixed(2)}`
+              : `≤$${maxNetDebitAllowedUsd.toFixed(2)}`}
+          </div>
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] pt-1.5 border-t border-[#23324B]">
+            <span>Defined Risk Cap</span>
+            <span>1.0% Equity</span>
+          </div>
+        </div>
+
+        <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 space-y-2 flex flex-col justify-between">
+          <div className="text-xs font-medium text-[#94A3B8] font-sans">Breakeven Range</div>
+          <div className="text-lg font-semibold tabular-nums text-[#F8FAFC] leading-snug">
+            {isLiveIronCondorPreview && liveIronCondorSetup
+              ? `$${liveIronCondorSetup.lowerBreakeven.toLocaleString()} – $${liveIronCondorSetup.upperBreakeven.toLocaleString()}`
+              : isLiveDebitSpreadPreview && liveDebitSpreadSetup
+              ? `$${liveDebitSpreadSetup.breakevenPrice.toLocaleString()}`
+              : strikeBounds
+              ? `$${strikeBounds.min.toLocaleString()} – $${strikeBounds.max.toLocaleString()}`
+              : `$${livePrice.toLocaleString(undefined, { maximumFractionDigits: 0 })}`}
+          </div>
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] pt-1.5 border-t border-[#23324B]">
+            <span>Spread Guard</span>
+            <span>&le;{OPTIONS_LAB_CPR_THRESHOLDS.maxBidAskSpreadPct}%</span>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void setOptionsAutoRollArmed(!optionsAutoRollArmed)}
+          title={`Headless Server ${optionsDeltaRollThreshold.toFixed(2)} Delta Auto-Roll: Automatically rolls tested short legs via reduce_only to ~0.25 Delta OTM (max 2 rolls)`}
+          className={`rounded-lg border p-4 space-y-2 flex flex-col justify-between text-left transition cursor-pointer ${
+            optionsAutoRollArmed
+              ? 'bg-[#141E30] border-[#23324B] hover:border-[#10B981]'
+              : 'bg-[#141E30] border-[#23324B] hover:border-[#38BDF8]/60'
+          }`}
+        >
+          <div className="text-xs font-medium text-[#94A3B8] font-sans">
+            {optionsDeltaRollThreshold.toFixed(2)}Δ Auto-Roll Guard
+          </div>
+          <div className={`text-2xl font-semibold ${optionsAutoRollArmed ? 'text-[#10B981]' : 'text-[#94A3B8]'}`}>
+            {optionsAutoRollArmed ? 'ARMED' : 'OFF'}
+          </div>
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] pt-1.5 border-t border-[#23324B] w-full">
+            <span>Rolls Used</span>
+            <span>{totalRollCount}/2</span>
+          </div>
+        </button>
+
+        <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 space-y-2 flex flex-col justify-between">
+          <div className="text-xs font-medium text-[#94A3B8] font-sans">Pre-Flight Gates</div>
+          <div className="flex items-baseline justify-between gap-2">
+            <span className={`text-2xl font-semibold tabular-nums ${preFlightPassedCount >= 5 ? 'text-[#10B981]' : 'text-[#F59E0B]'}`}>
+              {preFlightPassedCount}/5
+            </span>
+            <span className="text-xs text-[#94A3B8]">Scan {nextAutoScanSec}s</span>
+          </div>
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] pt-1.5 border-t border-[#23324B]">
+            <span>Cutoff 12:00 UTC</span>
+            <span>{optionsEngine.squareOffTime}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* ═══════════════════════════════════════════════════════════════════════
+          SIDE-BY-SIDE ANALYTICS: PAYOFF CURVE (7 COL) & RISK GATES + STRATEGY RISK ENGINE (5 COL)
+          ═══════════════════════════════════════════════════════════════════════ */}
+      <section
+        aria-label="Options Payoff Curve and Risk Gates"
+        className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch min-w-0"
+      >
+        <div className="xl:col-span-7 min-w-0 flex flex-col">
+          <OptionsPayoffChart
+            strategyName={displayPosition.strategyName}
+            legs={displayPosition.legs}
+            currentSpot={pos && viewMode === 'ACTIVE' ? (pos.underlyingPrice || curMarket.markPrice) : curMarket.markPrice}
+            entrySpot={displayPosition.entryUnderlyingPrice}
+            unrealisedPnl={displayPosition.unrealisedPnlUsd}
+            currentProfitPercent={displayPosition.currentProfitPercent}
+            currencyPrefix={currencyPrefix}
+            usdInrRate={liveUsdInrRate}
+            isPositionActive={Boolean(pos && viewMode === 'ACTIVE')}
+            configuredTargetUsd={unifiedPayoffMetrics.configuredTargetUsd}
+            targetBasisLabel={unifiedPayoffMetrics.targetBasis}
+            payoffMetrics={unifiedPayoffMetrics}
+          />
+        </div>
+
+        <div
+          id="options-risk-gates-panel"
+          className="xl:col-span-5 panel-delta p-5 flex flex-col justify-between gap-4 min-w-0 font-mono-numbers"
+        >
+          {(() => {
+            const cprWidthVal = Number(optionsLabCprRouting?.cprWidthPct ?? 0);
+            const isNarrowCpr = cprWidthVal > 0 && cprWidthVal < 0.25;
+            const isWideCpr = cprWidthVal >= 0.45;
+            const gate1Pass = Boolean(optionsLabCprRouting?.allowAutoPilot || isNarrowCpr || isWideCpr);
+            const gate2Pass = Boolean(
+              !isLiveUnverified &&
+                !isHardNoTradeBlocked &&
+                basketLots >= 1 &&
+                (displayPosition?.legs?.length ?? 0) >= 2
+            );
+            const passedCount = (gate1Pass ? 1 : 0) + (gate2Pass ? 1 : 0);
+
+            return (
+              <>
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#23324B]">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <ShieldCheck className="w-4 h-4 text-[#38BDF8] shrink-0" />
+                      <div className="min-w-0">
+                        <h2 className="text-sm font-semibold text-[#F8FAFC] font-display truncate">
+                          Options Lab Risk Gates &amp; Strategy Risk Engine
+                        </h2>
+                        <p className="text-[11px] text-[#94A3B8] font-sans">
+                          2-Gate CPR filter · {OPTIONS_NO_SL_LABEL} · Deterministic margin guard
+                        </p>
+                      </div>
+                    </div>
+                    <span
+                      className={`px-2.5 py-1 rounded-md text-[10.5px] font-bold border tabular-nums shrink-0 ${
+                        emergencyRiskEvaluation.severity === 'EMERGENCY'
+                          ? 'bg-[#2A0E14] border-[#F87171] text-[#F87171]'
+                          : passedCount === 2
+                          ? 'bg-[#141E30] border-[#10B981]/50 text-[#10B981]'
+                          : 'bg-[#141E30] border-[#F59E0B]/50 text-[#F59E0B]'
+                      }`}
+                    >
+                      {passedCount}/2 GATES · {emergencyRiskEvaluation.severity}
+                    </span>
+                  </div>
+
+                  {/* 2-Gate CPR-Only Checks */}
+                  <div className="space-y-2 text-xs">
+                    <div className="p-3 rounded-lg bg-[#141E30] border border-[#23324B] flex items-center justify-between gap-2">
+                      <span
+                        className="text-[#E2E8F0] truncate font-sans font-medium"
+                        title="01 · CPR Width Regime (Narrow < 0.25% Debit Spread vs Wide >= 0.45% Iron Condor — zero ADX gate)"
+                      >
+                        <span className="text-[#64748B] font-mono mr-1.5">01</span>CPR Width Regime
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10.5px] font-bold border shrink-0 tabular-nums ${
+                          gate1Pass
+                            ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                            : 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                        }`}
+                      >
+                        {isNarrowCpr
+                          ? `${cprWidthVal.toFixed(2)}% (Spread)`
+                          : isWideCpr
+                          ? `${cprWidthVal.toFixed(2)}% (Condor)`
+                          : `Neutral ${cprWidthVal.toFixed(2)}%`}
+                      </span>
+                    </div>
+
+                    <div className="p-3 rounded-lg bg-[#141E30] border border-[#23324B] flex items-center justify-between gap-2">
+                      <span
+                        className="text-[#E2E8F0] truncate font-sans font-medium"
+                        title="02 · Simultaneous All-Leg Dispatch & Risk Cap"
+                      >
+                        <span className="text-[#64748B] font-mono mr-1.5">02</span>All-Leg Dispatch &amp; 1% Cap
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10.5px] font-bold border shrink-0 tabular-nums ${
+                          gate2Pass
+                            ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                            : 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                        }`}
+                      >
+                        {gate2Pass
+                          ? `${displayPosition.legs.length} Legs · ${basketLots}L · <=1%`
+                          : isLiveUnverified
+                          ? 'API Keys Req'
+                          : 'Risk Hold'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Strategy-Level Margin & Exposure Snapshot */}
+                  <div className="grid grid-cols-3 gap-2.5 text-xs">
+                    <div className="p-3 rounded-lg bg-[#141E30] border border-[#23324B]">
+                      <span className="text-[10px] text-[#94A3B8] uppercase block">Margin Req</span>
+                      <span className="text-sm font-bold text-[#38BDF8] tabular-nums">
+                        ${unifiedPayoffMetrics.marginRequiredUsd.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="p-3 rounded-lg bg-[#141E30] border border-[#23324B]">
+                      <span className="text-[10px] text-[#94A3B8] uppercase block">Avail Margin</span>
+                      <span className="text-sm font-bold text-[#10B981] tabular-nums">
+                        ${unifiedPayoffMetrics.availableMarginUsd.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="p-3 rounded-lg bg-[#141E30] border border-[#23324B]">
+                      <span className="text-[10px] text-[#94A3B8] uppercase block">Acct Util</span>
+                      <span className="text-sm font-bold text-[#E2E8F0] tabular-nums">
+                        {emergencyRiskEvaluation.accountMarginUtilPct.toFixed(1)}%
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Strategy-Level Deterministic Emergency Thresholds */}
+                  <div className="grid grid-cols-3 gap-2.5 p-3 rounded-lg bg-[#060B14] border border-[#23324B] text-xs">
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-[#94A3B8] uppercase block truncate">Max Loss ($)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        step={10}
+                        value={emergencyPolicy.maxStrategyLossUsd ?? ''}
+                        placeholder="Optional"
+                        onChange={(e) => {
+                          const n = Number(e.target.value);
+                          setEmergencyPolicy({
+                            ...emergencyPolicy,
+                            maxStrategyLossUsd: Number.isFinite(n) && n > 0 ? n : null,
+                          });
+                        }}
+                        className="w-full px-2 py-1.5 rounded bg-[#0E1626] border border-[#23324B] text-xs font-bold text-[#E2E8F0]"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-[#94A3B8] uppercase block truncate">Drawdown %</span>
+                      <input
+                        type="number"
+                        min={10}
+                        max={100}
+                        step={5}
+                        value={emergencyPolicy.maxDrawdownPctOfMargin ?? ''}
+                        placeholder="55"
+                        onChange={(e) => {
+                          const n = Number(e.target.value);
+                          setEmergencyPolicy({
+                            ...emergencyPolicy,
+                            maxDrawdownPctOfMargin: Number.isFinite(n) && n > 0 ? n : null,
+                          });
+                        }}
+                        className="w-full px-2 py-1.5 rounded bg-[#0E1626] border border-[#23324B] text-xs font-bold text-[#E2E8F0]"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-[#94A3B8] uppercase block truncate">Mgn Ceil %</span>
+                      <input
+                        type="number"
+                        min={25}
+                        max={98}
+                        step={5}
+                        value={emergencyPolicy.marginExhaustionCeilingPct}
+                        onChange={(e) => {
+                          const n = Number(e.target.value);
+                          if (Number.isFinite(n) && n >= 25 && n <= 98) {
+                            setEmergencyPolicy({
+                              ...emergencyPolicy,
+                              marginExhaustionCeilingPct: n,
+                            });
+                          }
+                        }}
+                        className="w-full px-2 py-1.5 rounded bg-[#0E1626] border border-[#23324B] text-xs font-bold text-[#E2E8F0]"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#23324B] text-[11px] font-sans">
+                  <label className="inline-flex items-center gap-2 cursor-pointer text-[#E2E8F0]">
+                    <input
+                      type="checkbox"
+                      checked={emergencyPolicy.autoTriggerCoordinatedExit}
+                      onChange={(e) =>
+                        setEmergencyPolicy({ ...emergencyPolicy, autoTriggerCoordinatedExit: e.target.checked })
+                      }
+                      className="accent-[#10B981]"
+                    />
+                    <span>Auto coordinated exit on breach</span>
+                  </label>
+                  <span className="text-[#94A3B8] font-mono">
+                    Lock: <strong className="text-[#38BDF8]">{optionsLockSnapshot?.lifecycleState || 'IDLE'}</strong>
+                  </span>
+                </div>
+              </>
+            );
+          })()}
+        </div>
+      </section>
+
+      {/* ═══════════════════════════════════════════════════════════════════════
+          BALANCED 2-COLUMN WORKSPACE: STRATEGY BUILDER & LIVE PRICE TRACKER
+          ═══════════════════════════════════════════════════════════════════════ */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start min-w-0">
+      <div className="@container bg-[#0E1626] border border-[#23324B] shadow-none rounded-xl space-y-4 min-w-0 max-w-full trading-card p-5">
+        {/* Header Strip: Strategy Dropdown · Underlying · Status Badge · Quick Tools */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#23324B]">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <button
+              ref={strategyButtonRef}
+              type="button"
+              onClick={() => {
+                setIsUnderlyingDropdownOpen(false);
+                setIsExpiryDropdownOpen(false);
+                setIsStrategyDropdownOpen((prev) => !prev);
+              }}
+              aria-haspopup="listbox"
+              aria-expanded={isStrategyDropdownOpen}
+              aria-label="Select Options Strategy"
+              className={`flex items-center gap-1.5 bg-[#0E1626] border rounded-md px-2.5 h-8 min-w-0 transition-colors cursor-pointer ${
+                isStrategyDropdownOpen
+                  ? 'border-[#38BDF8] text-[#38BDF8]'
+                  : 'border-[#23324B] hover:border-[#38BDF8]/60 text-[#E2E8F0]'
+              }`}
+            >
+              <Sliders className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+              <span className="text-xs font-extrabold truncate max-w-[165px]">
+                {selectedStrategyName}
               </span>
-              <button
-                type="button"
-                onClick={() => setBasketLots((prev) => Math.max(1, prev - 1))}
-                disabled={basketLots <= 1}
-                className="h-6 w-6 rounded bg-slate-950 border border-slate-700 hover:border-emerald-400 text-emerald-300 font-bold flex items-center justify-center disabled:opacity-40 cursor-pointer"
-                title="Decrease unified contract lots for all legs (1:1)"
-              >
-                −
-              </button>
-              <input
-                type="number"
-                min={1}
-                max={500}
-                step={1}
-                value={basketLots}
-                onChange={(e) => {
-                  const parsed = parseInt(e.target.value, 10);
-                  if (Number.isFinite(parsed) && parsed >= 1) {
-                    setBasketLots(parsed);
-                  }
-                }}
-                className="w-12 h-6 rounded bg-slate-950 border border-slate-700 text-center text-xs font-extrabold text-white focus:outline-none focus:border-emerald-400 tabular-nums"
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-[#94A3B8] shrink-0 transition-transform duration-150 ${
+                  isStrategyDropdownOpen ? 'rotate-180 text-[#38BDF8]' : ''
+                }`}
               />
-              <button
-                type="button"
-                onClick={() => setBasketLots((prev) => Math.min(500, prev + 1))}
-                className="h-6 w-6 rounded bg-slate-950 border border-slate-700 hover:border-emerald-400 text-emerald-300 font-bold flex items-center justify-center cursor-pointer"
-                title="Increase unified contract lots for all legs (1:1)"
-              >
-                +
-              </button>
-              <span className="px-1.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/50 text-[10px] font-bold text-emerald-300">
-                {basketLots} cts × {displayPosition.legs.length}L
-              </span>
-            </div>
+            </button>
 
-            {/* Dynamic Expiry Cycle Selector (Weekly / Bi-Weekly / Monthly) */}
-            <div className="flex items-center gap-1 p-1 bg-slate-900/90 rounded-xl border border-slate-800 text-xs">
-              <span className="text-[10px] uppercase font-bold text-slate-400 px-2 flex items-center gap-1">
-                <Clock className="w-3 h-3 text-cyan-400" />
-                <span>Expiry:</span>
-              </span>
-              {[
-                { label: getTodayExpiry() ? 'Today' : 'Next Daily', cycle: getTodayExpiry() || getNextValidDailyExpiry() },
-                { label: 'Weekly', cycle: standardExpiries.currentWeek },
-                { label: 'Bi-Weekly', cycle: standardExpiries.nextWeek },
-                { label: 'Monthly', cycle: standardExpiries.monthly },
-              ]
-                .filter((item): item is { label: string; cycle: OptionsExpiryInfo } => item.cycle !== null)
-                .filter((item, idx, arr) => arr.findIndex((other) => other.cycle.dateStr === item.cycle.dateStr) === idx)
-                .map(({ label, cycle: c }) => {
-                  const isSelected = selectedExpiryCycle.dateStr === c.dateStr;
-                  const isToday = label === 'Today' || c.dte === 0;
+            <PortalPopover
+              isOpen={isStrategyDropdownOpen}
+              onClose={() => setIsStrategyDropdownOpen(false)}
+              triggerRef={strategyButtonRef}
+              align="left"
+              role="listbox"
+              ariaLabel="Options strategy selector"
+              className="w-64 rounded-md bg-[#0E1626] border border-[#23324B] p-1.5 shadow-none"
+            >
+              <div className="px-2 py-1 mb-1 border-b border-[#23324B] flex items-center justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-[#94A3B8]">
+                  Options Strategies ({allStrategies.length})
+                </span>
+                <span className="text-[9.5px] font-mono text-[#38BDF8]">{underlyingCode}</span>
+              </div>
+              <div className="max-h-72 overflow-y-auto space-y-0.5 pr-0.5">
+                {allStrategies.map((strat) => {
+                  const isActive = strat.name === selectedStrategyName;
                   return (
                     <button
-                      key={`${label}-${c.dateStr}`}
+                      key={strat.name}
                       type="button"
-                      onClick={() => setSelectedExpiryCycle(c)}
-                      className={`btn-delta-sm font-mono-numbers ${isSelected ? 'btn-toggle-active' : 'btn-secondary'}`}
-                      title={`${label} Expiry: Settles at 12:00 UTC (17:30 IST) on ${c.dateStr}`}
+                      role="option"
+                      aria-selected={isActive}
+                      onClick={() => {
+                        setSelectedStrategyName(strat.name as OptionStrategyName);
+                        setViewMode('PREVIEW');
+                        setIsStrategyDropdownOpen(false);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left text-xs transition-colors cursor-pointer ${
+                        isActive
+                          ? 'bg-[#1B283E] border border-[#23324B] text-[#38BDF8] font-bold'
+                          : 'border border-transparent text-[#E2E8F0] hover:bg-[#1B283E] font-medium'
+                      }`}
                     >
-                      <span>{c.dateStr} ({isToday ? '0d · ⚡' : `${c.dte}d`})</span>
+                      <span className="truncate">{strat.name}</span>
+                      {isActive && <Check className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />}
                     </button>
                   );
                 })}
-            </div>
+              </div>
+            </PortalPopover>
 
-            <button
-              type="button"
-              onClick={() => executeStrategy(selectedStrategyName, 'MANUAL')}
-              disabled={isExecuting || isLiveUnverified || isHardNoTradeBlocked}
-              title={
-                isLiveUnverified
-                  ? 'Connect Delta Exchange API Keys in Settings to trade live'
-                  : isHardNoTradeBlocked
-                  ? 'Execution locked: Hard No-Trade Filter active'
-                  : `Manually stage and execute ${selectedTemplate.name}`
-              }
-              className="btn-delta-lg btn-primary uppercase"
+            {onSelectSymbol ? (
+              <>
+                <button
+                  ref={underlyingButtonRef}
+                  type="button"
+                  onClick={() => {
+                    setIsStrategyDropdownOpen(false);
+                    setIsExpiryDropdownOpen(false);
+                    setIsUnderlyingDropdownOpen((prev) => !prev);
+                  }}
+                  aria-haspopup="listbox"
+                  aria-expanded={isUnderlyingDropdownOpen}
+                  aria-label="Select Underlying Pair"
+                  className={`flex items-center gap-1.5 bg-[#0E1626] border rounded-md px-2 h-8 font-mono-numbers transition-colors cursor-pointer ${
+                    isUnderlyingDropdownOpen
+                      ? 'border-[#38BDF8]'
+                      : 'border-[#23324B] hover:border-[#38BDF8]/60'
+                  }`}
+                >
+                  <span className="text-[11px] font-bold text-[#38BDF8]">
+                    {underlyingCode}
+                  </span>
+                  <span
+                    className={`text-[11px] font-bold tabular-nums px-1 py-0.5 rounded transition-colors ${
+                      priceFlash === 'UP'
+                        ? 'text-[#10B981] bg-[#0E1626]'
+                        : priceFlash === 'DOWN'
+                        ? 'text-[#F87171] bg-[#0E1626]'
+                        : 'text-[#E2E8F0]'
+                    }`}
+                  >
+                    ${livePrice.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                  </span>
+                  <ChevronDown
+                    className={`w-3 h-3 text-[#94A3B8] shrink-0 transition-transform duration-150 ${
+                      isUnderlyingDropdownOpen ? 'rotate-180 text-[#38BDF8]' : ''
+                    }`}
+                  />
+                </button>
+
+                <PortalPopover
+                  isOpen={isUnderlyingDropdownOpen}
+                  onClose={() => setIsUnderlyingDropdownOpen(false)}
+                  triggerRef={underlyingButtonRef}
+                  align="left"
+                  role="listbox"
+                  ariaLabel="Underlying pair selector"
+                  className="w-56 rounded-md bg-[#0E1626] border border-[#23324B] p-1.5 font-mono-numbers shadow-none"
+                >
+                  <div className="px-2 py-1 mb-1 border-b border-[#23324B] text-[10px] font-sans font-bold uppercase tracking-wider text-[#94A3B8]">
+                    Underlying Asset
+                  </div>
+                  <div className="max-h-64 overflow-y-auto space-y-0.5 pr-0.5">
+                    {Object.keys(markets).map((sym) => {
+                      const isActive = sym === selectedSymbol;
+                      const mktPrice = Number(markets[sym]?.markPrice || 0);
+                      return (
+                        <button
+                          key={sym}
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          onClick={() => {
+                            onSelectSymbol(sym);
+                            setIsUnderlyingDropdownOpen(false);
+                          }}
+                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left text-[11px] transition-colors cursor-pointer ${
+                            isActive
+                              ? 'bg-[#1B283E] border border-[#23324B] text-[#38BDF8] font-bold'
+                              : 'border border-transparent text-[#E2E8F0] hover:bg-[#1B283E]'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1.5 truncate">
+                            <span className="font-bold text-[#38BDF8]">{mapPairToOptionsUnderlying(sym)}</span>
+                            <span className="text-[10px] text-[#94A3B8]">{sym}</span>
+                          </span>
+                          <span className="flex items-center gap-1.5 shrink-0 tabular-nums text-[#E2E8F0]">
+                            {mktPrice > 0 && (
+                              <span>${mktPrice.toLocaleString(undefined, { maximumFractionDigits: mktPrice >= 100 ? 0 : 2 })}</span>
+                            )}
+                            {isActive && <Check className="w-3 h-3 text-[#38BDF8]" />}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </PortalPopover>
+              </>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-2 h-8 rounded-md bg-[#0E1626] border border-[#23324B] text-[11px] font-mono-numbers font-bold text-[#38BDF8] tabular-nums">
+                <span>{underlyingCode}</span>
+                <span className="text-[#E2E8F0]">${livePrice.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Prominent Top Cockpit Auto-Pilot & 24/7 Auto-CPR Live Control Cluster */}
+            <div
+              className={`flex flex-wrap items-center gap-1.5 px-2 py-1 rounded-md border transition-all ${
+                isOptionsAutoArmed
+                  ? isAutoPilotPaused
+                    ? 'bg-[#0E1626] border-[#23324B]'
+                    : 'bg-[#0E1626] border-[#23324B]'
+                  : 'bg-[#0E1626] border-[#23324B]'
+              }`}
             >
-              {isExecuting ? (
-                <>
-                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                  <span>Staging &amp; Deploying...</span>
-                </>
-              ) : (
-                <>
-                  <Play className="h-3.5 w-3.5 fill-current" />
-                  <span>Stage Trade · {selectedTemplate.name}</span>
-                </>
-              )}
-            </button>
-
-            {pos && (
+              {/* Primary [AUTO-PILOT: ARMED / OFF] Pill */}
               <button
                 type="button"
-                onClick={() => setShowConfirmExitModal(true)}
-                className="btn-delta-lg btn-danger uppercase"
+                disabled={isLiveUnverified}
+                onClick={handleToggleOptionsAutoPilot}
+                title={
+                  isLiveUnverified
+                    ? 'Connect Delta Exchange API Keys in Settings to arm Live Options Auto-Pilot'
+                    : autoPilotPauseReason ||
+                      'Toggle Options Lab Auto-Pilot & 24/7 Auto-CPR simultaneous multi-leg execution'
+                }
+                className={`px-2.5 py-1 rounded-md text-[11px] font-extrabold font-mono uppercase tracking-wide inline-flex items-center gap-1.5 border transition cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
+                  isOptionsAutoArmed
+                    ? isAutoPilotPaused
+                      ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B] hover:bg-[#5B2204]'
+                      : 'bg-[#0E1626] border-[#23324B] text-[#10B981] hover:bg-[#1B283E]'
+                    : 'bg-[#141E30] border-[#23324B] text-[#F59E0B] hover:border-[#F59E0B]/60'
+                }`}
               >
-                <XCircle className="h-3.5 w-3.5" />
-                <span>Close Current Strategy</span>
+                {isOptionsAutoArmed && !isAutoPilotPaused && (
+                  <span className="h-2 w-2 rounded-full bg-[#10B981] shrink-0" />
+                )}
+                <Zap
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    isOptionsAutoArmed
+                      ? isAutoPilotPaused
+                        ? 'text-[#F59E0B]'
+                        : 'text-[#10B981]'
+                      : 'text-[#F59E0B]'
+                  }`}
+                />
+                <span>
+                  AUTO-PILOT:{' '}
+                  {isLiveUnverified
+                    ? 'KEYS'
+                    : !isOptionsAutoArmed
+                    ? 'OFF'
+                    : isAutoPilotPaused && autoPilotSubStatus
+                    ? autoPilotSubStatus
+                    : 'ARMED'}
+                </span>
+              </button>
+
+              {/* Synced 24/7 Auto-CPR Live Switch */}
+              <label
+                className="min-h-[44px] sm:min-h-0 inline-flex items-center gap-1.5 px-2 sm:px-1.5 py-1 sm:py-0.5 rounded-md cursor-pointer select-none whitespace-nowrap"
+                title="24/7 Headless Isolated CPR Options Engine (0-DTE >=12h else auto 2-DTE · NO SL · Simultaneous All-Leg Profit Target Close or Hold to Expiry · 1 Active Strategy Lock)."
+              >
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoThetaOptionsEnabled}
+                  aria-label="Toggle 24/7 Auto-CPR Live"
+                  onClick={handleToggleAutoCprLive}
+                  className={`relative inline-flex h-4 w-8 shrink-0 rounded-full border-2 border-transparent transition-colors cursor-pointer ${
+                    autoThetaOptionsEnabled
+                      ? 'bg-[#10B981]'
+                      : 'bg-[#23324B]'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-[#E2E8F0] transition ${
+                      autoThetaOptionsEnabled ? 'translate-x-4' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+                <span className="text-[10.5px] font-bold text-[#E2E8F0]">24/7 Auto-CPR Live</span>
+                <span
+                  className={`font-mono text-[10px] font-extrabold px-1 py-0.5 rounded ${
+                    autoThetaOptionsEnabled
+                      ? 'text-[#10B981] bg-[#0E1626]'
+                      : 'text-[#94A3B8] bg-[#1B283E]'
+                  }`}
+                >
+                  {autoThetaOptionsEnabled ? 'ON' : 'OFF'}
+                </span>
+              </label>
+            </div>
+
+            {/* Status Badge */}
+            {isHardNoTradeBlocked ? (
+              <div className="flex items-center gap-1.5">
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[10px] font-bold uppercase tracking-wide whitespace-nowrap ${
+                    manualCircuitBreakerOverride && !isOptionsAutoArmed
+                      ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                      : 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                  }`}
+                >
+                  {manualCircuitBreakerOverride && !isOptionsAutoArmed ? (
+                    <AlertTriangle className="w-3 h-3 text-[#F59E0B] shrink-0" />
+                  ) : (
+                    <ShieldAlert className="w-3 h-3 text-[#F87171] shrink-0" />
+                  )}
+                  <span>
+                    {manualCircuitBreakerOverride && !isOptionsAutoArmed
+                      ? 'MANUAL OVERRIDE'
+                      : 'HARD FILTER LOCKED'}
+                  </span>
+                </span>
+                {!isOptionsAutoArmed && (
+                  <button
+                    type="button"
+                    onClick={() => setManualCircuitBreakerOverride((prev) => !prev)}
+                    className="px-2 py-1 rounded-md bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-[10px] font-bold text-[#E2E8F0] transition cursor-pointer whitespace-nowrap"
+                    title="Manual staging override while Auto-Pilot is OFF (<=1% Risk & 0.50 Delta Auto-Roll remain strictly enforced)"
+                  >
+                    {manualCircuitBreakerOverride ? 'Re-Lock' : 'Override'}
+                  </button>
+                )}
+              </div>
+            ) : optionsLabCprRouting.allowAutoPilot ? (
+              <span
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#1B283E] border border-[#23324B] text-[#10B981] text-[10px] font-bold uppercase tracking-wide whitespace-nowrap"
+                title={optionsLabCprRouting.statusMessage}
+              >
+                <ShieldCheck className="w-3 h-3 text-[#10B981] shrink-0" />
+                <span>{optionsLabCprRouting.statusBadge}</span>
+              </span>
+            ) : (
+              <span
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#1B283E] border border-[#23324B] text-[#F59E0B] text-[10px] font-bold uppercase tracking-wide whitespace-nowrap"
+                title={optionsLabCprRouting.statusMessage}
+              >
+                <Compass className="w-3 h-3 text-[#F59E0B] shrink-0" />
+                <span>{optionsLabCprRouting.statusBadge}</span>
+              </span>
+            )}
+
+            {/* Utility Icon Buttons */}
+            <button
+              type="button"
+              disabled={isLoadingLiveChain}
+              onClick={() =>
+                void fetchLiveIronCondorChain(
+                  activeRoutedSetup?.underlying || underlyingCode,
+                  activeRoutedSetup?.expiryDdMmYy
+                )
+              }
+              title="Refresh live Delta Exchange India option chain"
+              className="h-7 w-7 rounded-md bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-[#38BDF8] flex items-center justify-center disabled:opacity-40 transition cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingLiveChain ? 'animate-spin' : ''}`} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsReportModalOpen(true)}
+              title="View Institutional Strategy Report"
+              className="h-7 w-7 rounded-md bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-[#94A3B8] hover:text-[#38BDF8] flex items-center justify-center transition cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowExactOutputModal(true)}
+              title="View Strategy Output Specification"
+              className="h-7 w-7 rounded-md bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-[#94A3B8] hover:text-[#38BDF8] flex items-center justify-center transition cursor-pointer"
+            >
+              <Info className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Sub-Header Controls: Expiry Pills + 1:1 Equal Lots Stepper */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* Expiry Selector (Portal Dropdown + Quick Pills on Wide Views) */}
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <button
+              ref={expiryButtonRef}
+              type="button"
+              onClick={() => {
+                setIsStrategyDropdownOpen(false);
+                setIsUnderlyingDropdownOpen(false);
+                setIsExpiryDropdownOpen((prev) => !prev);
+              }}
+              aria-haspopup="listbox"
+              aria-expanded={isExpiryDropdownOpen}
+              aria-label="Select Options Expiry"
+              title={`Expiry settles 12:00 UTC (17:30 IST) on ${selectedExpiryCycle.dateStr}`}
+              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[10.5px] font-mono-numbers font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                isExpiryDropdownOpen
+                  ? 'bg-[#1B283E] border-[#38BDF8] text-[#38BDF8]'
+                  : 'bg-[#0E1626] border-[#23324B] hover:border-[#38BDF8]/60 text-[#38BDF8]'
+              }`}
+            >
+              <Clock className="w-3 h-3 text-[#38BDF8] shrink-0" />
+              <span className="text-[#94A3B8] font-sans uppercase text-[9.5px] tracking-wider">Exp</span>
+              <span>
+                {selectedExpiryCycle.dateStr} ({selectedExpiryCycle.dte === 0 ? '0d' : `${selectedExpiryCycle.dte}d`})
+              </span>
+              <ChevronDown
+                className={`w-3 h-3 text-[#94A3B8] transition-transform duration-150 ${
+                  isExpiryDropdownOpen ? 'rotate-180 text-[#38BDF8]' : ''
+                }`}
+              />
+            </button>
+
+            <PortalPopover
+              isOpen={isExpiryDropdownOpen}
+              onClose={() => setIsExpiryDropdownOpen(false)}
+              triggerRef={expiryButtonRef}
+              align="left"
+              role="listbox"
+              ariaLabel="Options expiry selector"
+              className="w-60 rounded-md bg-[#0E1626] border border-[#23324B] p-1.5 font-mono-numbers shadow-none"
+            >
+              <div className="px-2 py-1 mb-1 border-b border-[#23324B] flex items-center justify-between text-[10px] font-sans">
+                <span className="font-bold uppercase tracking-wider text-[#94A3B8]">Expiry Cycle</span>
+                <span className="text-[9.5px] font-mono text-[#10B981] font-bold">
+                  {resolvedExpiryPolicy.rolledTo2Dte ? '2-DTE AUTO-ROLL' : '0-DTE · 12:00 UTC'}
+                </span>
+              </div>
+              <div className="space-y-0.5">
+                {expiryOptions.map(({ label, cycle }) => {
+                  const isSelected = selectedExpiryCycle.dateStr === cycle.dateStr;
+                  return (
+                    <button
+                      key={`${label}-${cycle.dateStr}`}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      onClick={() => {
+                        setSelectedExpiryCycle(cycle);
+                        setIsExpiryDropdownOpen(false);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left text-[11px] transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'bg-[#1B283E] border border-[#23324B] text-[#38BDF8] font-bold'
+                          : 'border border-transparent text-[#E2E8F0] hover:bg-[#1B283E]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <span>{cycle.dateStr}</span>
+                        <span className="text-[10px] text-[#94A3B8] font-sans">({label})</span>
+                      </span>
+                      <span className="flex items-center gap-1.5 shrink-0">
+                        <span className="px-1.5 py-0.5 rounded bg-[#060B14] border border-[#23324B] text-[9.5px] text-[#38BDF8]">
+                          {cycle.dte === 0 ? '0d' : `${cycle.dte}d`}
+                        </span>
+                        {isSelected && <Check className="w-3 h-3 text-[#38BDF8]" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </PortalPopover>
+
+            {/* Pre-Flight 0-DTE / 2-DTE Roll-Forward Policy Badge */}
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[10px] font-mono-numbers font-bold whitespace-normal break-words ${
+                resolvedExpiryPolicy.rolledTo2Dte
+                  ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                  : 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+              }`}
+              title={`Today's 0-DTE settlement is 12:00 UTC (17:30 IST). Hours remaining: ${resolvedExpiryPolicy.hoursUntilTodayExpiry.toFixed(1)}h.`}
+            >
+              <Clock className="w-3 h-3 shrink-0" />
+              <span>{resolvedExpiryPolicy.badgeText}</span>
+            </span>
+          </div>
+
+          {/* 1:1 Equal Lots Stepper */}
+          <div
+            className="flex items-center gap-1 bg-[#0E1626] border border-[#23324B] rounded-md px-2 py-1 font-mono-numbers"
+            title={`1:1 Equal Lots across all ${displayPosition.legs.length} legs (~$${netSpreadMarginPerLotUsd.toFixed(2)}/lot · Auto=${autoBasketLots})`}
+          >
+            <span className="text-[10px] font-bold text-[#94A3B8] uppercase tracking-wider mr-0.5">
+              1:1 Lots
+            </span>
+            <button
+              type="button"
+              onClick={() => setBasketLots((prev) => Math.max(1, prev - 1))}
+              disabled={basketLots <= 1}
+              aria-label="Decrease Equal Lots"
+              className="h-9 w-9 sm:h-5 sm:w-5 rounded bg-[#141E30] border border-[#23324B] hover:border-[#38BDF8] text-[#38BDF8] flex items-center justify-center disabled:opacity-40 cursor-pointer"
+            >
+              <Minus className="w-3 h-3" />
+            </button>
+            <input
+              type="number"
+              min={1}
+              max={500}
+              step={1}
+              value={basketLots}
+              onChange={(e) => {
+                const parsed = parseInt(e.target.value, 10);
+                if (Number.isFinite(parsed) && parsed >= 1) {
+                  setBasketLots(parsed);
+                }
+              }}
+              aria-label="1:1 Equal Lots"
+              className="w-12 sm:w-10 h-9 sm:h-5 rounded bg-[#141E30] border border-[#23324B] text-center text-[11px] font-extrabold text-[#10B981] focus:outline-none focus:border-[#38BDF8] tabular-nums"
+            />
+            <button
+              type="button"
+              onClick={() => setBasketLots((prev) => Math.min(500, prev + 1))}
+              aria-label="Increase Equal Lots"
+              className="h-9 w-9 sm:h-5 sm:w-5 rounded bg-[#141E30] border border-[#23324B] hover:border-[#38BDF8] text-[#38BDF8] flex items-center justify-center cursor-pointer"
+            >
+              <Plus className="w-3 h-3" />
+            </button>
+            {isCustomBasketLots && (
+              <button
+                type="button"
+                onClick={resetBasketLotsToAuto}
+                title={`Reset to auto-calculated ${autoBasketLots} lots`}
+                className="ml-0.5 min-h-[36px] sm:min-h-0 px-2 sm:px-1.5 py-1 sm:py-0.5 rounded bg-[#38BDF8] border border-[#38BDF8] text-[9px] font-bold text-[#082F49] hover:bg-[#7DD3FC] cursor-pointer"
+              >
+                AUTO
               </button>
             )}
           </div>
         </div>
-      </CollapsibleTierPanel>
 
-      {/* ═══════════════════════════════════════════════════════════
-          TIER 2B: GREEKS MONITORING & DYNAMIC PROFIT LADDER
-          ═══════════════════════════════════════════════════════════ */}
-      {pos && (
-        <div className="order-[42] grid grid-cols-1 lg:grid-cols-12 gap-4 min-w-0 max-w-full">
-          {/* Greeks Dashboard (5 cols) */}
-          <div className="lg:col-span-5 min-w-0 max-w-full rounded-xl border border-slate-800 bg-[#0b0f19] p-4 shadow-sm space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-800/80 pb-2 min-w-0">
-              <div className="flex items-center gap-2 min-w-0">
-                <BarChart3 className="h-4 w-4 text-cyan-400 shrink-0" />
-                <h3 className="text-xs font-bold text-white uppercase tracking-wider truncate" title="REAL-TIME GREEKS & RISK EXPOSURE">
-                  REAL-TIME GREEKS & RISK EXPOSURE
-                </h3>
-              </div>
-              <span className="text-[10px] text-emerald-400 font-mono-numbers font-bold shrink-0">LIVE WEBSOCKET</span>
+        {/* Single Active Strategy Lock Banner (Blocks Manual & Auto-Pilot while >= 1 strategy is open) */}
+        {isSingleStrategyLocked && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-md bg-[#1B283E] border border-[#23324B] text-[#F59E0B] text-[10.5px] font-mono-numbers">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Lock className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+              <span className="font-extrabold tracking-wide break-words">
+                {OPTIONS_SINGLE_STRATEGY_LOCK_MSG}
+              </span>
             </div>
+            {pos?.strategyGroupId && (
+              <span className="text-[9.5px] text-[#F59E0B]/80 whitespace-nowrap">
+                Group: {pos.strategyGroupId}
+              </span>
+            )}
+          </div>
+        )}
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs font-mono-numbers">
-              {/* Delta */}
-              <div className="rounded bg-slate-950 p-2.5 border border-slate-800">
-                <div className="flex justify-between text-slate-400 text-[10px]">
-                  <span>Net Delta (Δ)</span>
-                  <span className="text-slate-500">Directional</span>
-                </div>
-                <div className={`text-base font-extrabold mt-0.5 ${pos.greeks.netDelta >= 0 ? 'text-cyan-400' : 'text-rose-400'}`}>
-                  {pos.greeks.netDelta > 0 ? `+${pos.greeks.netDelta}` : pos.greeks.netDelta}
-                </div>
-                <div className="text-[9px] text-slate-500 mt-1">Per $1 underlying spot movement</div>
-              </div>
-
-              {/* Gamma */}
-              <div className="rounded bg-slate-950 p-2.5 border border-slate-800">
-                <div className="flex justify-between text-slate-400 text-[10px]">
-                  <span>Net Gamma (Γ)</span>
-                  <span className="text-slate-500">Acceleration</span>
-                </div>
-                <div className="text-base font-extrabold mt-0.5 text-purple-400">
-                  {pos.greeks.netGamma}
-                </div>
-                <div className="text-[9px] text-slate-500 mt-1">Delta sensitivity rate</div>
-              </div>
-
-              {/* Theta */}
-              <div className="rounded bg-slate-950 p-2.5 border border-slate-800">
-                <div className="flex justify-between text-slate-400 text-[10px]">
-                  <span>Net Theta (Θ)</span>
-                  <span className="text-emerald-400 font-bold">{pos.greeks.thetaStatus}</span>
-                </div>
-                <div className={`text-base font-extrabold mt-0.5 ${pos.greeks.netTheta >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                  {pos.greeks.netTheta >= 0 ? `+$${pos.greeks.netTheta.toFixed(2)}` : `-$${Math.abs(pos.greeks.netTheta).toFixed(2)}`}/day
-                  <span className="text-xs text-slate-400 font-normal ml-1.5">
-                    ({pos.greeks.netTheta >= 0 ? `+₹${(pos.greeks.netTheta * liveUsdInrRate).toFixed(2)}` : `-₹${(Math.abs(pos.greeks.netTheta) * liveUsdInrRate).toFixed(2)}`}/d)
-                  </span>
-                </div>
-                <div className="text-[9px] text-slate-500 mt-1">Time decay daily harvest</div>
-              </div>
-
-              {/* Vega */}
-              <div className="rounded bg-slate-950 p-2.5 border border-slate-800">
-                <div className="flex justify-between text-slate-400 text-[10px]">
-                  <span>Net Vega (ν)</span>
-                  <span className="text-cyan-400 font-bold">{pos.greeks.vegaStatus}</span>
-                </div>
-                <div className="text-base font-extrabold mt-0.5 text-amber-400">
-                  {pos.greeks.netVega > 0 ? `+$${pos.greeks.netVega}` : `-$${Math.abs(pos.greeks.netVega)}`}/1% IV
-                </div>
-                <div className="text-[9px] text-slate-500 mt-1">Sensitivity to IV changes</div>
-              </div>
+        {/* Active Position Banner (Only when a real/paper position is open) */}
+        {pos && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-md bg-[#1B283E] border border-[#23324B] text-[11px] font-mono-numbers">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span className="inline-flex items-center gap-1.5 font-extrabold text-[#10B981]">
+                <span className="h-2 w-2 rounded-full bg-[#10B981]" />
+                <span>ACTIVE: {pos.strategyName} ({pos.legs.length} Legs)</span>
+              </span>
+              <span className={`font-extrabold tabular-nums ${liveMtmFormatted.sentimentClass}`}>
+                {liveMtmFormatted.usdText}
+                <span className="text-[10px] text-[#94A3B8] font-normal ml-1">({liveMtmFormatted.inrText})</span>
+              </span>
             </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setViewMode(viewMode === 'ACTIVE' ? 'PREVIEW' : 'ACTIVE')}
+                className="min-h-[40px] sm:min-h-0 px-2.5 sm:px-2 py-1 sm:py-0.5 rounded bg-[#0E1626] border border-[#23324B] text-[10px] font-bold text-[#38BDF8] hover:border-[#38BDF8] transition cursor-pointer"
+              >
+                {viewMode === 'ACTIVE' ? 'Preview' : 'View Active'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCancelLegacyOptionSl()}
+                disabled={isCancellingOptionSl || isLiveUnverified}
+                title="Cancel any legacy exchange stop-loss orders on open option legs to match SL: NONE"
+                className="min-h-[40px] sm:min-h-0 px-2.5 sm:px-2 py-1 sm:py-0.5 rounded bg-[#1B283E] hover:bg-[#5B2204] disabled:opacity-50 border border-[#23324B] text-[10px] font-bold text-[#F59E0B] inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+              >
+                <ShieldCheck className="w-3 h-3 shrink-0" />
+                <span>{isCancellingOptionSl ? 'Clearing SL...' : 'Cancel Option SL'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowConfirmExitModal(true)}
+                className="min-h-[40px] sm:min-h-0 px-3 sm:px-2.5 py-1 sm:py-0.5 rounded bg-[#141E30] hover:bg-[#1B283E] border border-[#F87171]/50 text-[#F87171] text-[10px] font-bold inline-flex items-center gap-1 transition cursor-pointer"
+              >
+                <XCircle className="w-3 h-3" />
+                <span>Close Entire Strategy</span>
+              </button>
+            </div>
+          </div>
+        )}
 
-            {/* Implied Volatility & Time to Expiry */}
-            <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 space-y-2 text-xs font-mono-numbers">
-              <div className="flex justify-between items-center text-[11px]">
-                <span className="text-slate-400">Average Implied Volatility (IV):</span>
-                <span className="font-bold text-white">{pos.greeks.averageIv}%</span>
+        {/* Critical Timeframe Conflict / Hard Filter / Phantom Alerts (Compact) */}
+        {hasTimeframeConflict && !forceSpotDirection && (
+          <div className="px-2.5 py-2 rounded-md bg-[#0E1626] border border-[#23324B] text-[#F59E0B] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+              <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+              <span className="font-semibold truncate" title={conflictMessage || undefined}>
+                {conflictMessage}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setForceSpotDirection(true)}
+              className="px-2 py-0.5 rounded bg-[#1B283E] hover:bg-[#23324B] border border-[#23324B] text-[#F59E0B] text-[10px] font-bold cursor-pointer shrink-0"
+            >
+              Force Spot
+            </button>
+          </div>
+        )}
+
+        {isHardNoTradeBlocked && hardNoTradeReasons.length > 0 && (
+          <div
+            className={`px-2.5 py-2 rounded-md border border-[#23324B] bg-[#0E1626] text-[10.5px] font-mono-numbers space-y-0.5 ${
+              manualCircuitBreakerOverride && !isAutoPilotEnabled
+                ? 'text-[#F59E0B]'
+                : 'text-[#F87171]'
+            }`}
+          >
+            {hardNoTradeReasons.map((reason, idx) => (
+              <div key={idx} className="flex items-start gap-1.5">
+                <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 opacity-80" />
+                <span className="break-words">{reason}</span>
               </div>
-              <div className="w-full bg-slate-900 h-1.5 rounded-full overflow-hidden">
-                <div 
-                  className="bg-gradient-to-r from-blue-500 to-cyan-400 h-full" 
-                  style={{ width: `${Math.min(pos.greeks.averageIv * 1.5, 100)}%` }}
+            ))}
+          </div>
+        )}
+
+        {hasPhantomWarning && (
+          <div className="px-2.5 py-1.5 rounded-md bg-[#1B283E] border border-[#23324B] flex items-center justify-between gap-2 text-[10.5px] text-[#F87171]">
+            <span>Unverified local option state detected (0 live exchange legs).</span>
+            <button
+              type="button"
+              onClick={() => clearPhantomLocalPosition()}
+              className="px-2 py-0.5 rounded bg-[#F87171] hover:bg-[#FCA5A5] text-[#1C1C1C] font-bold text-[10px] cursor-pointer shrink-0"
+            >
+              Clear Local
+            </button>
+          </div>
+        )}
+
+        {/* Multi-Leg Compact Grid with Live Bid/Ask Spread % & Net Margin Required */}
+        <div className="rounded-md bg-[#0E1626] border border-[#23324B] overflow-hidden">
+          {isLoadingLiveChain &&
+          ((selectedStrategyName === 'Iron Condor' && !liveIronCondorSetup) ||
+            ((selectedStrategyName === 'Bull Call Spread' || selectedStrategyName === 'Bear Put Spread') &&
+              !liveDebitSpreadSetup)) ? (
+            <div className="flex items-center gap-2 px-3 py-3 text-[11px] font-mono text-[#38BDF8]">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span>
+                Filtering Delta India chain ({resolvedExpiryPolicy.dteLabel} · Bid/Ask Spread &le; {OPTIONS_LAB_CPR_THRESHOLDS.maxBidAskSpreadPct}%)...
+              </span>
+            </div>
+          ) : (
+            <div className="divide-y divide-[#23324B] font-mono-numbers">
+              {(isLiveIronCondorPreview && liveIronCondorSetup
+                ? liveIronCondorSetup.legs.map((leg) => ({
+                    id: leg.symbol,
+                    symbol: leg.symbol,
+                    action: leg.action,
+                    type: leg.optionType,
+                    strike: leg.strike,
+                    delta: leg.delta,
+                    price: leg.midPrice > 0 ? leg.midPrice : leg.markPrice,
+                    spreadPct: leg.bidAskSpreadPct,
+                    netMarginUsd: leg.netMarginRequiredUsd,
+                    contracts: leg.contracts,
+                    isActiveLeg: false,
+                    rawLeg: null as OptionLeg | null,
+                  }))
+                : isLiveDebitSpreadPreview && liveDebitSpreadSetup
+                ? liveDebitSpreadSetup.legs.map((leg) => ({
+                    id: leg.symbol,
+                    symbol: leg.symbol,
+                    action: leg.action,
+                    type: leg.optionType,
+                    strike: leg.strike,
+                    delta: leg.delta,
+                    price: leg.midPrice > 0 ? leg.midPrice : leg.markPrice,
+                    spreadPct: leg.bidAskSpreadPct,
+                    netMarginUsd: leg.netMarginRequiredUsd,
+                    contracts: leg.contracts,
+                    isActiveLeg: false,
+                    rawLeg: null as OptionLeg | null,
+                  }))
+                : displayPosition.legs.map((leg, idx) => {
+                    const liveG = leg.symbol ? liveGreeksBySymbol[leg.symbol] : undefined;
+                    const legMid =
+                      liveG && Number(liveG.bestBid || 0) > 0 && Number(liveG.bestAsk || 0) >= Number(liveG.bestBid || 0)
+                        ? +((Number(liveG.bestBid) + Number(liveG.bestAsk)) / 2).toFixed(2)
+                        : liveG && liveG.markPrice > 0
+                        ? liveG.markPrice
+                        : leg.premiumCurrent || leg.premiumEntry || 0;
+                    const legSpread =
+                      liveG && Number(liveG.bestBid || 0) > 0 && Number(liveG.bestAsk || 0) >= Number(liveG.bestBid || 0) && legMid > 0
+                        ? +(((Number(liveG.bestAsk) - Number(liveG.bestBid)) / legMid) * 100).toFixed(2)
+                        : null;
+                    const estLegMargin = +(
+                      Math.max(1, Number(leg.contracts || 1)) *
+                      (netSpreadMarginPerLotUsd / Math.max(1, displayPosition.legs.length))
+                    ).toFixed(2);
+                    return {
+                      id: leg.id || leg.symbol || `leg-${idx}`,
+                      symbol: leg.symbol || '',
+                      action: leg.action,
+                      type: leg.type,
+                      strike: leg.strike,
+                      delta: liveG ? liveG.delta : leg.delta,
+                      price: legMid,
+                      spreadPct: legSpread,
+                      netMarginUsd: estLegMargin,
+                      contracts: leg.contracts,
+                      isActiveLeg: Boolean(pos && viewMode === 'ACTIVE'),
+                      rawLeg: leg as OptionLeg | null,
+                    };
+                  })
+              ).map((leg) => {
+                const isSell = leg.action === 'SELL';
+                const absDelta = Math.abs(Number(leg.delta || 0));
+                const isRollDanger = isSell && absDelta >= optionsDeltaRollThreshold;
+                const spreadTooWide =
+                  typeof leg.spreadPct === 'number' &&
+                  leg.spreadPct > OPTIONS_LAB_CPR_THRESHOLDS.maxBidAskSpreadPct;
+                return (
+                  <div
+                    key={leg.id}
+                    title={leg.symbol}
+                    className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 text-[11px]"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold uppercase tracking-wider shrink-0 border ${
+                          isSell
+                            ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                            : 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                        }`}
+                      >
+                        {leg.action} {leg.type}
+                      </span>
+                      <span className="font-extrabold text-[#E2E8F0] tabular-nums whitespace-nowrap">
+                        ${Number(leg.strike || 0).toLocaleString()}
+                      </span>
+                      <span
+                        className={`text-[10.5px] tabular-nums whitespace-nowrap ${
+                          isRollDanger ? 'text-[#F59E0B] font-bold' : 'text-[#94A3B8]'
+                        }`}
+                      >
+                        · Δ {Number(leg.delta || 0).toFixed(2)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
+                      <span className="text-[#38BDF8] font-semibold whitespace-nowrap" title="Live Mid-Price">
+                        ${Number(leg.price || 0).toFixed(1)}
+                      </span>
+                      {typeof leg.spreadPct === 'number' && leg.spreadPct > 0 && (
+                        <span
+                          className={`px-1 py-0.5 rounded border text-[9.5px] font-bold whitespace-nowrap ${
+                            spreadTooWide
+                              ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                              : 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                          }`}
+                          title="Live Bid-Ask Spread % (Guard <= 1.5%)"
+                        >
+                          Sprd {leg.spreadPct.toFixed(2)}%
+                        </span>
+                      )}
+                      <span
+                        className="px-1 py-0.5 rounded bg-[#141E30] border border-[#23324B] text-[9.5px] text-[#E2E8F0] whitespace-nowrap"
+                        title="Estimated Net Margin Required for Leg"
+                      >
+                        Mgn ${Number(leg.netMarginUsd || 0).toFixed(2)}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-[#141E30] border border-[#23324B] text-[10px] font-bold text-[#E2E8F0] whitespace-nowrap">
+                        {leg.contracts} cts
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Unified Net Strategy Profit Target & Hold-to-Expiry Policy Footer */}
+          <div className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-2 bg-[#141E30] border-t border-[#23324B] text-[10.5px] font-mono-numbers text-[#94A3B8]">
+            <span className="font-semibold text-[#E2E8F0]">
+              Simultaneous Exit: <span className="text-[#10B981]">+{optionsProfitTargetPct}% Net PnL</span> · {OPTIONS_NO_SL_LABEL} · Hold to Expiry
+            </span>
+            <span className="text-[#64748B] whitespace-nowrap">
+              {displayPosition.legs.length} Legs · {basketLots} Lot Basket
+            </span>
+          </div>
+        </div>
+
+        {liveChainError &&
+          ((selectedStrategyName === 'Iron Condor' && !liveIronCondorSetup) ||
+            ((selectedStrategyName === 'Bull Call Spread' || selectedStrategyName === 'Bear Put Spread') &&
+              !liveDebitSpreadSetup)) && (
+            <div className="px-2.5 py-1.5 rounded-md bg-[#1B283E] border border-[#23324B] text-[10.5px] font-mono text-[#F59E0B]">
+              Liquidity Guard note: {liveChainError}.
+            </div>
+          )}
+
+        {/* Module 4: Strategy Target Basis & Unbounded Upside Pre-Flight Gate */}
+        <div className="p-2.5 rounded-md bg-[#0E1626] border border-[#23324B] space-y-2 text-[10.5px] font-mono-numbers">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-bold uppercase tracking-wider text-[#94A3B8]">
+              Profit Target Basis ·{' '}
+              <span className={unifiedPayoffMetrics.pctOfMaxProfitApplicable ? 'text-[#10B981]' : 'text-[#F59E0B]'}>
+                {unifiedPayoffMetrics.pctOfMaxProfitApplicable ? `+${optionsProfitTargetPct}% Max Profit Bounded` : 'Unbounded Max Profit'}
+              </span>
+            </span>
+            <span className="text-[#E2E8F0] tabular-nums">
+              {unifiedPayoffMetrics.configuredTargetUsd !== null
+                ? `Net Target: +$${unifiedPayoffMetrics.configuredTargetUsd.toFixed(2)}`
+                : 'Select Alternative Target'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'PCT_OF_MAX_PROFIT' as OptionProfitTargetBasis, label: '% of Max Profit' },
+                { id: 'FIXED_NET_USD' as OptionProfitTargetBasis, label: 'Fixed $ Net' },
+                { id: 'PREMIUM_ROI_PCT' as OptionProfitTargetBasis, label: 'Premium ROI %' },
+                { id: 'MARGIN_ROI_PCT' as OptionProfitTargetBasis, label: 'Margin ROI %' },
+              ] as const
+            ).map((basisOpt) => {
+              const isSelected = targetBasis === basisOpt.id;
+              const isDisabledPct =
+                basisOpt.id === 'PCT_OF_MAX_PROFIT' && !unifiedPayoffMetrics.pctOfMaxProfitApplicable;
+              return (
+                <button
+                  key={basisOpt.id}
+                  type="button"
+                  onClick={() => setTargetBasis(basisOpt.id)}
+                  className={`px-2 py-1 rounded border text-[10px] font-bold transition cursor-pointer ${
+                    isSelected
+                      ? 'bg-[#1B283E] border-[#38BDF8] text-[#38BDF8]'
+                      : isDisabledPct
+                      ? 'bg-[#060B14] border-[#23324B] text-[#64748B]'
+                      : 'bg-[#141E30] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0]'
+                  }`}
+                >
+                  {basisOpt.label}
+                  {isDisabledPct ? ' (N/A)' : ''}
+                </button>
+              );
+            })}
+
+            {targetBasis !== 'PCT_OF_MAX_PROFIT' && (
+              <div className="inline-flex items-center gap-1.5 ml-auto bg-[#060B14] border border-[#23324B] rounded px-2 py-0.5">
+                <span className="text-[9.5px] text-[#94A3B8]">
+                  {targetBasis === 'FIXED_NET_USD' ? 'USD $' : 'ROI %'}
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  step={targetBasis === 'FIXED_NET_USD' ? 5 : 10}
+                  value={alternativeTargetValue ?? ''}
+                  placeholder={targetBasis === 'FIXED_NET_USD' ? '25' : '50'}
+                  onChange={(e) => {
+                    const num = Number(e.target.value);
+                    setAlternativeTargetValue(Number.isFinite(num) && num > 0 ? num : null);
+                  }}
+                  aria-label="Alternative Strategy Profit Target Value"
+                  className="w-16 bg-transparent text-right text-xs font-bold text-[#10B981] focus:outline-none tabular-nums"
                 />
               </div>
-
-              <div className="flex justify-between items-center text-[11px] pt-1 border-t border-slate-900">
-                <span className="text-slate-400">Account Margin Utilisation:</span>
-                <span className="font-bold text-emerald-400">22.4% (Safe)</span>
-              </div>
-              <div className="flex justify-between items-center text-[11px]">
-                <span className="text-slate-400">Max Risk Cap:</span>
-                <span className="font-bold text-rose-400">
-                  {maxRiskFormatted.usdText} <span className="text-slate-400 font-normal">({maxRiskFormatted.inrText})</span>
-                </span>
-              </div>
-              <div className="flex justify-between items-center text-[11px]">
-                <span className="text-slate-400">Max Profit Cap:</span>
-                <span className={`font-bold ${(pos.currentProfitPercent || 0) >= (pos.maxProfitTargetPercent || 65) ? 'text-emerald-400' : 'text-amber-300'}`}>
-                  {maxProfitFormatted.usdText} <span className="text-slate-400 font-normal">({maxProfitFormatted.inrText})</span>
-                </span>
-              </div>
-            </div>
+            )}
           </div>
 
-          {/* Unified 4-Stage Profit Ladder (Options Lab: 25% / 50% / 70% / 85% Max Profit) + Rolling Controller */}
-          <div className="lg:col-span-7 min-w-0 max-w-full space-y-3">
-            <ProfitLadder
-              side={
-                (pos.marketOutlook || '').toLowerCase().includes('bear') ||
-                pos.strategyName.toLowerCase().includes('bear') ||
-                pos.strategyName === 'Long Put' ||
-                pos.strategyName === 'Covered Put'
-                  ? 'SHORT'
-                  : 'LONG'
-              }
-              entryPrice={pos.entryUnderlyingPrice || livePrice}
-              stopLoss={
-                (pos.marketOutlook || '').toLowerCase().includes('bear')
-                  ? (pos.entryUnderlyingPrice || livePrice) * 1.02
-                  : (pos.entryUnderlyingPrice || livePrice) * 0.98
-              }
-              markPrice={pos.underlyingPrice || livePrice}
-              size={pos.lotSize || 1}
-              contracts={
-                pos.legs.reduce((maxC, l) => Math.max(maxC, Math.abs(Number(l.contracts || 0))), 0) ||
-                pos.lotSize ||
-                1
-              }
-              strategyType="OPTIONS"
-              symbol={pos.symbol || selectedSymbol}
-              isTradeActive={pos.status === 'ACTIVE'}
-              unrealizedPnlUsd={pos.unrealisedPnlUsd}
-              optionPosition={pos}
-              maxProfitUsd={pos.maxProfitUsd}
-              maxRiskUsd={pos.maxRiskUsd}
-              usdInrRate={liveUsdInrRate}
-              currencyPrefix={currencyPrefix}
-            />
-
-            {/* Compact Dynamic Trailing Stop Footnote */}
-            <div className="px-3 py-2 rounded-xl border bg-[#0b0f19] border-slate-800 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] font-mono-numbers min-w-0">
-              <span className="font-bold text-cyan-400">Dynamic Trailing Stop</span>
-              <span className="text-slate-300 break-words">
-                Adapting to underlying S/R, IV contraction &amp; daily theta harvest
-              </span>
-              <span className="text-cyan-300 font-bold shrink-0">ARMED</span>
+          {unifiedPayoffMetrics.activationBlocked && unifiedPayoffMetrics.blockReasons.length > 0 && (
+            <div className="px-2 py-1.5 rounded bg-[#1B283E] border border-[#F59E0B]/50 text-[#F59E0B] text-[10px]">
+              Activation Gate: {unifiedPayoffMetrics.blockReasons.join(' · ')}
             </div>
-
-            {/* Rolling Engine Controller Callout */}
-            <div className="rounded-lg border border-slate-800 bg-slate-950 p-3 space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-bold text-white flex items-center gap-1.5">
-                  <RefreshCw className="h-3.5 w-3.5 text-cyan-400" />
-                  <span>ROLLING ENGINE CONTROLLER</span>
-                </span>
-                <span className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
-                  pos.rollingRequired 
-                    ? 'bg-amber-950 border-amber-600 text-amber-300' 
-                    : 'bg-emerald-950 border-emerald-600 text-emerald-300'
-                }`}>
-                  {pos.rollingRequired ? 'ROLLING ADVISED' : 'STRUCTURE SOUND'}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => handleRollAction('ROLL_FORWARD')}
-                  className="btn-delta btn-secondary"
-                  title="Close current expiry and advance contracts to following weekly series (Vega reset)"
-                >
-                  <RefreshCw className="w-3.5 h-3.5 text-cyan-400" />
-                  <span>Roll Forward (Next Expiry)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleRollAction('ROLL_UP')}
-                  className="btn-delta btn-secondary"
-                  title="Shift strike ladder higher to trail bullish spot price momentum"
-                >
-                  <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Roll Up (+$1,500 Strikes)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleRollAction('ROLL_DOWN')}
-                  className="btn-delta btn-secondary"
-                  title="Shift strike ladder lower to trail bearish spot price momentum"
-                >
-                  <TrendingDown className="w-3.5 h-3.5 text-rose-400" />
-                  <span>Roll Down (-$1,500 Strikes)</span>
-                </button>
-              </div>
-            </div>
-          </div>
+          )}
         </div>
-      )}
 
-      {/* ═══════════════════════════════════════════════════════════
-          TIER 1C: MULTI-LEG OPTIONS POSITION MATRIX TABLE (ALWAYS TOP PRIORITY)
-          ═══════════════════════════════════════════════════════════ */}
-      {(pos || (displayPosition && displayPosition.legs.length > 0)) && (
-        <div className="order-[24] panel-delta panel-delta-body space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
-            <div className="flex items-center gap-2 flex-wrap">
-              <Layers className="h-4 w-4 text-cyan-400" />
-              <h3 className="panel-delta-title">
-                MULTI-LEG CONTRACT EXECUTION MATRIX ({displayPosition.legs.length} LEGS)
-              </h3>
-              {isBalancedOneToOne && (
-                <span
-                  className="px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/60 text-emerald-300 text-[10px] font-mono font-extrabold flex items-center gap-1 shadow-sm"
-                  title="All option legs in this strategy share an identical 1:1 integer contract lot size"
-                >
-                  <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                  <span>
-                    1:1 BALANCED ({displayPosition.legs.map((l) => `${l.contracts} cts`).join(' / ')})
-                  </span>
-                </span>
-              )}
-              {displayPosition.legs[0] && (
-                <span className="badge-delta badge-delta-armed font-mono">
-                  EXPIRY: {displayPosition.legs[0].expiry.replace(/\s*\(.*?\)/g, '')} ({displayPosition.legs[0].dte}d) · 12:00 UTC
-                </span>
-              )}
-              {!pos && archivedPositions[0] && (
-                <span className="badge-delta badge-delta-standby font-mono" title={archivedPositions[0].exitReason || ''}>
-                  LAST: {archivedPositions[0].status} · 1/1 SLOT UNLOCKED
-                </span>
-              )}
-              {!pos && (
-                <span className="badge-delta badge-delta-live font-mono">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  STAGED PREVIEW · READY
-                </span>
-              )}
-              {(hasPhantomLocalPosition ||
-                (tradingMode === 'LIVE' &&
-                  pos &&
-                  portfolioTelemetry.positions.length === 0 &&
-                  (liveOptionPositions?.length || 0) === 0 &&
-                  pos.legs.some((l) => !l.orderId))) && (
-                <button
-                  type="button"
-                  onClick={() => clearPhantomLocalPosition()}
-                  className="btn-delta-sm btn-danger"
-                >
-                  <AlertTriangle className="w-3 h-3" />
-                  <span>Clear Phantom Position</span>
-                </button>
-              )}
-            </div>
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="inline-flex items-center gap-1 rounded-lg bg-slate-900 p-1 border border-slate-800 font-mono">
-                <button
-                  type="button"
-                  onClick={() => setGreeksViewMode('BASIC')}
-                  className={`btn-delta-sm ${greeksViewMode === 'BASIC' ? 'btn-toggle-active' : 'btn-secondary'}`}
-                >
-                  Basic View
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setGreeksViewMode('GREEKS')}
-                  className={`btn-delta-sm ${greeksViewMode === 'GREEKS' ? 'btn-toggle-active' : 'btn-secondary'}`}
-                >
-                  Greeks Matrix
-                </button>
+        {/* Full-Width Primary Deploy Action Button */}
+        <button
+          type="button"
+          onClick={handleDeployPrimaryStrategy}
+          disabled={
+            isExecuting ||
+            isLiveUnverified ||
+            isLoadingLiveChain ||
+            effectiveHardNoTradeBlocked ||
+            isSingleStrategyLocked ||
+            recoveryRequired ||
+            unifiedPayoffMetrics.activationBlocked
+          }
+          title={
+            recoveryRequired
+              ? 'RECOVERY_REQUIRED: Retry Coordinated Exit before opening new strategies'
+              : unifiedPayoffMetrics.activationBlocked
+              ? unifiedPayoffMetrics.blockReasons.join('; ')
+              : isSingleStrategyLocked
+              ? OPTIONS_SINGLE_STRATEGY_LOCK_MSG
+              : isLiveUnverified
+              ? 'Connect Delta Exchange API Keys in Settings to trade live'
+              : effectiveHardNoTradeBlocked
+              ? 'Execution locked by circuit breaker (click Override in header for manual staging)'
+              : `Deploy ${selectedTemplate.name} (${resolvedExpiryPolicy.dteLabel} · ${OPTIONS_NO_SL_LABEL} · Simultaneous All-Leg Dispatch)`
+          }
+          className={`w-full py-3 px-4 rounded-lg disabled:bg-[#1B283E] disabled:text-[#64748B] disabled:cursor-not-allowed font-semibold text-xs tracking-wide border-0 shadow-none inline-flex items-center justify-center gap-2 transition cursor-pointer ${
+            optionsLabMode === 'LIVE'
+              ? 'bg-[#10B981] hover:bg-[#34D399] text-[#022C22]'
+              : 'bg-[#10B981] hover:bg-[#34D399] text-[#022C22]'
+          }`}
+        >
+          {isExecuting ? (
+            <>
+              <RefreshCw className="w-4 h-4 animate-spin" />
+              <span>DEPLOYING {selectedTemplate.name.toUpperCase()} ({optionsLabMode})...</span>
+            </>
+          ) : isSingleStrategyLocked ? (
+            <>
+              <Lock className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+              <span className="whitespace-normal text-center">{OPTIONS_SINGLE_STRATEGY_LOCK_MSG}</span>
+            </>
+          ) : unifiedPayoffMetrics.requiresAlternativeTargetBasis ? (
+            <>
+              <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+              <span>SELECT ALTERNATIVE PROFIT TARGET (50% MAX PROFIT N/A)</span>
+            </>
+          ) : (
+            <>
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>
+                {selectedStrategyName === 'Iron Condor'
+                  ? `DEPLOY 4-LEG IRON CONDOR (${resolvedExpiryPolicy.dteLabel}) · ${optionsLabMode === 'LIVE' ? 'LIVE ALL LEGS' : 'PAPER'}`
+                  : `DEPLOY ${selectedTemplate.name.toUpperCase()} (${resolvedExpiryPolicy.dteLabel}) · ${optionsLabMode === 'LIVE' ? 'LIVE ALL LEGS' : 'PAPER'}`}
+              </span>
+            </>
+          )}
+        </button>
+      </div>
+
+      {/* LIVE PRICE & TAKE PROFIT TRACKER (Right of Balanced 2-Column Workspace) */}
+      <div className="min-w-0 max-w-full">
+        <OptionsLivePriceTracker
+          position={displayPosition}
+          currentSpot={pos && viewMode === 'ACTIVE' ? (pos.underlyingPrice || curMarket.markPrice) : curMarket.markPrice}
+          currencyPrefix={currencyPrefix}
+          usdInrRate={liveUsdInrRate}
+          isPositionActive={Boolean(pos && viewMode === 'ACTIVE')}
+          onUpdateProfitTargetPct={(pct) => void setOptionsProfitTargetPct(pct)}
+          payoffMetrics={unifiedPayoffMetrics}
+        />
+      </div>
+      </div>
+
+      {/* ═══════════════════════════════════════════════════════════════════════
+          FULL-WIDTH: SECONDARY DIAGNOSTICS & PAYOFF CURVE DRAWER
+          ═══════════════════════════════════════════════════════════════════════ */}
+      <div className="w-full @container bg-[#0E1626] border border-[#23324B] shadow-none rounded-xl overflow-hidden min-w-0 max-w-full">
+        {/* Clean Scrollable Diagnostic Tab Bar */}
+        <div className="flex flex-wrap items-center gap-1.5 p-3.5 bg-[#0A101D] border-b border-[#23324B]">
+          {(
+            [
+              { id: 'GREEKS' as const, label: 'Greeks & Matrix', icon: Layers },
+              { id: 'LIQUIDITY' as const, label: `Vol & Liq (${currentLiquidityReport.score})`, icon: Activity },
+              { id: 'DNA' as const, label: `Trade DNA (${optionsAnalytics?.totalTrades ?? optionsTradeDnaHistory.length})`, icon: BarChart2 },
+              { id: 'AI_ANALYST' as const, label: 'AI Advisory', icon: Brain },
+              { id: 'PREFLIGHT' as const, label: `Pre-Flight (${preFlightPassedCount}/5)`, icon: CheckCircle2 },
+              { id: 'PRESETS' as const, label: '0-DTE Presets', icon: Zap },
+              { id: 'AUDIT' as const, label: `Audit (${auditLogs.length})`, icon: Clock },
+            ] as const
+          ).map(({ id, label, icon: Icon }) => {
+            const isOpen = activeDiagnosticTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => toggleDiagnosticTab(id)}
+                className={`min-h-[38px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition cursor-pointer whitespace-nowrap ${
+                  isOpen
+                    ? 'bg-[#38BDF8] border-[#38BDF8] text-[#082F49]'
+                    : 'bg-[#141E30] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0] hover:border-[#38BDF8]/40'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span>{label}</span>
+                {isOpen ? (
+                  <ChevronUp className="w-3 h-3 shrink-0 opacity-75" />
+                ) : (
+                  <ChevronDown className="w-3 h-3 shrink-0 opacity-60" />
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Tab Panel Content (Collapsed when activeDiagnosticTab === null) */}
+
+        {/* MODULE 2 & 7: OPTIONS GREEKS ENGINE + 2D SPOT × IV SCENARIO MATRIX */}
+        {activeDiagnosticTab === 'GREEKS' && (
+          <div className="p-5 space-y-4 font-mono-numbers text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#23324B]">
+              <div>
+                <h3 className="text-sm font-semibold text-[#F8FAFC] font-display">
+                  Aggregate Portfolio Greeks &amp; 2D Scenario Matrix
+                </h3>
+                <p className="text-[11px] text-[#94A3B8] font-sans">
+                  Scaled by verified contract multipliers &amp; leg directions. Data Confidence: {currentGreeksReport.dataConfidence}
+                  {currentGreeksReport.hasMissingGreeks ? ' (Incomplete inputs flagged MISSING — never fabricated)' : ''}
+                </p>
               </div>
-
-              <div className="text-xs text-slate-400 font-mono-numbers flex flex-wrap items-center gap-2">
-                <span>
-                  Unrealised:{' '}
-                  <strong className={`font-extrabold ${pos ? unrealisedFormatted.sentimentClass : 'text-slate-300'}`}>
-                    {pos ? unrealisedFormatted.usdText : '$0.00'}
-                  </strong>{' '}
-                  <span className="text-slate-400 text-[11px]">({pos ? unrealisedFormatted.inrText : '₹0.00'})</span>
-                </span>
-                <span>·</span>
-                <span>
-                  Realised:{' '}
-                  <strong className={`font-extrabold ${realisedFormatted.sentimentClass}`}>
-                    {realisedFormatted.usdText}
-                  </strong>{' '}
-                  <span className="text-slate-400 text-[11px]">({realisedFormatted.inrText})</span>
-                </span>
-              </div>
+              <span className="px-2 py-0.5 rounded bg-[#141E30] border border-[#23324B] text-[10px] text-[#F59E0B]">
+                Theta: {currentGreeksReport.thetaStatus} · Vega: {currentGreeksReport.vegaStatus}
+              </span>
             </div>
-          </div>
 
-          <div className="w-full overflow-x-auto">
-            <table className="w-full min-w-[640px] text-left text-xs font-mono-numbers">
-              <thead>
-                <tr className="border-b border-slate-800 text-[10px] text-slate-400 uppercase tracking-wider">
-                  <th className="py-2 px-2">Leg ID</th>
-                  <th className="py-2 px-2">Type</th>
-                  <th className="py-2 px-2">Action</th>
-                  <th className="py-2 px-2 text-right">Strike</th>
-                  <th className="py-2 px-2">Expiry (DTE)</th>
-                  <th className="py-2 px-2 text-right">Entry Prem</th>
-                  <th className="py-2 px-2 text-right">Mark Prem</th>
-                  {greeksViewMode === 'GREEKS' && (
-                    <>
-                      <th className="py-2 px-2 text-right">Δ (Delta)</th>
-                      <th className="py-2 px-2 text-right">Γ (Gamma)</th>
-                      <th className="py-2 px-2 text-right">Θ (Theta)</th>
-                      <th className="py-2 px-2 text-right">ν (Vega)</th>
-                      <th className="py-2 px-2 text-right">IV</th>
-                    </>
-                  )}
-                  <th className="py-2 px-2 text-right">TP / SL Protection (Exchange)</th>
-                  <th className="py-2 px-2 text-right">Contracts</th>
-                  <th className="py-2 px-2 text-right">PnL ($ USD / ₹ INR)</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60">
-                {displayPosition.legs.map((leg: OptionLeg) => {
-                  const contractMult = leg.contractValue || (tradingMode === 'LIVE' && liveOptionPositions.length > 0 ? 0.001 : 1);
-                  const entryPremDisplay = leg.entryPremium ?? leg.premiumEntry;
-                  const markPremDisplay = leg.markPremium ?? leg.premiumCurrent;
-                  const signedSizeBtc =
-                    leg.signedSizeBtc ??
-                    ((leg.action === 'SELL' ? -1 : 1) * leg.contracts * contractMult);
-                  const pnl = pos
-                    ? leg.pnlUsd !== undefined
-                      ? leg.pnlUsd
-                      : leg.unrealisedPnlUsd !== undefined
-                      ? leg.unrealisedPnlUsd
-                      : (markPremDisplay - entryPremDisplay) * signedSizeBtc
-                    : 0;
-                  // Always derive both INR and USD from ONE signed USD float so signs never disagree
-                  const legPnlFmt = formatInrFirstPnl(pnl, liveUsdInrRate, { showPlusSign: true });
-                  const isUnifiedBasket =
-                    leg.tpSlStatus === 'UNIFIED_BASKET' ||
-                    displayPosition.exitMode === 'UNIFIED_BASKET' ||
-                    displayPosition.legs.length > 1;
-                  const tpPrem =
-                    leg.takeProfitPremium ??
-                    (leg.action === 'BUY'
-                      ? +(entryPremDisplay * 1.25).toFixed(2)
-                      : +(Math.max(0.1, entryPremDisplay * 0.60)).toFixed(2));
-                  const slPrem =
-                    leg.stopLossPremium ??
-                    (leg.action === 'BUY'
-                      ? +(Math.max(0.1, entryPremDisplay * 0.70)).toFixed(2)
-                      : +(entryPremDisplay * 1.30).toFixed(2));
-                  const tpRuleLabel = leg.action === 'BUY' ? '+25%' : '-40%';
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              {[
+                { label: 'Net Delta', val: currentGreeksReport.netDelta !== null ? currentGreeksReport.netDelta.toFixed(4) : 'MISSING', color: 'text-[#38BDF8]' },
+                { label: 'Net Gamma', val: currentGreeksReport.netGamma !== null ? currentGreeksReport.netGamma.toFixed(6) : 'MISSING', color: 'text-[#E2E8F0]' },
+                { label: 'Net Theta (/d)', val: currentGreeksReport.netTheta !== null ? `$${currentGreeksReport.netTheta.toFixed(4)}` : 'MISSING', color: (currentGreeksReport.netTheta ?? 0) >= 0 ? 'text-[#10B981]' : 'text-[#F87171]' },
+                { label: 'Net Vega (/1% IV)', val: currentGreeksReport.netVega !== null ? `$${currentGreeksReport.netVega.toFixed(4)}` : 'MISSING', color: 'text-[#F59E0B]' },
+                { label: 'Mean IV %', val: currentGreeksReport.averageIvPct !== null ? `${currentGreeksReport.averageIvPct.toFixed(1)}%` : 'MISSING', color: 'text-[#E2E8F0]' },
+              ].map((g) => (
+                <div key={g.label} className="p-2.5 rounded-md bg-[#141E30] border border-[#23324B]">
+                  <div className="text-[10px] text-[#94A3B8] uppercase">{g.label}</div>
+                  <div className={`text-sm font-bold mt-0.5 tabular-nums ${g.val === 'MISSING' ? 'text-[#F59E0B]' : g.color}`}>
+                    {g.val}
+                  </div>
+                </div>
+              ))}
+            </div>
 
-                  const liveGreekEntry = leg.symbol ? liveGreeksBySymbol[leg.symbol] : undefined;
-                  const effectiveDelta = liveGreekEntry ? liveGreekEntry.delta : leg.delta || 0;
-                  const effectiveAbsDelta = liveGreekEntry ? liveGreekEntry.absDelta : Math.abs(effectiveDelta);
-                  const effectiveGamma = liveGreekEntry ? liveGreekEntry.gamma : leg.gamma || 0;
-                  const effectiveTheta = liveGreekEntry ? liveGreekEntry.theta : leg.theta || 0;
-                  const effectiveVega = liveGreekEntry ? liveGreekEntry.vega : leg.vega || 0;
-                  const effectiveIv = liveGreekEntry && liveGreekEntry.iv > 0 ? +(liveGreekEntry.iv * (liveGreekEntry.iv <= 3 ? 100 : 1)).toFixed(1) : leg.iv;
-                  const shortDeltaBadgeClass =
-                    effectiveAbsDelta >= optionsDeltaRollThreshold
-                      ? 'bg-rose-500/20 border-rose-500/60 text-rose-300 animate-pulse'
-                      : effectiveAbsDelta >= 0.35
-                      ? 'bg-amber-500/15 border-amber-500/45 text-amber-300'
-                      : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300';
-
-                  return (
-                    <tr key={leg.id} className="hover:bg-slate-900/40 transition">
-                      <td className="py-2 px-2 text-slate-400 text-[11px] font-semibold">
-                        <div className="flex items-center gap-1">
-                          <span>{leg.id}</span>
-                          {leg.pnlSource === 'EXCHANGE_LIVE' && (
-                            <span className="px-1 py-0.2 rounded bg-emerald-950/80 border border-emerald-700/60 text-[8px] text-emerald-300 font-mono">
-                              EXCH
-                            </span>
-                          )}
-                        </div>
-                        {leg.symbol && (
-                          <div className="text-[9.5px] text-cyan-400 font-mono">
-                            {leg.symbol}
-                            {leg.orderId ? ` · ID #${leg.orderId}` : ''}
-                          </div>
-                        )}
-                        {!leg.symbol && leg.orderId && (
-                          <div className="text-[9.5px] text-emerald-400 font-mono">
-                            ID #{leg.orderId}
-                          </div>
-                        )}
-                        {pos && tradingMode === 'LIVE' && !leg.orderId && (
-                          <div className="inline-block mt-0.5 px-1 py-0.2 rounded bg-rose-950/80 border border-rose-600/50 text-[8.5px] text-rose-300 font-mono">
-                            UNVERIFIED · NO EXCHANGE ID
-                          </div>
-                        )}
+            {/* Individual Leg Greeks Table */}
+            <div className="overflow-x-auto rounded-md border border-[#23324B]">
+              <table className="w-full text-left text-[11px]">
+                <thead className="bg-[#141E30] text-[#94A3B8] uppercase text-[9.5px]">
+                  <tr>
+                    <th className="px-2.5 py-2">Leg</th>
+                    <th className="px-2.5 py-2">Size × Mult</th>
+                    <th className="px-2.5 py-2">IV %</th>
+                    <th className="px-2.5 py-2">Delta</th>
+                    <th className="px-2.5 py-2">Theta/d</th>
+                    <th className="px-2.5 py-2">Vega</th>
+                    <th className="px-2.5 py-2">Source</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#23324B] bg-[#0E1626]">
+                  {currentGreeksReport.legs.map((lg) => (
+                    <tr key={lg.legId}>
+                      <td className="px-2.5 py-1.5 font-bold text-[#E2E8F0]">
+                        {lg.action} {lg.type} ${lg.strike.toLocaleString()}
                       </td>
-                      <td className="py-2 px-2">
-                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                          leg.type === 'CALL' ? 'bg-cyan-950 text-cyan-300 border border-cyan-800' : 'bg-purple-950 text-purple-300 border border-purple-800'
+                      <td className="px-2.5 py-1.5 text-[#94A3B8]">
+                        {lg.contracts} × {lg.contractValue}
+                      </td>
+                      <td className="px-2.5 py-1.5">
+                        {lg.ivPct !== null ? `${lg.ivPct.toFixed(1)}%` : <span className="text-[#F59E0B]">MISSING</span>}
+                      </td>
+                      <td className="px-2.5 py-1.5">
+                        {lg.positionDelta !== null ? lg.positionDelta.toFixed(4) : <span className="text-[#F59E0B]">MISSING</span>}
+                      </td>
+                      <td className="px-2.5 py-1.5">
+                        {lg.positionTheta !== null ? `$${lg.positionTheta.toFixed(3)}` : <span className="text-[#F59E0B]">MISSING</span>}
+                      </td>
+                      <td className="px-2.5 py-1.5">
+                        {lg.positionVega !== null ? `$${lg.positionVega.toFixed(3)}` : <span className="text-[#F59E0B]">MISSING</span>}
+                      </td>
+                      <td className="px-2.5 py-1.5">
+                        <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border border-[#23324B] ${
+                          lg.greeksSource === 'EXCHANGE_CONFIRMED'
+                            ? 'text-[#10B981]'
+                            : lg.greeksSource === 'ESTIMATED_MODEL'
+                            ? 'text-[#38BDF8]'
+                            : 'text-[#F59E0B]'
                         }`}>
-                          {leg.type}
+                          {lg.greeksSource}
                         </span>
-                      </td>
-                      <td className="py-2 px-2">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                            leg.action === 'BUY' ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' : 'bg-rose-950 text-rose-300 border border-rose-800'
-                          }`}>
-                            {leg.action}
-                          </span>
-                          {leg.action === 'SELL' && (
-                            <span
-                              title={
-                                effectiveAbsDelta >= optionsDeltaRollThreshold
-                                  ? `0.50 Delta Breach (|Δ| = ${effectiveAbsDelta.toFixed(2)}) — Auto-Roll triggering`
-                                  : effectiveAbsDelta >= 0.35
-                                  ? `Approaching 0.50 Delta Roll Trigger (|Δ| = ${effectiveAbsDelta.toFixed(2)})`
-                                  : `Safe Short Leg Delta (|Δ| = ${effectiveAbsDelta.toFixed(2)} < 0.35)`
-                              }
-                              className={`px-1.5 py-0.5 rounded border text-[9.5px] font-mono font-bold tabular-nums ${shortDeltaBadgeClass}`}
-                            >
-                              |Δ| {effectiveAbsDelta.toFixed(2)}
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="py-2 px-2 text-right font-bold text-white">
-                        ${leg.strike.toLocaleString()}
-                      </td>
-                      <td className="py-2 px-2 text-slate-200 font-mono">
-                        <span className="font-semibold text-white">
-                          {leg.expiry.replace(/\s*\(.*?\)/g, '')}
-                        </span>{' '}
-                        <span className="text-cyan-400 font-bold">
-                          ({leg.dte}d)
-                        </span>
-                      </td>
-                      <td className="py-2 px-2 text-right text-slate-300 font-mono">
-                        ${entryPremDisplay.toFixed(2)}
-                      </td>
-                      <td className="py-2 px-2 text-right font-semibold text-cyan-300 font-mono">
-                        ${markPremDisplay.toFixed(2)}
-                      </td>
-                      {greeksViewMode === 'GREEKS' && (
-                        <>
-                          <td className="py-2 px-2 text-right font-mono tabular-nums">
-                            <span
-                              className={
-                                leg.action === 'SELL'
-                                  ? `px-1.5 py-0.5 rounded border text-[10px] font-bold ${shortDeltaBadgeClass}`
-                                  : 'text-cyan-400'
-                              }
-                            >
-                              {effectiveDelta > 0 ? `+${effectiveDelta.toFixed(2)}` : effectiveDelta.toFixed(2)}
-                            </span>
-                          </td>
-                          <td className="py-2 px-2 text-right text-indigo-300">
-                            {effectiveGamma.toFixed(4)}
-                          </td>
-                          <td className="py-2 px-2 text-right text-emerald-400">
-                            {effectiveTheta > 0 ? `+${effectiveTheta.toFixed(2)}` : effectiveTheta.toFixed(2)}
-                          </td>
-                          <td className="py-2 px-2 text-right text-amber-400">
-                            {effectiveVega.toFixed(2)}
-                          </td>
-                          <td className="py-2 px-2 text-right text-slate-300">
-                            {effectiveIv}%
-                          </td>
-                        </>
-                      )}
-                      <td className="py-2 px-2 text-right">
-                        <div className="inline-flex flex-col items-end gap-0.5 text-[10px] font-mono">
-                          {isUnifiedBasket ? (
-                            <>
-                              <span className="text-emerald-300 font-bold">
-                                Basket TP: 25% / 50% / 65%
-                              </span>
-                              <span className="text-rose-300 font-bold">
-                                Basket SL: -50%
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <span className="text-emerald-300 font-bold">
-                                TP: ${tpPrem.toFixed(2)} ({tpRuleLabel})
-                              </span>
-                              <span className="text-rose-300 font-bold">
-                                SL: ${slPrem.toFixed(2)} (-30%)
-                              </span>
-                            </>
-                          )}
-                          <div className="flex items-center gap-1">
-                            <span className="badge-delta badge-delta-armed">
-                              {isUnifiedBasket ? 'UNIFIED BASKET' : pos ? 'reduce_only ARMED' : 'reduce_only STAGED'}
-                            </span>
-                            {pos && closeSingleOptionLeg && (
-                              <button
-                                type="button"
-                                onClick={() => closeSingleOptionLeg(leg)}
-                                disabled={isExecuting}
-                                title={`Close ${leg.symbol || leg.id} immediately via reduce_only market order`}
-                                className="btn-delta-sm btn-danger"
-                              >
-                                Close Leg
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      </td>
-                      <td className="py-2 px-2 text-right text-slate-200 font-semibold">
-                        <div className="inline-flex items-center justify-end gap-1 font-mono-numbers">
-                          <span className="text-emerald-300 font-extrabold">{leg.contracts} cts</span>
-                          {isBalancedOneToOne && (
-                            <span className="px-1 py-0.2 rounded bg-emerald-950/80 border border-emerald-600/50 text-[8.5px] text-emerald-300 font-bold">
-                              1:1
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="py-2 px-2 text-right">
-                        {pos ? (
-                          <>
-                            <div className={`font-extrabold ${legPnlFmt.sentimentClass}`}>
-                              {legPnlFmt.usdText}
-                            </div>
-                            <div className="text-[10px] text-slate-400 font-normal">
-                              ({legPnlFmt.inrText})
-                            </div>
-                          </>
-                        ) : (
-                          <span className="text-slate-400 font-mono text-[10px]">
-                            $0.00 (₹0.00) · READY
-                          </span>
-                        )}
                       </td>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
+                  ))}
+                </tbody>
+              </table>
+            </div>
 
-      {/* ═══════════════════════════════════════════════════════════
-          TIER 3E: REAL-TIME AUDIT LOG TRAIL (COLLAPSIBLE)
-          ═══════════════════════════════════════════════════════════ */}
-      <CollapsibleTierPanel
-        id="options-audit-log"
-        title="Real-Time Options Engine Audit Log"
-        tierLabel="TIER 3 · LOGS"
-        className="order-[86]"
-        bodyClassName="p-3.5"
-        icon={<Clock className="h-4 w-4 text-cyan-400" />}
-        defaultExpandedWhenIdle={false}
-        summary={
-          <>
-            <span className="px-1.5 py-0.5 rounded bg-cyan-950/70 border border-cyan-500/35 text-cyan-300 font-bold">
-              {auditLogs.length} EVENTS
-            </span>
-            {auditLogs[0] && (
-              <>
-                <span className="text-slate-600">·</span>
-                <span className="truncate max-w-[260px] text-slate-300">{auditLogs[0].title}</span>
-              </>
-            )}
-          </>
-        }
-      >
-        <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-          {auditLogs.map((log) => (
-            <div key={log.id} className="rounded-lg bg-slate-950 p-2.5 border border-slate-800/80 flex items-start gap-3 text-xs font-mono-numbers">
-              <span className={`badge-delta shrink-0 ${
-                log.type === 'EXECUTION' ? 'badge-delta-armed' :
-                log.type === 'PROFIT_LOCK' ? 'badge-delta-live' :
-                log.type === 'ROLL' ? 'badge-delta-warning' :
-                log.type === 'RISK_TRIGGER' ? 'badge-delta-danger' :
-                'badge-delta-standby'
-              }`}>
-                {log.type}
-              </span>
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-slate-200">{log.title}</span>
-                  <span className="text-[10px] text-slate-500">
-                    {new Date(log.timestamp).toLocaleTimeString()}
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-300 mt-0.5 break-words leading-relaxed">{log.description}</p>
+            {/* 2D Spot × IV Scenario Stress Matrix */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-[#94A3B8]">
+                <span className="font-bold text-[#38BDF8]">
+                  2D Spot × IV Stress Matrix [SIMULATED]
+                </span>
+                <span>{currentScenarioMatrix.disclaimer}</span>
+              </div>
+              <div className="overflow-x-auto rounded-md border border-[#23324B]">
+                <table className="w-full text-center text-[10.5px] tabular-nums">
+                  <thead className="bg-[#141E30] text-[#94A3B8]">
+                    <tr>
+                      <th className="px-2 py-1.5 text-left">IV \ Spot</th>
+                      {currentScenarioMatrix.spotShocksPct.map((s) => (
+                        <th key={s} className="px-2 py-1.5">
+                          {s > 0 ? `+${s}%` : `${s}%`}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#23324B] bg-[#060B14]">
+                    {currentScenarioMatrix.ivShocksPct.map((ivS) => (
+                      <tr key={ivS}>
+                        <td className="px-2 py-1.5 text-left font-bold text-[#94A3B8] bg-[#141E30]">
+                          IV {ivS > 0 ? `+${ivS}%` : `${ivS}%`}
+                        </td>
+                        {currentScenarioMatrix.spotShocksPct.map((spS) => {
+                          const cell = currentScenarioMatrix.cells.find(
+                            (c) => c.spotShockPct === spS && c.ivShockPct === ivS
+                          );
+                          const val = cell?.estimatedNetPnlUsd ?? 0;
+                          return (
+                            <td
+                              key={`${ivS}-${spS}`}
+                              className={`px-2 py-1.5 font-bold ${
+                                val > 0 ? 'text-[#10B981]' : val < 0 ? 'text-[#F87171]' : 'text-[#94A3B8]'
+                              }`}
+                            >
+                              {val >= 0 ? `+$${val.toFixed(2)}` : `-$${Math.abs(val).toFixed(2)}`}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
-          ))}
-        </div>
-      </CollapsibleTierPanel>
+          </div>
+        )}
+
+        {/* MODULE 6: VOLATILITY INTELLIGENCE & LIQUIDITY QUALITY MONITOR */}
+        {activeDiagnosticTab === 'LIQUIDITY' && (
+          <div className="p-5 space-y-4 font-mono-numbers text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#23324B]">
+              <div>
+                <h3 className="text-sm font-semibold text-[#F8FAFC] font-display">
+                  Volatility Regime &amp; Orderbook Liquidity Quality
+                </h3>
+                <p className="text-[11px] text-[#94A3B8] font-sans">
+                  Evaluates bid-ask spread, depth balance, quote freshness, IV-HV spread, and Call/Put skew.
+                </p>
+              </div>
+              <span className={`px-2.5 py-1 rounded border text-[10.5px] font-bold ${
+                currentLiquidityReport.passed ? 'bg-[#141E30] border-[#10B981]/50 text-[#10B981]' : 'bg-[#2A0E14] border-[#F87171] text-[#F87171]'
+              }`}>
+                {currentLiquidityReport.passed ? 'LIQUIDITY PASSED' : 'LIQUIDITY GUARD HOLD'} · Score {currentLiquidityReport.score}/100
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="p-2.5 rounded-md bg-[#141E30] border border-[#23324B]">
+                <span className="text-[10px] text-[#94A3B8] uppercase block">Vol Regime</span>
+                <span className="text-sm font-bold text-[#38BDF8]">{currentLiquidityReport.regime}</span>
+              </div>
+              <div className="p-2.5 rounded-md bg-[#141E30] border border-[#23324B]">
+                <span className="text-[10px] text-[#94A3B8] uppercase block">Mean IV / 15m HV</span>
+                <span className="text-sm font-bold text-[#E2E8F0]">
+                  {currentLiquidityReport.meanIvPct !== null ? `${currentLiquidityReport.meanIvPct.toFixed(1)}%` : 'MISSING'}
+                  {' / '}
+                  {currentLiquidityReport.historicalVolPct !== null ? `${currentLiquidityReport.historicalVolPct.toFixed(1)}%` : 'MISSING'}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-md bg-[#141E30] border border-[#23324B]">
+                <span className="text-[10px] text-[#94A3B8] uppercase block">IV Rank</span>
+                <span className="text-sm font-bold text-[#F59E0B]">
+                  {currentLiquidityReport.ivRankStatus === 'COMPUTED' && currentLiquidityReport.ivRankPct !== null
+                    ? `${currentLiquidityReport.ivRankPct.toFixed(1)}%`
+                    : 'INSUFFICIENT_HISTORY'}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-md bg-[#141E30] border border-[#23324B]">
+                <span className="text-[10px] text-[#94A3B8] uppercase block">Max Spread / Skew</span>
+                <span className="text-sm font-bold text-[#E2E8F0]">
+                  {currentLiquidityReport.maxSpreadPct.toFixed(2)}%
+                  {currentLiquidityReport.callPutSkewPct !== null ? ` · Skew ${currentLiquidityReport.callPutSkewPct.toFixed(1)}%` : ''}
+                </span>
+              </div>
+            </div>
+
+            {currentLiquidityReport.warnings.length > 0 && (
+              <div className="p-2.5 rounded-md bg-[#1B283E] border border-[#F59E0B]/40 text-[#F59E0B] text-[11px] space-y-1">
+                {currentLiquidityReport.warnings.map((w, idx) => (
+                  <div key={idx}>• {w}</div>
+                ))}
+              </div>
+            )}
+            {currentLiquidityReport.blockReasons.length > 0 && (
+              <div className="p-2.5 rounded-md bg-[#2A0E14] border border-[#F87171]/60 text-[#FCA5A5] text-[11px] space-y-1">
+                {currentLiquidityReport.blockReasons.map((b, idx) => (
+                  <div key={idx}>• BLOCKED: {b}</div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* MODULE 9: ISOLATED OPTIONS TRADE DNA & PERFORMANCE ANALYTICS */}
+        {activeDiagnosticTab === 'DNA' && (
+          <div className="p-5 space-y-4 font-mono-numbers text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#23324B]">
+              <div>
+                <h3 className="text-sm font-semibold text-[#F8FAFC] font-display">
+                  Options Trade DNA &amp; Realized Performance Analytics
+                </h3>
+                <p className="text-[11px] text-[#94A3B8] font-sans">
+                  Isolated from Perpetuals Trade DNA. Tracks actual fees, partial fills, recovery flags, and regime breakdowns.
+                </p>
+              </div>
+              <span className="text-[11px] text-[#38BDF8] font-bold">
+                Trades: {optionsAnalytics?.totalTrades ?? 0} · Win Rate: {(optionsAnalytics?.winRatePct ?? 0).toFixed(1)}%
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              {[
+                { label: 'Realized Net PnL', val: `${(optionsAnalytics?.realizedNetPnlUsd ?? 0) >= 0 ? '+' : '-'}$${Math.abs(optionsAnalytics?.realizedNetPnlUsd ?? 0).toFixed(2)}`, cls: (optionsAnalytics?.realizedNetPnlUsd ?? 0) >= 0 ? 'text-[#10B981]' : 'text-[#F87171]' },
+                { label: 'Total Fees + GST', val: `$${(optionsAnalytics?.totalFeesPaidUsd ?? 0).toFixed(2)}`, cls: 'text-[#F59E0B]' },
+                { label: 'Profit Factor', val: (optionsAnalytics?.profitFactor ?? 0).toFixed(2), cls: 'text-[#38BDF8]' },
+                { label: 'Expectancy / Trade', val: `$${(optionsAnalytics?.expectancyUsd ?? 0).toFixed(2)}`, cls: 'text-[#E2E8F0]' },
+                { label: 'Max Drawdown', val: `-$${Math.abs(optionsAnalytics?.maxDrawdownUsd ?? 0).toFixed(2)}`, cls: 'text-[#F87171]' },
+              ].map((m) => (
+                <div key={m.label} className="p-2.5 rounded-md bg-[#141E30] border border-[#23324B]">
+                  <span className="text-[9.5px] text-[#94A3B8] uppercase block">{m.label}</span>
+                  <span className={`text-sm font-bold ${m.cls}`}>{m.val}</span>
+                </div>
+              ))}
+            </div>
+
+            {optionsTradeDnaHistory.length === 0 ? (
+              <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B] text-[#64748B] text-[11px]">
+                No completed Options Trade DNA records yet. Completed coordinated exits are persisted automatically.
+              </div>
+            ) : (
+              <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+                {optionsTradeDnaHistory.slice(0, 10).map((rec) => (
+                  <div
+                    key={rec.dnaId}
+                    className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                  >
+                    <div>
+                      <span className="font-bold text-[#E2E8F0]">{rec.strategyName}</span>
+                      <span className="text-[#94A3B8]"> · {rec.mode} · {rec.expiryMode} · {rec.legs.length}L</span>
+                      <div className="text-[10px] text-[#64748B]">
+                        Exit: {rec.triggerReason || 'CLOSED'} · Fees ${rec.totalFeesAndGstUsd.toFixed(3)} · Vol {rec.volatilityRegime}
+                      </div>
+                    </div>
+                    <div className={`font-bold tabular-nums ${rec.realizedNetPnlUsd >= 0 ? 'text-[#10B981]' : 'text-[#F87171]'}`}>
+                      {rec.realizedNetPnlUsd >= 0 ? '+' : '-'}${Math.abs(rec.realizedNetPnlUsd).toFixed(2)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* MODULE 12: STRICTLY ADVISORY OPTIONS AI ANALYST */}
+        {activeDiagnosticTab === 'AI_ANALYST' && (
+          <div className="p-5 space-y-4 font-mono-numbers text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#23324B]">
+              <div>
+                <h3 className="text-sm font-semibold text-[#F8FAFC] font-display">
+                  Advisory AI Options Risk Analyst
+                </h3>
+                <p className="text-[11px] text-[#94A3B8] font-sans">
+                  ADVISORY ONLY — Cannot place trades, remove SL: NONE policy, override expiry rollover, or alter target math.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isLoadingAiAnalyst}
+                onClick={() => void runOptionsAiAnalysis()}
+                className="px-3 py-1.5 rounded-md bg-[#38BDF8] hover:bg-[#7DD3FC] disabled:opacity-50 text-[#082F49] font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Brain className={`w-3.5 h-3.5 ${isLoadingAiAnalyst ? 'animate-pulse' : ''}`} />
+                <span>{isLoadingAiAnalyst ? 'Analyzing...' : 'Run Advisory Analysis'}</span>
+              </button>
+            </div>
+
+            {!aiAnalystReport ? (
+              <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B] text-[#94A3B8] text-[11px]">
+                Click &quot;Run Advisory Analysis&quot; to inspect strategy Greeks, payoff skew, liquidity, and tail risk for {selectedStrategyName}.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
+                <div className="p-3 rounded-md bg-[#141E30] border border-[#23324B] space-y-1">
+                  <div className="font-bold text-[#10B981] uppercase text-[10px]">[FACTS]</div>
+                  {aiAnalystReport.facts.map((f, i) => (
+                    <div key={i} className="text-[#E2E8F0]">• {f}</div>
+                  ))}
+                </div>
+                <div className="p-3 rounded-md bg-[#141E30] border border-[#23324B] space-y-1">
+                  <div className="font-bold text-[#38BDF8] uppercase text-[10px]">[ESTIMATES]</div>
+                  {aiAnalystReport.estimates.map((e, i) => (
+                    <div key={i} className="text-[#E2E8F0]">• {e}</div>
+                  ))}
+                </div>
+                <div className="p-3 rounded-md bg-[#141E30] border border-[#23324B] space-y-1">
+                  <div className="font-bold text-[#94A3B8] uppercase text-[10px]">[ASSUMPTIONS]</div>
+                  {aiAnalystReport.assumptions.map((a, i) => (
+                    <div key={i} className="text-[#CBD5E1]">• {a}</div>
+                  ))}
+                </div>
+                <div className="p-3 rounded-md bg-[#141E30] border border-[#23324B] space-y-1">
+                  <div className="font-bold text-[#F59E0B] uppercase text-[10px]">[RECOMMENDATIONS &amp; RISK WARNINGS]</div>
+                  {aiAnalystReport.recommendations.map((r, i) => (
+                    <div key={`r-${i}`} className="text-[#E2E8F0]">• {r}</div>
+                  ))}
+                  {aiAnalystReport.riskWarnings.map((w, i) => (
+                    <div key={`w-${i}`} className="text-[#F87171]">• {w}</div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeDiagnosticTab === 'PREFLIGHT' && (
+          <div className="p-5 space-y-3 font-mono-numbers text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#23324B]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-bold text-[#38BDF8]">
+                  Confluence: {institutionalSniperResult?.confluence?.totalScore ?? '—'}/16 (Grade{' '}
+                  {institutionalSniperResult?.confluence?.grade || 'STANDBY'})
+                </span>
+                <span className="text-[#94A3B8]">
+                  CPR {institutionalSniperResult?.dailyCpr?.widthRegime || 'NORMAL'} (
+                  {(institutionalSniperResult?.dailyCpr?.widthPct || 0).toFixed(2)}%)
+                  {adx15mValue > 0 ? ` · 15m ADX ${adx15mValue.toFixed(1)}` : ''}
+                </span>
+              </div>
+              <span className="text-[#94A3B8]">
+                Scan: {nextAutoScanSec}s · {regimeRouter?.isNoTrade ? 'RANGE / HOLD' : effectiveResolvedStrategy}
+              </span>
+            </div>
+
+            {autoPilotGates ? (
+              <div className="grid grid-cols-1 @[480px]:grid-cols-2 @[720px]:grid-cols-5 gap-2">
+                {[
+                  {
+                    title: '1. Fresh Signal',
+                    passed: Boolean(autoPilotGates.freshSignal),
+                    detail: autoPilotGates.isAnalyzingAutoPilot
+                      ? 'Scanning...'
+                      : autoPilotGates.freshSignal
+                      ? 'Fresh'
+                      : 'Wait / Stale',
+                  },
+                  {
+                    title: `2. Conviction ≥${autoPilotGates.requiredConviction || 78}%`,
+                    passed: Boolean(autoPilotGates.convictionSynergy),
+                    detail: `${signalOptionsCorrelation?.convictionPct || 0}% (${signalOptionsCorrelation?.synergyScore || 0}% Syn)`,
+                  },
+                  {
+                    title: '3. Regime / Trend',
+                    passed: Boolean(autoPilotGates.trendAligned),
+                    detail:
+                      executionLane === 'NEUTRAL_THETA_HARVEST'
+                        ? 'Theta Neutral'
+                        : autoPilotGates.trendAligned
+                        ? 'Aligned'
+                        : 'Misaligned',
+                  },
+                  {
+                    title: '4. Zero Positions',
+                    passed: Boolean(autoPilotGates.zeroPositions),
+                    detail: autoPilotGates.zeroPositions ? '0 Open' : 'Active Slot',
+                  },
+                  {
+                    title: '5. Cooldown & Cap',
+                    passed: Boolean(autoPilotGates.cooldownClear && autoPilotGates.equityMarginSafe),
+                    detail: !autoPilotGates.cooldownClear
+                      ? 'In Cooldown'
+                      : autoPilotGates.equityMarginSafe
+                      ? 'Ready'
+                      : 'Margin Low',
+                  },
+                ].map((gate) => (
+                  <div
+                    key={gate.title}
+                    className={`p-2 rounded-md border ${
+                      gate.passed
+                        ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                        : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8]'
+                    }`}
+                  >
+                    <span className="text-[9.5px] uppercase text-[#94A3B8] block truncate">{gate.title}</span>
+                    <span className="font-bold flex items-center gap-1 mt-1 text-[11px] whitespace-nowrap">
+                      {gate.passed ? (
+                        <Check className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+                      ) : (
+                        <XCircle className="w-3.5 h-3.5 text-[#F87171] shrink-0" />
+                      )}
+                      <span className="truncate">{gate.detail}</span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="text-[#94A3B8] text-[11px]">Pre-flight gate telemetry initializing...</div>
+            )}
+
+            {nearMissReason && autoPilotGates && !autoPilotGates.allPassed && (
+              <div className="px-2.5 py-1.5 rounded-md bg-[#1B283E] border border-[#23324B] text-[#F59E0B] text-[10.5px]">
+                Near-Miss: {nearMissReason}
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeDiagnosticTab === 'PRESETS' && (
+          <div className="p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-numbers pb-2 border-b border-[#23324B]">
+              <div className="flex items-center gap-1.5 text-[#E2E8F0]">
+                <Clock className="w-3.5 h-3.5 text-[#38BDF8]" />
+                <span>12:00 UTC (17:30 IST) Cutoff:</span>
+                <span className="font-bold text-[#38BDF8]">{optionsEngine.squareOffTime}</span>
+              </div>
+              {signalOptionsCorrelation && (
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase inline-flex items-center gap-1 ${
+                      getSideColorClasses(signalOptionsCorrelation.signalSide).badge
+                    }`}
+                  >
+                    {signalOptionsCorrelation.signalSide === 'LONG' ? (
+                      <TrendingUp className="w-3 h-3" />
+                    ) : signalOptionsCorrelation.signalSide === 'SHORT' ? (
+                      <TrendingDown className="w-3 h-3" />
+                    ) : (
+                      <Activity className="w-3 h-3" />
+                    )}
+                    <span>{signalOptionsCorrelation.signalSide}</span>
+                  </span>
+                  <span className="text-[#10B981] font-bold">{signalOptionsCorrelation.synergyScore}% Synergy</span>
+                  {(signalOptionsCorrelation.isOverdue || optionsEngine.isSignalOverdue) && (
+                    <button
+                      type="button"
+                      onClick={() => refreshLockedSignal()}
+                      className="px-2 py-0.5 rounded bg-[#141E30] hover:bg-[#1B283E] border border-[#F87171]/50 text-[#F87171] text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Refresh</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 @[480px]:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const isDirectional =
+                    signalOptionsCorrelation?.signalSide === 'SHORT' || signalOptionsCorrelation?.signalSide === 'LONG';
+                  const targetStrat = isDirectional ? correlatedStrategyName : 'Short Straddle';
+                  handleAnnounceDirectionalStrategy(targetStrat);
+                  void optionsEngine.executeStrategy(targetStrat, 'MANUAL');
+                }}
+                disabled={isExecuting || isLiveUnverified || effectiveHardNoTradeBlocked || isSingleStrategyLocked}
+                className="px-3 py-2 rounded-md bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] disabled:opacity-40 text-[#E2E8F0] text-[11px] font-bold uppercase inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+              >
+                <Zap className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+                <span>{resolvedExpiryPolicy.dteLabel} Straddle</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const targetStrat: OptionStrategyName =
+                    signalOptionsCorrelation?.signalSide === 'SHORT' ? 'Bear Put Spread' : 'Bull Call Spread';
+                  handleAnnounceDirectionalStrategy(targetStrat);
+                  void optionsEngine.executeStrategy(targetStrat, 'MANUAL');
+                }}
+                disabled={isExecuting || isLiveUnverified || effectiveHardNoTradeBlocked || isSingleStrategyLocked}
+                className="px-3 py-2 rounded-md bg-[#1B283E] hover:bg-[#23324B] border border-[#38BDF8]/40 disabled:opacity-40 text-[#38BDF8] text-[11px] font-bold uppercase inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+              >
+                <Compass className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                <span>Momentum Spread</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const targetStrat: OptionStrategyName =
+                    signalOptionsCorrelation?.signalSide === 'SHORT' ? 'Bear Call Spread' : 'Iron Condor';
+                  setSelectedStrategyName(targetStrat);
+                  applyCorrelatedIntradayStrategy();
+                  handleAnnounceDirectionalStrategy(targetStrat);
+                  void optionsEngine.executeStrategy(targetStrat, 'MANUAL');
+                }}
+                disabled={isExecuting || isLiveUnverified || effectiveHardNoTradeBlocked || isSingleStrategyLocked}
+                className="px-3 py-2 rounded-md bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] disabled:opacity-40 text-[#10B981] text-[11px] font-bold uppercase inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+                <span>CPR Credit Spread</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {activeDiagnosticTab === 'AUDIT' && (
+          <div className="p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#23324B] text-[10.5px] font-mono-numbers">
+              <div className="text-[#E2E8F0]">
+                Live Audit:{' '}
+                <strong className="text-[#38BDF8]">
+                  {portfolioTelemetry.positions.length} Pos ({liveOptionPositions?.length || 0} Opt)
+                </strong>
+                {' · '}Avail Margin:{' '}
+                <strong className="text-[#E2E8F0]">
+                  {currencyPrefix}
+                  {(portfolioTelemetry.availableMargin * exchangeRate).toFixed(2)}
+                </strong>
+                {' · '}Fees:{' '}
+                <span className={`${auditCashflowsFormatted.sentimentClass} font-semibold`}>
+                  {auditCashflowsFormatted.usdText}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => portfolioTelemetry.syncNow()}
+                disabled={portfolioTelemetry.isSyncingLive}
+                className="px-2 py-1 rounded bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-[#38BDF8] text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${portfolioTelemetry.isSyncingLive ? 'animate-spin' : ''}`} />
+                <span>Sync</span>
+              </button>
+            </div>
+
+            <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
+              {auditLogs.length === 0 ? (
+                <div className="text-[11px] text-[#64748B] font-mono py-2">No audit events recorded yet.</div>
+              ) : (
+                auditLogs.map((log) => (
+                  <div
+                    key={log.id}
+                    className="rounded-md bg-[#0E1626] p-2 border border-[#23324B] flex items-start gap-2 text-[11px] font-mono-numbers"
+                  >
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase shrink-0 border ${
+                        log.type === 'EXECUTION'
+                          ? 'bg-[#1B283E] border-[#23324B] text-[#38BDF8]'
+                          : log.type === 'PROFIT_LOCK'
+                          ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                          : log.type === 'ROLL'
+                          ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                          : log.type === 'RISK_TRIGGER'
+                          ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                          : 'bg-[#141E30] border-[#23324B] text-[#94A3B8]'
+                      }`}
+                    >
+                      {log.type}
+                    </span>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-[#E2E8F0] truncate">{log.title}</span>
+                        <span className="text-[9.5px] text-[#64748B] shrink-0">
+                          {new Date(log.timestamp).toLocaleTimeString()}
+                        </span>
+                      </div>
+                      <p className="text-[10.5px] text-[#94A3B8] mt-0.5 break-words leading-snug">
+                        {log.description}
+                      </p>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* ═══════════════════════════════════════════════════════════
           EXACT DASHBOARD OUTPUT MODAL
           ═══════════════════════════════════════════════════════════ */}
       {showExactOutputModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#060B14]/85 p-4">
           <div className="w-full max-w-xl panel-delta overflow-hidden">
             <div className="panel-delta-header">
               <div className="panel-delta-title">
-                <Cpu className="h-4 w-4 text-cyan-400" />
+                <Cpu className="h-4 w-4 text-[#38BDF8]" />
                 <span>Options Strategy Engine · Output Specification</span>
               </div>
               <button
@@ -3071,22 +3300,22 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
             </div>
 
             <div className="panel-delta-body space-y-4">
-              <div className="rounded-lg bg-black p-4 font-mono text-xs text-emerald-400 space-y-3 leading-relaxed border border-slate-800">
-                <div className="text-white font-bold pb-2 border-b border-slate-800">
+              <div className="rounded-md bg-[#0E1626] p-4 font-mono text-xs text-[#10B981] space-y-3 leading-relaxed border border-[#23324B]">
+                <div className="text-[#E2E8F0] font-bold pb-2 border-b border-[#23324B]">
                   Strategy: Iron Condor | Confidence: 94% (Strong)
                 </div>
-                <div className="text-slate-300">
-                  Max Profit Target: 65% | Current Profit: 52%
+                <div className="text-[#E2E8F0]">
+                  Simultaneous Profit Target: +{optionsProfitTargetPct}% | Stop Loss: {OPTIONS_NO_SL_LABEL}
                 </div>
-                <div className="text-slate-300">
+                <div className="text-[#E2E8F0]">
                   Theta Status: Positive | Vega Status: Healthy | Risk Status: Normal | Margin Status: Safe
                 </div>
-                <div className="text-slate-300">
-                  Rolling Required: No | Expiry Status: Healthy
+                <div className="text-[#E2E8F0]">
+                  Expiry Policy: {resolvedExpiryPolicy.badgeText} | Single-Strategy Lock: Active
                 </div>
-                <div className="pt-2 text-cyan-300 italic border-t border-slate-800">
-                  AI Verdict:<br />
-                  "MARKET TRADING WITHIN PROJECTED RANGE. THETA DECAY ACCELERATING. EXIT TARGET APPROACHING AT 65%."
+                <div className="pt-2 text-[#38BDF8] italic border-t border-[#23324B]">
+                  Execution Rule:<br />
+                  &quot;NO STOP LOSS ON ANY LEG. CLOSE ALL LEGS SIMULTANEOUSLY AT +{optionsProfitTargetPct}% NET STRATEGY PNL OR HOLD UNTIL 12:00 UTC EXPIRY SETTLEMENT.&quot;
                 </div>
               </div>
 
@@ -3103,16 +3332,17 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           </div>
         </div>
       )}
+
       {/* Confirmation Modal */}
       {showConfirmExitModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#060B14]/80 p-4">
           <div className="panel-delta max-w-sm w-full overflow-hidden">
             <div className="panel-delta-header">
-              <h3 className="panel-delta-title">Confirm Close Strategy</h3>
+              <h3 className="panel-delta-title">Confirm Close Entire Strategy</h3>
             </div>
             <div className="panel-delta-body space-y-4">
-              <p className="text-sm text-slate-300">
-                Exit both legs of {pos?.strategyName} at Market? (Est. PnL: {netPnlFormatted.inrText} / {netPnlFormatted.usdText})
+              <p className="text-sm text-[#E2E8F0]">
+                Close ALL {pos?.legs?.length || 0} legs of {pos?.strategyName} simultaneously at Market? (Est. Net Strategy PnL: {netPnlFormatted.inrText} / {netPnlFormatted.usdText})
               </p>
               <div className="flex gap-3 pt-1">
                 <button
@@ -3127,7 +3357,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                   onClick={handleCloseActiveStrategy}
                   className="flex-1 btn-delta btn-danger"
                 >
-                  Confirm Exit
+                  Close Entire Strategy
                 </button>
               </div>
             </div>

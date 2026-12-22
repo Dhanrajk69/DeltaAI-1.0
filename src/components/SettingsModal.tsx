@@ -1,12 +1,40 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { TradingMode, DeltaApiCredentials } from '../types';
-import { X, Key, ShieldCheck, Send, CheckCircle2, AlertCircle, Trash2, ShieldAlert, Volume2, VolumeX, Copy, Check, Lock, Unlock, Smartphone, Bell, RefreshCw } from 'lucide-react';
+import { TradingMode, DeltaApiCredentials, RiskSettings } from '../types';
+import {
+  X,
+  Key,
+  ShieldCheck,
+  Send,
+  CheckCircle2,
+  AlertCircle,
+  Trash2,
+  ShieldAlert,
+  Volume2,
+  VolumeX,
+  Copy,
+  Check,
+  Lock,
+  Unlock,
+  Smartphone,
+  Bell,
+  RefreshCw,
+  Sparkles,
+  Eye,
+  EyeOff,
+  Zap,
+  Bot,
+  Upload,
+  RotateCcw,
+  Image as ImageIcon,
+} from 'lucide-react';
+import { useBrandLogo } from '../utils/brandLogo';
 import { maskApiKey } from '../utils/securityClient';
 import { useAuth, isValidGoogleClientId } from '../context/AuthContext';
 import { testTelegramConnection, TelegramTestVerificationResult } from '../services/telegramNotificationService';
 import { useVoiceAlerts, SOFT_FEMALE_VOICE_CADENCE } from '../hooks/useVoiceAlerts';
 import { announceVoiceActivated } from '../utils/voiceAlert';
+import { GradeAAlertMenu } from './GradeAAlertMenu';
 import { copyToClipboard } from '../utils/clipboardUtils';
 import {
   fetchMobileNotificationConfig,
@@ -16,6 +44,12 @@ import {
   MobileDispatchChannelResult,
   DEFAULT_NOTIFICATION_CONFIG,
 } from '../services/notificationService';
+import {
+  checkPushClientStatus,
+  subscribeToPushNotifications,
+  unsubscribeFromPushNotifications,
+  sendTestPushAlert,
+} from '../utils/pushNotificationClient';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -29,6 +63,8 @@ interface SettingsModalProps {
   sessionToken?: string;
   serverLiveGateEnabled?: boolean;
   onToggleServerLiveGate?: (unlocked: boolean, statusData?: any) => void;
+  riskSettings?: RiskSettings;
+  onUpdateRiskSettings?: (settings: RiskSettings) => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -43,6 +79,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   sessionToken,
   serverLiveGateEnabled = false,
   onToggleServerLiveGate,
+  riskSettings,
+  onUpdateRiskSettings,
 }) => {
   const {
     isAuthenticated,
@@ -54,6 +92,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     hasValidClientId,
   } = useAuth();
   const { voiceEnabled, setVoiceEnabled, selectedVoice } = useVoiceAlerts();
+  const { logoSrc, isCustomLogo, uploadLogoFile, resetLogo } = useBrandLogo();
+  const [logoUploadMsg, setLogoUploadMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [isUploadingLogo, setIsUploadingLogo] = useState<boolean>(false);
+  const [previewLogoErr, setPreviewLogoErr] = useState<boolean>(false);
+  const logoFileInputRef = React.useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setPreviewLogoErr(false);
+  }, [logoSrc]);
+
+  const handleBrandLogoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setIsUploadingLogo(true);
+    setLogoUploadMsg(null);
+    try {
+      const result = await uploadLogoFile(file);
+      if (result.ok) {
+        setLogoUploadMsg({
+          ok: true,
+          text: result.error
+            ? `Logo applied (${result.error})`
+            : 'Custom brand logo saved to browser & server (~/.deltaai-data/brand-logo).',
+        });
+      } else {
+        setLogoUploadMsg({ ok: false, text: result.error || 'Failed to upload logo.' });
+      }
+    } finally {
+      setIsUploadingLogo(false);
+    }
+  };
+
+  const handleResetBrandLogo = async () => {
+    setIsUploadingLogo(true);
+    setLogoUploadMsg(null);
+    try {
+      await resetLogo();
+      setLogoUploadMsg({ ok: true, text: 'Restored default DeltaAI brand logo.' });
+    } finally {
+      setIsUploadingLogo(false);
+    }
+  };
   const isMaskedValue = (val?: string | null): boolean => {
     const s = String(val || '').trim();
     if (!s) return false;
@@ -114,7 +195,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [showUnlockConfirm, setShowUnlockConfirm] = useState<boolean>(false);
   const [togglingLiveGate, setTogglingLiveGate] = useState<boolean>(false);
   const [routingMode, setRoutingMode] = useState<'DUAL_STACK' | 'IPV4_ONLY' | 'IPV6_ONLY'>('IPV4_ONLY');
-  const [publicIpv4, setPublicIpv4] = useState<string>('34.47.205.98');
+  const [publicIpv4, setPublicIpv4] = useState<string>('35.207.255.56');
   const [publicIpv6, setPublicIpv6] = useState<string>('2600:1900:0:3803::700');
   const [diagnosticResult, setDiagnosticResult] = useState<any | null>(null);
   const [testingDiagnostic, setTestingDiagnostic] = useState<boolean>(false);
@@ -122,11 +203,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [copiedIpv6, setCopiedIpv6] = useState<boolean>(false);
   const [copiedBoth, setCopiedBoth] = useState<boolean>(false);
 
-  const authorizedOrigin = `http://${publicIpv4 || '34.47.205.98'}`;
+  const [pushClientStatus, setPushClientStatus] = useState<{
+    supported: boolean;
+    permission: string;
+    subscribed: boolean;
+  }>({ supported: true, permission: 'default', subscribed: false });
+  const [isTogglingPush, setIsTogglingPush] = useState<boolean>(false);
+  const [isTestingPush, setIsTestingPush] = useState<boolean>(false);
+
+  const [geminiApiKeyDraft, setGeminiApiKeyDraft] = useState<string>('');
+  const [geminiModelDraft, setGeminiModelDraft] = useState<string>('gemini-2.5-flash');
+  const [showGeminiKey, setShowGeminiKey] = useState<boolean>(false);
+  const [isSavingGeminiKey, setIsSavingGeminiKey] = useState<boolean>(false);
+  const [isTestingGeminiKey, setIsTestingGeminiKey] = useState<boolean>(false);
+  const [geminiKeySavedBadge, setGeminiKeySavedBadge] = useState<boolean>(false);
+  const [hasConfiguredGeminiKey, setHasConfiguredGeminiKey] = useState<boolean>(false);
+  const [geminiKeySource, setGeminiKeySource] = useState<string>('');
+  const [geminiTestResult, setGeminiTestResult] = useState<{
+    success: boolean;
+    latencyMs?: number;
+    model?: string;
+    code?: string;
+    detail?: string;
+  } | null>(null);
+
+  const authorizedOrigin = `http://${publicIpv4 || '35.207.255.56'}`;
   const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
 
   useEffect(() => {
     if (isOpen) {
+      checkPushClientStatus().then((st) => setPushClientStatus(st)).catch(() => {});
       setGoogleClientIdDraft(customClientId || '');
       setApiSecret('');
       if (apiCredentials) {
@@ -145,6 +251,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setMobileTestResults(null);
       setTelegramVerificationResult(null);
       setWhatsappTestResult(null);
+      setGeminiTestResult(null);
+      setShowGeminiKey(false);
+      setGeminiKeySavedBadge(false);
+
+      fetch('/api/config')
+        .then((res) => res.json())
+        .then((data) => {
+          if (data?.success) {
+            if (data.geminiApiKey) setGeminiApiKeyDraft(data.geminiApiKey);
+            if (data.geminiModel) setGeminiModelDraft(data.geminiModel);
+            setHasConfiguredGeminiKey(Boolean(data.hasGeminiApiKey));
+            setGeminiKeySource(data.keySource || '');
+          }
+        })
+        .catch(() => {});
 
       fetch('/api/delta/config')
         .then(res => res.json())
@@ -282,7 +403,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const isDraftClientIdValid = isValidGoogleClientId(trimmedDraftClientId);
 
   const handleCopyOrigin = async () => {
-    const textToCopy = authorizedOrigin || 'http://34.47.205.98';
+    const textToCopy = authorizedOrigin || 'http://35.207.255.56';
     const ok = await copyToClipboard(textToCopy);
     if (ok) {
       setOriginCopied(true);
@@ -631,6 +752,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         serverConfigPayload.apiSecret = trimmedSecret;
       }
 
+      const cleanGeminiDraft = geminiApiKeyDraft.trim();
+      if (cleanGeminiDraft && !cleanGeminiDraft.includes('...')) {
+        serverConfigPayload.geminiApiKey = cleanGeminiDraft;
+      } else if (cleanGeminiDraft === '') {
+        serverConfigPayload.geminiApiKey = '';
+      }
+      if (geminiModelDraft) {
+        serverConfigPayload.geminiModel = geminiModelDraft;
+      }
+
       const serverConfigRes = await fetch('/api/delta/server-config', {
         method: 'POST',
         headers: {
@@ -646,8 +777,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         setSaveSuccess(true);
         const timeStr = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
         onSendTestNotification?.(
-          'Cloud Server Synced (34.47.205.98)',
-          `✓ Saved & Synced to Cloud Server (34.47.205.98) at ${timeStr} — Active across Desktop & Mobile`
+          'Cloud Server Synced (35.207.255.56)',
+          `✓ Saved & Synced to Cloud Server (35.207.255.56) at ${timeStr} — Active across Desktop & Mobile`
         );
         setTimeout(() => {
           setSaveSuccess(false);
@@ -692,6 +823,116 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setAuthError(null);
     if (onClearApiCredentials) {
       onClearApiCredentials();
+    }
+  };
+
+  const handleSaveGeminiKey = async () => {
+    setIsSavingGeminiKey(true);
+    setGeminiTestResult(null);
+    try {
+      const res = await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          geminiApiKey: geminiApiKeyDraft,
+          geminiModel: geminiModelDraft || 'gemini-2.5-flash',
+        }),
+      });
+      const data = await res.json();
+      if (data?.success) {
+        if (data.geminiApiKey) {
+          setGeminiApiKeyDraft(data.geminiApiKey);
+        }
+        setHasConfiguredGeminiKey(Boolean(data.hasGeminiApiKey));
+        setGeminiKeySource(data.keySource || 'config');
+        setGeminiKeySavedBadge(true);
+        setTimeout(() => setGeminiKeySavedBadge(false), 3000);
+        onSendTestNotification?.(
+          'Gemini Key Saved',
+          `✓ Saved to ~/.deltaai-data/config.json (Model: ${data.geminiModel || 'gemini-2.5-flash'})`
+        );
+      } else {
+        setGeminiTestResult({
+          success: false,
+          code: data?.code || 'SAVE_ERROR',
+          detail: data?.detail || data?.error || 'Failed to save Gemini key',
+        });
+      }
+    } catch (err: any) {
+      setGeminiTestResult({
+        success: false,
+        code: 'NETWORK_ERROR',
+        detail: err?.message || 'Failed to reach backend /api/config',
+      });
+    } finally {
+      setIsSavingGeminiKey(false);
+    }
+  };
+
+  const handleClearGeminiKey = async () => {
+    setIsSavingGeminiKey(true);
+    try {
+      const res = await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          geminiApiKey: '',
+        }),
+      });
+      await res.json();
+      setGeminiApiKeyDraft('');
+      setHasConfiguredGeminiKey(false);
+      setGeminiKeySource('');
+      setGeminiTestResult(null);
+      onSendTestNotification?.(
+        'Gemini Key Cleared',
+        'Gemini API key has been removed from server configuration.'
+      );
+    } catch {
+      // ignore
+    } finally {
+      setIsSavingGeminiKey(false);
+    }
+  };
+
+  const handleTestGeminiKey = async () => {
+    setIsTestingGeminiKey(true);
+    setGeminiTestResult(null);
+    try {
+      const res = await fetch('/api/ai/test-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apiKey: geminiApiKeyDraft,
+          model: geminiModelDraft || 'gemini-2.5-flash',
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        setGeminiTestResult({
+          success: true,
+          latencyMs: data.latencyMs,
+          model: data.model || 'gemini-2.5-flash',
+        });
+        onSendTestNotification?.(
+          'Gemini API Connected',
+          `✓ Connection verified (${data.latencyMs}ms) via ${data.model || 'gemini-2.5-flash'}`
+        );
+      } else {
+        setGeminiTestResult({
+          success: false,
+          code: data?.code || `HTTP ${res.status}`,
+          detail: data?.detail || data?.error || 'Gemini API test failed',
+        });
+      }
+    } catch (err: any) {
+      setGeminiTestResult({
+        success: false,
+        code: 'CONNECTION_ERROR',
+        detail: err?.message || 'Failed to connect to /api/ai/test-key',
+      });
+    } finally {
+      setIsTestingGeminiKey(false);
     }
   };
 
@@ -742,14 +983,60 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const handleTogglePush = async () => {
+    setIsTogglingPush(true);
+    setAuthError(null);
+    try {
+      if (pushClientStatus.subscribed) {
+        const res = await unsubscribeFromPushNotifications();
+        if (res.success) {
+          const updated = await checkPushClientStatus();
+          setPushClientStatus(updated);
+          onSendTestNotification('Push Notifications Disabled', 'Unsubscribed from Android Web Push notifications.');
+        } else {
+          setAuthError(res.error || 'Failed to unsubscribe');
+        }
+      } else {
+        const res = await subscribeToPushNotifications();
+        if (res.success) {
+          const updated = await checkPushClientStatus();
+          setPushClientStatus(updated);
+          onSendTestNotification('Push Notifications Enabled', 'Successfully subscribed to Android OS system notifications.');
+        } else {
+          setAuthError(res.error || 'Failed to enable push notifications');
+        }
+      }
+    } finally {
+      setIsTogglingPush(false);
+    }
+  };
+
+  const handleTestPush = async () => {
+    setIsTestingPush(true);
+    setAuthError(null);
+    try {
+      const res = await sendTestPushAlert();
+      if (res.success) {
+        onSendTestNotification('Push Test Sent', res.message || 'Test notification dispatched to subscribed devices.');
+      } else {
+        setAuthError(res.error || 'Failed to send test push');
+      }
+    } catch (err: any) {
+      setAuthError(err?.message || 'Failed to send test push');
+    } finally {
+      setIsTestingPush(false);
+    }
+  };
+
   const modalNode = (
-    <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/80 backdrop-blur-md p-4">
-      <div className="w-full max-w-xl panel-delta border-cyan-500/25 rounded-2xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden relative">
-        <div className="absolute top-0 left-0 right-0 h-[1px] bg-gradient-to-r from-transparent via-cyan-400/30 to-transparent pointer-events-none" />
-        <div className="panel-delta-header h-12 px-4 border-cyan-500/15 bg-[#040a20]/80">
-          <div className="flex items-center gap-2 min-w-0">
-            <Key className="w-4 h-4 text-cyan-400 shrink-0" />
-            <h2 className="panel-delta-title text-white normal-case tracking-wide">Delta Exchange India Settings</h2>
+    <div className="fixed inset-0 z-[120] flex items-center justify-center bg-[#0A101D]/80 p-3 sm:p-4">
+      <div className="w-full max-w-xl lg:max-w-5xl panel-delta border-[#23324B] rounded-lg flex flex-col max-h-[92vh] overflow-hidden relative">
+        <div className="panel-delta-header h-14 px-5 border-[#23324B] bg-[#0E1626]">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Key className="w-4 h-4 text-[#38BDF8] shrink-0" />
+            <h2 className="text-base font-display font-semibold text-[#F8FAFC] tracking-tight truncate">
+              Settings &amp; API Keys
+            </h2>
             {isConfiguredLocally ? (
               <span className="badge-delta badge-delta-live font-mono-numbers">
                 <CheckCircle2 className="w-3 h-3" />
@@ -766,11 +1053,96 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <X className="w-4 h-4" />
           </button>
         </div>
-        <div className="p-5 overflow-y-auto space-y-5 text-xs">
-          <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+        <div className="p-5 overflow-y-auto text-xs bg-[#0E1626] space-y-5">
+          {/* SECTION 1: Brand & Auth + Outbound IP Whitelist (Balanced 2-Column) */}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+          <div className="space-y-4 min-w-0">
+          {/* Custom Brand Logo Upload & Persistence Card */}
+          <div className="p-5 rounded-lg bg-[#141E30] border border-[#23324B] space-y-3.5">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2">
-                <div className="w-5 h-5 rounded flex items-center justify-center bg-white/10">
+                <ImageIcon className="w-4 h-4 text-[#38BDF8] shrink-0" />
+                <span className="font-bold text-[#E2E8F0] tracking-tight">Custom Brand Logo &amp; Favicon</span>
+              </div>
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#0E1626] border border-[#23324B] text-[#E2E8F0]">
+                {isCustomLogo ? 'CUSTOM UPLOADED' : 'DEFAULT LOGO'}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-md bg-[#060B14] border border-[#23324B] overflow-hidden flex items-center justify-center shrink-0">
+                  {!previewLogoErr ? (
+                    <img
+                      src={logoSrc}
+                      alt="Brand Logo Preview"
+                      referrerPolicy="no-referrer"
+                      onError={() => setPreviewLogoErr(true)}
+                      className="w-full h-full object-contain rounded-md"
+                    />
+                  ) : (
+                    <span className="text-[#38BDF8] font-black text-base font-mono">Δ</span>
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-[#E2E8F0]">
+                    Sidebar Header (36×36px) &amp; App Favicon
+                  </div>
+                  <div className="text-[10px] text-[#94A3B8]">
+                    Accepts PNG, JPEG, WebP, or SVG (max 2 MB). Persists to localStorage &amp; ~/.deltaai-data/brand-logo.
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <input
+                  ref={logoFileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                  onChange={handleBrandLogoFileChange}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={isUploadingLogo}
+                  onClick={() => logoFileInputRef.current?.click()}
+                  className="btn-delta-sm btn-primary font-mono"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{isUploadingLogo ? 'Uploading...' : 'Upload Logo'}</span>
+                </button>
+                {isCustomLogo && (
+                  <button
+                    type="button"
+                    disabled={isUploadingLogo}
+                    onClick={handleResetBrandLogo}
+                    className="btn-delta-sm btn-secondary font-mono"
+                    title="Restore default DeltaAI brand logo"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Reset</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {logoUploadMsg && (
+              <div
+                className={`text-[11px] px-2.5 py-1.5 rounded-md border font-mono ${
+                  logoUploadMsg.ok
+                    ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                    : 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                }`}
+              >
+                {logoUploadMsg.text}
+              </div>
+            )}
+          </div>
+
+          <div className="p-3.5 rounded-lg bg-[#141E30] border border-[#23324B] space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <div className="w-5 h-5 rounded flex items-center justify-center bg-[#1B283E]">
                   <svg className="w-3.5 h-3.5" viewBox="0 0 24 24">
                     <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
                     <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
@@ -778,7 +1150,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
                   </svg>
                 </div>
-                <h3 className="font-semibold text-slate-200 uppercase tracking-wider text-[11px]">
+                <h3 className="font-semibold text-[#E2E8F0] uppercase tracking-wider text-[11px]">
                   Google Trader Authentication
                 </h3>
               </div>
@@ -809,18 +1181,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
             {isAuthenticated && user ? (
-              <div className="flex items-center justify-between gap-3 bg-slate-900/80 p-2.5 rounded-lg border border-slate-800">
+              <div className="flex items-center justify-between gap-3 bg-[#0E1626] p-2.5 rounded-md border border-[#23324B]">
                 <div className="flex items-center gap-2.5 min-w-0">
                   {user.picture ? (
-                    <img src={user.picture} alt={user.name} className="w-8 h-8 rounded-full object-cover ring-1 ring-emerald-500/70" referrerPolicy="no-referrer" />
+                    <img src={user.picture} alt={user.name} className="w-8 h-8 rounded-full object-cover ring-1 ring-[#10B981]" referrerPolicy="no-referrer" />
                   ) : (
-                    <div className="w-8 h-8 rounded-full bg-slate-800 flex items-center justify-center font-bold text-white text-xs">
+                    <div className="w-8 h-8 rounded-full bg-[#1B283E] flex items-center justify-center font-bold text-[#E2E8F0] text-xs">
                       {user.name.charAt(0)}
                     </div>
                   )}
                   <div className="min-w-0">
-                    <div className="text-white font-bold text-xs truncate">{user.name}</div>
-                    <div className="text-slate-400 text-[10px] font-mono truncate">{user.email}</div>
+                    <div className="text-[#E2E8F0] font-bold text-xs truncate">{user.name}</div>
+                    <div className="text-[#94A3B8] text-[10px] font-mono truncate">{user.email}</div>
                   </div>
                 </div>
                 <button
@@ -832,8 +1204,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               </div>
             ) : (
-              <div className="flex items-center justify-between gap-2 bg-slate-900/80 p-2.5 rounded-lg border border-slate-800">
-                <span className="text-[11px] text-slate-400">
+              <div className="flex items-center justify-between gap-2 bg-[#0E1626] p-2.5 rounded-md border border-[#23324B]">
+                <span className="text-[11px] text-[#94A3B8]">
                   Sign in with Google to link institutional identity & preferences.
                 </span>
                 <button
@@ -848,11 +1220,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
 
             {/* Custom Google OAuth Web Client ID & Authorized JavaScript Origin */}
-            <div className="pt-2.5 border-t border-slate-800/90 space-y-2.5">
+            <div className="pt-2.5 border-t border-[#23324B] space-y-2.5">
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-[11px] text-slate-300 font-medium">
-                    Google OAuth Web Client ID (<span className="font-mono text-cyan-400">*.apps.googleusercontent.com</span>)
+                  <label className="text-[11px] text-[#E2E8F0] font-medium">
+                    Google OAuth Web Client ID (<span className="font-mono text-[#38BDF8]">*.apps.googleusercontent.com</span>)
                   </label>
                   {customClientId && (
                     <button
@@ -861,7 +1233,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         setGoogleClientIdDraft('');
                         setCustomClientId('');
                       }}
-                      className="text-[10px] text-rose-400 hover:text-rose-300 font-medium cursor-pointer"
+                      className="text-[10px] text-[#F87171] hover:text-[#F87171] font-medium cursor-pointer"
                     >
                       Clear Client ID
                     </button>
@@ -873,7 +1245,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     value={googleClientIdDraft}
                     onChange={(e) => setGoogleClientIdDraft(e.target.value)}
                     placeholder="e.g. 1234567890-abcdef123456.apps.googleusercontent.com"
-                    className="flex-1 bg-slate-900 border border-slate-800 rounded px-2.5 py-1.5 text-white font-mono text-xs focus:border-cyan-500 focus:outline-none"
+                    className="flex-1 bg-[#060B14] border border-[#23324B] rounded px-2.5 py-1.5 text-[#E2E8F0] font-mono text-xs focus:border-[#38BDF8] focus:outline-none"
                   />
                   <button
                     type="button"
@@ -883,13 +1255,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {clientIdSavedBadge ? '✓ Saved' : 'Apply ID'}
                   </button>
                 </div>
-                <span className="text-[10px] text-slate-500 block mt-1">
-                  Saved in <span className="font-mono text-slate-400">localStorage</span>. Leave blank in preview to use Local Session Mode without <span className="font-mono text-slate-400">Error 401: invalid_client</span>.
+                <span className="text-[10px] text-[#64748B] block mt-1">
+                  Saved in <span className="font-mono text-[#94A3B8]">localStorage</span>. Leave blank in preview to use Local Session Mode without <span className="font-mono text-[#94A3B8]">Error 401: invalid_client</span>.
                 </span>
               </div>
 
               <div>
-                <label className="text-[11px] text-slate-300 font-medium block mb-1">
+                <label className="text-[11px] text-[#E2E8F0] font-medium block mb-1">
                   Authorized JavaScript Origin (Paste into Google Cloud Console)
                 </label>
                 <div className="flex items-center gap-2">
@@ -898,7 +1270,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     readOnly
                     value={authorizedOrigin}
                     aria-label="Google Cloud Console Authorized JavaScript Origin"
-                    className="flex-1 bg-slate-900/90 border border-slate-800 rounded px-2.5 py-1.5 text-cyan-300 font-mono text-xs select-all focus:outline-none"
+                    className="flex-1 bg-[#060B14] border border-[#23324B] rounded px-2.5 py-1.5 text-[#38BDF8] font-mono text-xs select-all focus:outline-none"
                   />
                   <button
                     type="button"
@@ -908,12 +1280,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   >
                     {originCopied ? (
                       <>
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        <Check className="w-3.5 h-3.5 text-[#10B981]" />
                         <span>Copied!</span>
                       </>
                     ) : (
                       <>
-                        <Copy className="w-3.5 h-3.5 text-cyan-400" />
+                        <Copy className="w-3.5 h-3.5 text-[#38BDF8]" />
                         <span>Copy Origin</span>
                       </>
                     )}
@@ -922,12 +1294,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
           </div>
-          <div className="space-y-3 pt-3 border-t border-slate-800/90">
-            <h3 className="font-semibold text-slate-200 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
-              <span>1. Outbound IP Routing & Dual-Stack Whitelist</span>
+          </div>
+
+          {/* SECTION 1 RIGHT: Outbound IP Routing & Dual-Stack Whitelist */}
+          <div className="p-5 rounded-lg bg-[#141E30] border border-[#23324B] space-y-4 min-w-0">
+            <h3 className="font-semibold text-[#E2E8F0] uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+              <span>1. Outbound IP Routing &amp; Dual-Stack Whitelist</span>
             </h3>
             <div className="space-y-2">
-              <label className="text-[11px] text-slate-400 block">Outbound IP Routing Mode</label>
+              <label className="text-[11px] text-[#94A3B8] block">Outbound IP Routing Mode</label>
               <div className="grid grid-cols-3 gap-2">
                 {[
                   { id: 'DUAL_STACK', label: 'Dual-Stack (Auto-Fallback)' },
@@ -952,9 +1327,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             {/* Live Dual-IP Whitelist Helper Card */}
-            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2.5">
+            <div className="p-3 bg-[#141E30] border border-[#23324B] rounded-lg space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold text-slate-300">Detected Public Server IPs (For Delta API Whitelist)</span>
+                <span className="text-[11px] font-semibold text-[#E2E8F0]">Detected Public Server IPs (For Delta API Whitelist)</span>
                 <button
                   type="button"
                   onClick={handleTestIpDiagnostics}
@@ -968,12 +1343,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono text-xs">
                 <div
                   onClick={() => handleCopyText(publicIpv4, 'ipv4')}
-                  className="p-2 bg-slate-900/90 hover:bg-slate-850 rounded-lg border border-slate-800/80 hover:border-cyan-500/50 flex items-center justify-between cursor-pointer transition group"
+                  className="p-2 bg-[#0E1626] rounded-md border border-[#23324B] flex items-center justify-between cursor-pointer"
                   title="Click to copy IPv4 address"
                 >
                   <div className="min-w-0 pr-1">
-                    <span className="text-[10px] text-slate-500 block">IPv4 Address</span>
-                    <span className="text-cyan-300 font-bold select-all font-mono">{publicIpv4}</span>
+                    <span className="text-[10px] text-[#64748B] block">IPv4 Address</span>
+                    <span className="text-[#38BDF8] font-bold select-all font-mono">{publicIpv4}</span>
                   </div>
                   <button
                     type="button"
@@ -983,19 +1358,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }}
                     className="btn-delta-sm btn-secondary shrink-0"
                   >
-                    {copiedIpv4 ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                    {copiedIpv4 ? <Check className="w-3 h-3 text-[#10B981]" /> : <Copy className="w-3 h-3" />}
                     <span>{copiedIpv4 ? 'Copied' : 'Copy'}</span>
                   </button>
                 </div>
 
                 <div
                   onClick={() => handleCopyText(publicIpv6, 'ipv6')}
-                  className="p-2 bg-slate-900/90 hover:bg-slate-850 rounded-lg border border-slate-800/80 hover:border-emerald-500/50 flex items-center justify-between cursor-pointer transition group"
+                  className="p-2 bg-[#0E1626] rounded-md border border-[#23324B] flex items-center justify-between cursor-pointer"
                   title="Click to copy IPv6 address"
                 >
                   <div className="min-w-0 pr-1">
-                    <span className="text-[10px] text-slate-500 block">IPv6 Address</span>
-                    <span className="text-emerald-300 font-bold truncate max-w-[120px] inline-block align-bottom select-all font-mono">{publicIpv6}</span>
+                    <span className="text-[10px] text-[#64748B] block">IPv6 Address</span>
+                    <span className="text-[#10B981] font-bold truncate max-w-[120px] inline-block align-bottom select-all font-mono">{publicIpv6}</span>
                   </div>
                   <button
                     type="button"
@@ -1005,7 +1380,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }}
                     className="btn-delta-sm btn-secondary shrink-0"
                   >
-                    {copiedIpv6 ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                    {copiedIpv6 ? <Check className="w-3 h-3 text-[#10B981]" /> : <Copy className="w-3 h-3" />}
                     <span>{copiedIpv6 ? 'Copied' : 'Copy'}</span>
                   </button>
                 </div>
@@ -1017,23 +1392,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onClick={() => handleCopyText(`${publicIpv4}, ${publicIpv6}`, 'both')}
                   className="btn-delta btn-secondary w-full"
                 >
-                  {copiedBoth ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-cyan-400" />}
+                  {copiedBoth ? <Check className="w-3.5 h-3.5 text-[#10B981]" /> : <Copy className="w-3.5 h-3.5 text-[#38BDF8]" />}
                   <span>{copiedBoth ? 'Copied Both IP Addresses (Comma-Separated)' : 'Copy Both (Comma-Separated for Delta Whitelist)'}</span>
                 </button>
               </div>
 
               {diagnosticResult && (
-                <div className="mt-2 p-2 bg-slate-900 rounded border border-slate-800 text-[10px] font-mono space-y-1">
-                  <div className="text-cyan-400 font-bold">Protocol Connection Diagnostics:</div>
-                  <div className="flex items-center justify-between text-slate-300">
+                <div className="mt-2 p-2 bg-[#060B14] rounded border border-[#23324B] text-[10px] font-mono space-y-1">
+                  <div className="text-[#38BDF8] font-bold">Protocol Connection Diagnostics:</div>
+                  <div className="flex items-center justify-between text-[#E2E8F0]">
                     <span>IPv4 Protocol:</span>
-                    <span className={diagnosticResult.ipv4?.status === 'PASS' ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                    <span className={diagnosticResult.ipv4?.status === 'PASS' ? 'text-[#10B981] font-bold' : 'text-[#F87171] font-bold'}>
                       {diagnosticResult.ipv4?.status} ({diagnosticResult.ipv4?.latencyMs}ms) {diagnosticResult.ipv4?.error ? `- ${diagnosticResult.ipv4.error}` : ''}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between text-slate-300">
+                  <div className="flex items-center justify-between text-[#E2E8F0]">
                     <span>IPv6 Protocol:</span>
-                    <span className={diagnosticResult.ipv6?.status === 'PASS' ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                    <span className={diagnosticResult.ipv6?.status === 'PASS' ? 'text-[#10B981] font-bold' : 'text-[#F87171] font-bold'}>
                       {diagnosticResult.ipv6?.status} ({diagnosticResult.ipv6?.latencyMs}ms) {diagnosticResult.ipv6?.error ? `- ${diagnosticResult.ipv6.error}` : ''}
                     </span>
                   </div>
@@ -1041,28 +1416,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </div>
           </div>
-          <div className="space-y-3">
-            <h3 className="font-semibold text-slate-200 uppercase tracking-wider text-[11px]">
-              2. Exchange Gateway & Execution Mode
+          </div>
+
+          {/* SECTION 2: Exchange Gateway & API Keys + Gemini AI & 1H CRT Filter (Balanced 2-Column) */}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+          <div className="p-5 rounded-lg bg-[#141E30] border border-[#23324B] space-y-4 min-w-0">
+          <div className="space-y-2.5">
+            <h3 className="font-semibold text-[#E2E8F0] uppercase tracking-wider text-[11px]">
+              2. Exchange Gateway &amp; Execution Mode
             </h3>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="text-[11px] text-slate-400 block mb-1">Gateway Endpoint</label>
+                <label className="text-[11px] text-[#94A3B8] block mb-1">Gateway Endpoint</label>
                 <select
                   value={environment}
                   onChange={(e) => setEnvironment(e.target.value as any)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 text-white font-mono-numbers"
+                  className="w-full bg-[#060B14] border border-[#23324B] rounded px-2.5 py-1.5 text-[#E2E8F0] font-mono-numbers"
                 >
                   <option value="PROD">Delta India Production (api.india.delta.exchange)</option>
                   <option value="TESTNET">Delta India Testnet (cdn.india.delta.exchange)</option>
                 </select>
               </div>
               <div>
-                <label className="text-[11px] text-slate-400 block mb-1">Platform Mode</label>
+                <label className="text-[11px] text-[#94A3B8] block mb-1">Platform Mode</label>
                 <select
                   value={tradingMode}
                   onChange={(e) => setTradingMode(e.target.value as any)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 text-white font-mono-numbers"
+                  className="w-full bg-[#060B14] border border-[#23324B] rounded px-2.5 py-1.5 text-[#E2E8F0] font-mono-numbers"
                 >
                   <option value="PAPER">Paper Demo (Simulated Funds)</option>
                   <option value="LIVE">Live India (Real Delta Funds)</option>
@@ -1072,14 +1452,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
           <div className="space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-slate-200 uppercase tracking-wider text-[11px]">
+              <h3 className="font-semibold text-[#E2E8F0] uppercase tracking-wider text-[11px]">
                 3. Delta Exchange India API Keys
               </h3>
               {(apiKey || apiSecret || isConfiguredLocally) && (
                 <button
                   type="button"
                   onClick={handleDisconnectKeys}
-                  className="flex items-center gap-1 text-[11px] text-rose-400 hover:text-rose-300 font-medium cursor-pointer"
+                  className="flex items-center gap-1 text-[11px] text-[#F87171] hover:text-[#F87171] font-medium cursor-pointer"
                 >
                   <Trash2 className="w-3 h-3" />
                   <span>Disconnect / Clear Keys</span>
@@ -1087,9 +1467,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </div>
             {/* Server-Side Live Execution Gate Controller */}
-            <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-300 space-y-2">
+            <div className="p-2.5 rounded-lg bg-[#141E30] border border-[#23324B] text-[11px] text-[#E2E8F0] space-y-2">
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="font-bold text-slate-200 uppercase tracking-wider text-[10px]">
+                <span className="font-bold text-[#E2E8F0] uppercase tracking-wider text-[10px]">
                   Server Live Execution Gate
                 </span>
                 <div className="flex items-center gap-2 flex-wrap">
@@ -1130,14 +1510,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               {showUnlockConfirm && !serverLiveGateEnabled && hasValidCredentialsForGate && (
-                <div className="p-2.5 rounded-lg bg-amber-950/60 border border-amber-500/60 space-y-2">
-                  <div className="flex items-start gap-2 text-[10.5px] text-amber-200">
-                    <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="p-2.5 rounded-md bg-[#0E1626] border border-[#23324B] space-y-2">
+                  <div className="flex items-start gap-2 text-[10.5px] text-[#F59E0B]">
+                    <ShieldAlert className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
                     <div>
-                      <span className="font-bold text-amber-300 block">
+                      <span className="font-bold text-[#F59E0B] block">
                         Confirm Live Real-Funds Execution
                       </span>
-                      <span className="text-slate-300">
+                      <span className="text-[#E2E8F0]">
                         Unlocking the Live Execution Gate permits LIVE orders using your Delta Exchange India API credentials ({environment}).
                       </span>
                     </div>
@@ -1166,7 +1546,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </div>
             <div>
-              <label className="text-[11px] text-slate-400 block mb-1">API Key</label>
+              <label className="text-[11px] text-[#94A3B8] block mb-1">API Key</label>
               <input
                 type="text"
                 value={apiKey}
@@ -1176,16 +1556,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ? `Configured on server (${serverMaskedKey}) — leave blank to keep`
                     : 'Enter Delta Exchange India Live API Key'
                 }
-                className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 text-white font-mono-numbers text-xs focus:border-emerald-500 focus:outline-none"
+                className="w-full bg-[#060B14] border border-[#23324B] rounded px-2.5 py-1.5 text-[#E2E8F0] font-mono-numbers text-xs focus:border-[#10B981] focus:outline-none"
               />
               {(apiKey || (hasExistingKeys && serverMaskedKey)) && (
-                <span className="text-[10px] text-slate-500 block mt-0.5 font-mono">
+                <span className="text-[10px] text-[#64748B] block mt-0.5 font-mono">
                   Active key: {apiKey ? maskApiKey(apiKey) : serverMaskedKey}
                 </span>
               )}
             </div>
             <div>
-              <label className="text-[11px] text-slate-400 block mb-1">API Secret (HMAC-SHA256)</label>
+              <label className="text-[11px] text-[#94A3B8] block mb-1">API Secret (HMAC-SHA256)</label>
               <input
                 type="password"
                 value={apiSecret}
@@ -1196,17 +1576,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     : 'Enter Delta Exchange India Live API Secret'
                 }
                 autoComplete="new-password"
-                className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 text-white font-mono-numbers text-xs focus:border-emerald-500 focus:outline-none"
+                className="w-full bg-[#060B14] border border-[#23324B] rounded px-2.5 py-1.5 text-[#E2E8F0] font-mono-numbers text-xs focus:border-[#10B981] focus:outline-none"
               />
               {hasExistingKeys && !apiSecret.trim() && (
-                <span className="text-[10px] text-emerald-400/90 block mt-0.5 font-mono">
+                <span className="text-[10px] text-[#10B981] block mt-0.5 font-mono">
                   ✓ Server secret active &amp; protected — saving other settings will keep it unchanged
                 </span>
               )}
             </div>
             {authError && (
-              <div className="p-2.5 bg-rose-950/60 border border-rose-800 rounded text-[11px] text-rose-300 flex items-center gap-2">
-                <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+              <div className="p-2.5 bg-[#0E1626] border border-[#23324B] rounded text-[11px] text-[#F87171] flex items-center gap-2">
+                <AlertCircle className="w-3.5 h-3.5 text-[#F87171] shrink-0" />
                 <span>{authError}</span>
               </div>
             )}
@@ -1217,105 +1597,311 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 disabled={testingSig}
                 className="btn-delta btn-secondary font-mono-numbers"
               >
-                <ShieldCheck className="w-3.5 h-3.5 text-cyan-400" />
+                <ShieldCheck className="w-3.5 h-3.5 text-[#38BDF8]" />
                 <span>{testingSig ? 'Connecting to Delta India via IPv4...' : 'Test & Verify Live Connection (api.india.delta.exchange)'}</span>
               </button>
-              <span className="text-[10px] text-slate-500 block">
-                Live Diagnostic: Dispatches an authenticated query through IPv4 (34.47.205.98) to verify API Key whitelist, HMAC secret, and account balances.
+              <span className="text-[10px] text-[#64748B] block">
+                Live Diagnostic: Dispatches an authenticated query through IPv4 (35.207.255.56) to verify API Key whitelist, HMAC secret, and account balances.
               </span>
             </div>
             {signatureOutput && (
-              <div className="p-3 bg-slate-950 border border-slate-800 rounded text-[11px] font-mono-numbers text-slate-300 overflow-x-auto space-y-1.5">
-                <div className="flex items-center gap-1.5 text-cyan-400 font-bold">
-                  <ShieldCheck className="w-3.5 h-3.5 text-cyan-400" />
+              <div className="p-3 bg-[#060B14] border border-[#23324B] rounded text-[11px] font-mono-numbers text-[#E2E8F0] overflow-x-auto space-y-1.5">
+                <div className="flex items-center gap-1.5 text-[#38BDF8] font-bold">
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#38BDF8]" />
                   <span>Local HMAC-SHA256 Computed (Offline Diagnostic)</span>
                 </div>
-                <div className="text-[10px] text-slate-400 bg-slate-900/90 p-1.5 rounded border border-slate-800">
+                <div className="text-[10px] text-[#94A3B8] bg-[#0E1626] p-1.5 rounded border border-[#23324B]">
                   {signatureOutput.disclaimer}
                 </div>
                 <div>Masked API Key: {signatureOutput.headers?.['api-key']}</div>
                 <div>Timestamp: {signatureOutput.headers?.timestamp}</div>
-                <div className="truncate text-slate-400">Signature: {signatureOutput.headers?.signature}</div>
+                <div className="truncate text-[#94A3B8]">Signature: {signatureOutput.headers?.signature}</div>
               </div>
             )}
           </div>
-          <div className="space-y-3 p-3.5 rounded-xl bg-slate-900/60 border border-slate-800">
+          </div>
+
+          {/* SECTION 2 RIGHT: Gemini AI Co-Pilot Key + 1H CRT Confluence Filter */}
+          <div className="space-y-4 min-w-0">
+          {/* 4. Dedicated Gemini AI & Co-Pilot API Configuration Card */}
+          <div className="space-y-4 p-5 rounded-lg bg-[#141E30] border border-[#23324B]">
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <h3 className="font-semibold text-slate-200 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
-                <Send className="w-3.5 h-3.5 text-cyan-400" />
-                <span>4. TELEGRAM BOT ALERTS</span>
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                <h3 className="font-semibold text-[#E2E8F0] uppercase tracking-wider text-[11px]">
+                  4. AI Co-Pilot API Key
+                </h3>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {hasConfiguredGeminiKey ? (
+                  <span className="badge-delta badge-delta-live font-mono text-[9.5px]">
+                    ACTIVE
+                  </span>
+                ) : (
+                  <span className="badge-delta badge-delta-danger font-mono text-[9.5px]">
+                    NOT CONFIGURED
+                  </span>
+                )}
+                {hasConfiguredGeminiKey && (
+                  <button
+                    type="button"
+                    onClick={handleClearGeminiKey}
+                    disabled={isSavingGeminiKey}
+                    className="flex items-center gap-1 text-[10px] text-[#F87171] hover:text-[#F87171] font-medium cursor-pointer ml-1"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Clear</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* API Key Input with Show/Hide toggle and Model Selection */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2 space-y-1">
+                <label className="text-[11px] font-medium text-[#E2E8F0] block">
+                  Gemini API Key <span className="text-[#64748B] font-normal">(Free Tier AIzaSy...)</span>
+                </label>
+                <div className="relative flex items-center">
+                  <input
+                    type={showGeminiKey ? 'text' : 'password'}
+                    value={geminiApiKeyDraft}
+                    onChange={(e) => setGeminiApiKeyDraft(e.target.value)}
+                    placeholder="AIzaSy... (Paste Google AI Studio Free Tier Key)"
+                    className="w-full bg-[#060B14] border border-[#23324B] rounded px-2.5 py-1.5 pr-8 text-[#E2E8F0] font-mono text-xs focus:border-[#38BDF8] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowGeminiKey((prev) => !prev)}
+                    className="absolute right-2 text-[#94A3B8] hover:text-[#E2E8F0] transition cursor-pointer"
+                    title={showGeminiKey ? 'Hide key' : 'Show key'}
+                    aria-label={showGeminiKey ? 'Hide key' : 'Show key'}
+                  >
+                    {showGeminiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+                <span className="text-[10px] text-[#64748B] block leading-tight">
+                  $0.00 — Use a Free Tier project key from Google AI Studio. Stored securely on server (~/.deltaai-data/config.json) with client-side masking.
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-[#E2E8F0] block">
+                  AI Model
+                </label>
+                <select
+                  value={geminiModelDraft}
+                  onChange={(e) => setGeminiModelDraft(e.target.value)}
+                  className="w-full bg-[#060B14] border border-[#23324B] rounded px-2.5 py-1.5 text-[#E2E8F0] font-mono text-xs focus:border-[#38BDF8] focus:outline-none cursor-pointer"
+                >
+                  <option value="gemini-2.5-flash">gemini-2.5-flash (Free Tier Default)</option>
+                  <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+                </select>
+                <span className="text-[10px] text-[#64748B] block leading-tight">
+                  Zero background polling; runs strictly on-demand.
+                </span>
+              </div>
+            </div>
+
+            {/* Action Buttons: Save & Test Connection */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSaveGeminiKey}
+                  disabled={isSavingGeminiKey || !geminiApiKeyDraft.trim()}
+                  className="btn-delta btn-toggle-active disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {isSavingGeminiKey ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#082F49]" />
+                  ) : geminiKeySavedBadge ? (
+                    <Check className="w-3.5 h-3.5 text-[#082F49]" />
+                  ) : (
+                    <Key className="w-3.5 h-3.5 text-[#082F49]" />
+                  )}
+                  <span>{geminiKeySavedBadge ? '✓ Key Saved' : isSavingGeminiKey ? 'Saving...' : 'Save Gemini Key'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleTestGeminiKey}
+                  disabled={isTestingGeminiKey || (!geminiApiKeyDraft.trim() && !hasConfiguredGeminiKey)}
+                  className="btn-delta btn-secondary disabled:opacity-50 disabled:cursor-not-allowed"
+                  title="Sends minimal 'Reply with OK' call to verify key and measure latency"
+                >
+                  {isTestingGeminiKey ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#38BDF8]" />
+                  ) : (
+                    <Zap className="w-3.5 h-3.5 text-[#38BDF8]" />
+                  )}
+                  <span>{isTestingGeminiKey ? 'Testing...' : 'Test Connection'}</span>
+                </button>
+              </div>
+
+              <span className="text-[10px] text-[#64748B] font-mono">
+                Endpoint: <code className="text-[#38BDF8]">POST /api/ai/test-key</code>
+              </span>
+            </div>
+
+            {/* Diagnostic Test Feedback Box */}
+            {geminiTestResult && (
+              <div
+                className={`p-2.5 rounded-md border text-xs font-mono space-y-1 ${
+                  geminiTestResult.success
+                    ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                    : 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    {geminiTestResult.success ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 text-[#F87171] shrink-0" />
+                    )}
+                    <span>
+                      {geminiTestResult.success
+                        ? 'GEMINI API CONNECTION VERIFIED'
+                        : `GEMINI TEST FAILED (${geminiTestResult.code || 'ERROR'})`}
+                    </span>
+                  </div>
+                  {geminiTestResult.latencyMs !== undefined && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#060B14] border border-[#23324B] text-[#E2E8F0]">
+                      OK · {geminiTestResult.latencyMs}ms · {geminiTestResult.model}
+                    </span>
+                  )}
+                </div>
+                {!geminiTestResult.success && geminiTestResult.detail && (
+                  <div className="text-[11px] text-[#E2E8F0] leading-relaxed font-sans">
+                    {geminiTestResult.detail}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Strategy & Scalping Confluence Filters */}
+          <div className="space-y-3.5 p-5 rounded-lg bg-[#141E30] border border-[#23324B]">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <Zap className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+                <h3 className="font-semibold text-[#E2E8F0] uppercase tracking-wider text-[11px]">
+                  5. 1H CRT VOLUME ABSORPTION CONFLUENCE FILTER
+                </h3>
+              </div>
+              <span className="badge-delta badge-delta-live font-mono text-[9.5px]">
+                SCALP FILTER
+              </span>
+            </div>
+            <p className="text-[11px] text-[#94A3B8]">
+              Require 1H Candle Range Theory (CRT) liquidity sweep with 24-bar max volume absorption as a strict higher-timeframe filter before executing 5m FVG / breakout scalps.
+            </p>
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-xs font-medium text-[#E2E8F0]">Require 1H CRT Confluence for Scalps</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(riskSettings?.requireCrtConfluence)}
+                onClick={() => {
+                  if (onUpdateRiskSettings && riskSettings) {
+                    onUpdateRiskSettings({
+                      ...riskSettings,
+                      requireCrtConfluence: !riskSettings.requireCrtConfluence,
+                    });
+                  }
+                }}
+                className={`px-3 py-1.5 rounded text-xs font-bold transition-colors cursor-pointer border ${
+                  riskSettings?.requireCrtConfluence
+                    ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                    : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8] hover:bg-[#1B283E]'
+                }`}
+              >
+                {riskSettings?.requireCrtConfluence ? 'REQUIRED (ACTIVE)' : 'DISABLED (ANY SETUP)'}
+              </button>
+            </div>
+          </div>
+          </div>
+          </div>
+
+          {/* SECTION 3: Telegram Bot Alerts + Audio & Signal Alerts (Balanced 2-Column) */}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+          <div className="space-y-4 p-5 rounded-lg bg-[#141E30] border border-[#23324B] min-w-0">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h3 className="font-semibold text-[#E2E8F0] uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+                <Send className="w-3.5 h-3.5 text-[#38BDF8]" />
+                <span>5. TELEGRAM BOT ALERTS</span>
               </h3>
-              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-cyan-950/60 border border-cyan-500/35 text-[10px] font-mono text-cyan-300 tracking-wide">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                SERVER-SIDE TELEGRAM RELAY · VM 34.47.205.98
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#0E1626] border border-[#23324B] text-[10px] font-mono text-[#38BDF8] tracking-wide">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#10B981]" />
+                SERVER-SIDE TELEGRAM RELAY · VM 35.207.255.56
               </span>
             </div>
 
             {/* Two Focused Telegram Inputs */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="text-[11px] font-medium text-slate-300 block mb-1">
-                  Telegram Bot Token <span className="text-slate-500 font-normal">(from @BotFather)</span>
+                <label className="text-[11px] font-medium text-[#E2E8F0] block mb-1">
+                  Telegram Bot Token <span className="text-[#64748B] font-normal">(from @BotFather)</span>
                 </label>
                 <input
                   type="text"
                   value={botToken}
                   onChange={(e) => setBotToken(e.target.value)}
                   placeholder="123456789:ABC-DEF1234..."
-                  className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 text-white font-mono-numbers text-xs focus:border-cyan-500 focus:outline-none"
+                  className="w-full bg-[#060B14] border border-[#23324B] rounded px-2.5 py-1.5 text-[#E2E8F0] font-mono-numbers text-xs focus:border-[#38BDF8] focus:outline-none"
                 />
               </div>
               <div>
-                <label className="text-[11px] font-medium text-slate-300 block mb-1">
-                  Telegram Chat ID <span className="text-slate-500 font-normal">(@username, numeric, or -100...)</span>
+                <label className="text-[11px] font-medium text-[#E2E8F0] block mb-1">
+                  Telegram Chat ID <span className="text-[#64748B] font-normal">(@username, numeric, or -100...)</span>
                 </label>
                 <input
                   type="text"
                   value={telegramChatId}
                   onChange={(e) => setTelegramChatId(e.target.value)}
                   placeholder="@your_username, numeric user ID, or -100..."
-                  className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 text-white font-mono-numbers text-xs focus:border-cyan-500 focus:outline-none"
+                  className="w-full bg-[#060B14] border border-[#23324B] rounded px-2.5 py-1.5 text-[#E2E8F0] font-mono-numbers text-xs focus:border-[#38BDF8] focus:outline-none"
                 />
               </div>
             </div>
 
             {/* 4 Event Routing Checkboxes */}
             <div className="pt-1">
-              <label className="text-[11px] text-slate-400 block mb-1.5 font-medium">Alert Events Sent to Telegram:</label>
+              <label className="text-[11px] text-[#94A3B8] block mb-1.5 font-medium">Alert Events Sent to Telegram:</label>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10.5px]">
-                <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                <label className="flex items-center gap-1.5 text-[#E2E8F0] cursor-pointer">
                   <input
                     type="checkbox"
                     checked={enabledEvents.autoPilot}
                     onChange={(e) => setEnabledEvents({ ...enabledEvents, autoPilot: e.target.checked, fills: e.target.checked })}
-                    className="rounded bg-slate-950 border-slate-700 text-cyan-500 focus:ring-0"
+                    className="rounded bg-[#060B14] border-[#23324B] text-[#38BDF8] focus:ring-0"
                   />
                   <span>Auto-Pilot Fills</span>
                 </label>
-                <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                <label className="flex items-center gap-1.5 text-[#E2E8F0] cursor-pointer">
                   <input
                     type="checkbox"
                     checked={enabledEvents.tpSl}
                     onChange={(e) => setEnabledEvents({ ...enabledEvents, tpSl: e.target.checked })}
-                    className="rounded bg-slate-950 border-slate-700 text-cyan-500 focus:ring-0"
+                    className="rounded bg-[#060B14] border-[#23324B] text-[#38BDF8] focus:ring-0"
                   />
                   <span>TP1–4 & Stop-Loss</span>
                 </label>
-                <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                <label className="flex items-center gap-1.5 text-[#E2E8F0] cursor-pointer">
                   <input
                     type="checkbox"
                     checked={enabledEvents.killSwitch}
                     onChange={(e) => setEnabledEvents({ ...enabledEvents, killSwitch: e.target.checked })}
-                    className="rounded bg-slate-950 border-slate-700 text-cyan-500 focus:ring-0"
+                    className="rounded bg-[#060B14] border-[#23324B] text-[#38BDF8] focus:ring-0"
                   />
                   <span>Kill Switch</span>
                 </label>
-                <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                <label className="flex items-center gap-1.5 text-[#E2E8F0] cursor-pointer">
                   <input
                     type="checkbox"
                     checked={enabledEvents.staleSignals}
                     onChange={(e) => setEnabledEvents({ ...enabledEvents, staleSignals: e.target.checked })}
-                    className="rounded bg-slate-950 border-slate-700 text-cyan-500 focus:ring-0"
+                    className="rounded bg-[#060B14] border-[#23324B] text-[#38BDF8] focus:ring-0"
                   />
                   <span>Stale Pauses</span>
                 </label>
@@ -1323,12 +1909,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             {/* Low-Impact Market News Delivery Priority */}
-            <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
+            <div className="pt-2 border-t border-[#23324B] space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <label className="text-[11px] text-slate-300 font-medium">
+                <label className="text-[11px] text-[#E2E8F0] font-medium">
                   Low-Impact Market News Priority
                 </label>
-                <span className="text-[10px] font-mono text-slate-500">
+                <span className="text-[10px] font-mono text-[#64748B]">
                   {lowImpactNewsPriority === 'low' ? 'priority: low · disable_notification: true' : 'priority: high · disable_notification: false'}
                 </span>
               </div>
@@ -1354,13 +1940,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="text-[9.5px] opacity-75">Standard Telegram channel with mobile push alert</div>
                 </button>
               </div>
-              <span className="text-[10px] text-slate-500 block">
+              <span className="text-[10px] text-[#64748B] block">
                 Trade fills, TP/SL hits, kill switch, and high-impact market catalysts always send as high-priority push alerts.
               </span>
             </div>
 
             {/* Dedicated Pre-Deployment Connectivity Verification Button & Status Telemetry */}
-            <div className="pt-2 space-y-2.5 border-t border-slate-800/80">
+            <div className="pt-2 space-y-2.5 border-t border-[#23324B]">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <button
                   type="button"
@@ -1370,34 +1956,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="btn-delta btn-toggle-active disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isTestingMobileAlert ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-cyan-300" />
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#082F49]" />
                   ) : (
-                    <Send className="w-3.5 h-3.5 text-cyan-300" />
+                    <Send className="w-3.5 h-3.5 text-[#082F49]" />
                   )}
                   <span>
                     {isTestingMobileAlert ? 'Verifying via Server Relay...' : '[Send Test Telegram Alert]'}
                   </span>
                 </button>
 
-                <span className="text-[10px] text-slate-400 font-mono">
-                  Endpoint: <code className="text-cyan-400">POST /api/notifications/telegram/test</code>
+                <span className="text-[10px] text-[#94A3B8] font-mono">
+                  Endpoint: <code className="text-[#38BDF8]">POST /api/notifications/telegram/test</code>
                 </span>
               </div>
 
               {telegramVerificationResult && (
                 <div
-                  className={`p-2.5 rounded-lg border text-xs font-mono space-y-1 ${
+                  className={`p-2.5 rounded-md border text-xs font-mono space-y-1 ${
                     telegramVerificationResult.success
-                      ? 'bg-emerald-950/35 border-emerald-500/40 text-emerald-200'
-                      : 'bg-rose-950/35 border-rose-500/40 text-rose-200'
+                      ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                      : 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-1.5 font-semibold">
                       {telegramVerificationResult.success ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
                       ) : (
-                        <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                        <AlertCircle className="w-3.5 h-3.5 text-[#F87171] shrink-0" />
                       )}
                       <span>
                         {telegramVerificationResult.success
@@ -1406,16 +1992,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </span>
                     </div>
                     {telegramVerificationResult.latencyMs !== undefined && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-950/70 border border-slate-700/70 text-slate-300">
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#060B14] border border-[#23324B] text-[#E2E8F0]">
                         HTTP {telegramVerificationResult.status || 200} · {telegramVerificationResult.latencyMs}ms
                       </span>
                     )}
                   </div>
-                  <div className="text-[11px] text-slate-300 leading-relaxed">
+                  <div className="text-[11px] text-[#E2E8F0] leading-relaxed">
                     {telegramVerificationResult.description}
                   </div>
                   {telegramVerificationResult.success && (
-                    <div className="flex items-center gap-3 flex-wrap text-[10px] text-emerald-300/90 pt-0.5">
+                    <div className="flex items-center gap-3 flex-wrap text-[10px] text-[#10B981] pt-0.5">
                       {telegramVerificationResult.botUsername && (
                         <span>Bot: <strong>{telegramVerificationResult.botUsername}</strong></span>
                       )}
@@ -1432,44 +2018,85 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-slate-200 uppercase tracking-wider text-[11px]">
-                5. Voice Alert Profile
+          {/* SECTION 3 RIGHT: Audio & Signal Alerts */}
+          <div className="p-5 rounded-lg bg-[#141E30] border border-[#23324B] space-y-4 min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-semibold text-[#E2E8F0] uppercase tracking-wider text-[11px]">
+                6. Audio &amp; Signal Alerts
               </h3>
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !voiceEnabled;
-                  setVoiceEnabled(next);
-                  if (next) {
-                    announceVoiceActivated();
-                  }
-                }}
-                className={`btn-delta-sm font-mono-numbers ${
-                  voiceEnabled
-                    ? 'btn-toggle-active'
-                    : 'btn-secondary'
-                }`}
-              >
-                {voiceEnabled ? <Volume2 className="w-3 h-3" /> : <VolumeX className="w-3 h-3" />}
-                <span>{voiceEnabled ? 'Voice: ON' : 'Voice: OFF'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <GradeAAlertMenu compact align="right" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !voiceEnabled;
+                    setVoiceEnabled(next);
+                    if (next) {
+                      announceVoiceActivated();
+                    }
+                  }}
+                  className={`btn-delta-sm font-mono-numbers ${
+                    voiceEnabled
+                      ? 'btn-toggle-active'
+                      : 'btn-secondary'
+                  }`}
+                >
+                  {voiceEnabled ? <Volume2 className="w-3 h-3" /> : <VolumeX className="w-3 h-3" />}
+                  <span>{voiceEnabled ? 'Voice: ON' : 'Voice: OFF'}</span>
+                </button>
+              </div>
             </div>
-            <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-3">
+            <div className="p-4 rounded-lg bg-[#0E1626] border border-[#23324B] flex items-center justify-between gap-3">
               <div className="space-y-1 min-w-0">
-                <div className="text-[11px] font-semibold text-white truncate">
+                <div className="text-[11px] font-semibold text-[#E2E8F0] truncate">
                   {selectedVoice?.name || 'System Soft Female Voice (Default)'}
                 </div>
-                <div className="text-[10px] font-mono-numbers tabular-nums text-slate-400">
+                <div className="text-[10px] font-mono-numbers tabular-nums text-[#94A3B8]">
                   Pitch {SOFT_FEMALE_VOICE_CADENCE.pitch.toFixed(2)} · Rate {SOFT_FEMALE_VOICE_CADENCE.rate.toFixed(2)} · Vol {SOFT_FEMALE_VOICE_CADENCE.volume.toFixed(2)}
                 </div>
               </div>
             </div>
           </div>
+
+          {/* 7. Android / Desktop Web Push Notifications */}
+          <div className="p-5 rounded-lg bg-[#141E30] border border-[#23324B] space-y-4 min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-semibold text-[#E2E8F0] uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+                <Bell className="w-3.5 h-3.5 text-[#38BDF8]" />
+                <span>7. Android / Desktop Web Push Notifications</span>
+              </h3>
+              <span className={`badge-delta font-mono text-[9.5px] ${pushClientStatus.subscribed ? 'badge-delta-live' : 'badge-delta-standby'}`}>
+                {pushClientStatus.subscribed ? 'ACTIVE · Subscribed' : pushClientStatus.permission === 'denied' ? 'PERMISSION DENIED' : 'NOT SUBSCRIBED'}
+              </span>
+            </div>
+            <p className="text-[11px] text-[#94A3B8]">
+              Enable browser and Android OS system tray notifications for trade executions, profit ladder milestones, stop-loss hits, and high-impact macro alerts even when the PWA is closed or running in the background.
+            </p>
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={handleTogglePush}
+                disabled={isTogglingPush || pushClientStatus.permission === 'unsupported'}
+                className={`btn-delta font-mono ${pushClientStatus.subscribed ? 'btn-secondary text-[#F87171] border-[#F87171]/40' : 'btn-toggle-active'}`}
+              >
+                {isTogglingPush ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Bell className="w-3.5 h-3.5" />}
+                <span>{pushClientStatus.subscribed ? 'Disable Push Notifications' : 'Enable Push Notifications'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleTestPush}
+                disabled={isTestingPush || !pushClientStatus.subscribed}
+                className="btn-delta btn-secondary disabled:opacity-50"
+              >
+                {isTestingPush ? <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#38BDF8]" /> : <Zap className="w-3.5 h-3.5 text-[#38BDF8]" />}
+                <span>{isTestingPush ? 'Sending...' : 'Send Test Notification'}</span>
+              </button>
+            </div>
+          </div>
+          </div>
         </div>
-        <div className="p-4 border-t border-cyan-500/15 flex items-center justify-between bg-[#040a20]/60">
-          <span className="text-[11px] text-slate-400 font-mono-numbers">
+        <div className="p-4 px-5 border-t border-[#23324B] flex items-center justify-between bg-[#0E1626]">
+          <span className="text-[11px] text-[#94A3B8] font-mono-numbers">
             {saveSuccess ? '✓ Settings saved locally!' : 'Stored in client session state only'}
           </span>
           <div className="flex gap-2">

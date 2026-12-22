@@ -89,7 +89,7 @@ interface DeltaPanelHeaderProps {
 
 export const DeltaPanelHeader: React.FC<DeltaPanelHeaderProps> = ({
   icon: Icon,
-  iconClassName = 'text-cyan-400',
+  iconClassName = 'text-[#38BDF8]',
   title,
   rightSlot,
   className = '',

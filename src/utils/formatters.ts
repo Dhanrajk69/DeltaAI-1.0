@@ -1,6 +1,7 @@
 /**
  * Global shared formatting utilities for timestamps (IST) and sign-based sentiment color classes.
  */
+import { DEFAULT_USD_INR_RATE } from './frictionUtils';
 
 /**
  * Formats a timestamp (number or ISO string) into IST calendar date + time: 'DD MMM, HH:mm:ss' (e.g. '02 Dec, 08:11:35').
@@ -85,46 +86,46 @@ export function getPnlSign(value: number | null | undefined): 1 | -1 | 0 {
 export function getPnlSentimentColor(value: number | null | undefined, isLightMode = false): string {
   const sign = getPnlSign(value);
   if (sign > 0) {
-    return isLightMode ? 'text-emerald-600 font-semibold' : 'text-emerald-400 font-semibold';
+    return isLightMode ? 'text-emerald-600 font-semibold' : 'text-[#34D399] font-semibold';
   }
   if (sign < 0) {
-    return isLightMode ? 'text-rose-600 font-semibold' : 'text-rose-400 font-semibold';
+    return isLightMode ? 'text-rose-600 font-semibold' : 'text-[#F87171] font-semibold';
   }
-  return isLightMode ? 'text-slate-500 font-medium' : 'text-slate-300 font-medium';
+  return isLightMode ? 'text-slate-500 font-medium' : 'text-[#94A3B8] font-medium';
 }
 
 export function getPnlTextClass(value: number | null | undefined, isLightMode = false): string {
   const sign = getPnlSign(value);
-  if (sign > 0) return isLightMode ? 'text-emerald-600' : 'text-emerald-400';
-  if (sign < 0) return isLightMode ? 'text-rose-600' : 'text-rose-400';
-  return isLightMode ? 'text-slate-500' : 'text-slate-300';
+  if (sign > 0) return isLightMode ? 'text-emerald-600' : 'text-[#34D399]';
+  if (sign < 0) return isLightMode ? 'text-rose-600' : 'text-[#F87171]';
+  return isLightMode ? 'text-slate-500' : 'text-[#94A3B8]';
 }
 
 export function getPnlSubTextClass(value: number | null | undefined): string {
   const sign = getPnlSign(value);
-  if (sign > 0) return 'text-emerald-300/80';
-  if (sign < 0) return 'text-rose-300/80';
-  return 'text-slate-400';
+  if (sign > 0) return 'text-[#34D399]';
+  if (sign < 0) return 'text-[#F87171]';
+  return 'text-[#94A3B8]';
 }
 
 export function getPnlBadgeClass(value: number | null | undefined): string {
   const sign = getPnlSign(value);
-  if (sign > 0) return 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30';
-  if (sign < 0) return 'bg-rose-500/15 text-rose-400 border-rose-500/30';
-  return 'bg-slate-800/80 text-slate-300 border-slate-700/60';
+  if (sign > 0) return 'bg-[#1B283E] text-[#10B981] border-[#23324B]';
+  if (sign < 0) return 'bg-[#1B283E] text-[#F87171] border-[#23324B]';
+  return 'bg-[#141E30] text-[#94A3B8] border-[#23324B]';
 }
 
 export function getPnlSurfaceClass(value: number | null | undefined): string {
   const sign = getPnlSign(value);
-  if (sign > 0) return 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400';
-  if (sign < 0) return 'bg-rose-500/10 border-rose-500/30 text-rose-400';
-  return 'bg-slate-800/60 border-slate-700/60 text-slate-300';
+  if (sign > 0) return 'bg-[#141E30] border-[#23324B] text-[#10B981]';
+  if (sign < 0) return 'bg-[#141E30] border-[#23324B] text-[#F87171]';
+  return 'bg-[#141E30] border-[#23324B] text-[#94A3B8]';
 }
 
 export function getPnlHexColor(value: number | null | undefined): string {
   const sign = getPnlSign(value);
-  if (sign > 0) return '#10B981';
-  if (sign < 0) return '#F43F5E';
+  if (sign > 0) return '#34D399';
+  if (sign < 0) return '#F87171';
   return '#94A3B8';
 }
 
@@ -158,16 +159,16 @@ export function getValueSentimentClass(value: number | null | undefined, isLight
 
 /**
  * Shared Zero-Crossing PnL Color Helper (global single source of truth):
- * - pnlValue > 0.0  => 'text-emerald-400'
- * - pnlValue < 0.0  => 'text-rose-400'
- * - pnlValue === 0.0 => 'text-slate-300'
+ * - pnlValue > 0.0  => 'text-[#3BB386]'
+ * - pnlValue < 0.0  => 'text-[#DF6F73]'
+ * - pnlValue === 0.0 => 'text-[#93A0B4]'
  * Apply ONLY to PnL / ROI metrics — never to raw asset spot/mark prices.
  */
 export function getPnlColorClass(pnlValue: number | null | undefined, isLightMode = false): string {
   const sign = getPnlSign(pnlValue);
-  if (sign > 0) return isLightMode ? 'text-emerald-600' : 'text-emerald-400';
-  if (sign < 0) return isLightMode ? 'text-rose-600' : 'text-rose-400';
-  return isLightMode ? 'text-slate-500' : 'text-slate-300';
+  if (sign > 0) return isLightMode ? 'text-emerald-600' : 'text-[#34D399]';
+  if (sign < 0) return isLightMode ? 'text-rose-600' : 'text-[#F87171]';
+  return isLightMode ? 'text-slate-500' : 'text-[#94A3B8]';
 }
 
 export interface PnlSentimentMeta {
@@ -184,9 +185,9 @@ export function getPnlSentiment(pnlValue: number | null | undefined, isLightMode
   if (sign > 0) {
     return {
       sign: 1,
-      colorClass: isLightMode ? 'text-emerald-600' : 'text-emerald-400',
-      badgeClass: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
-      surfaceClass: 'bg-emerald-950/50 border-emerald-500/40 text-emerald-400',
+      colorClass: isLightMode ? 'text-emerald-600' : 'text-[#10B981]',
+      badgeClass: 'bg-[#1B283E] text-[#10B981] border-[#23324B]',
+      surfaceClass: 'bg-[#141E30] border-[#23324B] text-[#10B981]',
       deltaBadgeClass: 'badge-delta-live',
       prefix: '+',
     };
@@ -194,18 +195,18 @@ export function getPnlSentiment(pnlValue: number | null | undefined, isLightMode
   if (sign < 0) {
     return {
       sign: -1,
-      colorClass: isLightMode ? 'text-rose-600' : 'text-rose-400',
-      badgeClass: 'bg-rose-500/15 text-rose-400 border-rose-500/30',
-      surfaceClass: 'bg-rose-950/50 border-rose-500/40 text-rose-400',
+      colorClass: isLightMode ? 'text-rose-600' : 'text-[#F87171]',
+      badgeClass: 'bg-[#1B283E] text-[#F87171] border-[#23324B]',
+      surfaceClass: 'bg-[#141E30] border-[#23324B] text-[#F87171]',
       deltaBadgeClass: 'badge-delta-danger',
       prefix: '-',
     };
   }
   return {
     sign: 0,
-    colorClass: isLightMode ? 'text-slate-500' : 'text-slate-300',
-    badgeClass: 'bg-slate-800/80 text-slate-300 border-slate-700/60',
-    surfaceClass: 'bg-slate-900/70 border-slate-700/60 text-slate-300',
+    colorClass: isLightMode ? 'text-slate-500' : 'text-[#94A3B8]',
+    badgeClass: 'bg-[#141E30] text-[#94A3B8] border-[#23324B]',
+    surfaceClass: 'bg-[#141E30] border-[#23324B] text-[#94A3B8]',
     deltaBadgeClass: 'badge-delta-standby',
     prefix: '',
   };
@@ -216,10 +217,10 @@ export function getPnlSentiment(pnlValue: number | null | undefined, isLightMode
  * Always computes BOTH USD and INR from ONE single signed rawPnlUsd float so
  * INR and USD can NEVER display opposite signs (e.g. +₹94.57 / -$1.02).
  */
-export function deriveDualCurrencyPnl(rawPnlUsd: number | null | undefined, fxRate = 85) {
+export function deriveDualCurrencyPnl(rawPnlUsd: number | null | undefined, fxRate = DEFAULT_USD_INR_RATE) {
   const numUsd = Number(rawPnlUsd);
   const safeUsd = Number.isFinite(numUsd) && Math.abs(numUsd) > 1e-9 ? numUsd : 0;
-  const safeRate = Number.isFinite(fxRate) && fxRate > 0 ? fxRate : 85;
+  const safeRate = Number.isFinite(fxRate) && fxRate > 0 ? fxRate : DEFAULT_USD_INR_RATE;
   const rawPnlInr = +(safeUsd * safeRate).toFixed(2);
   const sentiment = getPnlSentiment(safeUsd);
   const absInrStr = Math.abs(rawPnlInr).toLocaleString('en-IN', {
@@ -298,11 +299,12 @@ export function decodeHtmlEntities(input: string | null | undefined): string {
 export interface TradeOutcomeStatusBadge {
   label: string;
   secondaryLabel?: string;
-  tone: 'PROFIT' | 'LOSS' | 'BREAKEVEN' | 'ENTRY_OPEN';
+  tone: 'PROFIT' | 'LOSS' | 'BREAKEVEN' | 'ENTRY_OPEN' | 'CLOSED_ENTRY';
   badgeClass: string;
   secondaryBadgeClass?: string;
   dotClass: string;
   isOpeningFill: boolean;
+  isClosedEntry?: boolean;
 }
 
 /**
@@ -366,10 +368,12 @@ export function isOpeningFillRecord(trade: {
 
 /**
  * Resolves explicit trade outcome status badge for Executed Fills & Completed Trades tables:
- * - Opening fills (no `entry -> exit` transition and realized_pnl === 0) -> `Entry Open` (neutral slate)
+ * - Opening fills whose position has since closed (`reconciledStatus === 'CLOSED_ENTRY'`) -> muted slate `Closed`
+ * - Opening fills still genuinely open right now -> green `Active Open`
  * - Closing fills:
- *   * `Profit Booked` (or `TP1 Hit` / `TP2 Hit` / `TP3 Hit`) when `netPnl > +$0.05`
- *   * `SL Hit / Loss` when `netPnl < -$0.05`
+ *   * `Profit Booked` / `TP1 Hit` / `TP2 Hit` / `TP3 Hit` (or `Basket Close · Profit` / `Expiry · Profit` / `Closed · Profit` for option legs) when `netPnl > +$0.05`
+ *   * `SL Hit` ONLY when the exit reason/order type explicitly indicates a stop-loss order
+ *   * For non-SL losses (including option legs closed via basket, manual flatten, expiry, or MARKET_ORDER): `Basket Close · Loss`, `Expiry · Loss`, or `Closed · Loss`
  *   * `Breakeven` ONLY when a closing fill finishes within `±$0.05` of entry after fees
  */
 export function resolveTradeOutcomeStatusBadge(trade: {
@@ -377,6 +381,19 @@ export function resolveTradeOutcomeStatusBadge(trade: {
   realized_pnl?: number | null;
   commission?: number | null;
   reason?: string | null;
+  exitReason?: string | null;
+  orderType?: string | null;
+  exitOrderType?: string | null;
+  symbol?: string | null;
+  contractType?: string | null;
+  strategyMode?: string | null;
+  strategy?: string | null;
+  id?: string | null;
+  orderId?: string | null;
+  clientOrderId?: string | null;
+  strategyGroupId?: string | null;
+  strategyGroupName?: string | null;
+  strategyDisplayLabel?: string | null;
   exitPrice?: number | null;
   entryPrice?: number | null;
   side?: string | null;
@@ -384,25 +401,91 @@ export function resolveTradeOutcomeStatusBadge(trade: {
   isClosingFill?: boolean;
   reduceOnly?: boolean;
   source?: string | null;
+  reconciledStatus?: 'ACTIVE_OPEN' | 'CLOSED_ENTRY' | 'CLOSED';
+  linkedExitPrice?: number | null;
+  linkedRealizedPnl?: number | null;
+  linkedCloseLabel?: string | null;
+  feesAlreadyDeducted?: boolean;
+  isStrategyGroupSummary?: boolean;
+  netStrategyPnlUsd?: number | null;
+  strategyOutcome?: 'WIN' | 'LOSS';
 }): TradeOutcomeStatusBadge {
   const rawPnlUsd = Number(trade?.realisedPnl ?? trade?.realized_pnl ?? 0);
   const feeUsd = Math.abs(Number(trade?.commission || 0));
-  const rawReason = String(trade?.reason || '').toUpperCase();
+  const rawReason = String(trade?.exitReason || trade?.reason || '').toUpperCase();
+  const rawOrderType = String(trade?.exitOrderType || trade?.orderType || '').toUpperCase();
+  const sym = String(trade?.symbol || '').trim().toUpperCase();
+  const cType = String(trade?.contractType || '').toLowerCase();
+  const rawStrat = String(trade?.strategyMode || trade?.strategy || '').toUpperCase();
+  const rawId = String(trade?.id || trade?.orderId || trade?.clientOrderId || '').toUpperCase();
+  const rawGroup = String(trade?.strategyGroupName || trade?.strategyDisplayLabel || '').toUpperCase();
+  const combinedMeta = `${rawStrat} ${rawGroup} ${rawId} ${rawReason}`;
+
+  const isOptionLeg =
+    sym.startsWith('C-') ||
+    sym.startsWith('P-') ||
+    cType.includes('option') ||
+    Boolean(trade?.strategyGroupId) ||
+    combinedMeta.includes('OPTIONS LAB') ||
+    combinedMeta.includes('OPTIONS_LAB') ||
+    combinedMeta.includes('COVERED PUT') ||
+    combinedMeta.includes('COVERED CALL') ||
+    combinedMeta.includes('IRON CONDOR') ||
+    combinedMeta.includes('BULL CALL SPREAD') ||
+    combinedMeta.includes('BEAR PUT SPREAD') ||
+    combinedMeta.includes('SHORT STRANGLE') ||
+    combinedMeta.includes('CREDIT SPREAD') ||
+    combinedMeta.includes('DEBIT SPREAD') ||
+    combinedMeta.includes('OPTION ');
+
+  // Multi-leg options strategy summary rows score strictly as ONE trade: Net Strategy PnL > 0 = WIN, <= 0 = LOSS
+  if (trade?.isStrategyGroupSummary) {
+    const netStrategyUsd = Number(trade.netStrategyPnlUsd ?? rawPnlUsd);
+    const isWin = trade.strategyOutcome ? trade.strategyOutcome === 'WIN' : netStrategyUsd > 0;
+    return isWin
+      ? {
+          label: 'WIN',
+          tone: 'PROFIT',
+          badgeClass: 'bg-[#1B283E] text-[#10B981] border-[#23324B]',
+          dotClass: 'bg-[#10B981]',
+          isOpeningFill: false,
+          isClosedEntry: false,
+        }
+      : {
+          label: 'LOSS',
+          tone: 'LOSS',
+          badgeClass: 'bg-[#1B283E] text-[#F87171] border-[#23324B]',
+          dotClass: 'bg-[#F87171]',
+          isOpeningFill: false,
+          isClosedEntry: false,
+        };
+  }
 
   // Check opening fill FIRST so opening executions with realized_pnl === 0 are NEVER mislabeled as Breakeven
   if (isOpeningFillRecord(trade)) {
+    if (trade?.reconciledStatus === 'CLOSED_ENTRY') {
+      return {
+        label: 'Closed',
+        tone: 'CLOSED_ENTRY',
+        badgeClass: 'bg-[#141E30] text-[#94A3B8] border-[#23324B]',
+        dotClass: 'bg-[#94A3B8]',
+        isOpeningFill: true,
+        isClosedEntry: true,
+      };
+    }
     return {
-      label: 'Entry Open',
+      label: 'Active Open',
       tone: 'ENTRY_OPEN',
-      badgeClass: 'bg-slate-800/90 text-slate-300 border-slate-600/70',
-      dotClass: 'bg-slate-400',
+      badgeClass: 'bg-[#1B283E] text-[#10B981] border-[#23324B]',
+      dotClass: 'bg-[#10B981]',
       isOpeningFill: true,
+      isClosedEntry: false,
     };
   }
 
-  // For Delta Exchange raw fills, realized_pnl is gross before commission; subtract fee to evaluate netPnl
+  // For Delta Exchange raw fills, realized_pnl is gross before commission; subtract fee unless already deducted
   const netPnlUsd =
-    trade?.source === 'DELTA_FILL' && feeUsd > 0
+    trade?.source === 'DELTA_FILL' && feeUsd > 0 && !trade?.feesAlreadyDeducted
       ? rawPnlUsd - feeUsd
       : rawPnlUsd;
 
@@ -433,6 +516,19 @@ export function resolveTradeOutcomeStatusBadge(trade: {
     tpMilestone = 'TP1 Hit';
   }
 
+  const exitText = `${rawReason} ${rawOrderType}`;
+  const isExplicitStopLossExit =
+    /(?:^|[\s_:/-])(STOP[\s_-]?LOSS|SL[\s_-]*HIT|SL[\s_-]*TRIGGER|STOP[\s_-]*ORDER|STOP[\s_-]*MARKET|STOP[\s_-]*LIMIT|TRAILING?[\s_-]*SL|PROTECTIVE[\s_-]*STOP|BRACKET[\s_-]*SL|INITIAL[\s_-]*SL)(?:$|[\s_:/-])/i.test(
+      exitText
+    ) && !/(?:^|[\s_:/-])(NO|WITHOUT)[\s_-]*SL(?:$|[\s_:/-])/i.test(exitText);
+
+  const isBasketClose =
+    Boolean(trade?.strategyGroupId) ||
+    /\bBASKET\b|\bMULTI[\s_-]*LEG\b|\bGROUP[\s_-]*CLOSE\b|\bSPREAD[\s_-]*CLOSE\b|\bCONDOR\b|\bSTRANGLE\b|\bSTRADDLE\b/i.test(
+      `${rawReason} ${rawId}`
+    );
+  const isExpiryClose = /\bEXPIR|\bSETTLEMENT\b|\bAUTO[\s_-]*SETTLE/i.test(rawReason);
+
   const isExchangeSync =
     rawReason.includes('EXCHANGE_SYNC') ||
     rawReason.includes('RECONCIL') ||
@@ -448,9 +544,9 @@ export function resolveTradeOutcomeStatusBadge(trade: {
     ? 'Manual Close'
     : undefined;
   const secondaryBadgeClass = isExchangeSync
-    ? 'bg-cyan-950/80 text-cyan-300 border-cyan-500/40'
+    ? 'bg-[#1B283E] text-[#38BDF8] border-[#23324B]'
     : isManualClose
-    ? 'bg-indigo-950/80 text-indigo-300 border-indigo-500/40'
+    ? 'bg-[#141E30] text-[#E2E8F0] border-[#23324B]'
     : undefined;
 
   // Closing fill within ±$0.05 of entry after fees -> Breakeven
@@ -459,32 +555,51 @@ export function resolveTradeOutcomeStatusBadge(trade: {
       label: 'Breakeven',
       secondaryLabel,
       tone: 'BREAKEVEN',
-      badgeClass: 'bg-slate-800/90 text-slate-200 border-slate-500/70',
+      badgeClass: 'bg-[#141E30] text-[#E2E8F0] border-[#23324B]',
       secondaryBadgeClass,
-      dotClass: 'bg-slate-300',
+      dotClass: 'bg-[#94A3B8]',
       isOpeningFill: false,
     };
   }
 
   if (netPnlUsd > 0.05) {
+    const profitLabel =
+      tpMilestone ||
+      (isOptionLeg
+        ? isBasketClose
+          ? 'Basket Close · Profit'
+          : isExpiryClose
+          ? 'Expiry · Profit'
+          : 'Closed · Profit'
+        : 'Profit Booked');
     return {
-      label: tpMilestone || 'Profit Booked',
+      label: profitLabel,
       secondaryLabel,
       tone: 'PROFIT',
-      badgeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/45',
+      badgeClass: 'bg-[#1B283E] text-[#10B981] border-[#23324B]',
       secondaryBadgeClass,
-      dotClass: 'bg-emerald-400',
+      dotClass: 'bg-[#10B981]',
       isOpeningFill: false,
     };
   }
 
+  const lossLabel = isExplicitStopLossExit
+    ? 'SL Hit'
+    : isOptionLeg
+    ? isBasketClose
+      ? 'Basket Close · Loss'
+      : isExpiryClose
+      ? 'Expiry · Loss'
+      : 'Closed · Loss'
+    : 'Closed · Loss';
+
   return {
-    label: 'SL Hit / Loss',
+    label: lossLabel,
     secondaryLabel,
     tone: 'LOSS',
-    badgeClass: 'bg-rose-500/15 text-rose-300 border-rose-500/45',
+    badgeClass: 'bg-[#1B283E] text-[#F87171] border-[#23324B]',
     secondaryBadgeClass,
-    dotClass: 'bg-rose-400',
+    dotClass: 'bg-[#F87171]',
     isOpeningFill: false,
   };
 }
@@ -525,6 +640,9 @@ export function classifyCanonicalTradeStrategy(trade: {
   clientOrderId?: string | null;
   size?: number | null;
   realisedPnl?: number | null;
+  isStrategyGroupSummary?: boolean;
+  strategyDisplayLabel?: string | null;
+  strategyGroupName?: string | null;
 }): CanonicalStrategyMeta {
   const sym = String(trade?.symbol || '').trim().toUpperCase();
   const cType = String(trade?.contractType || '').toLowerCase();
@@ -533,7 +651,16 @@ export function classifyCanonicalTradeStrategy(trade: {
   const rawId = String(trade?.id || trade?.orderId || trade?.clientOrderId || '').toUpperCase();
   const combined = `${rawStrat} ${rawReason} ${rawId}`;
 
-  // 1. Options symbols (C-BTC-..., P-BTC-..., C-ETH-..., P-ETH-...) -> Options Lab
+  // 1. Grouped multi-leg options strategy or individual option symbols -> Options Lab
+  if (trade?.isStrategyGroupSummary) {
+    return {
+      code: 'OPTIONS_LAB',
+      name: 'Options Lab',
+      badgeLabel: trade.strategyDisplayLabel || trade.strategyGroupName || 'Options Lab · Spread',
+      badgeClass: 'bg-[#1B283E] text-[#10B981] border-[#23324B]',
+    };
+  }
+
   if (
     sym.startsWith('C-') ||
     sym.startsWith('P-') ||
@@ -543,6 +670,9 @@ export function classifyCanonicalTradeStrategy(trade: {
     combined.includes('COVERED PUT') ||
     combined.includes('COVERED CALL') ||
     combined.includes('IRON CONDOR') ||
+    combined.includes('BULL CALL SPREAD') ||
+    combined.includes('BEAR PUT SPREAD') ||
+    combined.includes('SHORT STRANGLE') ||
     combined.includes('CREDIT SPREAD') ||
     combined.includes('OPTION ')
   ) {
@@ -550,7 +680,7 @@ export function classifyCanonicalTradeStrategy(trade: {
       code: 'OPTIONS_LAB',
       name: 'Options Lab',
       badgeLabel: 'Options Lab · Spread',
-      badgeClass: 'bg-emerald-950/80 text-emerald-300 border-emerald-500/50',
+      badgeClass: 'bg-[#1B283E] text-[#10B981] border-[#23324B]',
     };
   }
 
@@ -567,7 +697,7 @@ export function classifyCanonicalTradeStrategy(trade: {
       code: 'POCKET_6',
       name: '$6 Pocket',
       badgeLabel: '$6 Pocket · Micro',
-      badgeClass: 'bg-teal-950/80 text-teal-300 border-teal-500/50',
+      badgeClass: 'bg-[#1B283E] text-[#10B981] border-[#23324B]',
     };
   }
 
@@ -588,7 +718,7 @@ export function classifyCanonicalTradeStrategy(trade: {
       code: 'EMA_15',
       name: '$15 Target',
       badgeLabel: '$15 Target · 5m EMA',
-      badgeClass: 'bg-amber-950/80 text-amber-300 border-amber-500/50',
+      badgeClass: 'bg-[#1B283E] text-[#F59E0B] border-[#23324B]',
     };
   }
 
@@ -607,7 +737,7 @@ export function classifyCanonicalTradeStrategy(trade: {
       code: 'CAMARILLA_25',
       name: '$25 Target',
       badgeLabel: '$25 Target · Camarilla',
-      badgeClass: 'bg-violet-950/80 text-violet-300 border-violet-500/50',
+      badgeClass: 'bg-[#1B283E] text-[#38BDF8] border-[#38BDF8]/40',
     };
   }
 
@@ -626,7 +756,7 @@ export function classifyCanonicalTradeStrategy(trade: {
       code: 'MTF_50',
       name: '$50 Target',
       badgeLabel: '$50 Target · 15m MTF',
-      badgeClass: 'bg-cyan-950/80 text-cyan-300 border-cyan-500/50',
+      badgeClass: 'bg-[#1B283E] text-[#38BDF8] border-[#38BDF8]/40',
     };
   }
 
@@ -641,7 +771,7 @@ export function classifyCanonicalTradeStrategy(trade: {
       code: 'MANUAL_DESK',
       name: 'Manual Desk',
       badgeLabel: 'Manual Desk',
-      badgeClass: 'bg-indigo-950/80 text-indigo-300 border-indigo-500/50',
+      badgeClass: 'bg-[#141E30] text-[#E2E8F0] border-[#23324B]',
     };
   }
 
@@ -655,7 +785,7 @@ export function classifyCanonicalTradeStrategy(trade: {
         code: 'EMA_15',
         name: '$15 Target',
         badgeLabel: '$15 Target · 5m EMA',
-        badgeClass: 'bg-amber-950/80 text-amber-300 border-amber-500/50',
+        badgeClass: 'bg-[#1B283E] text-[#F59E0B] border-[#23324B]',
       };
     }
     if (size <= 12 || (absPnl > 18 && absPnl <= 32)) {
@@ -663,14 +793,14 @@ export function classifyCanonicalTradeStrategy(trade: {
         code: 'CAMARILLA_25',
         name: '$25 Target',
         badgeLabel: '$25 Target · Camarilla',
-        badgeClass: 'bg-violet-950/80 text-violet-300 border-violet-500/50',
+        badgeClass: 'bg-[#1B283E] text-[#38BDF8] border-[#23324B]',
       };
     }
     return {
       code: 'MTF_50',
       name: '$50 Target',
       badgeLabel: '$50 Target · 15m MTF',
-      badgeClass: 'bg-cyan-950/80 text-cyan-300 border-cyan-500/50',
+      badgeClass: 'bg-[#1B283E] text-[#38BDF8] border-[#23324B]',
     };
   }
 
@@ -680,7 +810,7 @@ export function classifyCanonicalTradeStrategy(trade: {
       code: 'EMA_15',
       name: '$15 Target',
       badgeLabel: '$15 Target · 5m EMA',
-      badgeClass: 'bg-amber-950/80 text-amber-300 border-amber-500/50',
+      badgeClass: 'bg-[#1B283E] text-[#F59E0B] border-[#23324B]',
     };
   }
   if (size > 6 && size <= 15) {
@@ -688,7 +818,7 @@ export function classifyCanonicalTradeStrategy(trade: {
       code: 'CAMARILLA_25',
       name: '$25 Target',
       badgeLabel: '$25 Target · Camarilla',
-      badgeClass: 'bg-violet-950/80 text-violet-300 border-violet-500/50',
+      badgeClass: 'bg-[#1B283E] text-[#38BDF8] border-[#23324B]',
     };
   }
   if (size > 15) {
@@ -696,7 +826,7 @@ export function classifyCanonicalTradeStrategy(trade: {
       code: 'MTF_50',
       name: '$50 Target',
       badgeLabel: '$50 Target · 15m MTF',
-      badgeClass: 'bg-cyan-950/80 text-cyan-300 border-cyan-500/50',
+      badgeClass: 'bg-[#1B283E] text-[#38BDF8] border-[#23324B]',
     };
   }
 
@@ -704,7 +834,7 @@ export function classifyCanonicalTradeStrategy(trade: {
     code: 'MANUAL_DESK',
     name: 'Manual Desk',
     badgeLabel: 'Manual Desk',
-    badgeClass: 'bg-indigo-950/80 text-indigo-300 border-indigo-500/50',
+    badgeClass: 'bg-[#141E30] text-[#E2E8F0] border-[#23324B]',
   };
 }
 

@@ -6,10 +6,10 @@ import {
   Cpu,
   Activity,
   BarChart3,
-  TrendingUp,
   History,
   ShieldAlert,
   Settings,
+  Brain,
 } from 'lucide-react';
 
 export type DeltaNavId =
@@ -17,8 +17,8 @@ export type DeltaNavId =
   | 'strategies'
   | 'options-lab'
   | 'ai-centre'
+  | 'intelligence'
   | 'markets'
-  | 'performance-dashboard'
   | 'performance'
   | 'positions'
   | 'risk'
@@ -49,51 +49,38 @@ export const DELTA_NAV_ITEMS: DeltaNavItem[] = [
     id: 'dashboard',
     label: 'Trading Desk',
     icon: LayoutDashboard,
-    badge: 'LIVE',
+    badge: 'Live',
     badgeVariant: 'live',
   },
   {
     id: 'strategies',
-    label: 'Camarilla Sniper',
+    label: 'Sniper Engine',
     icon: Crosshair,
-    badge: 'SNIPER',
-    badgeVariant: 'armed',
   },
-
   {
     id: 'options-lab',
     label: 'Options Lab',
     icon: Sliders,
-    badge: 'OPT',
-    badgeVariant: 'armed',
   },
   {
     id: 'ai-centre',
     label: 'AI Command',
     icon: Cpu,
-    badge: '23-AI',
-    badgeVariant: 'armed',
+  },
+  {
+    id: 'intelligence',
+    label: 'Intel & Drift Lab',
+    icon: Brain,
   },
   {
     id: 'markets',
     label: 'Markets & Risk',
     icon: Activity,
-    badge: 'FEED',
-    badgeVariant: 'standby',
-  },
-  {
-    id: 'performance-dashboard',
-    label: 'Performance Dashboard',
-    icon: TrendingUp,
-    badge: 'CHARTS',
-    badgeVariant: 'armed',
   },
   {
     id: 'performance',
     label: 'Analytics & PnL',
     icon: BarChart3,
-    badge: 'PNL',
-    badgeVariant: 'armed',
   },
   {
     id: 'positions',
@@ -105,15 +92,11 @@ export const DELTA_NAV_ITEMS: DeltaNavItem[] = [
     id: 'risk',
     label: 'Risk Settings',
     icon: ShieldAlert,
-    badge: 'GATES',
-    badgeVariant: 'danger',
   },
   {
     id: 'settings',
     label: 'Settings & Keys',
     icon: Settings,
-    badge: 'CONFIG',
-    badgeVariant: 'armed',
   },
 ];
 
@@ -124,13 +107,13 @@ export function resolveActiveNavId(params: {
 }): DeltaNavId {
   if (params.isSettingsOpen) return 'settings';
   if (params.currentTab === 'dashboard' || params.currentTab === 'terminal') return 'dashboard';
-  if (params.currentTab === 'strategies') {
-    return params.activeStrategySubTab === 'OPTIONS' ? 'options-lab' : 'strategies';
-  }
+  if (params.currentTab === 'options-lab') return 'options-lab';
+  if (params.currentTab === 'strategies') return 'strategies';
+  if (params.currentTab === 'performance-dashboard') return 'performance';
   if (
     params.currentTab === 'ai-centre' ||
+    params.currentTab === 'intelligence' ||
     params.currentTab === 'markets' ||
-    params.currentTab === 'performance-dashboard' ||
     params.currentTab === 'performance' ||
     params.currentTab === 'positions' ||
     params.currentTab === 'risk'

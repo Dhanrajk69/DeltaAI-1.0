@@ -1,6 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Lock,
   Shield,
@@ -11,9 +13,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import type { OptionStrategyPosition } from '../types';
-import { useControlState } from '../context/ControlStateContext';
 import {
-  calculateProfitLadder,
   formatLadderPriceValue,
   formatSignedInr,
   formatSignedUsd,
@@ -21,58 +21,15 @@ import {
   type ProfitLadderStep,
   type ProfitLadderStrategyType,
 } from '../utils/profitLadder';
-import { getPnlColorClass, deriveDualCurrencyPnl } from '../utils/formatters';
+import { formatDurationMMSS } from '../utils/profitLadderHelpers';
+import { useProfitLadderSync } from '../hooks/useProfitLadderSync';
+import { getPnlColorClass } from '../utils/formatters';
 import {
-  useGlobalTrading,
-  roundToDeltaTickSize,
   AUTO_HEDGE_TRIGGER_PRESETS,
-  normalizePairKey,
-  getPairSpec,
-  roundPriceToPairTick,
-  getSideColorClasses,
+  TRAILING_STOP_OFFSET_PRESETS,
+  clampTrailingStopOffsetPct,
 } from '../context/GlobalTradingContext';
-import { usePortfolio } from '../context/PortfolioContext';
-
-/**
- * Throttles high-frequency WebSocket tick props (e.g. 31ms markPrice / UPNL)
- * to a calm 250ms cadence so the Profit Ladder never jitters or thrashes layout.
- * Immediately flushes without delay whenever `resetKey` (e.g. selected pair) changes.
- */
-function useThrottledValue<T>(value: T, intervalMs = 250, resetKey?: string): T {
-  const [throttled, setThrottled] = useState<T>(value);
-  const lastUpdatedRef = useRef<number>(Date.now());
-  const latestValueRef = useRef<T>(value);
-  const prevResetKeyRef = useRef<string | undefined>(resetKey);
-  latestValueRef.current = value;
-
-  useEffect(() => {
-    if (prevResetKeyRef.current !== resetKey) {
-      prevResetKeyRef.current = resetKey;
-      lastUpdatedRef.current = Date.now();
-      setThrottled(value);
-      return;
-    }
-    const now = Date.now();
-    const elapsed = now - lastUpdatedRef.current;
-    if (elapsed >= intervalMs) {
-      lastUpdatedRef.current = now;
-      setThrottled(value);
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      lastUpdatedRef.current = Date.now();
-      setThrottled(latestValueRef.current);
-    }, intervalMs - elapsed);
-    return () => window.clearTimeout(timer);
-  }, [value, intervalMs, resetKey]);
-
-  // Synchronous bypass on the exact render frame `resetKey` changes so old pair prices never flash
-  if (prevResetKeyRef.current !== resetKey) {
-    return value;
-  }
-
-  return throttled;
-}
+import { MICRO_15_RISK_RULES } from '../utils/strategyContext';
 
 export interface CircularProgressProps {
   percentage: number;
@@ -154,20 +111,20 @@ export const CircularProgress: React.FC<CircularProgressProps> = React.memo(({
 
       <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
         {isCompleted ? (
-          <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+          <CheckCircle2 className="w-5 h-5 text-[#10B981]" />
         ) : isLocked ? (
-          <span className="font-mono tabular-nums text-[11px] font-semibold text-slate-500 leading-none">
+          <span className="font-mono tabular-nums text-[11px] font-semibold text-[#64748B] leading-none">
             0%
           </span>
         ) : (
           <div className="flex flex-col items-center justify-center h-[26px]">
             <span
               className="font-mono tabular-nums text-[12px] font-bold leading-none whitespace-nowrap"
-              style={{ color: isReversing ? '#FDA4AF' : '#F8FAFC' }}
+              style={{ color: isReversing ? '#FCA5A5' : '#E2E8F0' }}
             >
               {centerText}
             </span>
-            <span className="text-[8.5px] font-semibold uppercase tracking-wider text-slate-400 mt-0.5 leading-none h-[10px] whitespace-nowrap">
+            <span className="text-[8.5px] font-semibold uppercase tracking-wider text-[#94A3B8] mt-0.5 leading-none h-[10px] whitespace-nowrap">
               {sublabel || '\u00A0'}
             </span>
           </div>
@@ -182,7 +139,13 @@ CircularProgress.displayName = 'CircularProgress';
 export interface ProfitLadderProps {
   side: ProfitLadderSide;
   entryPrice: number;
+  /** Immutable initial stop loss set at entry (NEVER overwritten by trailed/active SL) */
+  initialStopLoss?: number;
   stopLoss: number;
+  /** Live ExecutionCockpit entry price — takes direct precedence so Profit Ladder & Cockpit always display identical Entry, 1R Distance & TP1-TP3 */
+  limitEntryPrice?: number;
+  /** Live ExecutionCockpit stop-loss price — used for standby preview and active SL display when not superseded by exchange SL */
+  stopLossPrice?: number;
   activeStopLoss?: number;
   markPrice: number;
   size: number;
@@ -204,14 +167,12 @@ export interface ProfitLadderProps {
   ema21_5m?: number;
   atr5m?: number;
   earlyBeArmed?: boolean;
+  strategyTargetUsd?: number;
+  extendedRunnerEnabled?: boolean;
   compact?: boolean;
-}
-
-function formatDurationMMSS(totalSeconds: number): string {
-  const safe = Math.max(0, Math.floor(totalSeconds));
-  const mins = Math.floor(safe / 60);
-  const secs = safe % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  compactGrid?: boolean;
+  collapsibleSteps?: boolean;
+  defaultStepsExpanded?: boolean;
 }
 
 interface LadderStepCardProps {
@@ -221,6 +182,7 @@ interface LadderStepCardProps {
   isTradeActive: boolean;
   elapsedSeconds: number;
   symbol?: string;
+  compactGrid?: boolean;
 }
 
 const LadderStepCard: React.FC<LadderStepCardProps> = React.memo(({
@@ -230,6 +192,7 @@ const LadderStepCard: React.FC<LadderStepCardProps> = React.memo(({
   isTradeActive,
   elapsedSeconds,
   symbol,
+  compactGrid = false,
 }) => {
   const isCompleted = step.status === 'COMPLETED';
   const isActive = step.status === 'ACTIVE';
@@ -239,75 +202,73 @@ const LadderStepCard: React.FC<LadderStepCardProps> = React.memo(({
 
   const isPositiveStep = isActive && !isDrawdownStep && step.currentProfitUsd > 0;
 
-  const surfaceClass = isCompleted
-    ? 'bg-emerald-950/20 border-emerald-500/40'
-    : isDrawdownStep
-    ? 'bg-rose-950/25 border-rose-500/50'
-    : isActive && (isRunnerCard || isPositiveStep)
-    ? 'bg-emerald-950/20 border-emerald-500/45'
-    : isActive
-    ? 'bg-[#0F172A] border-slate-700/70'
-    : 'bg-[#0B101D] border-slate-800/80 opacity-85';
+  const surfaceClass = isLocked
+    ? 'bg-[#0E1626] border-[#23324B] opacity-85'
+    : 'bg-[#141E30] border-[#23324B]';
 
   const statusTextClass = isCompleted
-    ? 'text-emerald-400'
+    ? 'text-[#10B981]'
     : isDrawdownStep
-    ? 'text-rose-400'
+    ? 'text-[#F87171]'
     : isActive && (isRunnerCard || isPositiveStep)
-    ? 'text-emerald-400'
+    ? 'text-[#10B981]'
     : isActive
-    ? 'text-slate-300'
-    : 'text-slate-500';
+    ? 'text-[#E2E8F0]'
+    : 'text-[#64748B]';
 
   const milestoneMeta =
     strategyType === 'OPTIONS'
       ? `${step.milestonePct}% Max`
       : isRunnerCard
-      ? 'UNCAPPED'
-      : `TP${step.stepNumber} · ${step.rMultiple.toFixed(1)}R`;
+      ? 'EXTENDED RUNNER (100% · 5m EMA9)'
+      : step.shortTitle || `TP${step.stepNumber} · ${step.rMultiple.toFixed(1)}R`;
 
   if (isRunnerCard) {
-    const floorPrice = step.guaranteedFloorPrice ?? step.targetPrice;
+    const floorPrice = step.referenceFloorPrice ?? step.guaranteedFloorPrice ?? step.targetPrice;
     const trailSlPrice = step.activeRunnerTrailSl ?? floorPrice;
-    const runnerTitle = step.runnerTitle || 'STEP 04 · TREND RUNNER (25% QTY)';
-    const runnerModeLabel = step.runnerModeLabel || '9 EMA TRAIL · OPPOSITE CROSS EXIT';
+    const runnerTitle = step.runnerTitle || 'RUNNER — EXTENDED RUNNER';
 
     return (
       <div
-        className={`h-[188px] min-h-[188px] rounded-xl border p-3 flex flex-col justify-between min-w-0 overflow-hidden transition-colors duration-150 ${surfaceClass}`}
+        className={`${compactGrid ? 'min-h-[126px] p-2.5 gap-1.5' : 'min-h-[188px] p-3.5 gap-2.5'} h-auto rounded-lg border flex flex-col justify-between min-w-0 trading-subcard ${surfaceClass}`}
         data-testid="profit-ladder-step4-runner"
       >
-        {/* Top Row: Step 04 Trend Runner Title & Status (locked single-line height) */}
-        <div className="h-5 flex items-center justify-between gap-1.5 min-w-0 overflow-hidden">
+        {/* Top Row: Step 04 Extended Runner Title & Status */}
+        <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
           <div className="min-w-0 flex-1">
-            <div className="text-[10.5px] font-mono font-bold text-slate-100 leading-none truncate whitespace-nowrap" title={runnerTitle}>
+            <div className="text-[11px] font-mono font-bold text-[#E2E8F0] leading-snug break-words" title={runnerTitle}>
               {runnerTitle}
             </div>
           </div>
 
-          <div className={`flex items-center gap-1 text-[10px] font-mono tabular-nums font-bold whitespace-nowrap shrink-0 transition-colors duration-150 ${statusTextClass}`}>
-            {isCompleted ? (
+          <div className={`flex items-center gap-1 text-[10px] font-mono tabular-nums font-bold whitespace-nowrap shrink-0 transition-colors duration-150 ${step.extendedRunnerEnabled === false ? 'text-[#64748B]' : statusTextClass}`}>
+            {step.extendedRunnerEnabled === false ? (
+              <>
+                <Lock className="w-3 h-3 shrink-0" />
+                <span>OFF</span>
+              </>
+            ) : isCompleted ? (
               <>
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                 <span>EXITED</span>
               </>
             ) : isActive ? (
-              <span>RUNNER LIVE</span>
+              <span>TRAILING LIVE</span>
             ) : (
               <>
                 <Lock className="w-3 h-3 shrink-0" />
-                <span>ARMED</span>
+                <span>AUTO @ STEP 04</span>
               </>
             )}
           </div>
         </div>
 
-        {/* Center Row: Ring + Live Guaranteed Floor & Active 9-EMA Trail SL (locked height) */}
-        <div className="h-[68px] flex items-center gap-2.5 min-w-0 overflow-hidden">
+        {/* Center Row: Ring + TP3 Reference Floor & Active 5m EMA9 Trail SL */}
+        <div className="flex items-center gap-3 min-w-0">
           <CircularProgress
             percentage={isActive || isCompleted ? 100 : 0}
-            size={54}
-            strokeWidth={5}
+            size={compactGrid ? 46 : 54}
+            strokeWidth={compactGrid ? 4 : 5}
             color={step.palette.stroke}
             trackColor={step.palette.track}
             glowColor={step.palette.glow}
@@ -318,21 +279,21 @@ const LadderStepCard: React.FC<LadderStepCardProps> = React.memo(({
             isLocked={isLocked}
           />
 
-          <div className="min-w-0 flex-1 space-y-1 font-mono tabular-nums">
-            <div className="h-[31px] flex flex-col justify-center rounded-md bg-slate-950/90 border border-slate-800/90 px-2 min-w-0 overflow-hidden">
-              <div className="text-[8.5px] uppercase tracking-wider text-slate-400 leading-none whitespace-nowrap truncate">
-                GUARANTEED FLOOR: TP3 (3.5R)
+          <div className="min-w-0 flex-1 space-y-1.5 font-mono tabular-nums">
+            <div className="rounded-md bg-[#060B14] border border-[#23324B] px-2.5 py-1.5 min-w-0">
+              <div className="text-[9px] uppercase tracking-wider text-[#94A3B8] leading-tight whitespace-normal break-words">
+                PROTECTED FLOOR: STEP 04 (100% NET)
               </div>
-              <div className="text-[11px] font-bold text-teal-300 mt-0.5 leading-none truncate whitespace-nowrap">
+              <div className="text-xs font-bold text-[#10B981] mt-0.5 leading-tight whitespace-normal">
                 ${formatLadderPriceValue(floorPrice, symbol)}
               </div>
             </div>
 
-            <div className={`h-[31px] flex flex-col justify-center rounded-md border px-2 min-w-0 overflow-hidden transition-colors duration-150 ${isActive ? 'bg-emerald-950/40 border-emerald-500/40' : 'bg-slate-950/70 border-slate-800/80'}`}>
-              <div className="text-[8.5px] uppercase tracking-wider text-slate-400 leading-none whitespace-nowrap truncate">
-                ACTIVE 9-EMA TRAIL SL
+            <div className="rounded-md bg-[#0E1626] border border-[#23324B] px-2.5 py-1.5 min-w-0 transition-colors duration-150">
+              <div className="text-[9px] uppercase tracking-wider text-[#94A3B8] leading-tight whitespace-normal break-words">
+                ACTIVE 5m EMA9 TRAIL SL
               </div>
-              <div className={`text-[11px] font-bold mt-0.5 leading-none truncate whitespace-nowrap ${isActive ? 'text-emerald-300' : 'text-slate-300'}`}>
+              <div className={`text-xs font-bold mt-0.5 leading-tight whitespace-normal ${isActive ? 'text-[#10B981]' : 'text-[#94A3B8]'}`}>
                 ${formatLadderPriceValue(trailSlPrice, symbol)}
               </div>
             </div>
@@ -340,7 +301,7 @@ const LadderStepCard: React.FC<LadderStepCardProps> = React.memo(({
         </div>
 
         {/* Thin Horizontal Step Progress Track */}
-        <div className="w-full h-1.5 rounded-full bg-slate-950 border border-slate-800/90 overflow-hidden shrink-0">
+        <div className="w-full h-1.5 rounded-full bg-[#060B14] border border-[#23324B] overflow-hidden shrink-0">
           <div
             className="h-full rounded-full"
             style={{
@@ -351,25 +312,27 @@ const LadderStepCard: React.FC<LadderStepCardProps> = React.memo(({
           />
         </div>
 
-        {/* Footer: Lot Allocation + Live Timer / Status (locked height) */}
-        <div className="h-[36px] flex flex-col justify-between pt-1 border-t border-slate-800/70 min-w-0 overflow-hidden">
+        {/* Footer: Lot Allocation + Live Timer / Status */}
+        <div className="flex flex-col justify-between gap-1 pt-1.5 border-t border-[#23324B] min-w-0">
           <div
-            className="text-[10px] font-medium text-slate-200 truncate whitespace-nowrap leading-tight"
+            className="text-[10.5px] font-medium text-[#E2E8F0] whitespace-normal break-words leading-snug"
             title={step.actionLabel}
           >
             {step.actionLabel}
           </div>
-          <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-slate-400 min-w-0 whitespace-nowrap leading-tight">
-            <span className="truncate">{step.lotBadge}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-[#94A3B8] min-w-0 leading-tight">
+            <span className="break-words">{step.lotBadge}</span>
             {isActive && isTradeActive ? (
-              <span className="inline-flex items-center gap-1 shrink-0 text-emerald-300 font-semibold">
-                <Clock className="w-3 h-3 text-emerald-400" />
+              <span className="inline-flex items-center gap-1 shrink-0 text-[#10B981] font-semibold">
+                <Clock className="w-3 h-3 text-[#10B981]" />
                 {formatDurationMMSS(elapsedSeconds)}
               </span>
             ) : isCompleted ? (
-              <span className="text-emerald-400 font-semibold shrink-0">Closed</span>
+              <span className="text-[#10B981] font-semibold shrink-0">Closed</span>
+            ) : step.extendedRunnerEnabled === false ? (
+              <span className="shrink-0 text-[#94A3B8]">STEP 04 Closes 100%</span>
             ) : (
-              <span className="shrink-0 text-slate-400">After TP3</span>
+              <span className="shrink-0 text-[#94A3B8]">Floor: STEP 04</span>
             )}
           </div>
         </div>
@@ -379,21 +342,26 @@ const LadderStepCard: React.FC<LadderStepCardProps> = React.memo(({
 
   return (
     <div
-      className={`h-[188px] min-h-[188px] rounded-xl border p-3 flex flex-col justify-between min-w-0 overflow-hidden transition-colors duration-150 ${surfaceClass}`}
+      className={`${compactGrid ? 'min-h-[126px] p-2.5 gap-1.5' : 'min-h-[188px] p-3.5 gap-2.5'} h-auto rounded-lg border flex flex-col justify-between min-w-0 trading-subcard ${surfaceClass}`}
     >
-      {/* Top Row: Step Index & Status Label (locked single-line height) */}
-      <div className="h-5 flex items-center justify-between gap-1.5 min-w-0 overflow-hidden">
-        <div className="flex items-center gap-1.5 min-w-0 text-[11px] font-mono tabular-nums whitespace-nowrap overflow-hidden">
-          <span className="font-bold text-slate-100 whitespace-nowrap shrink-0">{step.stepLabel}</span>
-          <span className="text-slate-600 shrink-0" aria-hidden="true">·</span>
-          <span className="text-slate-400 truncate">{milestoneMeta}</span>
+      {/* Top Row: Step Index & Status Label */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0 text-[11px] font-mono tabular-nums">
+          <span className="font-bold text-[#E2E8F0] whitespace-nowrap shrink-0">{step.stepLabel}</span>
+          <span className="text-[#64748B] shrink-0" aria-hidden="true">·</span>
+          <span className="text-[#94A3B8] break-words">{milestoneMeta}</span>
         </div>
 
-        <div className={`flex items-center gap-1 text-[10px] font-mono tabular-nums font-bold whitespace-nowrap shrink-0 transition-colors duration-150 ${statusTextClass}`}>
+        <div className={`flex items-center gap-1 text-[10px] font-mono tabular-nums font-bold whitespace-nowrap shrink-0 transition-colors duration-150 ${step.displayLabel === 'SYNC SL' ? 'text-[#F59E0B]' : statusTextClass}`}>
           {isCompleted ? (
             <>
               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
               <span>COMPLETED</span>
+            </>
+          ) : step.displayLabel === 'SYNC SL' ? (
+            <>
+              <Clock className="w-3.5 h-3.5 shrink-0 text-[#F59E0B]" />
+              <span>SYNCING EXCH SL</span>
             </>
           ) : isDrawdownStep ? (
             <>
@@ -411,12 +379,12 @@ const LadderStepCard: React.FC<LadderStepCardProps> = React.memo(({
         </div>
       </div>
 
-      {/* Center Row: SVG Progress Ring + Target Price & Payout (locked height) */}
-      <div className="h-[68px] flex items-center gap-3 min-w-0 overflow-hidden">
+      {/* Center Row: SVG Progress Ring + Target Price & Payout */}
+      <div className="flex items-center gap-3 min-w-0">
         <CircularProgress
           percentage={step.progressPct}
-          size={58}
-          strokeWidth={5}
+          size={compactGrid ? 46 : 58}
+          strokeWidth={compactGrid ? 4 : 5}
           color={step.palette.stroke}
           trackColor={step.palette.track}
           glowColor={step.palette.glow}
@@ -428,25 +396,25 @@ const LadderStepCard: React.FC<LadderStepCardProps> = React.memo(({
         />
 
         <div className="min-w-0 flex-1 space-y-1">
-          <div className="text-[10px] text-slate-400 font-medium leading-none whitespace-nowrap">
+          <div className="text-[10.5px] text-[#94A3B8] font-medium leading-tight">
             {strategyType === 'OPTIONS' ? 'Target Payout' : 'Target Price'}
           </div>
-          <div className="font-mono tabular-nums text-sm font-bold text-slate-50 truncate whitespace-nowrap leading-tight">
+          <div className="font-mono tabular-nums text-sm font-bold text-[#F8FAFC] whitespace-normal break-words leading-tight">
             {strategyType === 'OPTIONS'
               ? `${formatSignedInr(step.targetProfitInr)}`
               : `$${formatLadderPriceValue(step.targetPrice, symbol)}`}
           </div>
-          <div className="font-mono tabular-nums text-[10.5px] text-slate-300 truncate whitespace-nowrap leading-tight">
+          <div className="font-mono tabular-nums text-[11px] text-[#E2E8F0] whitespace-normal break-words leading-snug">
             {strategyType === 'OPTIONS' ? (
               <>
                 <span>{formatSignedInr(step.targetProfitInr)}</span>
                 {step.targetOptionPremium !== undefined && (
-                  <span className="text-slate-500"> · Prem ${step.targetOptionPremium.toFixed(2)}</span>
+                  <span className="text-[#64748B]"> · Prem ${step.targetOptionPremium.toFixed(2)}</span>
                 )}
               </>
             ) : (
-              <span className="text-emerald-400 font-semibold">
-                {formatSignedUsd(step.targetProfitUsd, currencyPrefix)} ({formatSignedInr(step.targetProfitInr)})
+              <span className="text-[#10B981] font-semibold">
+                {formatSignedUsd(step.targetProfitUsd, '$')} ({formatSignedInr(step.targetProfitInr)})
               </span>
             )}
           </div>
@@ -454,7 +422,7 @@ const LadderStepCard: React.FC<LadderStepCardProps> = React.memo(({
       </div>
 
       {/* Thin Horizontal Step Progress Track */}
-      <div className="w-full h-1.5 rounded-full bg-slate-950 border border-slate-800/90 overflow-hidden shrink-0">
+      <div className="w-full h-1.5 rounded-full bg-[#060B14] border border-[#23324B] overflow-hidden shrink-0">
         <div
           className="h-full rounded-full"
           style={{
@@ -466,23 +434,23 @@ const LadderStepCard: React.FC<LadderStepCardProps> = React.memo(({
         />
       </div>
 
-      {/* Footer: Dynamic Lot Action + Remaining Distance / Timer (locked height) */}
-      <div className="h-[36px] flex flex-col justify-between pt-1 border-t border-slate-800/70 min-w-0 overflow-hidden">
+      {/* Footer: Dynamic Lot Action + Remaining Distance / Timer */}
+      <div className="flex flex-col justify-between gap-1 pt-1.5 border-t border-[#23324B] min-w-0">
         <div
-          className="text-[10.5px] font-medium text-slate-200 truncate whitespace-nowrap leading-tight"
+          className="text-[10.5px] font-medium text-[#E2E8F0] whitespace-normal break-words leading-snug"
           title={step.actionLabel}
         >
           {step.actionLabel}
         </div>
-        <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-slate-400 min-w-0 whitespace-nowrap leading-tight">
-          <span className="truncate">{step.lotBadge}</span>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-[#94A3B8] min-w-0 leading-tight">
+          <span className="break-words">{step.lotBadge}</span>
           {isActive && isTradeActive ? (
-            <span className="inline-flex items-center gap-1 shrink-0 text-slate-300">
-              <Clock className="w-3 h-3 text-slate-400" />
+            <span className="inline-flex items-center gap-1 shrink-0 text-[#E2E8F0]">
+              <Clock className="w-3 h-3 text-[#94A3B8]" />
               {formatDurationMMSS(elapsedSeconds)}
             </span>
           ) : isCompleted ? (
-            <span className="text-emerald-400 font-semibold shrink-0">Hit</span>
+            <span className="text-[#10B981] font-semibold shrink-0">Hit</span>
           ) : (
             <span className="shrink-0">
               {strategyType === 'OPTIONS'
@@ -498,365 +466,167 @@ const LadderStepCard: React.FC<LadderStepCardProps> = React.memo(({
 
 LadderStepCard.displayName = 'LadderStepCard';
 
-export const ProfitLadder: React.FC<ProfitLadderProps> = React.memo(({
-  side,
-  entryPrice,
-  stopLoss,
-  activeStopLoss,
-  markPrice,
-  size,
-  contracts,
-  strategyType,
-  symbol,
-  activePositionSymbol,
-  isTradeActive = false,
-  unrealizedPnlUsd,
-  optionPosition = null,
-  maxProfitUsd,
-  maxRiskUsd,
-  hitFlags,
-  usdInrRate = 85.0,
-  currencyPrefix = '$',
-  netBreakevenPrice,
-  totalFrictionUsd,
-  ema9_5m,
-  ema21_5m,
-  atr5m,
-  earlyBeArmed = false,
-  compact = false,
-}) => {
-  const { autoHedgeShieldArmed } = useControlState();
-  const { positions } = usePortfolio();
+export const ProfitLadder: React.FC<ProfitLadderProps> = React.memo((props) => {
   const {
-    modifyLiveStopLoss,
-    executionMode,
-    setActiveStopLoss,
-    getConfirmedStopLossForSymbol,
-    getLockedLadderState,
-    updateLockedLadderState,
-    autoHedgeTriggerR,
+    symbol,
+    currencyPrefix = '$',
+    compact = false,
+    compactGrid = false,
+    collapsibleSteps = false,
+  } = props;
+
+  const {
+    ladder,
+    canonicalSymbol,
+    pairSpec,
+    isMicro15Strategy,
+    effectiveAutoHedgeTriggerR,
     setAutoHedgeTriggerR,
-  } = useGlobalTrading();
-
-  const canonicalSymbol = normalizePairKey(symbol || 'BTCUSD');
-  const pairSpec = getPairSpec(canonicalSymbol);
-
-  // Strictly match an open perpetual position to the currently selected pair so cross-pair BTC entry/SL never leaks into PAXG/AVAX
-  const matchingOpenPerpPosition = useMemo(() => {
-    if (strategyType === 'OPTIONS') return null;
-    return (Array.isArray(positions) ? positions : []).find((p) => {
-      const rawSym = String(p.product_symbol || p.rawSymbol || p.symbol || '').toUpperCase();
-      if (!rawSym || rawSym.startsWith('C-') || rawSym.startsWith('P-')) return false;
-      const hasQty = Math.abs(Number(p.size ?? 0)) > 0 || Math.abs(Number(p.contracts ?? 0)) > 0;
-      return hasQty && normalizePairKey(rawSym) === canonicalSymbol;
-    }) || null;
-  }, [positions, canonicalSymbol, strategyType]);
-
-  const activePositionSymbolMatches =
-    !activePositionSymbol || normalizePairKey(activePositionSymbol) === canonicalSymbol;
-
-  // Only treat trade as active if the position strictly matches normalizePairKey(selectedPair)
-  const effectiveIsTradeActive = useMemo(() => {
-    if (!isTradeActive) return false;
-    if (strategyType === 'OPTIONS') return true;
-    if (!activePositionSymbolMatches) return false;
-    // In LIVE mode, if PortfolioContext has positions loaded for other pairs (or 0 positions) and none match this pair, force STANDBY
-    if (executionMode === 'LIVE' && Array.isArray(positions) && !matchingOpenPerpPosition) {
-      return false;
-    }
-    return true;
-  }, [isTradeActive, strategyType, activePositionSymbolMatches, executionMode, positions, matchingOpenPerpPosition]);
-
-  const hit0 = Boolean(effectiveIsTradeActive && hitFlags?.[0]);
-  const hit1 = Boolean(effectiveIsTradeActive && hitFlags?.[1]);
-  const hit2 = Boolean(effectiveIsTradeActive && hitFlags?.[2]);
-  const hit3 = Boolean(effectiveIsTradeActive && hitFlags?.[3]);
-
-  // Throttle high-frequency tick inputs to 250ms, but flush IMMEDIATELY when canonicalSymbol changes
-  const throttledMarkPrice = useThrottledValue(markPrice, 250, canonicalSymbol);
-  const throttledUnrealizedPnlUsd = useThrottledValue(
-    effectiveIsTradeActive ? unrealizedPnlUsd : 0,
-    250,
-    canonicalSymbol
-  );
-
-  // When selectedPair has 0 open positions (STANDBY), anchor strictly to the selected pair's live mark price
-  const safePairMarkPrice =
-    Number.isFinite(throttledMarkPrice) && throttledMarkPrice > 0
-      ? roundPriceToPairTick(throttledMarkPrice, canonicalSymbol)
-      : roundPriceToPairTick(Number(matchingOpenPerpPosition?.markPrice || 0), canonicalSymbol);
-
-  const effectiveEntryPrice = useMemo(() => {
-    if (effectiveIsTradeActive) {
-      const posEntry = Number(matchingOpenPerpPosition?.entryPrice ?? matchingOpenPerpPosition?.entry_price ?? 0);
-      if (posEntry > 0) return roundPriceToPairTick(posEntry, canonicalSymbol);
-      if (Number.isFinite(entryPrice) && entryPrice > 0) {
-        if (!(safePairMarkPrice > 0) || (entryPrice / safePairMarkPrice >= 0.4 && entryPrice / safePairMarkPrice <= 2.5)) {
-          return roundPriceToPairTick(entryPrice, canonicalSymbol);
-        }
-      }
-    }
-    return safePairMarkPrice > 0
-      ? safePairMarkPrice
-      : roundPriceToPairTick(Number.isFinite(entryPrice) && entryPrice > 0 ? entryPrice : 1, canonicalSymbol);
-  }, [effectiveIsTradeActive, matchingOpenPerpPosition, entryPrice, safePairMarkPrice, canonicalSymbol]);
-
-  const effectiveInitialStopLoss = useMemo(() => {
-    const candidateSl = effectiveIsTradeActive
-      ? Number(matchingOpenPerpPosition?.exchangeStopLoss || matchingOpenPerpPosition?.stopLoss || stopLoss || 0)
-      : Number(stopLoss || 0);
-    if (
-      Number.isFinite(candidateSl) &&
-      candidateSl > 0 &&
-      effectiveEntryPrice > 0 &&
-      candidateSl / effectiveEntryPrice >= 0.4 &&
-      candidateSl / effectiveEntryPrice <= 2.5
-    ) {
-      return roundPriceToPairTick(candidateSl, canonicalSymbol);
-    }
-    const defaultDist = Math.max(effectiveEntryPrice * 0.0085, pairSpec.tickSize);
-    return roundPriceToPairTick(
-      Math.max(pairSpec.tickSize, side === 'SHORT' ? effectiveEntryPrice + defaultDist : effectiveEntryPrice - defaultDist),
-      canonicalSymbol
-    );
-  }, [effectiveIsTradeActive, matchingOpenPerpPosition, stopLoss, effectiveEntryPrice, side, canonicalSymbol, pairSpec.tickSize]);
-
-  // Hydrate persisted monotonic high-water mark & locked SL for this open position (keyed by symbol_side_entryPrice)
-  const persistedLockedState =
-    effectiveIsTradeActive && symbol && effectiveEntryPrice > 0
-      ? getLockedLadderState(canonicalSymbol, side, effectiveEntryPrice)
-      : null;
-
-  const effectiveMonotonicActiveSl = useMemo(() => {
-    if (!effectiveIsTradeActive) return effectiveInitialStopLoss;
-    const rawIncoming = Number(activeStopLoss || effectiveInitialStopLoss || 0);
-    const incomingValid =
-      Number.isFinite(rawIncoming) &&
-      rawIncoming > 0 &&
-      effectiveEntryPrice > 0 &&
-      rawIncoming / effectiveEntryPrice >= 0.4 &&
-      rawIncoming / effectiveEntryPrice <= 2.5;
-    const incomingSl = incomingValid ? roundPriceToPairTick(rawIncoming, canonicalSymbol) : effectiveInitialStopLoss;
-    const lockedSl = persistedLockedState?.lockedStopLoss || 0;
-    const lockedValid =
-      lockedSl > 0 &&
-      effectiveEntryPrice > 0 &&
-      lockedSl / effectiveEntryPrice >= 0.4 &&
-      lockedSl / effectiveEntryPrice <= 2.5;
-    if (lockedValid && incomingSl > 0) {
-      return side === 'LONG' ? Math.max(lockedSl, incomingSl) : Math.min(lockedSl, incomingSl);
-    }
-    return lockedValid ? lockedSl : incomingSl;
-  }, [
+    trailingStopOffsetPct,
+    setTrailingStopOffsetPct,
+    autoHedgeShieldArmed,
+    executionMode,
     effectiveIsTradeActive,
-    activeStopLoss,
+    effectiveEntryPrice,
     effectiveInitialStopLoss,
-    effectiveEntryPrice,
-    persistedLockedState?.lockedStopLoss,
-    side,
-    canonicalSymbol,
-  ]);
-
-  const ladder = useMemo(
-    () =>
-      calculateProfitLadder({
-        side,
-        entryPrice: effectiveEntryPrice,
-        stopLoss: effectiveInitialStopLoss,
-        activeStopLoss: effectiveMonotonicActiveSl,
-        size,
-        contracts,
-        markPrice: safePairMarkPrice,
-        strategyType,
-        symbol: canonicalSymbol,
-        isTradeActive: effectiveIsTradeActive,
-        unrealizedPnlUsd: effectiveIsTradeActive ? throttledUnrealizedPnlUsd : 0,
-        optionPosition,
-        maxProfitUsd,
-        maxRiskUsd,
-        hitFlags: [hit0, hit1, hit2, hit3],
-        highestStageReached: effectiveIsTradeActive ? (persistedLockedState?.highestStepReached ?? 0) : 0,
-        usdInrRate,
-        currencyPrefix,
-        netBreakevenPrice:
-          netBreakevenPrice &&
-          effectiveEntryPrice > 0 &&
-          netBreakevenPrice / effectiveEntryPrice >= 0.5 &&
-          netBreakevenPrice / effectiveEntryPrice <= 2.0
-            ? netBreakevenPrice
-            : undefined,
-        totalFrictionUsd,
-        ema9_5m,
-        ema21_5m,
-        atr5m,
-        earlyBeArmed: effectiveIsTradeActive && earlyBeArmed,
-        autoHedgeArmed: Boolean(autoHedgeShieldArmed),
-        autoHedgeTriggerR,
-      }),
-    [
-      side,
-      effectiveEntryPrice,
-      effectiveInitialStopLoss,
-      effectiveMonotonicActiveSl,
-      size,
-      contracts,
-      safePairMarkPrice,
-      strategyType,
-      canonicalSymbol,
-      effectiveIsTradeActive,
-      throttledUnrealizedPnlUsd,
-      optionPosition,
-      maxProfitUsd,
-      maxRiskUsd,
-      hit0,
-      hit1,
-      hit2,
-      hit3,
-      persistedLockedState?.highestStepReached,
-      usdInrRate,
-      currencyPrefix,
-      netBreakevenPrice,
-      totalFrictionUsd,
-      ema9_5m,
-      ema21_5m,
-      atr5m,
-      earlyBeArmed,
-      autoHedgeShieldArmed,
-      autoHedgeTriggerR,
-    ]
-  );
-
-  const currentActiveSl = ladder.activeStopLoss || ladder.stopLoss;
-  const currentStage: 'INITIAL' | 'TP1_BE' | 'TP2_LOCK' | 'RUNNER_9EMA' =
-    ladder.highestStageReached >= 3
-      ? 'RUNNER_9EMA'
-      : ladder.highestStageReached === 2
-      ? 'TP2_LOCK'
-      : ladder.highestStageReached === 1
-      ? 'TP1_BE'
-      : 'INITIAL';
-
-  const confirmedSlForSymbol =
-    effectiveIsTradeActive && canonicalSymbol ? getConfirmedStopLossForSymbol(canonicalSymbol) : null;
-
-  useEffect(() => {
-    if (!effectiveIsTradeActive || !canonicalSymbol || !(effectiveEntryPrice > 0) || !(currentActiveSl > 0)) return;
-    const roundedCandidateSl = roundToDeltaTickSize(currentActiveSl, canonicalSymbol);
-    if (roundedCandidateSl <= 0) return;
-
-    // Persist strictly monotonic step progression into GlobalTradingContext + localStorage
-    const locked = updateLockedLadderState({
-      symbol: canonicalSymbol,
-      side,
-      entryPrice: effectiveEntryPrice,
-      newlyReachedStep: ladder.highestStageReached,
-      candidateStopLoss: roundedCandidateSl,
-    });
-    const syncedSl = roundToDeltaTickSize(
-      locked.lockedStopLoss > 0 ? locked.lockedStopLoss : roundedCandidateSl,
-      canonicalSymbol
-    );
-
-    // 24/7 LIVE Stop-Loss ratcheting runs headlessly on the backend Node.js worker.
-    // Frontend operates strictly as a passive telemetry viewer for live orders.
-    if (executionMode === 'PAPER') {
-      setActiveStopLoss(syncedSl);
-    }
-  }, [
-    effectiveIsTradeActive,
-    canonicalSymbol,
-    effectiveEntryPrice,
-    side,
-    ladder.highestStageReached,
-    ladder.lots,
+    safePairMarkPrice,
+    throttledMarkPrice,
+    liveExchangeSl,
+    intendedStopLossFromServer,
+    stopLossSyncStatus,
+    stopLossSyncError,
+    unifiedDisplaySl,
+    unifiedProtectedSlLabel,
+    isStrictlyBeProtected,
     currentActiveSl,
     currentStage,
-    executionMode,
-    strategyType,
-    updateLockedLadderState,
-    modifyLiveStopLoss,
-    setActiveStopLoss,
-  ]);
+    elapsedSeconds,
+    isShort,
+    liveDualPnl,
+    sideColors,
+    sizingModeText,
+    entryAnchorPct,
+    markerLeftPct,
+    fillLeftPct,
+    fillWidthPct,
+    stepsExpanded,
+    setStepsExpanded,
+  } = useProfitLadderSync(props);
 
-  // Unified single confirmed stop-loss displayed identically across Profit Ladder, Cockpit, and Positions
-  const unifiedDisplaySl =
-    effectiveIsTradeActive && confirmedSlForSymbol && confirmedSlForSymbol > 0
-      ? confirmedSlForSymbol
-      : roundToDeltaTickSize(ladder.activeStopLoss || ladder.stopLoss, canonicalSymbol);
+  const [offsetDraft, setOffsetDraft] = React.useState<string>(() =>
+    trailingStopOffsetPct > 0 ? trailingStopOffsetPct.toFixed(2) : '0'
+  );
+  const [isEditingOffset, setIsEditingOffset] = React.useState(false);
 
-  const unifiedProtectedSlLabel =
-    effectiveIsTradeActive && confirmedSlForSymbol && confirmedSlForSymbol > 0
-      ? ladder.isRunnerActive
-        ? `PROTECTED BY 9-EMA TRAIL SL · $${formatLadderPriceValue(unifiedDisplaySl, canonicalSymbol)}`
-        : currentStage === 'TP2_LOCK'
-        ? `PROTECTED BY TP1 LOCKED SL · $${formatLadderPriceValue(unifiedDisplaySl, canonicalSymbol)}`
-        : currentStage === 'TP1_BE'
-        ? `PROTECTED BY BE+FEES SL · $${formatLadderPriceValue(unifiedDisplaySl, canonicalSymbol)}`
-        : `EXCHANGE SL CONFIRMED · $${formatLadderPriceValue(unifiedDisplaySl, canonicalSymbol)}`
-      : ladder.protectedSlLabel;
-
-  // Active stage duration timer (updates only when position is active; does not re-compute math)
-  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
-  const stageKeyRef = useRef<string>(`${ladder.activeStepIndex}-${ladder.isDrawdown ? 'DD' : 'P'}`);
-
-  useEffect(() => {
-    const nextKey = `${ladder.activeStepIndex}-${ladder.isDrawdown ? 'DD' : 'P'}`;
-    if (!ladder.isTradeActive) {
-      stageKeyRef.current = nextKey;
-      setElapsedSeconds(0);
-      return;
+  React.useEffect(() => {
+    if (!isEditingOffset) {
+      setOffsetDraft(trailingStopOffsetPct > 0 ? trailingStopOffsetPct.toFixed(2) : '0');
     }
-    if (stageKeyRef.current !== nextKey) {
-      stageKeyRef.current = nextKey;
-      setElapsedSeconds(0);
-    }
-    const timer = window.setInterval(() => {
-      setElapsedSeconds((prev) => prev + 1);
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [ladder.isTradeActive, ladder.activeStepIndex, ladder.isDrawdown]);
+  }, [trailingStopOffsetPct, isEditingOffset]);
 
-  const isShort = ladder.side === 'SHORT';
-  const liveDualPnl = deriveDualCurrencyPnl(ladder.livePnlUsd, usdInrRate || 85);
-  // Canonical global directional color standard: LONG = Green, SHORT = Red (independent of PnL)
-  const sideColors = getSideColorClasses(ladder.side);
+  const commitOffsetDraft = React.useCallback(
+    (rawVal: string) => {
+      const clamped = clampTrailingStopOffsetPct(rawVal);
+      setOffsetDraft(clamped > 0 ? clamped.toFixed(2) : '0');
+      setIsEditingOffset(false);
+      void setTrailingStopOffsetPct(clamped);
+    },
+    [setTrailingStopOffsetPct]
+  );
 
-  const sizingModeText =
-    ladder.strategyType === 'OPTIONS'
-      ? `${ladder.lots} ${ladder.lots === 1 ? 'ct' : 'cts'} · 25% / 50% / 70% / 85% Max Profit`
-      : ladder.isSmallLotTrailMode
-      ? `${ladder.lots} ${ladder.lots === 1 ? 'ct' : 'cts'} · 1% Risk (Wallet Governed)`
-      : `${ladder.lots} cts · 1% Risk (Wallet Governed)`;
+  // Compact 1-Line Summary Bar with [Expand Steps] Accordion for Desktop Right Execution Rail
+  if (collapsibleSteps && !stepsExpanded) {
+    return (
+      <section
+        id="profit-ladder-card"
+        className="rounded-lg border border-[#23324B] bg-[#141E30] trading-card p-3 min-w-0 max-w-full space-y-2"
+        aria-label="Profit Ladder Summary"
+      >
+        <div className="space-y-1.5 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[12px] font-semibold text-[#E2E8F0] whitespace-nowrap shrink-0">
+                Profit Ladder
+              </span>
+              <span
+                className={`inline-flex items-center px-1.5 py-0.5 rounded border border-[#23324B] bg-[#1B283E] font-mono tabular-nums text-[9.5px] font-bold uppercase whitespace-nowrap shrink-0 ${
+                  isShort ? 'text-[#F87171]' : 'text-[#10B981]'
+                }`}
+              >
+                {ladder.side}
+              </span>
+            </div>
 
-  // Continuum fill geometry relative to Entry anchor at 25%
-  const entryAnchorPct = 25;
-  const markerLeftPct = ladder.continuumPositionPct;
-  const fillLeftPct = ladder.isDrawdown ? markerLeftPct : entryAnchorPct;
-  const fillWidthPct = ladder.isDrawdown
-    ? Math.max(0, entryAnchorPct - markerLeftPct)
-    : Math.max(0, markerLeftPct - entryAnchorPct);
+            <button
+              type="button"
+              onClick={() => setStepsExpanded(true)}
+              aria-expanded={false}
+              className="min-h-[44px] min-w-[44px] px-2 py-1 text-xs sm:text-[11px] font-medium text-[#38BDF8] hover:underline inline-flex items-center justify-center gap-1 transition cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <span>Expand Steps</span>
+            </button>
+          </div>
+
+          <div className="text-[11px] font-mono tabular-nums text-[#94A3B8] leading-snug break-words">
+            {ladder.isTradeActive
+              ? `${ladder.isRunnerActive || ladder.highestStageReached >= 4 ? 'RUNNER' : `STEP 0${Math.min(4, Math.max(1, ladder.highestStageReached + 1))}/04`} · ${liveDualPnl.inrText}`
+              : `STEP 02 $${formatLadderPriceValue(ladder.tp1, canonicalSymbol)} · STEP 03 $${formatLadderPriceValue(ladder.tp2, canonicalSymbol)} · STEP 04 $${formatLadderPriceValue(ladder.tp3, canonicalSymbol)}`}
+          </div>
+        </div>
+
+        {/* Ultra-slim 1-line continuum progress bar */}
+        <div className="relative h-1 w-full rounded-full bg-[#060B14] border border-[#23324B]/70 overflow-hidden">
+          <div
+            className="absolute top-0 bottom-0 w-px bg-[#64748B] z-10"
+            style={{ left: `${entryAnchorPct}%` }}
+            aria-hidden="true"
+          />
+          {ladder.isTradeActive && fillWidthPct > 0 && (
+            <div
+              className="absolute top-0 bottom-0 rounded-full"
+              style={{
+                left: `${fillLeftPct}%`,
+                width: `${fillWidthPct}%`,
+                background: ladder.overallPalette.barGradient,
+                transition: 'left 150ms linear, width 150ms linear',
+              }}
+            />
+          )}
+          <div
+            className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2 h-2 rounded-full border border-[#060B14] z-20"
+            style={{
+              left: `${markerLeftPct}%`,
+              backgroundColor: ladder.isTradeActive ? ladder.overallPalette.solid : '#94A3B8',
+              transition: 'left 150ms linear',
+            }}
+          />
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section
-      className={`rounded-2xl border border-slate-800/90 bg-[#0D121F] ${
-        compact ? 'p-3.5 space-y-3' : 'p-4 space-y-3.5'
+      id="profit-ladder-card"
+      className={`rounded-lg border border-[#23324B] bg-[#141E30] trading-card ${
+        compact ? 'p-3 space-y-2.5' : 'p-4 space-y-3.5'
       } min-w-0 max-w-full`}
-      aria-label="4-Stage Profit Ladder"
+      aria-label="Profit Ladder"
     >
       {/* ═══════════════════════════════════════════════════════════
           HEADER: FIXED HEIGHT, ZERO-WRAP TITLE, DIRECTION & LIVE PNL
           ═══════════════════════════════════════════════════════════ */}
-      <div className="min-h-[52px] flex items-center justify-between gap-2 pb-2.5 border-b border-slate-800/80 min-w-0 overflow-hidden">
-        <div className="space-y-1 min-w-0 flex-1 overflow-hidden">
-          <div className="h-5 flex items-center gap-2 min-w-0 overflow-hidden whitespace-nowrap">
-            <Target className="w-4 h-4 shrink-0 text-cyan-400" />
-            <h3 className="text-xs sm:text-[13px] font-bold tracking-wide text-slate-100 whitespace-nowrap shrink-0">
-              4-Stage Profit Ladder
+      <div className="min-h-[48px] flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#23324B] min-w-0">
+        <div className="space-y-1 min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <Target className="w-4 h-4 shrink-0 text-[#38BDF8]" />
+            <h3 className="text-xs sm:text-[13px] font-bold tracking-wide text-[#E2E8F0] whitespace-nowrap shrink-0">
+              Profit Ladder
             </h3>
-            <span className="text-slate-600 shrink-0" aria-hidden="true">·</span>
+            <span className="text-[#64748B] shrink-0" aria-hidden="true">·</span>
             {/* Explicit Direction + Status Label (LONG always Green, SHORT always Red) */}
             <span
-              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono tabular-nums text-[11px] font-bold whitespace-nowrap truncate transition-colors duration-150 ${sideColors.badge}`}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono tabular-nums text-[11px] font-bold whitespace-nowrap transition-colors duration-150 ${sideColors.badge}`}
               data-testid="profit-ladder-direction-status"
             >
               {isShort ? (
@@ -864,12 +634,24 @@ export const ProfitLadder: React.FC<ProfitLadderProps> = React.memo(({
               ) : (
                 <TrendingUp className="w-3.5 h-3.5 shrink-0" />
               )}
-              <span className="truncate">{ladder.directionBadgeText}</span>
+              <span>{ladder.directionBadgeText}</span>
             </span>
+            <button
+              type="button"
+              onClick={() => {
+                if (typeof window !== 'undefined') {
+                  window.dispatchEvent(new CustomEvent('delta:open-risk-ladder-tab'));
+                }
+              }}
+              className="ml-auto sm:ml-1 px-1.5 py-0.5 rounded bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] hover:border-[#38BDF8]/50 text-[10px] font-mono font-medium text-[#38BDF8] transition cursor-pointer whitespace-nowrap shrink-0"
+              title="Open Risk Settings → Ladder Management"
+            >
+              Manage Ladder Rules →
+            </button>
           </div>
 
-          <div className="h-4 flex items-center gap-x-2 text-[11px] text-slate-400 font-mono tabular-nums whitespace-nowrap overflow-hidden">
-            <span className="text-slate-300 font-medium shrink-0">{ladder.strategyLabel}</span>
+          <div className="h-4 flex items-center gap-x-2 text-[11px] text-[#94A3B8] font-mono tabular-nums whitespace-nowrap overflow-hidden">
+            <span className="text-[#E2E8F0] font-medium shrink-0">{ladder.strategyLabel}</span>
             {symbol && (
               <>
                 <span className="shrink-0" aria-hidden="true">·</span>
@@ -881,44 +663,276 @@ export const ProfitLadder: React.FC<ProfitLadderProps> = React.memo(({
           </div>
         </div>
 
-        {/* Authoritative Live PnL Readout (fixed min-width & locked 2-line height to prevent shift) */}
-        <div className="min-w-[116px] min-h-[38px] flex flex-col justify-center items-end text-right font-mono tabular-nums shrink-0 whitespace-nowrap">
-          <div className={`text-sm font-bold leading-tight transition-colors duration-150 ${ladder.isTradeActive ? getPnlColorClass(liveDualPnl.rawPnlUsd) : 'text-slate-400 font-medium'}`}>
-            {liveDualPnl.inrText}
+        {/* Authoritative Live PnL Readout + Optional Collapse Accordion Button */}
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="min-w-[96px] min-h-[36px] flex flex-col justify-center items-end text-right font-mono tabular-nums shrink-0 whitespace-nowrap">
+            <div className={`text-sm font-bold leading-tight transition-colors duration-150 ${ladder.isTradeActive ? getPnlColorClass(liveDualPnl.rawPnlUsd) : 'text-[#94A3B8] font-medium'}`}>
+              {liveDualPnl.inrText}
+            </div>
+            <div className="h-4 text-[10.5px] text-[#94A3B8] leading-tight whitespace-nowrap">
+              {ladder.isTradeActive
+                ? ladder.isDrawdown
+                  ? `-${ladder.drawdownPct}% to SL`
+                  : ladder.isRunnerActive
+                  ? 'Runner Active'
+                  : `STEP 0${Math.min(4, Math.max(1, ladder.highestStageReached + 1))}/04`
+                : 'Standby'}
+            </div>
           </div>
-          <div className="h-4 text-[10.5px] text-slate-400 leading-tight whitespace-nowrap">
-            {ladder.isTradeActive
-              ? ladder.isDrawdown
-                ? `-${ladder.drawdownPct}% to SL`
-                : ladder.isRunnerActive
-                ? 'Runner Active'
-                : `Stage ${ladder.highestStageReached}/4`
-              : 'Standby'}
-          </div>
+          {collapsibleSteps && (
+            <button
+              type="button"
+              onClick={() => setStepsExpanded(false)}
+              aria-expanded={true}
+              className="min-h-[44px] sm:min-h-0 px-3 py-2 sm:px-2 sm:py-1 rounded-md bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-xs sm:text-[10px] font-mono font-semibold text-[#94A3B8] hover:text-[#38BDF8] inline-flex items-center justify-center gap-1 transition cursor-pointer whitespace-nowrap shrink-0"
+              title="Collapse Profit Ladder to 1-line summary"
+            >
+              <span>Collapse</span>
+              <ChevronUp className="w-3.5 h-3.5 sm:w-3 sm:h-3 shrink-0" />
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Protected Stop-Loss Floor Status Pill (locked single-line height) */}
-      <div className="h-8 min-h-[32px] flex items-center justify-between px-3 rounded-lg bg-slate-950/85 border border-slate-800 text-[11px] font-mono tabular-nums text-emerald-300 min-w-0 whitespace-nowrap overflow-hidden">
+      {/* Protected Stop-Loss Floor Status Pill + Exchange Sync Status (non-blocking) */}
+      <div
+        className={`min-h-[32px] flex flex-wrap items-center justify-between gap-2 px-3 py-1 rounded-lg border border-[#23324B] bg-[#0E1626] text-[11px] font-mono tabular-nums min-w-0 ${
+          stopLossSyncStatus === 'FAILED'
+            ? 'text-[#F87171]'
+            : stopLossSyncStatus === 'SYNCING' || stopLossSyncStatus === 'RETRYING' || stopLossSyncStatus === 'RECONCILING'
+            ? 'text-[#F59E0B]'
+            : isStrictlyBeProtected
+            ? 'text-[#10B981]'
+            : 'text-[#E2E8F0]'
+        }`}
+        data-testid="profit-ladder-sl-sync-strip"
+      >
         <span className="flex items-center gap-1.5 min-w-0 truncate">
-          <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          {stopLossSyncStatus === 'FAILED' ? (
+            <ShieldAlert className="w-3.5 h-3.5 text-[#F87171] shrink-0" />
+          ) : stopLossSyncStatus === 'SYNCING' || stopLossSyncStatus === 'RETRYING' || stopLossSyncStatus === 'RECONCILING' ? (
+            <Clock className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+          ) : isStrictlyBeProtected ? (
+            <ShieldCheck className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+          ) : (
+            <Shield className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+          )}
           <span className="font-bold tracking-wide truncate">{unifiedProtectedSlLabel}</span>
         </span>
-        <span className="text-slate-400 font-semibold shrink-0 ml-2">
-          {ladder.isTradeActive ? `Stage ${ladder.highestStageReached}/4 Locked` : 'Standby'}
-        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          {effectiveIsTradeActive && executionMode === 'LIVE' && (
+            <span
+              className={`px-1.5 py-0.5 rounded bg-[#1B283E] text-[9.5px] font-bold uppercase tracking-wider ${
+                stopLossSyncStatus === 'SYNCED'
+                  ? 'text-[#10B981]'
+                  : stopLossSyncStatus === 'FAILED'
+                  ? 'text-[#F87171]'
+                  : 'text-[#F59E0B]'
+              }`}
+              title={stopLossSyncError || `Exchange protective stop status: ${stopLossSyncStatus}`}
+              data-testid="profit-ladder-sync-badge"
+            >
+              {stopLossSyncStatus}
+            </span>
+          )}
+          <span className="text-[#94A3B8] font-semibold">
+            {ladder.isTradeActive ? `Stage ${ladder.highestStageReached}/4` : 'Standby'}
+          </span>
+        </div>
       </div>
+
+      {/* Intended vs Exchange-Confirmed Stop comparison strip whenever they diverge or sync fails */}
+      {effectiveIsTradeActive &&
+        executionMode === 'LIVE' &&
+        (stopLossSyncStatus !== 'SYNCED' ||
+          (liveExchangeSl !== null &&
+            Math.abs(ladder.intendedStopLoss - liveExchangeSl) >= pairSpec.tickSize * 0.5) ||
+          (intendedStopLossFromServer !== null &&
+            liveExchangeSl !== null &&
+            Math.abs(intendedStopLossFromServer - liveExchangeSl) >= pairSpec.tickSize * 0.5)) && (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg border border-[#23324B] bg-[#060B14] text-[10.5px] font-mono tabular-nums text-[#94A3B8]"
+            data-testid="profit-ladder-intended-vs-confirmed"
+          >
+            <span>
+              Intended SL:{' '}
+              <strong className="text-[#38BDF8]">
+                ${formatLadderPriceValue(ladder.intendedStopLoss, canonicalSymbol)}
+              </strong>
+            </span>
+            <span>
+              Exchange-Confirmed SL:{' '}
+              <strong className={liveExchangeSl ? 'text-[#10B981]' : 'text-[#F59E0B]'}>
+                {liveExchangeSl ? `$${formatLadderPriceValue(liveExchangeSl, canonicalSymbol)}` : 'Unconfirmed'}
+              </strong>
+            </span>
+            {stopLossSyncError && (
+              <span className="text-[#F87171] truncate max-w-full" title={stopLossSyncError}>
+                {stopLossSyncError}
+              </span>
+            )}
+          </div>
+        )}
+
+      {/* Unified Net Profit Engine Breakdown ($15 / $25 / $50 Strategy Priority) */}
+      {ladder.strategyType !== 'OPTIONS' && ladder.netProfitBreakdown && (
+        <div
+          data-testid="profit-ladder-net-breakdown"
+          className="px-3 py-2 rounded-lg border border-[#23324B] bg-[#0E1626] text-[10.5px] font-mono tabular-nums space-y-1"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+            <span>
+              Strategy Target:{' '}
+              <strong className="text-[#10B981]">
+                ${ladder.netProfitBreakdown.selectedTargetUsd.toFixed(2)} NET
+              </strong>{' '}
+              <span className="text-[#64748B]">
+                (@ ${formatLadderPriceValue(ladder.netProfitBreakdown.targetExitPrice, canonicalSymbol)})
+              </span>
+            </span>
+            <span>
+              Gross PnL:{' '}
+              <strong className={ladder.netProfitBreakdown.grossPnlUsd >= 0 ? 'text-[#10B981]' : 'text-[#F87171]'}>
+                {formatSignedUsd(ladder.netProfitBreakdown.grossPnlUsd)}
+              </strong>
+            </span>
+            <span className="text-[#94A3B8]">
+              Fees+GST:{' '}
+              <strong className="text-[#E2E8F0]">
+                -${(
+                  ladder.netProfitBreakdown.entryFeeUsd +
+                  ladder.netProfitBreakdown.estimatedExitFeeUsd +
+                  ladder.netProfitBreakdown.gstUsd
+                ).toFixed(2)}
+              </strong>
+              {' · '}Fund:{' '}
+              <strong className="text-[#E2E8F0]">
+                ${ladder.netProfitBreakdown.fundingUsd.toFixed(2)}
+              </strong>
+              {' · '}Slip:{' '}
+              <strong className="text-[#E2E8F0]">
+                -${ladder.netProfitBreakdown.slippageUsd.toFixed(2)}
+              </strong>
+            </span>
+            <span>
+              Est. Net:{' '}
+              <strong className={ladder.netProfitBreakdown.estimatedNetPnlUsd >= 0 ? 'text-[#10B981]' : 'text-[#F87171]'}>
+                {formatSignedUsd(ladder.netProfitBreakdown.estimatedNetPnlUsd)}
+              </strong>{' '}
+              <span className="text-[#38BDF8]">({ladder.netProfitBreakdown.targetProgressPct}%)</span>
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 pt-1 border-t border-[#23324B] text-[10px] text-[#94A3B8]">
+            <span>
+              Position State: <strong className="text-[#E2E8F0]">100% Full Position ({ladder.lots} cts) — No Partial Exits</strong>
+            </span>
+            <span>
+              Trailing Mechanism:{' '}
+              <strong className="text-[#38BDF8]">
+                {trailingStopOffsetPct > 0
+                  ? `${trailingStopOffsetPct.toFixed(2)}% Offset + ${ladder.isRunnerActive ? '5m EMA9+ATR' : 'Ladder Floors'}`
+                  : ladder.isRunnerActive
+                  ? '5m EMA9+ATR Trailing Stop'
+                  : 'Protected Net Floor SL'}
+              </strong>
+            </span>
+            <span>
+              Exit Condition: <strong className="text-[#E2E8F0]">Strategy Target / Trailing SL / Kill Switch</strong>
+            </span>
+          </div>
+
+          {/* Trailing Stop Offset % Input (Synchronized with Profit Ladder Floors) */}
+          <div
+            data-testid="profit-ladder-trailing-offset-bar"
+            className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[#23324B] text-[10px]"
+          >
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <label
+                htmlFor="profit-ladder-trailing-offset-input"
+                className="text-[#94A3B8] font-semibold whitespace-nowrap"
+              >
+                Trailing Stop Offset %
+              </label>
+              <div className="inline-flex items-center rounded border border-[#23324B] bg-[#060B14] focus-within:border-[#38BDF8] px-1.5 py-0.5">
+                <input
+                  id="profit-ladder-trailing-offset-input"
+                  data-testid="trailing-stop-offset-pct-input"
+                  type="number"
+                  min={0}
+                  max={5}
+                  step={0.05}
+                  value={offsetDraft}
+                  onFocus={() => setIsEditingOffset(true)}
+                  onChange={(e) => setOffsetDraft(e.target.value)}
+                  onBlur={(e) => commitOffsetDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  aria-label="Trailing stop offset percentage"
+                  className="w-12 bg-transparent text-[10.5px] font-bold text-[#E2E8F0] focus:outline-none tabular-nums text-right"
+                />
+                <span className="text-[#64748B] font-bold ml-0.5">%</span>
+              </div>
+              <div className="flex items-center gap-1">
+                {TRAILING_STOP_OFFSET_PRESETS.map((preset) => {
+                  const selected = Math.abs(trailingStopOffsetPct - preset) < 0.005;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => {
+                        setOffsetDraft(preset > 0 ? preset.toFixed(2) : '0');
+                        setIsEditingOffset(false);
+                        void setTrailingStopOffsetPct(preset);
+                      }}
+                      className={`px-1.5 py-0.5 rounded font-bold border transition cursor-pointer ${
+                        selected
+                          ? 'bg-[#38BDF8] border-[#38BDF8] text-[#082F49]'
+                          : 'bg-[#141E30] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0]'
+                      }`}
+                    >
+                      {preset === 0 ? 'Off' : `${preset.toFixed(2)}%`}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <span className="text-[#94A3B8] font-mono tabular-nums truncate">
+              {trailingStopOffsetPct <= 0 ? (
+                <span>Ladder Floors Only (Offset Off)</span>
+              ) : effectiveIsTradeActive ? (
+                ladder.pctTrailActive && ladder.pctTrailCandidate ? (
+                  <span className="text-[#10B981] font-semibold">
+                    Sync Lock: ${formatLadderPriceValue(ladder.intendedStopLoss, canonicalSymbol)} (Trail ${formatLadderPriceValue(ladder.pctTrailCandidate, canonicalSymbol)})
+                  </span>
+                ) : (
+                  <span className="text-[#38BDF8]">
+                    Arms past BE+Fees (${formatLadderPriceValue(ladder.feeBufferedBePrice, canonicalSymbol)})
+                  </span>
+                )
+              ) : (
+                <span className="text-[#38BDF8]">
+                  Active @ {trailingStopOffsetPct.toFixed(2)}% behind mark (BE+Fees guarded)
+                </span>
+              )}
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Auto-Hedge Shield Telemetry Strip (live drawdown progress + quick presets) */}
       {ladder.autoHedgeArmed && (
         <div
           data-testid="auto-hedge-telemetry"
-          className={`flex flex-col gap-1.5 px-3 py-1.5 rounded-lg border text-[11px] font-mono tabular-nums min-w-0 transition-colors duration-150 ${
+          className={`flex flex-col gap-1.5 px-3 py-1.5 rounded-lg border border-[#23324B] bg-[#0E1626] text-[11px] font-mono tabular-nums min-w-0 transition-colors duration-150 ${
             ladder.hedgeFiring || ladder.hedgeStatus?.includes('HEDGED') || ladder.hedgeStatus?.includes('REDUCE-ONLY')
-              ? 'bg-amber-950/45 border-amber-500/80 text-amber-200'
+              ? 'text-[#F59E0B]'
               : ladder.hedgeStatus?.includes('UNWOUND')
-              ? 'bg-emerald-950/40 border-emerald-600/70 text-emerald-300'
-              : 'bg-slate-950/85 border-slate-800 text-cyan-300'
+              ? 'text-[#10B981]'
+              : 'text-[#38BDF8]'
           }`}
         >
           <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
@@ -926,44 +940,64 @@ export const ProfitLadder: React.FC<ProfitLadderProps> = React.memo(({
               <Shield
                 className={`w-3.5 h-3.5 shrink-0 ${
                   ladder.hedgeFiring || ladder.hedgeStatus?.includes('HEDGED')
-                    ? 'text-amber-400'
+                    ? 'text-[#F59E0B]'
                     : ladder.hedgeStatus?.includes('UNWOUND')
-                    ? 'text-emerald-400'
-                    : 'text-cyan-400'
+                    ? 'text-[#10B981]'
+                    : 'text-[#38BDF8]'
                 }`}
               />
               <span className="font-bold tracking-wide truncate">
                 AUTO-HEDGE SHIELD · Current:{' '}
-                <span className={(ladder.currentDrawdownR ?? 0) < 0 ? 'text-rose-300' : 'text-emerald-300'}>
+                <span className={(ladder.currentDrawdownR ?? 0) < 0 ? 'text-[#F87171]' : 'text-[#10B981]'}>
                   {(ladder.currentDrawdownR ?? 0) >= 0 ? '+' : ''}
                   {(ladder.currentDrawdownR ?? 0).toFixed(2)}R
                 </span>{' '}
-                / Trigger: <span className="text-white">{autoHedgeTriggerR.toFixed(2)}R</span>
+                / Trigger: <span className="text-[#E2E8F0]">{effectiveAutoHedgeTriggerR.toFixed(2)}R</span>
+                {isMicro15Strategy && (
+                  <span className="ml-1 text-[9.5px] text-[#F59E0B] font-semibold">($15 Floor &le; -0.65R)</span>
+                )}
                 {ladder.hedgeFiring ? (
-                  <span className="text-amber-300 font-extrabold"> → FIRING</span>
+                  <span className="text-[#F59E0B] font-extrabold"> → FIRING</span>
                 ) : ladder.hedgeStatus && ladder.hedgeStatus !== 'STANDBY' && ladder.hedgeStatus !== 'OFF' ? (
-                  <span className="text-amber-300"> · {ladder.hedgeStatus}</span>
+                  <span className="text-[#F59E0B]"> · {ladder.hedgeStatus}</span>
                 ) : null}
               </span>
             </span>
-            <span className="text-slate-400 font-semibold shrink-0 text-[10px]">
-              @ <span className="text-slate-100 font-bold">${formatLadderPriceValue(ladder.hedgeTriggerPrice ?? 0, canonicalSymbol)}</span>
+            <span className="text-[#94A3B8] font-semibold shrink-0 text-[10px]">
+              @ <span className="text-[#E2E8F0] font-bold">${formatLadderPriceValue(ladder.hedgeTriggerPrice ?? 0, canonicalSymbol)}</span>
             </span>
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5 border-t border-slate-800/70 text-[10px]">
-            <span className="text-slate-400">Trigger Preset (Bypasses Entry Gates · 0-Margin Fallback):</span>
+          <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5 border-t border-[#23324B] text-[10px]">
+            <span className="text-[#94A3B8]">
+              {isMicro15Strategy
+                ? 'Trigger Preset ($15 Target Floor: -0.65R min · avoids FVG CE noise):'
+                : 'Trigger Preset (Bypasses Entry Gates · 0-Margin Fallback):'}
+            </span>
             <div className="flex items-center gap-1">
               {AUTO_HEDGE_TRIGGER_PRESETS.map((preset) => {
-                const isSelected = Math.abs(autoHedgeTriggerR - preset) < 0.005;
+                const isBlockedForMicro15 =
+                  isMicro15Strategy && preset > MICRO_15_RISK_RULES.minAutoHedgeTriggerR + 0.001;
+                const isSelected = Math.abs(effectiveAutoHedgeTriggerR - preset) < 0.005;
                 return (
                   <button
                     key={preset}
                     type="button"
-                    onClick={() => void setAutoHedgeTriggerR(preset)}
-                    className={`px-1.5 py-0.5 rounded font-bold border transition cursor-pointer ${
-                      isSelected
-                        ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200'
-                        : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                    disabled={isBlockedForMicro15}
+                    title={
+                      isBlockedForMicro15
+                        ? 'Disabled on $15 Target: minimum Auto-Hedge trigger is floored at -0.65R'
+                        : `Set Auto-Hedge trigger to ${preset.toFixed(2)}R`
+                    }
+                    onClick={() => {
+                      if (isBlockedForMicro15) return;
+                      void setAutoHedgeTriggerR(preset);
+                    }}
+                    className={`px-1.5 py-0.5 rounded font-bold border transition ${
+                      isBlockedForMicro15
+                        ? 'bg-[#060B14] border-[#23324B] text-[#64748B] cursor-not-allowed line-through'
+                        : isSelected
+                        ? 'bg-[#38BDF8] border-[#38BDF8] text-[#082F49] cursor-pointer'
+                        : 'bg-[#141E30] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0] cursor-pointer'
                     }`}
                   >
                     {preset.toFixed(2)}R
@@ -978,63 +1012,103 @@ export const ProfitLadder: React.FC<ProfitLadderProps> = React.memo(({
       {/* ═══════════════════════════════════════════════════════════
           MONOTONIC CONTINUUM BAR: SL → ENTRY → TP1 → TP2 → TP3 → RUNNER
           ═══════════════════════════════════════════════════════════ */}
-      <div className="space-y-1.5 min-w-0">
-        <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 text-[10px] font-mono tabular-nums">
+      <div className="space-y-2 min-w-0">
+        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2 text-[10.5px] font-mono tabular-nums">
           <div className="min-w-0">
-            <div className="text-rose-400 font-semibold">
-              {ladder.isRunnerActive ? 'Trail SL' : 'Active SL'}
-            </div>
-            <div className="text-slate-200 font-bold truncate">
-              ${formatLadderPriceValue(unifiedDisplaySl, canonicalSymbol)}
-            </div>
-          </div>
-          <div className="min-w-0">
-            <div className="text-slate-400 font-semibold">Entry</div>
-            <div className="text-slate-100 font-bold truncate">
+            <div className="text-[#94A3B8] font-semibold">Entry</div>
+            <div className="text-[#E2E8F0] font-bold truncate">
               ${formatLadderPriceValue(ladder.entryPrice, canonicalSymbol)}
             </div>
           </div>
           <div className="min-w-0">
-            <div className="text-cyan-300 font-semibold">
-              {ladder.strategyType === 'OPTIONS' ? 'TP1 (25%)' : 'TP1 (50%)'}
-            </div>
-            <div className="text-slate-200 font-bold truncate">
-              ${formatLadderPriceValue(ladder.tp1, canonicalSymbol)}
-            </div>
-          </div>
-          <div className="min-w-0">
-            <div className="text-teal-300 font-semibold">
-              {ladder.strategyType === 'OPTIONS' ? 'TP2 (50%)' : 'TP2 (75%)'}
-            </div>
-            <div className="text-slate-200 font-bold truncate">
-              ${formatLadderPriceValue(ladder.tp2, canonicalSymbol)}
+            <div className="text-[#F87171] font-semibold">Initial SL</div>
+            <div
+              className="text-[#E2E8F0] font-bold truncate"
+              title={`Immutable Initial SL (1R = $${formatLadderPriceValue(ladder.initialRiskDistance, canonicalSymbol)})`}
+            >
+              ${formatLadderPriceValue(ladder.initialStopLoss, canonicalSymbol)}
             </div>
           </div>
           <div className="min-w-0">
-            <div className="text-emerald-300 font-semibold">
-              {ladder.strategyType === 'OPTIONS' ? 'TP3 (70%)' : 'TP3 (100%)'}
+            <div className="flex items-center gap-1 font-semibold">
+              <span className={isStrictlyBeProtected ? 'text-[#10B981]' : 'text-[#F87171]'}>
+                {ladder.isRunnerActive ? 'Trail SL' : 'Active SL'}
+              </span>
+              {effectiveIsTradeActive && executionMode === 'LIVE' && (
+                <span
+                  className={`text-[9px] font-bold px-1 rounded bg-[#1B283E] ${
+                    stopLossSyncStatus === 'FAILED'
+                      ? 'text-[#F87171]'
+                      : stopLossSyncStatus === 'SYNCED' && liveExchangeSl && liveExchangeSl > 0
+                      ? isStrictlyBeProtected
+                        ? 'text-[#10B981]'
+                        : 'text-[#38BDF8]'
+                      : 'text-[#F59E0B]'
+                  }`}
+                  title={
+                    liveExchangeSl && liveExchangeSl > 0
+                      ? `Exchange-confirmed Delta India stop: $${formatLadderPriceValue(liveExchangeSl, canonicalSymbol)} (${stopLossSyncStatus})`
+                      : `Protective stop status: ${stopLossSyncStatus}`
+                  }
+                >
+                  {stopLossSyncStatus === 'SYNCED' && liveExchangeSl && liveExchangeSl > 0
+                    ? isStrictlyBeProtected
+                      ? 'SYNCED · BE+'
+                      : 'SYNCED'
+                    : stopLossSyncStatus}
+                </span>
+              )}
             </div>
-            <div className="text-slate-200 font-bold truncate">
-              ${formatLadderPriceValue(ladder.tp3, canonicalSymbol)}
+            <div
+              className={`font-bold truncate ${isStrictlyBeProtected ? 'text-[#10B981]' : 'text-[#E2E8F0]'}`}
+              title={
+                effectiveIsTradeActive && executionMode === 'LIVE' && liveExchangeSl
+                  ? `Exchange-confirmed stop: $${formatLadderPriceValue(liveExchangeSl, canonicalSymbol)}`
+                  : `Active Protective SL: $${formatLadderPriceValue(unifiedDisplaySl, canonicalSymbol)}`
+              }
+            >
+              {effectiveIsTradeActive && executionMode === 'LIVE' && liveExchangeSl && liveExchangeSl > 0
+                ? `$${formatLadderPriceValue(liveExchangeSl, canonicalSymbol)}`
+                : `$${formatLadderPriceValue(unifiedDisplaySl, canonicalSymbol)}`}
+            </div>
+          </div>
+          <div className="min-w-0">
+            <div className="text-[#38BDF8] font-semibold">
+              {ladder.strategyType === 'OPTIONS'
+                ? 'TP1 (25%)'
+                : 'Strategy Net Target'}
+            </div>
+            <div className="text-[#E2E8F0] font-bold truncate">
+              ${formatLadderPriceValue(ladder.targetExitPrice || ladder.tp3, canonicalSymbol)}
+            </div>
+          </div>
+          <div className="min-w-0">
+            <div className="text-[#10B981] font-semibold">
+              {ladder.strategyType === 'OPTIONS'
+                ? 'TP2 (50%)'
+                : 'Protected Floor'}
+            </div>
+            <div className="text-[#E2E8F0] font-bold truncate">
+              ${formatLadderPriceValue(ladder.protectedProfitFloorPrice, canonicalSymbol)}
             </div>
           </div>
           <div className="min-w-0 sm:text-right">
-            <div className="text-emerald-400 font-semibold">
-              {ladder.strategyType === 'OPTIONS' ? 'TP4 (85%)' : 'STEP 04 RUNNER'}
-            </div>
-            <div className="text-slate-100 font-bold truncate">
+            <div className="text-[#34D399] font-semibold">
               {ladder.strategyType === 'OPTIONS'
-                ? `$${formatLadderPriceValue(ladder.tp4, canonicalSymbol)}`
-                : '9 EMA Trail'}
+                ? 'TP3 (70%)'
+                : '100% Full Position'}
+            </div>
+            <div className="text-[#E2E8F0] font-bold truncate">
+              {ladder.lots} cts (Full Hold)
             </div>
           </div>
         </div>
 
         {/* 60fps Track */}
-        <div className="relative h-2.5 w-full rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
+        <div className="relative h-2.5 w-full rounded-full bg-[#060B14] border border-[#23324B] overflow-hidden">
           {/* Entry Anchor Line at 25% */}
           <div
-            className="absolute top-0 bottom-0 w-px bg-slate-500/70 z-10"
+            className="absolute top-0 bottom-0 w-px bg-[#64748B] z-10"
             style={{ left: `${entryAnchorPct}%` }}
             aria-hidden="true"
           />
@@ -1052,7 +1126,7 @@ export const ProfitLadder: React.FC<ProfitLadderProps> = React.memo(({
           )}
           {/* Live Mark Pointer */}
           <div
-            className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full border border-slate-950 z-20"
+            className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full border border-[#060B14] z-20"
             style={{
               left: `${markerLeftPct}%`,
               backgroundColor: ladder.isTradeActive ? ladder.overallPalette.solid : '#94A3B8',
@@ -1062,59 +1136,214 @@ export const ProfitLadder: React.FC<ProfitLadderProps> = React.memo(({
           />
         </div>
 
-        <div className="min-h-[18px] flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-slate-400 whitespace-nowrap overflow-hidden">
+        <div className="min-h-[18px] flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10.5px] font-mono tabular-nums text-[#94A3B8]">
           <span className="shrink-0">
             Mark:{' '}
-            <strong className="text-slate-100">
+            <strong className="text-[#E2E8F0]">
               ${formatLadderPriceValue(ladder.markPrice, canonicalSymbol)}
             </strong>
           </span>
-          <span className="truncate">
-            1R Distance:{' '}
-            <strong className="text-slate-200">
-              ${formatLadderPriceValue(ladder.riskDistance, canonicalSymbol)}
+          <span className="shrink-0">
+            1R:{' '}
+            <strong className="text-[#E2E8F0]">
+              ${formatLadderPriceValue(ladder.initialRiskDistance, canonicalSymbol)}
             </strong>
-            {netBreakevenPrice &&
-            netBreakevenPrice > 0 &&
-            ladder.entryPrice > 0 &&
-            netBreakevenPrice / ladder.entryPrice >= 0.5 &&
-            netBreakevenPrice / ladder.entryPrice <= 2.0 ? (
-              <span>
-                {' '}· Net BE: <strong className="text-slate-200">${formatLadderPriceValue(netBreakevenPrice, canonicalSymbol)}</strong>
-              </span>
-            ) : null}
           </span>
-          <span className="inline-flex items-center gap-1 text-slate-300 shrink-0">
-            <ShieldCheck className="w-3 h-3 text-emerald-400 shrink-0" />
-            <span>
-              {ladder.isTradeActive
-                ? ladder.isDrawdown
-                  ? 'Stop-Loss Guard Active'
-                  : ladder.isRunnerActive
-                  ? 'Hybrid Runner · 9 EMA Trail Active'
-                  : 'Hybrid Runner Ladder Armed'
-                : 'Awaiting Open Position'}
-            </span>
+          <span className="shrink-0">
+            Stage:{' '}
+            <strong className="text-[#38BDF8]">{ladder.currentStageLabel}</strong>
+          </span>
+          <span
+            className="shrink-0"
+            title="Estimated P&L at current protective stop price (subject to market execution slippage — not guaranteed)"
+          >
+            Est. Stop Level P&amp;L:{' '}
+            <strong className={ladder.protectedProfitFloorUsd >= 0 ? 'text-[#10B981]' : 'text-[#F87171]'}>
+              ${formatLadderPriceValue(ladder.protectedProfitFloorPrice, canonicalSymbol)} (
+              {formatSignedUsd(ladder.protectedProfitFloorUsd)} ·{' '}
+              {ladder.protectedProfitFloorR >= 0 ? '+' : ''}
+              {ladder.protectedProfitFloorR.toFixed(2)}R)
+            </strong>
           </span>
         </div>
       </div>
 
       {/* ═══════════════════════════════════════════════════════════
-          4-STAGE PROGRESS CARDS (COMPACT 2x2 GRID)
+          EARLY +1.0R BREAKEVEN LOCK MILESTONE (ABOVE STEP 01 · TP1)
           ═══════════════════════════════════════════════════════════ */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 min-w-0">
-        {ladder.steps.map((step) => (
-          <LadderStepCard
-            key={step.stepNumber}
-            step={step}
-            strategyType={ladder.strategyType}
-            currencyPrefix={currencyPrefix}
-            isTradeActive={ladder.isTradeActive}
-            elapsedSeconds={elapsedSeconds}
-            symbol={canonicalSymbol}
-          />
-        ))}
-      </div>
+      {!compactGrid && ladder.strategyType !== 'OPTIONS' && (
+        <div
+          data-testid="profit-ladder-be-lock-1r"
+          className="rounded-lg border border-[#23324B] bg-[#0E1626] px-3 py-2 flex flex-col gap-1.5 min-w-0 transition-colors duration-150"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0 text-[11px] font-mono tabular-nums">
+            <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
+              {ladder.earlyBeStatus === 'COMPLETED' ? (
+                <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+              ) : ladder.earlyBeStatus === 'SYNCING_SL' ? (
+                <Clock className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+              ) : (
+                <Shield className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+              )}
+              <span className="font-bold text-[#E2E8F0] whitespace-nowrap shrink-0">
+                STEP 01 — FEE-BUFFERED BE / ARM (+1.0R)
+              </span>
+              <span className="text-[#64748B] shrink-0" aria-hidden="true">·</span>
+              <span className="text-[#E2E8F0] truncate">
+                Trigger{' '}
+                <strong className="text-[#38BDF8]">
+                  ${formatLadderPriceValue(ladder.oneRPrice, canonicalSymbol)}
+                </strong>
+                {' '}→ Dynamic BE+Fees{' '}
+                <strong className="text-[#10B981]">
+                  ${formatLadderPriceValue(ladder.feeBufferedBePrice, canonicalSymbol)}
+                </strong>{' '}
+                <span className="text-[#94A3B8]">
+                  ({ladder.breakevenBreakdown.totalBufferPct.toFixed(2)}%)
+                </span>
+              </span>
+            </div>
+
+            <div
+              className={`flex items-center gap-1 text-[10px] font-bold whitespace-nowrap shrink-0 ${
+                ladder.earlyBeStatus === 'COMPLETED'
+                  ? 'text-[#10B981]'
+                  : ladder.earlyBeStatus === 'SYNCING_SL'
+                  ? 'text-[#F59E0B]'
+                  : ladder.earlyBeStatus === 'ACTIVE'
+                  ? 'text-[#38BDF8]'
+                  : 'text-[#94A3B8]'
+              }`}
+            >
+              {ladder.earlyBeStatus === 'COMPLETED' ? (
+                <>
+                  <CheckCircle2 className="w-3 h-3 shrink-0" />
+                  <span>COMPLETED</span>
+                </>
+              ) : ladder.earlyBeStatus === 'SYNCING_SL' ? (
+                <>
+                  <Clock className="w-3 h-3 shrink-0" />
+                  <span>SYNCING EXCH SL</span>
+                </>
+              ) : ladder.earlyBeStatus === 'ACTIVE' ? (
+                <span>ACTIVE · {ladder.earlyBeProgressPct}%</span>
+              ) : (
+                <>
+                  <Lock className="w-3 h-3 shrink-0" />
+                  <span>LOCKED</span>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="flex-1 h-1.5 rounded-full bg-[#060B14] border border-[#23324B] overflow-hidden">
+              <div
+                className="h-full rounded-full"
+                style={{
+                  width: `${ladder.earlyBeStatus === 'COMPLETED' ? 100 : ladder.earlyBeProgressPct}%`,
+                  background:
+                    ladder.earlyBeStatus === 'COMPLETED'
+                      ? 'linear-gradient(90deg, #059669 0%, #10B981 100%)'
+                      : ladder.earlyBeStatus === 'SYNCING_SL'
+                      ? 'linear-gradient(90deg, #D97706 0%, #F59E0B 100%)'
+                      : 'linear-gradient(90deg, #0284C7 0%, #38BDF8 100%)',
+                  transition: 'width 150ms linear',
+                }}
+              />
+            </div>
+            <span className="text-[10px] font-mono text-[#94A3B8] whitespace-nowrap shrink-0">
+              {ladder.earlyBeStatus === 'COMPLETED'
+                ? '100% Open · BE+Fees Verified'
+                : ladder.earlyBeStatus === 'SYNCING_SL'
+                ? 'Awaiting Bracket SL Confirm'
+                : '100% Open for TP1 (+1.5R)'}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════
+          STEP 01–04 + RUNNER PROGRESS CARDS (2-COLUMN SUB-GRID)
+          ═══════════════════════════════════════════════════════════ */}
+      {compactGrid ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+          {ladder.strategyType !== 'OPTIONS' && (
+            <div
+              data-testid="profit-ladder-be-lock-1r"
+              className="sm:col-span-2 rounded-lg border border-[#23324B] bg-[#0E1626] px-2.5 py-2 flex flex-col gap-1 min-w-0 transition-colors duration-150"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0 text-[10.5px] font-mono tabular-nums">
+                <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
+                  {ladder.earlyBeStatus === 'COMPLETED' ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+                  ) : ladder.earlyBeStatus === 'SYNCING_SL' ? (
+                    <Clock className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+                  ) : (
+                    <Shield className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                  )}
+                  <span className="font-bold text-[#E2E8F0] whitespace-nowrap shrink-0">
+                    STEP 01 · +1.0R BE+FEES
+                  </span>
+                  <span className="text-[#64748B] shrink-0" aria-hidden="true">·</span>
+                  <span className="text-[#E2E8F0] truncate">
+                    <strong className="text-[#38BDF8]">${formatLadderPriceValue(ladder.oneRPrice, canonicalSymbol)}</strong>
+                    {' '}→ <strong className="text-[#10B981]">${formatLadderPriceValue(ladder.feeBufferedBePrice, canonicalSymbol)}</strong>
+                  </span>
+                </div>
+                <span className={`text-[10px] font-bold shrink-0 ${ladder.earlyBeStatus === 'COMPLETED' ? 'text-[#10B981]' : ladder.earlyBeStatus === 'SYNCING_SL' ? 'text-[#F59E0B]' : ladder.earlyBeStatus === 'ACTIVE' ? 'text-[#38BDF8]' : 'text-[#94A3B8]'}`}>
+                  {ladder.earlyBeStatus === 'COMPLETED' ? 'COMPLETED' : ladder.earlyBeStatus === 'SYNCING_SL' ? 'SYNCING' : ladder.earlyBeStatus === 'ACTIVE' ? `${ladder.earlyBeProgressPct}%` : 'LOCKED'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="flex-1 h-1.5 rounded-full bg-[#060B14] border border-[#23324B] overflow-hidden">
+                  <div
+                    className="h-full rounded-full"
+                    style={{
+                      width: `${ladder.earlyBeStatus === 'COMPLETED' ? 100 : ladder.earlyBeProgressPct}%`,
+                      background:
+                        ladder.earlyBeStatus === 'COMPLETED'
+                          ? 'linear-gradient(90deg, #059669 0%, #10B981 100%)'
+                          : ladder.earlyBeStatus === 'SYNCING_SL'
+                          ? 'linear-gradient(90deg, #D97706 0%, #F59E0B 100%)'
+                          : 'linear-gradient(90deg, #0284C7 0%, #38BDF8 100%)',
+                    }}
+                  />
+                </div>
+                <span className="text-[9.5px] font-mono text-[#94A3B8] whitespace-nowrap shrink-0">
+                  {ladder.breakevenBreakdown.totalBufferPct.toFixed(2)}% buf
+                </span>
+              </div>
+            </div>
+          )}
+          {ladder.steps.map((step) => (
+            <LadderStepCard
+              key={step.stepNumber}
+              step={step}
+              strategyType={ladder.strategyType}
+              currencyPrefix={currencyPrefix}
+              isTradeActive={ladder.isTradeActive}
+              elapsedSeconds={elapsedSeconds}
+              symbol={canonicalSymbol}
+              compactGrid
+            />
+          ))}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 min-w-0">
+          {ladder.steps.map((step) => (
+            <LadderStepCard
+              key={step.stepNumber}
+              step={step}
+              strategyType={ladder.strategyType}
+              currencyPrefix={currencyPrefix}
+              isTradeActive={ladder.isTradeActive}
+              elapsedSeconds={elapsedSeconds}
+              symbol={canonicalSymbol}
+            />
+          ))}
+        </div>
+      )}
     </section>
   );
 });

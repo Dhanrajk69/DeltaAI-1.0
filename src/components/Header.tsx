@@ -1,8 +1,10 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { createPortal } from 'react-dom';
-import { TradingMode, NewsSentimentRadarData, Position, PortfolioData, AiTradeCardData } from '../types';
+import { TradingMode, NewsSentimentRadarData, Position, PortfolioData, AiTradeCardData, UpcomingHighImpactEvent } from '../types';
 import { NewsSentimentRadarPill } from './NewsSentimentRadarPill';
 import { HeaderWallet } from './HeaderWallet';
+import { PortalPopover } from './PortalPopover';
+import { PerpetualPairSelector } from './PerpetualPairSelector';
+import { PWAInstallButton } from './PWAInstallButton';
 import { 
   Bell, 
   Flame, 
@@ -11,6 +13,8 @@ import {
   AlertTriangle, 
   Menu,
   ChevronRight,
+  ChevronDown,
+  Check,
   PanelLeftClose,
   PanelLeftOpen,
   Smartphone,
@@ -20,12 +24,17 @@ import {
   Wallet,
   Minimize2,
   Maximize2,
+  Sparkles,
+  Radio,
 } from 'lucide-react';
 import { WsConnectionStatus } from '../hooks/useDeltaWebSocket';
 import { usePortfolio } from '../context/PortfolioContext';
 import { useLayoutPriority } from '../context/LayoutPriorityContext';
 import { useGlobalTrading, normalizePairKey } from '../context/GlobalTradingContext';
 import { getPnlSentiment } from '../utils/formatters';
+import { useBrandLogo } from '../utils/brandLogo';
+import { triggerGlobalCandleCacheReset } from '../utils/candleHistory';
+import { clearDailyAnchorCandleCaches } from '../utils/dailyAnchorUtils';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -75,6 +84,11 @@ interface HeaderProps {
   onRefreshWallet?: () => Promise<any> | void;
   onTopUpPaperWallet?: (amountUsd: number, mode?: 'ADD' | 'RESET') => void;
   onSelectBulletin?: (tradeSetup: AiTradeCardData, levelType?: string) => void;
+  onOpenCopilot?: () => void;
+  isCopilotOpen?: boolean;
+  isLivePulseOpen?: boolean;
+  onToggleLivePulse?: () => void;
+  upcomingHighImpactEvent?: UpcomingHighImpactEvent | null;
 }
 
 export const Header: React.FC<HeaderProps> = React.memo(({
@@ -112,16 +126,16 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   portfolio,
   onRefreshWallet,
   onTopUpPaperWallet,
+  onOpenCopilot,
+  isCopilotOpen = false,
+  isLivePulseOpen = false,
+  onToggleLivePulse,
+  upcomingHighImpactEvent = null,
 }) => {
   const [showLiveLockedTooltip, setShowLiveLockedTooltip] = useState<boolean>(false);
-  const [liveLockedCoords, setLiveLockedCoords] = useState<{ top: number; right: number }>({ top: 58, right: 16 });
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isPwaInstalled, setIsPwaInstalled] = useState<boolean>(false);
   const [showInstallPopover, setShowInstallPopover] = useState<boolean>(false);
-  const [installPopoverCoords, setInstallPopoverCoords] = useState<{ top: number; right: number }>({
-    top: 58,
-    right: 16,
-  });
   const installButtonRef = useRef<HTMLButtonElement | null>(null);
   const {
     layoutMode,
@@ -130,40 +144,39 @@ export const Header: React.FC<HeaderProps> = React.memo(({
     toggleCompactExpanded,
   } = useLayoutPriority();
   const { autoPilotByPair } = useGlobalTrading();
-  const installPopoverRef = useRef<HTMLDivElement | null>(null);
   const liveModeButtonRef = useRef<HTMLButtonElement | null>(null);
   const liveTooltipTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [isMobileSyncing, setIsMobileSyncing] = useState<boolean>(false);
-
-  const updateInstallPopoverCoords = useCallback(() => {
-    if (!installButtonRef.current || typeof window === 'undefined') return;
-    const rect = installButtonRef.current.getBoundingClientRect();
-    const top = rect.bottom + 8;
-    const right = Math.max(12, window.innerWidth - rect.right);
-    setInstallPopoverCoords({ top, right });
-  }, []);
-
-  const updateLiveLockedCoords = useCallback(() => {
-    if (!liveModeButtonRef.current || typeof window === 'undefined') return;
-    const rect = liveModeButtonRef.current.getBoundingClientRect();
-    const top = rect.bottom + 8;
-    const right = Math.max(12, window.innerWidth - rect.right);
-    setLiveLockedCoords({ top, right });
-  }, []);
+  const { logoSrc, isCustomLogo } = useBrandLogo();
+  const [mobileLogoError, setMobileLogoError] = useState<boolean>(false);
 
   useEffect(() => {
+    setMobileLogoError(false);
+  }, [logoSrc]);
+
+  const updateLiveLockedCoords = useCallback(() => {}, []);
+
+  useEffect(() => {
+    const win = window as Window & { __deltaAiDeferredInstallPrompt?: BeforeInstallPromptEvent | null };
     const isStandalone =
       window.matchMedia('(display-mode: standalone)').matches ||
       (window.navigator as unknown as { standalone?: boolean }).standalone === true;
     setIsPwaInstalled(isStandalone);
 
+    if (win.__deltaAiDeferredInstallPrompt) {
+      setDeferredPrompt(win.__deltaAiDeferredInstallPrompt);
+    }
+
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
+      const promptEvent = e as BeforeInstallPromptEvent;
+      win.__deltaAiDeferredInstallPrompt = promptEvent;
+      setDeferredPrompt(promptEvent);
     };
 
     const handleAppInstalled = () => {
       setIsPwaInstalled(true);
+      win.__deltaAiDeferredInstallPrompt = null;
       setDeferredPrompt(null);
       setShowInstallPopover(false);
     };
@@ -178,60 +191,36 @@ export const Header: React.FC<HeaderProps> = React.memo(({
     };
   }, []);
 
-  useEffect(() => {
-    if (!showInstallPopover) return;
-    updateInstallPopoverCoords();
-
-    const handleClickOutside = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (
-        installPopoverRef.current &&
-        !installPopoverRef.current.contains(target) &&
-        installButtonRef.current &&
-        !installButtonRef.current.contains(target)
-      ) {
-        setShowInstallPopover(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setShowInstallPopover(false);
-    };
-    const handleReposition = () => updateInstallPopoverCoords();
-
-    document.addEventListener('mousedown', handleClickOutside);
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('resize', handleReposition);
-    window.addEventListener('scroll', handleReposition, true);
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('resize', handleReposition);
-      window.removeEventListener('scroll', handleReposition, true);
-    };
-  }, [showInstallPopover, updateInstallPopoverCoords]);
-
   const handleInstallAppClick = async () => {
-    if (deferredPrompt) {
+    const win = window as Window & { __deltaAiDeferredInstallPrompt?: BeforeInstallPromptEvent | null };
+    const activePrompt = deferredPrompt || win.__deltaAiDeferredInstallPrompt;
+    if (activePrompt) {
       try {
-        await deferredPrompt.prompt();
-        const { outcome } = await deferredPrompt.userChoice;
+        await activePrompt.prompt();
+        const { outcome } = await activePrompt.userChoice;
+        win.__deltaAiDeferredInstallPrompt = null;
+        setDeferredPrompt(null);
         if (outcome === 'accepted') {
           setIsPwaInstalled(true);
-          setDeferredPrompt(null);
           setShowInstallPopover(false);
         }
         return;
       } catch {
-        // Fall back to popover if prompt cannot run in iframe
+        // Fall back to guided install popover if prompt cannot run in an embedded iframe
       }
     }
-    updateInstallPopoverCoords();
     setShowInstallPopover((prev) => !prev);
   };
 
   const {
     totalPortfolioNetPnlInr,
     totalPortfolioNetPnlUsd,
+    totalPortfolioUnrealizedPnlUsd,
+    todayReconciledRealizedUsd,
+    todayReconciledFillsCount,
+    todayReconciledWins,
+    todayReconciledLosses,
+    todayReconciledDateKey,
     totalEquity: ctxTotalEquity,
     syncNow: ctxSyncNow,
     isSyncingLive: ctxIsSyncingLive,
@@ -248,6 +237,8 @@ export const Header: React.FC<HeaderProps> = React.memo(({
     if (isMobileSyncing || ctxIsSyncingLive) return;
     setIsMobileSyncing(true);
     try {
+      clearDailyAnchorCandleCaches();
+      triggerGlobalCandleCacheReset('header-sync');
       if (onRefreshWallet) {
         await onRefreshWallet();
       } else if (ctxSyncNow) {
@@ -261,10 +252,10 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   // Ambient Volatility Regime
   const volRegime = useMemo(() => {
     const v = maxVolatilityPct || 0;
-    if (v <= 2.2) return { label: 'CALM', color: 'text-emerald-400', border: 'border-emerald-800/60', bg: 'bg-emerald-950/40' };
-    if (v <= 3.8) return { label: 'NORMAL', color: 'text-cyan-300', border: 'border-cyan-800/60', bg: 'bg-cyan-950/40' };
-    if (v <= 5.5) return { label: 'ACTIVE', color: 'text-amber-300', border: 'border-amber-800/60', bg: 'bg-amber-950/40' };
-    return { label: 'EXPANDED', color: 'text-rose-300', border: 'border-rose-800/60', bg: 'bg-rose-950/40' };
+    if (v <= 2.2) return { label: 'CALM', color: 'text-[#10B981]', border: 'border-[#23324B]', bg: 'bg-[#0E1626]' };
+    if (v <= 3.8) return { label: 'NORMAL', color: 'text-[#38BDF8]', border: 'border-[#38BDF8]/45', bg: 'bg-[#1B283E]' };
+    if (v <= 5.5) return { label: 'ACTIVE', color: 'text-[#F59E0B]', border: 'border-[#23324B]', bg: 'bg-[#0E1626]' };
+    return { label: 'EXPANDED', color: 'text-[#F87171]', border: 'border-[#23324B]', bg: 'bg-[#0E1626]' };
   }, [maxVolatilityPct]);
 
   const curMarket = markets[selectedSymbol] || markets['BTCUSD'] || markets['BTCUSDT'] || {
@@ -280,8 +271,9 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   const breadcrumbLabels: Record<string, { module: string; sub: string }> = {
     dashboard: { module: 'Trading Desk', sub: 'Terminal' },
     terminal: { module: 'Trading Desk', sub: 'Terminal' },
-    strategies: { module: 'Camarilla Sniper', sub: 'L4/H4 Engine' },
-    'ai-centre': { module: 'AI Command', sub: '23-AI Consensus' },
+    strategies: { module: 'Sniper Engine', sub: 'Perpetuals Engine' },
+    'options-lab': { module: 'Options Lab', sub: 'CPR Multi-Leg Engine' },
+    'ai-centre': { module: 'AI Command', sub: 'Strategy Consensus' },
     markets: { module: 'Markets & Risk', sub: 'Real-Time Feeds' },
     'performance-dashboard': { module: 'Performance Dashboard', sub: 'PnL & Risk' },
     performance: { module: 'Analytics & PnL', sub: 'Performance' },
@@ -293,435 +285,502 @@ export const Header: React.FC<HeaderProps> = React.memo(({
 
   return (
     <>
-      {/* Compact Android-Style Top App Bar (< 768px only) */}
-      <header className="flex md:hidden sticky top-0 z-[60] w-full h-[56px] min-h-[56px] bg-[#0D111D]/95 backdrop-blur-md border-b border-slate-800/80 shadow-[0_4px_20px_rgba(0,0,0,0.55)] px-3 items-center justify-between gap-2 select-none">
-        {/* Left: Hamburger + Compact DeltaAI Logo + Live/Paper Status Dot */}
-        <div className="flex items-center gap-2 min-w-0">
-          {onToggleSidebar && (
+      {/* Compact Institutional Mobile Top App Bar (< 768px only) */}
+      <header className="flex flex-col md:hidden sticky top-0 z-[60] w-full max-w-full bg-[#0E1626] border-b border-[#23324B] select-none">
+        {/* Row 1: Drawer + Logo + Mode | Wallet + AI + Sync */}
+        <div className="min-h-[50px] px-2 py-1 flex flex-nowrap items-center justify-between gap-1.5 min-w-0">
+          {/* Left: Slide-Over Drawer Menu + Crisp DeltaAI Logo Mark + Compact Live/Sim Badge */}
+          <div className="flex items-center gap-1.5 min-w-0 shrink">
+            {onToggleSidebar && (
+              <button
+                type="button"
+                onClick={onToggleSidebar}
+                aria-label="Open Navigation Menu"
+                title="Open Navigation Drawer"
+                className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] rounded-md border border-[#23324B] bg-[#141E30] text-[#E2E8F0] hover:text-[#38BDF8] hover:border-[#38BDF8]/60 transition cursor-pointer shrink-0"
+              >
+                <Menu className="w-4 h-4" />
+              </button>
+            )}
             <button
               type="button"
-              onClick={onToggleSidebar}
-              aria-label="Open Navigation Drawer"
-              className="btn-delta btn-secondary !w-9 !px-0 shrink-0"
+              onClick={() => setCurrentTab('dashboard')}
+              className="flex items-center gap-1.5 min-h-[40px] pr-0.5 cursor-pointer shrink-0"
+              aria-label="DeltaAI Trading Desk"
             >
-              <Menu className="w-4 h-4" />
+              {!mobileLogoError && isCustomLogo && logoSrc ? (
+                <div className="w-8 h-8 rounded-md bg-transparent border-0 overflow-hidden flex items-center justify-center shrink-0">
+                  <img
+                    src={logoSrc}
+                    alt="DeltaAI Logo"
+                    referrerPolicy="no-referrer"
+                    onError={() => setMobileLogoError(true)}
+                    className="w-full h-full object-contain bg-transparent rounded-md"
+                  />
+                </div>
+              ) : (
+                <div className="w-8 h-8 rounded-md bg-[#38BDF8] flex items-center justify-center shrink-0">
+                  <span className="text-[#082F49] font-black text-xs font-mono">Δ</span>
+                </div>
+              )}
+              <span className="font-display font-bold text-[14px] tracking-tight text-[#E2E8F0] whitespace-nowrap shrink-0">
+                DeltaAI
+              </span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setCurrentTab('dashboard')}
-            className="flex items-center gap-1.5 min-w-0 cursor-pointer"
-          >
-            <div className="w-7 h-7 rounded-lg bg-gradient-to-tr from-blue-600 via-cyan-500 to-teal-400 p-[1.5px] shadow-[0_0_12px_rgba(6,182,212,0.35)] shrink-0">
-              <div className="w-full h-full bg-[#080B17] rounded-[5.5px] flex items-center justify-center">
-                <span className="text-cyan-400 font-black text-xs font-mono">Δ</span>
-              </div>
-            </div>
-            <span className="font-extrabold text-sm tracking-tight text-white truncate">DeltaAI</span>
-          </button>
-          <span
-            title={
-              tradingMode === 'LIVE'
-                ? isLiveApiAuthenticated
-                  ? 'Live API Authenticated'
-                  : isCheckingAuth
-                  ? 'Verifying API Credentials'
-                  : 'API Key Required'
-                : 'Paper Simulation Mode'
-            }
-            className={`badge-delta font-mono ${
-              tradingMode === 'LIVE'
-                ? isLiveApiAuthenticated || isCheckingAuth
-                  ? 'badge-delta-live'
-                  : 'badge-delta-warning'
-                : 'badge-delta-paper'
-            }`}
-          >
             <span
-              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+              title={
+                tradingMode === 'LIVE'
+                  ? isLiveApiAuthenticated
+                    ? 'LIVE Mode · API Authenticated'
+                    : isCheckingAuth
+                    ? 'LIVE Mode · Verifying API Credentials'
+                    : 'LIVE Mode · API Key Required'
+                  : 'PAPER Simulation Mode'
+              }
+              aria-label={tradingMode === 'LIVE' ? 'Live Trading Active' : 'Paper Trading Mode'}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[9px] font-mono font-bold uppercase tracking-wider shrink-0 ${
                 tradingMode === 'LIVE'
                   ? isLiveApiAuthenticated || isCheckingAuth
-                    ? 'bg-emerald-400 animate-pulse'
-                    : 'bg-orange-400'
-                  : 'bg-amber-400 animate-pulse'
+                    ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                    : 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                  : 'bg-[#141E30] border-[#23324B] text-[#94A3B8]'
               }`}
-            />
-            <span>{tradingMode === 'LIVE' ? 'LIVE' : 'PAPER'}</span>
-          </span>
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  tradingMode === 'LIVE'
+                    ? isLiveApiAuthenticated || isCheckingAuth
+                      ? 'bg-[#10B981]'
+                      : 'bg-[#F59E0B]'
+                    : 'bg-[#38BDF8]'
+                }`}
+              />
+              <span className="hidden min-[390px]:inline">{tradingMode === 'LIVE' ? 'LIVE' : 'SIM'}</span>
+            </span>
+          </div>
+
+          {/* Right: [Wallet] + [AI] Co-Pilot + 1-Tap [Sync] */}
+          <div className="flex flex-nowrap items-center gap-1 ml-auto shrink-0">
+            <button
+              type="button"
+              onClick={() => (isLiveUnverified ? openSettings() : setCurrentTab('positions'))}
+              className={`inline-flex items-center gap-1 min-h-[44px] px-2 rounded-md border font-mono text-[11px] font-bold transition cursor-pointer max-w-[104px] min-[390px]:max-w-[132px] min-w-0 ${
+                isLiveUnverified
+                  ? 'border-[#23324B] bg-[#0E1626] text-[#F59E0B]'
+                  : 'border-[#23324B] bg-[#141E30] text-[#E2E8F0]'
+              }`}
+              title={isLiveUnverified ? 'Connect API Keys in Settings' : 'Wallet Equity · Tap for Positions'}
+            >
+              <Wallet className="w-3.5 h-3.5 shrink-0 text-[#38BDF8]" />
+              <span className="tabular-nums text-[#E2E8F0] truncate">{mobileWalletFormatted}</span>
+            </button>
+
+            {onOpenCopilot && (
+              <button
+                type="button"
+                onClick={onOpenCopilot}
+                aria-label={isCopilotOpen ? 'Close AI Co-Pilot' : 'Open AI Co-Pilot'}
+                aria-expanded={isCopilotOpen}
+                title="DeltaAI Co-Pilot"
+                className="inline-flex items-center justify-center min-h-[44px] min-w-[40px] min-[390px]:min-w-[44px] rounded-md bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#082F49] font-semibold shadow-none transition cursor-pointer shrink-0"
+              >
+                <Sparkles className="w-4 h-4" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={openNotifications}
+              aria-label="Open Notifications"
+              title="Trading & Macro Notifications"
+              className={`relative inline-flex items-center justify-center min-h-[44px] min-w-[40px] min-[390px]:min-w-[44px] rounded-md border transition cursor-pointer shrink-0 ${
+                unreadNotifications > 0
+                  ? 'border-[#38BDF8]/50 bg-[#1B283E] text-[#38BDF8]'
+                  : 'border-[#23324B] bg-[#141E30] text-[#94A3B8]'
+              }`}
+            >
+              <Bell className="w-4 h-4" />
+              {unreadNotifications > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#10B981] text-[#022C22] text-[9px] font-mono font-black flex items-center justify-center tabular-nums">
+                  {unreadNotifications > 99 ? '99+' : unreadNotifications}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleMobileSyncClick}
+              disabled={isMobileSyncing || ctxIsSyncingLive}
+              aria-label="Sync Live Wallet & Candles"
+              title="Sync Wallet, Positions & Live Candles"
+              className="inline-flex items-center justify-center min-h-[44px] min-w-[40px] min-[390px]:min-w-[44px] rounded-md border border-[#23324B] bg-[#141E30] text-[#E2E8F0] hover:border-[#38BDF8]/60 transition cursor-pointer shrink-0 disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`w-4 h-4 ${isMobileSyncing || ctxIsSyncingLive ? 'animate-spin text-[#10B981]' : 'text-[#94A3B8]'}`}
+              />
+            </button>
+          </div>
         </div>
 
-        {/* Right: Compact WALLET · $XXX.XX Pill + 1-Tap [Sync] Icon Button */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        {/* Optional Mobile High-Impact Macro Warning Strip (when event is within 24h) */}
+        {upcomingHighImpactEvent && (
           <button
             type="button"
-            onClick={() => (isLiveUnverified ? openSettings() : setCurrentTab('positions'))}
-            className={`btn-delta !px-2.5 font-mono text-[11px] ${
-              isLiveUnverified
-                ? 'btn-danger border-orange-500/40 bg-orange-500/15 text-orange-200'
-                : tradingMode === 'LIVE'
-                ? 'btn-toggle-active border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
-                : 'btn-secondary'
+            onClick={openNotifications}
+            className={`w-full px-2.5 py-1 border-t flex items-center justify-center gap-1.5 text-[10px] font-mono font-bold tracking-wide cursor-pointer ${
+              upcomingHighImpactEvent.status === 'LIVE' || upcomingHighImpactEvent.status === 'IMMINENT'
+                ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                : 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
             }`}
-            title={isLiveUnverified ? 'Connect API Keys in Settings' : 'Wallet Equity · Tap for Positions'}
           >
-            <Wallet className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
-            <span className="text-[10px] text-slate-400 font-semibold">WALLET</span>
-            <span className="text-slate-600">·</span>
-            <span className="tabular-nums text-white">{mobileWalletFormatted}</span>
+            <AlertTriangle className="w-3 h-3 shrink-0" />
+            <span className="truncate">{upcomingHighImpactEvent.badgeText}</span>
           </button>
+        )}
+
+        {/* Row 2: Wrapped Perpetual Pair Selector, Live Price Quote & Install Pill (Zero Horizontal Clip) */}
+        <div className="px-2 py-1.5 border-t border-[#23324B] bg-[#060B14] flex flex-wrap items-center justify-between gap-1.5 min-w-0 max-w-full">
+          <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
+            {setSelectedSymbol ? (
+              <PerpetualPairSelector
+                selectedSymbol={selectedSymbol}
+                onSelectSymbol={setSelectedSymbol}
+                markets={markets}
+                positions={positions}
+                autoPilotByPair={autoPilotByPair}
+                variant="header"
+                isArmed={Boolean(autoPilotByPair[normalizePairKey(selectedSymbol)])}
+                align="left"
+              />
+            ) : (
+              <span className="text-xs font-bold text-[#E2E8F0] tracking-tight whitespace-nowrap">{selectedSymbol}</span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 font-mono tabular-nums">
+            <span className="text-xs font-bold text-[#E2E8F0] tracking-tight whitespace-nowrap tabular-nums">
+              ${livePrice.toLocaleString(undefined, {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: livePrice > 10 ? 2 : 4,
+              })}
+            </span>
+            <span
+              className={`text-[11px] font-semibold whitespace-nowrap tabular-nums ${
+                change24h >= 0 ? 'text-[#10B981]' : 'text-[#F87171]'
+              }`}
+            >
+              {change24h >= 0 ? '+' : ''}{change24h.toFixed(2)}%
+            </span>
+            <PWAInstallButton />
+          </div>
+        </div>
+      </header>
+
+      {/* Desktop Header (>= 768px) */}
+      <header className="hidden md:flex flex-col sticky top-0 z-[60] w-full max-w-full bg-[#0E1626] border-b border-[#23324B] px-3 py-1.5 gap-1.5 overflow-visible select-none">
+        {/* Row 1: Breadcrumb + Pair Pill + Live Price & 24h % | Top-Right AI Co-Pilot + Bell */}
+        <div className="flex flex-nowrap items-center justify-between gap-2.5 w-full shrink-0 min-w-0">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0 flex-1">
+            {onToggleSidebar && (
+              <button
+                type="button"
+                onClick={onToggleSidebar}
+                aria-label="Open Navigation Menu"
+                className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] lg:min-h-0 lg:min-w-0 p-1.5 text-[#E2E8F0] hover:text-[#38BDF8] rounded-md bg-[#141E30] border border-[#23324B] lg:hidden cursor-pointer shrink-0"
+                title="Toggle Sidebar"
+              >
+                <Menu className="w-4 h-4" />
+              </button>
+            )}
+
+            {onToggleCollapseSidebar && isSidebarCollapsed && (
+              <button
+                onClick={onToggleCollapseSidebar}
+                className="hidden lg:flex p-1.5 text-[#94A3B8] hover:text-[#38BDF8] rounded bg-[#141E30] hover:bg-[#1B283E] border border-[#23324B] transition-colors cursor-pointer shrink-0"
+                title="Expand Sidebar"
+              >
+                <PanelLeftOpen className="w-3.5 h-3.5 text-[#38BDF8]" />
+              </button>
+            )}
+
+            {/* Sub-Navigation Breadcrumb */}
+            <div className="flex items-center gap-1.5 text-[12px] shrink-0 whitespace-nowrap">
+              <span className="text-[#94A3B8] font-normal">{currentCrumb.module}</span>
+              <span className="text-[#64748B]">/</span>
+              <span className="text-[#E2E8F0] font-semibold">{currentCrumb.sub}</span>
+            </div>
+
+            {/* Pair Selector Pill */}
+            {setSelectedSymbol ? (
+              <PerpetualPairSelector
+                selectedSymbol={selectedSymbol}
+                onSelectSymbol={setSelectedSymbol}
+                markets={markets}
+                positions={positions}
+                autoPilotByPair={autoPilotByPair}
+                variant="header"
+                isArmed={Boolean(autoPilotByPair[normalizePairKey(selectedSymbol)])}
+                align="left"
+              />
+            ) : (
+              <span className="text-xs font-bold text-[#E2E8F0] tracking-tight shrink-0 whitespace-nowrap px-2.5 h-8 flex items-center bg-[#141E30] border border-[#23324B] rounded">
+                {selectedSymbol}
+              </span>
+            )}
+
+            {/* Live Price & 24h % */}
+            <div className="flex items-baseline gap-2 font-mono tabular-nums shrink-0 whitespace-nowrap pl-0.5">
+              <span className="text-[14px] font-bold text-[#E2E8F0] tracking-tight tabular-nums">
+                ${livePrice.toLocaleString(undefined, {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: livePrice > 10 ? 2 : 4,
+                })}
+              </span>
+              <span
+                className={`text-[11.5px] font-medium tabular-nums ${
+                  change24h >= 0 ? 'text-[#10B981]' : 'text-[#F87171]'
+                }`}
+              >
+                {change24h >= 0 ? '+' : ''}{change24h.toFixed(2)}%
+              </span>
+            </div>
+          </div>
+
+          {/* Top-Right Corner: AI Co-Pilot + Notification Bell */}
+          <div className="flex flex-nowrap items-center gap-1.5 ml-auto shrink-0">
+            {onOpenCopilot && (
+              <button
+                type="button"
+                onClick={onOpenCopilot}
+                aria-expanded={isCopilotOpen}
+                title="Open DeltaAI Strategy Co-Pilot"
+                className="h-7 px-2.5 rounded font-semibold text-xs flex items-center gap-1.5 bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#082F49] border border-[#38BDF8] shadow-none transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span>AI Co-Pilot</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={openNotifications}
+              className={`relative h-7 w-7 rounded border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                unreadNotifications > 0
+                  ? 'bg-[#1B283E] border-[#38BDF8]/50 text-[#38BDF8]'
+                  : 'bg-[#141E30] hover:bg-[#1B283E] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0]'
+              }`}
+              title={`Notifications (${unreadNotifications} unread)`}
+              aria-label="Open Notifications"
+            >
+              <Bell className="w-3.5 h-3.5 shrink-0" />
+              {unreadNotifications > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-1 rounded-full bg-[#38BDF8] text-[#082F49] text-[8.5px] font-mono font-bold flex items-center justify-center tabular-nums">
+                  {unreadNotifications > 99 ? '99+' : unreadNotifications}
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Row 2: Net P&L + Wallet + Paper/Live + USD/INR + Sync + Install */}
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0 min-w-0 w-full">
+          {/* Compact High-Impact Macro Warning Pill (when within 24h) */}
+          {upcomingHighImpactEvent && (
+            <button
+              type="button"
+              onClick={openNotifications}
+              className={`h-7 px-2 rounded font-mono flex items-center gap-1.5 shrink-0 whitespace-nowrap tabular-nums border text-[11px] font-bold transition-all cursor-pointer ${
+                upcomingHighImpactEvent.status === 'LIVE' || upcomingHighImpactEvent.status === 'IMMINENT'
+                  ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                  : 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+              }`}
+              title={`${upcomingHighImpactEvent.title} (${new Date(upcomingHighImpactEvent.timestampMs).toLocaleString()}) — Click to inspect High-Impact Macro Alerts`}
+            >
+              <AlertTriangle
+                className={`w-3 h-3 shrink-0 ${
+                  upcomingHighImpactEvent.status === 'LIVE' || upcomingHighImpactEvent.status === 'IMMINENT'
+                    ? 'text-[#F87171]'
+                    : 'text-[#F59E0B]'
+                }`}
+              />
+              <span>
+                {upcomingHighImpactEvent.shortLabel}{' '}
+                {upcomingHighImpactEvent.status === 'LIVE'
+                  ? 'LIVE'
+                  : upcomingHighImpactEvent.minutesUntil < 60
+                  ? `${upcomingHighImpactEvent.minutesUntil}M`
+                  : `${Math.floor(upcomingHighImpactEvent.minutesUntil / 60)}H`}
+              </span>
+            </button>
+          )}
+
+          {/* Net P&L Box */}
+          {(() => {
+            const netPnlSentiment = getPnlSentiment(totalPortfolioNetPnlUsd);
+            const derivedInr = +(totalPortfolioNetPnlUsd * (exchangeRate || 85)).toFixed(2);
+            const displayVal = currency === 'INR' ? derivedInr : totalPortfolioNetPnlUsd;
+            const symPrefix = currency === 'INR' ? '₹' : '$';
+            return (
+              <div
+                className="flex items-center gap-1.5 h-7 px-2.5 rounded bg-[#141E30] border border-[#23324B] shrink-0 whitespace-nowrap"
+                title={`Reconciled TODAY LIVE (${todayReconciledDateKey || 'IST'}): Realized ${todayReconciledRealizedUsd >= 0 ? '+' : '-'}$${Math.abs(todayReconciledRealizedUsd).toFixed(2)} (${todayReconciledFillsCount} fills · ${todayReconciledWins}W/${todayReconciledLosses}L) + Floating ${totalPortfolioUnrealizedPnlUsd >= 0 ? '+' : '-'}$${Math.abs(totalPortfolioUnrealizedPnlUsd).toFixed(2)}`}
+              >
+                <span className="text-[11px] font-medium text-[#94A3B8]">Net P&amp;L</span>
+                <span className={`font-mono tabular-nums text-[12px] font-bold ${netPnlSentiment.sign >= 0 ? 'text-[#10B981]' : 'text-[#F87171]'}`}>
+                  {netPnlSentiment.sign > 0 ? '+' : netPnlSentiment.sign < 0 ? '-' : ''}
+                  {symPrefix}
+                  {Math.abs(displayVal).toLocaleString(undefined, {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}
+                </span>
+              </div>
+            );
+          })()}
+
+          {/* Header Wallet Pill + Popover */}
+          <HeaderWallet
+            tradingMode={tradingMode}
+            isLiveApiAuthenticated={isLiveApiAuthenticated}
+            isCheckingAuth={isCheckingAuth}
+            portfolio={portfolio}
+            positions={positions}
+            currency={currency}
+            toggleCurrency={toggleCurrency}
+            onChangeCurrency={onChangeCurrency}
+            currencyPrefix={currencyPrefix}
+            exchangeRate={exchangeRate}
+            openSettings={openSettings}
+            onNavigatePositions={() => setCurrentTab('positions')}
+            onRefreshWallet={onRefreshWallet}
+            onTopUpPaperWallet={onTopUpPaperWallet}
+          />
+
+          {/* Paper / Live Trading Segmented Control */}
+          <div className="inline-flex rounded bg-[#141E30] border border-[#23324B] p-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setTradingMode('PAPER')}
+              className={`px-2.5 py-1 rounded text-xs transition cursor-pointer whitespace-nowrap ${
+                tradingMode === 'PAPER'
+                  ? 'bg-[#0284C7] text-white font-bold shadow'
+                  : 'text-[#94A3B8] hover:text-[#E2E8F0] font-medium'
+              }`}
+              title="Paper Demo Mode (Simulated Execution)"
+            >
+              Paper
+            </button>
+            <div className="relative inline-block">
+              <button
+                ref={liveModeButtonRef}
+                type="button"
+                onClick={() => {
+                  if (!isServerLiveUnlocked) {
+                    updateLiveLockedCoords();
+                    setShowLiveLockedTooltip(true);
+                    if (liveTooltipTimeoutRef.current) clearTimeout(liveTooltipTimeoutRef.current);
+                    liveTooltipTimeoutRef.current = setTimeout(() => setShowLiveLockedTooltip(false), 3500);
+                    return;
+                  }
+                  setTradingMode('LIVE');
+                }}
+                className={`px-2.5 py-1 rounded text-xs flex items-center gap-1 transition whitespace-nowrap ${
+                  !isServerLiveUnlocked
+                    ? 'text-[#64748B] cursor-not-allowed opacity-70'
+                    : tradingMode === 'LIVE'
+                    ? isLiveApiAuthenticated || isCheckingAuth
+                      ? 'bg-[#10B981] text-[#022C22] font-bold cursor-pointer'
+                      : 'bg-[#0E1626] text-[#F59E0B] border border-[#23324B] font-bold cursor-pointer'
+                    : 'text-[#94A3B8] hover:text-[#E2E8F0] font-medium cursor-pointer'
+                }`}
+                title="Live India Mode (Delta Exchange India API)"
+              >
+                {!isServerLiveUnlocked && <Lock className="w-3 h-3 text-[#64748B] shrink-0" />}
+                <span>Live</span>
+              </button>
+
+              <PortalPopover
+                isOpen={showLiveLockedTooltip}
+                onClose={() => setShowLiveLockedTooltip(false)}
+                triggerRef={liveModeButtonRef}
+                align="right"
+                role="tooltip"
+                ariaLabel="Server Live Gate Locked"
+                className="panel-delta p-2.5 border-[#23324B] text-[11px] text-[#F59E0B] whitespace-nowrap flex items-center gap-1.5"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+                <span>Server Live Gate Locked (Set DELTA_LIVE_TRADING_ENABLED=true in server .env)</span>
+              </PortalPopover>
+            </div>
+          </div>
+
+          {/* $ USD | ₹ INR Currency Segmented Control */}
+          <div className="inline-flex rounded bg-[#141E30] border border-[#23324B] p-0.5 shrink-0 font-mono text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                if (onChangeCurrency) onChangeCurrency('USD');
+                else if (currency !== 'USD' && toggleCurrency) toggleCurrency();
+              }}
+              className={`px-2.5 py-1 rounded transition cursor-pointer whitespace-nowrap ${
+                currency === 'USD'
+                  ? 'bg-[#1B283E] text-[#E2E8F0] font-semibold'
+                  : 'text-[#94A3B8] hover:text-[#E2E8F0] font-medium'
+              }`}
+              title="Display portfolio & PnL in US Dollars ($)"
+            >
+              $ USD
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (onChangeCurrency) onChangeCurrency('INR');
+                else if (currency !== 'INR' && toggleCurrency) toggleCurrency();
+              }}
+              className={`px-2.5 py-1 rounded transition cursor-pointer whitespace-nowrap ${
+                currency === 'INR'
+                  ? 'bg-[#1B283E] text-[#E2E8F0] font-semibold'
+                  : 'text-[#94A3B8] hover:text-[#E2E8F0] font-medium'
+              }`}
+              title={`Display portfolio & PnL in Indian Rupees (₹ · 1 USD = ₹${exchangeRate})`}
+            >
+              ₹ INR
+            </button>
+          </div>
+
+          {/* [Sync] Wallet, Positions & Live Candles Button */}
           <button
             type="button"
             onClick={handleMobileSyncClick}
             disabled={isMobileSyncing || ctxIsSyncingLive}
-            aria-label="Sync Live Wallet"
-            title="Sync Wallet Balances"
-            className="btn-delta btn-secondary !w-9 !px-0 shrink-0"
+            title="Clear Candle Cache & Sync Live Market Data, Wallet & Positions"
+            className="h-7 px-2.5 rounded bg-[#141E30] hover:bg-[#1B283E] border border-[#23324B] text-[#E2E8F0] text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 disabled:opacity-60"
           >
             <RefreshCw
-              className={`w-4 h-4 ${isMobileSyncing || ctxIsSyncingLive ? 'animate-spin text-emerald-300' : 'text-cyan-300'}`}
+              className={`w-3.5 h-3.5 shrink-0 ${
+                isMobileSyncing || ctxIsSyncingLive ? 'animate-spin text-[#10B981]' : 'text-[#94A3B8]'
+              }`}
             />
+            <span className="hidden lg:inline">Sync</span>
           </button>
+
+          {/* In-App PWA Install Trigger (auto-hides when already installed in standalone mode) */}
+          <PWAInstallButton />
+
+          {/* Restore Live Pulse button when dismissed */}
+          {onToggleLivePulse && !isLivePulseOpen && (
+            <button
+              type="button"
+              onClick={onToggleLivePulse}
+              aria-expanded={isLivePulseOpen}
+              className="h-7 w-7 rounded-md border border-[#23324B] bg-[#141E30] hover:bg-[#1B283E] text-[#94A3B8] hover:text-[#38BDF8] flex items-center justify-center transition cursor-pointer shrink-0"
+              title="Show Live Pulse News Ticker"
+              aria-label="Show Live Pulse News Ticker"
+            >
+              <Radio className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </header>
-
-      {/* Desktop Header (>= 768px, locked & unchanged) */}
-      <header className="hidden md:flex sticky top-0 relative z-[60] w-full h-[54px] min-h-[54px] bg-[#0D111D]/95 backdrop-blur-md border-b border-slate-800/80 shadow-[0_4px_24px_rgba(0,0,0,0.6)] px-2 sm:px-3 lg:px-4 items-center justify-between gap-2 overflow-visible select-none">
-      {/* Left Cluster: Sidebar Toggle + Breadcrumb + Asset Ticker & Quote */}
-      <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
-        {/* Mobile Sidebar Toggle Button */}
-        {onToggleSidebar && (
-          <button
-            onClick={onToggleSidebar}
-            className="p-1.5 text-slate-300 hover:text-cyan-300 rounded-md bg-[#0F152B] border border-[#1E294B] lg:hidden cursor-pointer"
-            title="Toggle Sidebar"
-          >
-            <Menu className="w-4 h-4" />
-          </button>
-        )}
-
-        {/* Desktop Sidebar Toggle Button */}
-        {onToggleCollapseSidebar && (
-          <button
-            onClick={onToggleCollapseSidebar}
-            className="hidden lg:flex p-1.5 text-slate-400 hover:text-cyan-300 rounded-md bg-[#0F152B]/80 hover:bg-[#141C38] border border-[#1E294B] transition-colors cursor-pointer"
-            title={isSidebarCollapsed ? 'Expand Sidebar' : 'Collapse Sidebar'}
-          >
-            {isSidebarCollapsed ? (
-              <PanelLeftOpen className="w-3.5 h-3.5 text-cyan-400" />
-            ) : (
-              <PanelLeftClose className="w-3.5 h-3.5 text-slate-400" />
-            )}
-          </button>
-        )}
-
-        {/* Sub-Navigation Breadcrumb */}
-        <div className="hidden sm:flex items-center gap-1.5 text-xs font-mono text-slate-400">
-          <span className="font-semibold text-slate-300">{currentCrumb.module}</span>
-          <ChevronRight className="w-3 h-3 text-slate-600" />
-          <span className="text-cyan-400 font-bold">{currentCrumb.sub}</span>
-        </div>
-
-        <div className="h-4 w-[1px] bg-[#1E294B] hidden sm:block" />
-
-        {/* Global Asset Ticker & Live Quote */}
-        <div className="flex items-center gap-1.5 sm:gap-2 px-2 py-1 bg-[#040A20]/80 border border-cyan-500/25 rounded-md font-mono text-xs shadow-[inset_0_1px_0_0_rgba(255,255,255,0.06)]">
-          <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 shadow-[0_0_8px_#22d3ee] shrink-0" />
-          {setSelectedSymbol ? (
-            <select
-              value={selectedSymbol}
-              onChange={(e) => setSelectedSymbol(e.target.value)}
-              aria-label="Select trading instrument"
-              className="bg-transparent text-xs font-bold text-white focus:outline-none cursor-pointer tracking-tight"
-            >
-              {(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'] as const).map((sym) => {
-                const pairKey = normalizePairKey(sym);
-                const isArmed = Boolean(autoPilotByPair[pairKey]);
-                const base = pairKey.replace('USD', '');
-                return (
-                  <option key={sym} value={sym} className="bg-[#080B17] text-white">
-                    {isArmed ? `● ${base}/USDT [AUTO]` : `${base}/USDT`}
-                  </option>
-                );
-              })}
-            </select>
-          ) : (
-            <span className="text-xs font-bold text-white tracking-tight">{selectedSymbol}</span>
-          )}
-
-          <span className="text-slate-600">·</span>
-
-          <span className="text-xs font-bold text-white tracking-tight whitespace-nowrap tabular-nums">
-            ${livePrice.toLocaleString(undefined, {
-              minimumFractionDigits: 2,
-              maximumFractionDigits: livePrice > 10 ? 2 : 4,
-            })}
-          </span>
-
-          <span
-            className={`text-[10px] sm:text-[11px] font-semibold whitespace-nowrap px-1 py-0.2 rounded ${
-              change24h >= 0 ? 'text-emerald-400 bg-emerald-950/60' : 'text-rose-400 bg-rose-950/60'
-            }`}
-          >
-            {change24h >= 0 ? '+' : ''}{change24h.toFixed(2)}%
-          </span>
-        </div>
-
-        {/* Live News Sentiment Radar Pill */}
-        <NewsSentimentRadarPill
-          radarData={newsRadarData || null}
-          isLoading={isNewsRadarLoading}
-          onOpenModal={openNewsRadarModal || (() => {})}
-        />
-      </div>
-
-      {/* Center / Telemetry Pills (Hidden on very narrow mobile, visible on lg+) */}
-      <div className="hidden lg:flex items-center gap-1.5 shrink-0 overflow-hidden">
-        {/* Volatility Regime Monitor */}
-        {openVolatilityModal && (
-          <button
-            type="button"
-            onClick={openVolatilityModal}
-            className="badge-delta badge-delta-standby cursor-pointer transition hover:brightness-125 shrink-0"
-            title={`Market Volatility Regime: ${volRegime.label} (${(maxVolatilityPct || 0).toFixed(1)}%)`}
-          >
-            <Zap className={`w-3 h-3 shrink-0 ${volRegime.color}`} />
-            <span className="text-slate-400">VOL</span>
-            <span className={volRegime.color}>
-              {(maxVolatilityPct || 0).toFixed(1)}%
-            </span>
-          </button>
-        )}
-
-        {/* Net PnL Pill (Strict zero-crossing color & single-sign USD/INR derivation) */}
-        {(() => {
-          const netPnlSentiment = getPnlSentiment(totalPortfolioNetPnlUsd);
-          const derivedInr = +(totalPortfolioNetPnlUsd * (exchangeRate || 85)).toFixed(2);
-          const displayVal = currency === 'INR' ? derivedInr : totalPortfolioNetPnlUsd;
-          const symPrefix = currency === 'INR' ? '₹' : '$';
-          return (
-            <div
-              className={`badge-delta font-mono tabular-nums shrink-0 ${netPnlSentiment.deltaBadgeClass}`}
-              title="Consolidated Net PnL across all strategies"
-            >
-              <span className="text-slate-400">NET P&L:</span>
-              <span className={netPnlSentiment.colorClass}>
-                {netPnlSentiment.sign > 0 ? '+ ▲' : netPnlSentiment.sign < 0 ? '- ▼' : ''}
-                {symPrefix}
-                {Math.abs(displayVal).toLocaleString(undefined, {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}
-              </span>
-            </div>
-          );
-        })()}
-      </div>
-
-      {/* Right Cluster: Segmented Tool Dock */}
-      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-
-        {/* Global Tier-3 Layout Density Toggle (Compact / Expanded View) */}
-        <button
-          type="button"
-          onClick={toggleCompactExpanded}
-          className={`btn-delta-sm font-mono flex items-center gap-1 shrink-0 border transition-all px-2 ${
-            effectiveCompact
-              ? 'bg-amber-500/15 border-amber-500/45 text-amber-200 hover:bg-amber-500/25'
-              : 'bg-slate-900/80 border-slate-700/80 text-slate-300 hover:border-cyan-500/50 hover:text-cyan-200'
-          }`}
-          title={
-            effectiveCompact
-              ? hasActiveLivePosition && layoutMode === 'AUTO'
-                ? 'Compact View (Auto-Active due to open live position — Tier 3 diagnostic panels collapsed). Click to switch to Expanded View.'
-                : 'Compact View Active (Tier 3 setup & diagnostic panels collapsed across all tabs). Click to switch to Expanded View.'
-              : 'Expanded View Active (All Tier 3 panels visible). Click to switch to Compact View.'
-          }
-        >
-          {effectiveCompact ? (
-            <Maximize2 className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-          ) : (
-            <Minimize2 className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
-          )}
-          <span className="hidden xl:inline">
-            {effectiveCompact ? 'Compact' : 'Expanded'}
-          </span>
-          {effectiveCompact && hasActiveLivePosition && layoutMode === 'AUTO' && (
-            <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
-          )}
-        </button>
-
-        {/* Paper / Live Trading Selector */}
-        <div className="flex items-center p-1 bg-slate-900/70 border border-slate-800/80 rounded-lg gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={() => setTradingMode('PAPER')}
-            className={`btn-delta-sm ${
-              tradingMode === 'PAPER'
-                ? 'btn-toggle-active'
-                : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
-            }`}
-            title="Paper Demo Mode (Simulated Execution)"
-          >
-            Paper
-          </button>
-          <div className="relative inline-block">
-            <button
-              ref={liveModeButtonRef}
-              type="button"
-              onClick={() => {
-                if (!isServerLiveUnlocked) {
-                  updateLiveLockedCoords();
-                  setShowLiveLockedTooltip(true);
-                  if (liveTooltipTimeoutRef.current) clearTimeout(liveTooltipTimeoutRef.current);
-                  liveTooltipTimeoutRef.current = setTimeout(() => setShowLiveLockedTooltip(false), 3500);
-                  return;
-                }
-                setTradingMode('LIVE');
-              }}
-              className={`btn-delta-sm ${
-                !isServerLiveUnlocked
-                  ? 'btn-secondary !bg-transparent !border-transparent text-slate-500 !cursor-not-allowed opacity-80'
-                  : tradingMode === 'LIVE'
-                  ? isLiveApiAuthenticated || isCheckingAuth
-                    ? 'btn-primary'
-                    : 'btn-secondary border-amber-400/60 bg-amber-500/20 text-amber-200'
-                  : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
-              }`}
-              title="Live India Mode (Delta Exchange India API)"
-            >
-              {!isServerLiveUnlocked ? (
-                <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-              ) : (
-                <Flame
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    tradingMode === 'LIVE' && !isLiveApiAuthenticated && !isCheckingAuth
-                      ? 'text-amber-300'
-                      : tradingMode === 'LIVE'
-                      ? 'text-slate-950'
-                      : 'text-emerald-300'
-                  }`}
-                />
-              )}
-              <span>Live</span>
-            </button>
-
-            {showLiveLockedTooltip &&
-              typeof document !== 'undefined' &&
-              createPortal(
-                <div
-                  style={{ top: `${liveLockedCoords.top}px`, right: `${liveLockedCoords.right}px` }}
-                  className="fixed z-[100] panel-delta p-2.5 border-amber-500/70 text-[11px] text-amber-200 whitespace-nowrap flex items-center gap-1.5"
-                >
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                  <span>Server Live Gate Locked (Set DELTA_LIVE_TRADING_ENABLED=true in server .env)</span>
-                </div>,
-                document.body
-              )}
-          </div>
-        </div>
-
-        {/* Header Wallet Widget with USD / INR Toggle */}
-        <HeaderWallet
-          tradingMode={tradingMode}
-          isLiveApiAuthenticated={isLiveApiAuthenticated}
-          isCheckingAuth={isCheckingAuth}
-          portfolio={portfolio}
-          positions={positions}
-          currency={currency}
-          toggleCurrency={toggleCurrency}
-          onChangeCurrency={onChangeCurrency}
-          currencyPrefix={currencyPrefix}
-          exchangeRate={exchangeRate}
-          openSettings={openSettings}
-          onNavigatePositions={() => setCurrentTab('positions')}
-          onRefreshWallet={onRefreshWallet}
-          onTopUpPaperWallet={onTopUpPaperWallet}
-        />
-
-        {/* Always-Visible [Install App] PWA Button right beside $ USD | ₹ INR */}
-        <div className="relative inline-block shrink-0">
-          <button
-            ref={installButtonRef}
-            type="button"
-            onClick={handleInstallAppClick}
-            aria-expanded={showInstallPopover}
-            aria-haspopup="dialog"
-            className="btn-delta btn-toggle-active font-mono"
-            title={
-              deferredPrompt
-                ? '1-Click Install DeltaAI Desktop/Web App'
-                : 'Install DeltaAI Progressive Web App (Chrome / Edge)'
-            }
-          >
-            <Smartphone className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
-            <span>{isPwaInstalled ? 'App Installed' : 'Install App'}</span>
-          </button>
-
-          {showInstallPopover &&
-            typeof document !== 'undefined' &&
-            createPortal(
-              <div
-                ref={installPopoverRef}
-                role="dialog"
-                aria-label="Install DeltaAI Web App"
-                style={{
-                  top: `${installPopoverCoords.top}px`,
-                  right: `${installPopoverCoords.right}px`,
-                }}
-                className="fixed z-[100] w-80 sm:w-96 max-w-[calc(100vw-24px)] panel-delta border-cyan-400/50 text-left overflow-hidden"
-              >
-                <div className="panel-delta-header">
-                  <div className="panel-delta-title">
-                    <Smartphone className="w-4 h-4 text-cyan-400 shrink-0" />
-                    <span>Install DeltaAI Web App (PWA)</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowInstallPopover(false)}
-                    className="btn-delta-sm btn-secondary !px-1.5"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-
-                <div className="panel-delta-body space-y-3">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      window.open(window.location.origin, '_blank');
-                      setShowInstallPopover(false);
-                    }}
-                    className="w-full btn-delta btn-primary font-mono"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                    <span>Open Standalone Tab to Install</span>
-                  </button>
-
-                  <div className="p-3 rounded-lg bg-[#060A15] border border-slate-800/80 text-[11px] leading-relaxed text-slate-300">
-                    <p className="italic text-slate-200">
-                      In Chrome, click the Install icon (<code className="px-1 py-0.5 rounded bg-slate-800 text-cyan-300 font-mono not-italic">⊕</code>) in the address bar or <code className="px-1 py-0.5 rounded bg-slate-800 text-cyan-300 font-mono not-italic">⋮ → Cast, save, and share → Install page as app...</code>
-                    </p>
-                  </div>
-                </div>
-              </div>,
-              document.body
-            )}
-        </div>
-
-        {/* Alerts Badge */}
-        <button
-          type="button"
-          onClick={openNotifications}
-          className="btn-delta btn-secondary font-mono"
-          title="Trading Alerts & Notifications"
-        >
-          <Bell className="w-3.5 h-3.5 text-cyan-400" />
-          <span className="text-cyan-300">
-            {unreadNotifications > 0 ? unreadNotifications : 4}
-          </span>
-        </button>
-      </div>
-    </header>
     </>
   );
 });

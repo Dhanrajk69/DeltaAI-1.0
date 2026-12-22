@@ -6,6 +6,7 @@ import {
   buildSynchronized30DayPnlSeries,
   type CalendarTimezoneMode,
   type DailyPnlBucketPoint,
+  type InstrumentScopeFilter,
 } from '../utils/dailyPnlBucketing';
 
 interface CumulativePnlLineChartD3Props {
@@ -18,6 +19,8 @@ interface CumulativePnlLineChartD3Props {
   isLiveApiAuthenticated?: boolean;
   timezone?: CalendarTimezoneMode;
   historicalPnl?: any;
+  instrumentScope?: InstrumentScopeFilter;
+  symbolFilter?: string;
 }
 
 export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> = ({
@@ -30,6 +33,8 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
   isLiveApiAuthenticated = false,
   timezone = 'IST',
   historicalPnl,
+  instrumentScope = 'ALL',
+  symbolFilter = 'ALL',
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -61,15 +66,19 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
       days: 30,
       timezone,
       historicalPnl,
+      instrumentScope,
+      symbolFilter,
     });
-  }, [portfolio, history, positions, exchangeRate, tradingMode, isLiveApiAuthenticated, timezone, historicalPnl]);
+  }, [portfolio, history, positions, exchangeRate, tradingMode, isLiveApiAuthenticated, timezone, historicalPnl, instrumentScope, symbolFilter]);
 
   // Summary Metrics
   const summary = useMemo(() => {
     const totalNetPnl = data.length > 0 ? data[data.length - 1].cumulativePnl : 0;
     const peakCum = d3.max(data, (d) => d.cumulativePnl) ?? 0;
     const troughCum = d3.min(data, (d) => d.cumulativePnl) ?? 0;
-    const activeDays = data.filter((d) => d.tradesCount > 0 || d.openPositionsCount > 0 || Math.abs(d.dailyPnl) > 0);
+    const activeDays = data.filter(
+      (d) => d.tradesCount > 0 || (d.isToday && (d.openPositionsCount > 0 || Math.abs(d.dailyPnl) > 0.005))
+    );
     const winDays = activeDays.filter((d) => d.dailyPnl > 0).length;
     const lossDays = activeDays.filter((d) => d.dailyPnl < 0).length;
     const winRate = activeDays.length > 0 ? +((winDays / activeDays.length) * 100).toFixed(1) : 0;
@@ -97,7 +106,7 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
 
     const defs = svg.append('defs');
 
-    // Area Gradient (Cyan / Emerald glow)
+    // Area Gradient (Sky Cyan)
     const areaGrad = defs
       .append('linearGradient')
       .attr('id', 'd3-cum-line-area-grad')
@@ -105,8 +114,8 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
       .attr('y1', '0%')
       .attr('x2', '0%')
       .attr('y2', '100%');
-    areaGrad.append('stop').attr('offset', '0%').attr('stop-color', '#22d3ee').attr('stop-opacity', 0.35);
-    areaGrad.append('stop').attr('offset', '100%').attr('stop-color', '#22d3ee').attr('stop-opacity', 0.0);
+    areaGrad.append('stop').attr('offset', '0%').attr('stop-color', '#38BDF8').attr('stop-opacity', 0.24);
+    areaGrad.append('stop').attr('offset', '100%').attr('stop-color', '#38BDF8').attr('stop-opacity', 0.0);
 
     const g = svg.append('g').attr('transform', `translate(${margin.left},${margin.top})`);
 
@@ -140,7 +149,7 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
       .attr('x2', innerWidth)
       .attr('y1', (d) => yScale(d))
       .attr('y2', (d) => yScale(d))
-      .attr('stroke', '#1e293b')
+      .attr('stroke', '#23324B')
       .attr('stroke-dasharray', '3,3')
       .attr('stroke-width', 1);
 
@@ -152,7 +161,7 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
         .attr('x2', innerWidth)
         .attr('y1', zeroY)
         .attr('y2', zeroY)
-        .attr('stroke', '#475569')
+        .attr('stroke', '#64748B')
         .attr('stroke-width', 1.2)
         .attr('stroke-dasharray', '4,2');
     }
@@ -180,7 +189,7 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
     g.append('path')
       .datum(data)
       .attr('fill', 'none')
-      .attr('stroke', '#22d3ee')
+      .attr('stroke', '#38BDF8')
       .attr('stroke-width', 2.5)
       .attr('d', lineGen);
 
@@ -192,8 +201,8 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
       .attr('cx', (d) => xScale(d.shortDate) || 0)
       .attr('cy', (d) => yScale(d.cumulativePnl))
       .attr('r', (_d, idx) => (idx === data.length - 1 ? 4.5 : 2.5))
-      .attr('fill', (_d, idx) => (idx === data.length - 1 ? '#22d3ee' : '#090d16'))
-      .attr('stroke', '#22d3ee')
+      .attr('fill', (_d, idx) => (idx === data.length - 1 ? '#38BDF8' : '#060B14'))
+      .attr('stroke', '#38BDF8')
       .attr('stroke-width', 1.5);
 
     // X Axis
@@ -201,11 +210,11 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
     const xAxis = d3.axisBottom(xScale).tickValues(tickDates).tickSizeOuter(0);
     const xAxisGroup = g.append('g').attr('transform', `translate(0,${innerHeight})`).call(xAxis);
 
-    xAxisGroup.select('.domain').attr('stroke', '#334155');
-    xAxisGroup.selectAll('line').attr('stroke', '#334155');
+    xAxisGroup.select('.domain').attr('stroke', '#23324B');
+    xAxisGroup.selectAll('line').attr('stroke', '#23324B');
     xAxisGroup
       .selectAll('text')
-      .attr('fill', '#94a3b8')
+      .attr('fill', '#94A3B8')
       .attr('font-size', '10px')
       .attr('font-family', 'JetBrains Mono, monospace');
 
@@ -224,7 +233,7 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
     yAxisGroup.selectAll('line').remove();
     yAxisGroup
       .selectAll('text')
-      .attr('fill', '#94a3b8')
+      .attr('fill', '#94A3B8')
       .attr('font-size', '10px')
       .attr('font-family', 'JetBrains Mono, monospace');
 
@@ -233,7 +242,7 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
       .append('line')
       .attr('y1', 0)
       .attr('y2', innerHeight)
-      .attr('stroke', '#94a3b8')
+      .attr('stroke', '#94A3B8')
       .attr('stroke-width', 1)
       .attr('stroke-dasharray', '3,3')
       .style('opacity', 0)
@@ -277,36 +286,36 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
   return (
     <div className="panel-delta p-4 space-y-3.5">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#23324B]">
         <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-cyan-950/70 border border-cyan-700/70 flex items-center justify-center shrink-0">
-            <TrendingUp className="w-4 h-4 text-cyan-400" />
+          <div className="w-9 h-9 rounded-md bg-[#1B283E] border border-[#38BDF8]/40 flex items-center justify-center shrink-0">
+            <TrendingUp className="w-4 h-4 text-[#38BDF8]" />
           </div>
           <div>
             <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="panel-delta-title text-white">
-                30-Day Cumulative Daily P&L Progression (D3 Line Chart)
+              <h2 className="panel-delta-title text-[#E2E8F0]">
+                30-Day Cumulative Daily P&amp;L Progression (D3 Line Chart)
               </h2>
               <span className="badge-delta badge-delta-armed font-mono-numbers">
                 D3 VECTOR CURVE
               </span>
             </div>
-            <p className="text-[11px] text-slate-400 mt-0.5">
+            <p className="text-[11px] text-[#94A3B8] mt-0.5">
               Continuous vector line progression tracking cumulative equity trajectory over the last 30 trading sessions
             </p>
           </div>
         </div>
 
         {/* Quick Stats Pill */}
-        <div className="flex items-center gap-3 px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg font-mono-numbers text-xs">
-          <span className="text-slate-400">Net 30D PnL:</span>
+        <div className="flex items-center gap-3 px-3 py-1.5 bg-[#060B14] border border-[#23324B] rounded-md font-mono-numbers text-xs">
+          <span className="text-[#94A3B8]">Net 30D PnL:</span>
           <span
             className={`font-bold ${
               summary.totalNetPnl > 0
-                ? 'text-emerald-400'
+                ? 'text-[#10B981]'
                 : summary.totalNetPnl < 0
-                ? 'text-rose-400'
-                : 'text-slate-300'
+                ? 'text-[#F87171]'
+                : 'text-[#E2E8F0]'
             }`}
           >
             {summary.totalNetPnl > 0 ? '+' : summary.totalNetPnl < 0 ? '-' : ''}
@@ -318,24 +327,24 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
 
       {/* Hover Inspection HUD */}
       {activePoint && (
-        <div className="px-3 py-2 bg-[#060a12] border border-slate-800 rounded flex flex-wrap items-center justify-between gap-2 text-xs font-mono-numbers">
+        <div className="px-3 py-2 bg-[#060B14] border border-[#23324B] rounded-md flex flex-wrap items-center justify-between gap-2 text-xs font-mono-numbers">
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="inline-flex items-center gap-1 text-slate-300 font-semibold">
-              <Calendar className="w-3.5 h-3.5 text-cyan-400" />
+            <span className="inline-flex items-center gap-1 text-[#E2E8F0] font-semibold">
+              <Calendar className="w-3.5 h-3.5 text-[#38BDF8]" />
               <span>{activePoint.dateStr}</span>
-              <span className="text-[10px] text-slate-500">({timezone})</span>
+              <span className="text-[10px] text-[#64748B]">({timezone})</span>
               {activePoint.isToday && <span className="badge-delta badge-delta-live">TODAY</span>}
             </span>
-            <span className="text-slate-600">|</span>
+            <span className="text-[#23324B]">|</span>
             <span>
               Cumulative PnL:{' '}
               <strong
                 className={`font-bold ${
                   activePoint.cumulativePnl > 0
-                    ? 'text-emerald-400'
+                    ? 'text-[#10B981]'
                     : activePoint.cumulativePnl < 0
-                    ? 'text-rose-400'
-                    : 'text-slate-300'
+                    ? 'text-[#F87171]'
+                    : 'text-[#E2E8F0]'
                 }`}
               >
                 {activePoint.cumulativePnl > 0 ? '+' : activePoint.cumulativePnl < 0 ? '-' : ''}
@@ -346,16 +355,16 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
                 })}
               </strong>
             </span>
-            <span className="text-slate-600">|</span>
+            <span className="text-[#23324B]">|</span>
             <span>
               Daily Session PnL:{' '}
               <strong
                 className={
                   activePoint.dailyPnl > 0
-                    ? 'text-emerald-400'
+                    ? 'text-[#10B981]'
                     : activePoint.dailyPnl < 0
-                    ? 'text-rose-400'
-                    : 'text-slate-300'
+                    ? 'text-[#F87171]'
+                    : 'text-[#E2E8F0]'
                 }
               >
                 {activePoint.dailyPnl > 0 ? '+' : activePoint.dailyPnl < 0 ? '-' : ''}
@@ -368,11 +377,12 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
             </span>
           </div>
 
-          <div className="flex items-center gap-3 text-[11px] text-slate-400">
+          <div className="flex items-center gap-3 text-[11px] text-[#94A3B8]">
             <span className="flex items-center gap-1">
-              <Activity className="w-3 h-3 text-cyan-400" />
+              <Activity className="w-3 h-3 text-[#38BDF8]" />
               <span>
-                {activePoint.tradesCount} Fills ({activePoint.wins}W/{activePoint.losses}L)
+                {activePoint.tradesCount} Fills ({activePoint.wins}W/{activePoint.losses}L
+                {activePoint.breakeven > 0 ? `/${activePoint.breakeven}BE` : ''} · {activePoint.winRate}% WR)
               </span>
             </span>
           </div>
@@ -390,18 +400,18 @@ export const CumulativePnlLineChartD3: React.FC<CumulativePnlLineChartD3Props> =
       </div>
 
       {/* Footer Info */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-400 border-t border-slate-800/60">
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-[#94A3B8] border-t border-[#23324B]">
         <div className="flex items-center gap-3">
           <span className="flex items-center gap-1.5">
-            <span className="w-3 h-0.5 bg-cyan-400 inline-block" />
-            <span className="text-cyan-300">Cumulative Progression Line</span>
+            <span className="w-3 h-0.5 bg-[#38BDF8] inline-block" />
+            <span className="text-[#38BDF8]">Cumulative Progression Line</span>
           </span>
-          <span className="text-slate-500">·</span>
+          <span className="text-[#64748B]">·</span>
           <span>Peak: {currencyPrefix}{summary.peakCum.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
-          <span className="text-slate-500">·</span>
+          <span className="text-[#64748B]">·</span>
           <span>Trough: {currencyPrefix}{summary.troughCum.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
         </div>
-        <span className="font-mono-numbers text-[10px] text-slate-500">
+        <span className="font-mono-numbers text-[10px] text-[#64748B]">
           Interactive D3 Vector Curve with Monotone Interpolation
         </span>
       </div>

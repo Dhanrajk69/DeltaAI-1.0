@@ -13,7 +13,7 @@ import {
   ReferenceLine,
   Cell,
 } from 'recharts';
-import { RefreshCw, ArrowUpRight, Filter, Calendar } from 'lucide-react';
+import { RefreshCw, ArrowUpRight, Filter, Calendar, ChevronDown, ChevronRight } from 'lucide-react';
 import type { ClosedTrade, MarketTicker, PortfolioData, Position, TradingMode } from '../types';
 import {
   isOpeningFillRecord,
@@ -21,10 +21,18 @@ import {
   getPnlColorClass,
 } from '../utils/formatters';
 import { resolveLiveUsdInrRate } from '../utils/marketUtils';
+import { reconcileTradeHistoryWithPositions } from '../utils/tradeHistoryReconciler';
+import {
+  groupMultiLegOptionsTrades,
+  OPTIONS_USD_TO_INR_RATE,
+} from '../utils/optionsStrategyGrouper';
 import {
   fetchDeltaTradeHistory,
+  fetchModeTrades,
   getStoredDeltaCredentials,
 } from '../services/deltaExchangeService';
+import { filterTradesByMode } from '../utils/modeIsolation';
+import { ConvictionPnlHeatmap } from './ConvictionPnlHeatmap';
 
 export type PerformanceGranularity = 'DAILY' | 'WEEKLY' | 'MONTHLY';
 
@@ -169,6 +177,7 @@ function formatRatio(val: number | null, suffix = ''): string {
 export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
   history,
   portfolio,
+  positions,
   tradingMode,
   currencyPrefix,
   exchangeRate,
@@ -184,6 +193,14 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
   const [breakdownTab, setBreakdownTab] = useState<'PERIOD' | 'SYMBOL'>('PERIOD');
   const [syncedFills, setSyncedFills] = useState<ClosedTrade[]>([]);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [expandedStrategyGroups, setExpandedStrategyGroups] = useState<Record<string, boolean>>({});
+
+  const toggleStrategyGroup = (groupKey: string) => {
+    setExpandedStrategyGroups((prev) => ({
+      ...prev,
+      [groupKey]: !prev[groupKey],
+    }));
+  };
 
   useEffect(() => {
     setDisplayCurrency(currencyPrefix === '₹' ? 'INR' : 'USD');
@@ -195,19 +212,23 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
   );
 
   const loadSyncedFills = useCallback(async () => {
-    if (tradingMode !== 'LIVE') {
-      setSyncedFills([]);
-      return;
-    }
+    setSyncedFills([]);
     setIsSyncing(true);
     try {
-      const creds = getStoredDeltaCredentials();
-      const res = await fetchDeltaTradeHistory(creds);
-      if (res.success && Array.isArray(res.tradeHistory)) {
-        setSyncedFills(res.tradeHistory);
+      if (tradingMode === 'PAPER') {
+        const res = await fetchModeTrades('PAPER');
+        if (res.success && Array.isArray(res.tradeHistory)) {
+          setSyncedFills(filterTradesByMode(res.tradeHistory as ClosedTrade[], 'PAPER'));
+        }
+      } else {
+        const creds = getStoredDeltaCredentials();
+        const res = await fetchDeltaTradeHistory(creds, 'LIVE');
+        if (res.success && Array.isArray(res.tradeHistory)) {
+          setSyncedFills(filterTradesByMode(res.tradeHistory as ClosedTrade[], 'LIVE'));
+        }
       }
     } catch {
-      // Keep existing state on network blip
+      // Keep cleared/last same-mode state on network blip
     } finally {
       setIsSyncing(false);
     }
@@ -217,24 +238,19 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
     void loadSyncedFills();
   }, [loadSyncedFills]);
 
-  // Deduplicate app history + live synced fills
+  // Deduplicate split partial fills, reconcile opening fills, and group multi-leg options strategies as ONE trade
   const mergedHistory = useMemo<ClosedTrade[]>(() => {
-    const combined = tradingMode === 'LIVE' ? [...syncedFills, ...history] : [...history];
-    const byKey = new Map<string, ClosedTrade>();
-    for (const item of combined) {
-      if (!item) continue;
-      const key = item.fillId
-        ? `fill:${item.fillId}`
-        : item.orderId
-        ? `order:${item.orderId}`
-        : item.id;
-      if (!key || byKey.has(key)) continue;
-      byKey.set(key, item);
-    }
-    return Array.from(byKey.values()).sort(
-      (a, b) => Number(b.closedAt || b.openedAt || 0) - Number(a.closedAt || a.openedAt || 0)
-    );
-  }, [tradingMode, syncedFills, history]);
+    const modeSynced = filterTradesByMode(syncedFills, tradingMode);
+    const modeLocal = filterTradesByMode(history, tradingMode);
+    const combined = [...modeSynced, ...modeLocal];
+    const modePositions = Array.isArray(positions)
+      ? positions.filter((p) => (tradingMode === 'PAPER' ? p.mode !== 'LIVE' : p.mode === 'LIVE'))
+      : [];
+    const reconciled = reconcileTradeHistoryWithPositions(combined, modePositions, {
+      positionsAuthoritative: true,
+    });
+    return filterTradesByMode(groupMultiLegOptionsTrades(reconciled), tradingMode);
+  }, [tradingMode, syncedFills, history, positions]);
 
   const availableSymbols = useMemo(() => {
     const set = new Set<string>();
@@ -265,18 +281,27 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
       const ts = Number(trade.closedAt || trade.openedAt || 0);
       if (!Number.isFinite(ts) || ts <= 0) continue;
 
-      const feeUsd = Math.abs(Number(trade.commission || 0));
-      const rawPnlUsd = Number(trade.realisedPnl || 0);
-      const netPnlUsd =
-        trade.source === 'DELTA_FILL' && feeUsd > 0 ? rawPnlUsd - feeUsd : rawPnlUsd;
+      const isGroupedOpt = Boolean(trade.isStrategyGroupSummary);
+      const feeUsd = Math.abs(
+        Number(isGroupedOpt ? (trade.totalGroupFeesWithGstUsd ?? trade.commission ?? 0) : (trade.commission || 0))
+      );
+      const rawPnlUsd = Number(isGroupedOpt ? (trade.netStrategyPnlUsd ?? trade.realisedPnl ?? 0) : (trade.realisedPnl || 0));
+      const netPnlUsd = isGroupedOpt
+        ? rawPnlUsd
+        : trade.source === 'DELTA_FILL' && feeUsd > 0 && !trade.feesAlreadyDeducted
+        ? rawPnlUsd - feeUsd
+        : rawPnlUsd;
 
       const badge = resolveTradeOutcomeStatusBadge(trade);
-      const outcome: 'WIN' | 'LOSS' | 'BREAKEVEN' =
-        badge.tone === 'PROFIT'
+      const outcome: 'WIN' | 'LOSS' | 'BREAKEVEN' = isGroupedOpt
+        ? netPnlUsd > 0
           ? 'WIN'
-          : badge.tone === 'LOSS'
-          ? 'LOSS'
-          : 'BREAKEVEN';
+          : 'LOSS'
+        : badge.tone === 'PROFIT'
+        ? 'WIN'
+        : badge.tone === 'LOSS'
+        ? 'LOSS'
+        : 'BREAKEVEN';
 
       closed.push({
         trade,
@@ -633,25 +658,25 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
     granularity === 'DAILY' ? 'Daily' : granularity === 'WEEKLY' ? 'Weekly' : 'Monthly';
 
   return (
-    <div className="w-full max-w-[1440px] mx-auto px-4 sm:px-6 py-5 space-y-5">
-      {/* Header Row */}
-      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-4 border-b border-slate-800/80">
+    <div className="w-full max-w-[1440px] mx-auto space-y-5">
+      {/* Unboxed Editorial Page Header */}
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div className="space-y-1 min-w-0">
-          <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-slate-100">
+          <h1 className="text-2xl sm:text-[26px] font-semibold tracking-tight text-[#F8FAFC] leading-tight font-display">
             Performance Dashboard
           </h1>
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400 font-mono tabular-nums">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-[#94A3B8] tabular-nums">
             <span>{tradingMode === 'LIVE' ? 'Live Account Ledger' : 'Paper Simulation Ledger'}</span>
             <span aria-hidden="true">·</span>
-            <span>{summary.totalClosed} closed trades</span>
+            <span className="font-mono text-xs">{summary.totalClosed} closed trades</span>
             {openingFillsCount > 0 && (
               <>
                 <span aria-hidden="true">·</span>
-                <span>{openingFillsCount} opening fills excluded</span>
+                <span className="font-mono text-xs">{openingFillsCount} opening fills excluded</span>
               </>
             )}
             <span aria-hidden="true">·</span>
-            <span>{periodSeries.length} {granularityLabel.toLowerCase()} periods</span>
+            <span className="font-mono text-xs">{periodSeries.length} {granularityLabel.toLowerCase()} periods</span>
           </div>
         </div>
 
@@ -661,7 +686,7 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
           <div
             role="tablist"
             aria-label="Chart Timeframe"
-            className="inline-flex items-center p-0.5 rounded-lg bg-[#0D1524] border border-slate-800"
+            className="segmented-track"
           >
             {(['DAILY', 'WEEKLY', 'MONTHLY'] as PerformanceGranularity[]).map((mode) => (
               <button
@@ -670,10 +695,10 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
                 role="tab"
                 aria-selected={granularity === mode}
                 onClick={() => setGranularity(mode)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`whitespace-nowrap shrink-0 ${
                   granularity === mode
-                    ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-500/40'
-                    : 'text-slate-400 hover:text-slate-100 border border-transparent'
+                    ? 'segmented-tab-active'
+                    : 'segmented-tab'
                 }`}
               >
                 {mode === 'DAILY' ? 'Daily' : mode === 'WEEKLY' ? 'Weekly' : 'Monthly'}
@@ -682,19 +707,19 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
           </div>
 
           {/* Symbol Filter */}
-          <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0D1524] border border-slate-800 text-xs text-slate-300">
-            <Filter className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0E1626] border border-[#23324B] text-xs text-[#E2E8F0]">
+            <Filter className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
             <select
               aria-label="Filter by Instrument"
               value={selectedSymbolFilter}
               onChange={(e) => setSelectedSymbolFilter(e.target.value)}
-              className="bg-transparent text-xs font-medium text-slate-100 focus:outline-none cursor-pointer"
+              className="bg-transparent text-xs font-medium text-[#E2E8F0] focus:outline-none cursor-pointer"
             >
-              <option value="ALL" className="bg-[#0B1220] text-slate-100">
+              <option value="ALL" className="bg-[#0E1626] text-[#E2E8F0]">
                 All Pairs
               </option>
               {availableSymbols.map((sym) => (
-                <option key={sym} value={sym} className="bg-[#0B1220] text-slate-100">
+                <option key={sym} value={sym} className="bg-[#0E1626] text-[#E2E8F0]">
                   {sym}
                 </option>
               ))}
@@ -702,16 +727,16 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
           </label>
 
           {/* Currency Switch */}
-          <div className="inline-flex items-center p-0.5 rounded-lg bg-[#0D1524] border border-slate-800">
+          <div className="segmented-track">
             {(['INR', 'USD'] as const).map((cur) => (
               <button
                 key={cur}
                 type="button"
                 onClick={() => setDisplayCurrency(cur)}
-                className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`whitespace-nowrap shrink-0 ${
                   displayCurrency === cur
-                    ? 'bg-slate-800 text-slate-100'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'segmented-tab-active'
+                    : 'segmented-tab'
                 }`}
               >
                 {cur === 'INR' ? '₹ INR' : '$ USD'}
@@ -724,117 +749,117 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
             type="button"
             onClick={handleRefreshAll}
             disabled={isSyncing}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-xs font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            className="btn-card-action inline-flex items-center gap-1.5 px-3 py-2 text-xs whitespace-nowrap shrink-0 disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin text-cyan-400' : 'text-slate-400'}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin text-[#38BDF8]' : 'text-[#38BDF8]'}`} />
             <span>{isSyncing ? 'Syncing' : 'Refresh'}</span>
           </button>
         </div>
       </div>
 
-      {/* Trade History Stats Section (Total Trades, Win-Rate %, Profit Factor) */}
+      {/* ROW 1: 3 Equal-Width Primary Summary Cards */}
       <section
         aria-label="Trade History Statistics"
-        className="grid grid-cols-1 md:grid-cols-3 gap-3.5"
+        className="grid grid-cols-1 md:grid-cols-3 gap-4"
       >
-        <div className="rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 flex flex-col justify-between gap-2">
-          <div className="flex items-center justify-between text-xs text-slate-400 font-medium">
+        <div className="panel-delta p-5 flex flex-col justify-between gap-3">
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] font-medium">
             <span>Total Trades</span>
-            <span className="font-mono tabular-nums text-[11px] text-slate-500">
-              {selectedSymbolFilter === 'ALL' ? 'All Instruments' : selectedSymbolFilter}
+            <span className="font-mono tabular-nums text-[11px] text-[#64748B]">
+              {selectedSymbolFilter === 'ALL' ? 'All Pairs' : selectedSymbolFilter}
             </span>
           </div>
           <div className="flex items-baseline justify-between gap-2">
-            <span className="text-3xl font-semibold font-mono tabular-nums text-slate-100">
+            <span className="text-3xl font-semibold font-mono tabular-nums text-[#F8FAFC]">
               {summary.totalClosed}
             </span>
-            <span className="text-xs font-mono tabular-nums text-slate-400">
+            <span className="text-xs font-mono tabular-nums text-[#94A3B8]">
               {summary.wins}W · {summary.losses}L · {summary.breakevens}BE
             </span>
           </div>
-          <div className="text-[11px] text-slate-500 font-mono tabular-nums pt-1.5 border-t border-slate-800/70">
-            Parsed from {mergedHistory.length} ledger records
-            {openingFillsCount > 0 ? ` (${openingFillsCount} entry opens excluded)` : ''}
+          <div className="text-[11px] text-[#64748B] font-mono tabular-nums pt-2 border-t border-[#23324B]/80">
+            {mergedHistory.length} ledger records
+            {openingFillsCount > 0 ? ` (${openingFillsCount} opening fills excluded)` : ''}
           </div>
         </div>
 
-        <div className="rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 flex flex-col justify-between gap-2">
-          <div className="flex items-center justify-between text-xs text-slate-400 font-medium">
-            <span>Win-Rate Percentage</span>
-            <span className="font-mono tabular-nums text-[11px] text-slate-500">
-              Decided: {summary.wins + summary.losses}
+        <div className="panel-delta p-5 flex flex-col justify-between gap-3">
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] font-medium">
+            <span>Win Rate</span>
+            <span className="font-mono tabular-nums text-[11px] text-[#64748B]">
+              {summary.wins + summary.losses} decided
             </span>
           </div>
           <div className="flex items-baseline justify-between gap-2">
             <span
               className={`text-3xl font-semibold font-mono tabular-nums ${
                 summary.totalClosed === 0
-                  ? 'text-slate-300'
+                  ? 'text-[#F8FAFC]'
                   : summary.winRatePct >= 50
-                  ? 'text-emerald-400'
-                  : 'text-rose-400'
+                  ? 'text-[#10B981]'
+                  : 'text-[#F87171]'
               }`}
             >
               {summary.totalClosed > 0 ? `${summary.winRatePct.toFixed(1)}%` : '0.0%'}
             </span>
-            <span className="text-xs font-mono tabular-nums text-slate-400">
+            <span className="text-xs font-mono tabular-nums text-[#94A3B8]">
               Streak {summary.currentStreakLabel}
             </span>
           </div>
-          <div className="w-full h-1.5 rounded-full bg-slate-900 overflow-hidden">
+          <div className="w-full h-1.5 rounded-full bg-[#060B14] overflow-hidden">
             <div
               className={`h-full rounded-full transition-all ${
-                summary.winRatePct >= 50 ? 'bg-emerald-500' : 'bg-rose-500'
+                summary.winRatePct >= 50 ? 'bg-[#10B981]' : 'bg-[#F87171]'
               }`}
               style={{ width: `${Math.min(100, Math.max(0, summary.winRatePct))}%` }}
             />
           </div>
         </div>
 
-        <div className="rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 flex flex-col justify-between gap-2">
-          <div className="flex items-center justify-between text-xs text-slate-400 font-medium">
+        <div className="panel-delta p-5 flex flex-col justify-between gap-3">
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] font-medium">
             <span>Profit Factor</span>
-            <span className="font-mono tabular-nums text-[11px] text-slate-500">
-              Gross Profit / Gross Loss
+            <span className="font-mono tabular-nums text-[11px] text-[#64748B]">
+              Gross Profit / Loss
             </span>
           </div>
           <div className="flex items-baseline justify-between gap-2">
             <span
               className={`text-3xl font-semibold font-mono tabular-nums ${
                 summary.profitFactor === Infinity || summary.profitFactor >= 1.5
-                  ? 'text-emerald-400'
+                  ? 'text-[#10B981]'
                   : summary.profitFactor >= 1.0
-                  ? 'text-cyan-300'
+                  ? 'text-[#38BDF8]'
                   : summary.totalClosed > 0
-                  ? 'text-rose-400'
-                  : 'text-slate-300'
+                  ? 'text-[#F87171]'
+                  : 'text-[#E2E8F0]'
               }`}
             >
               {summary.totalClosed > 0 ? formatRatio(summary.profitFactor) : '0.00'}
             </span>
-            <span className="text-xs font-mono tabular-nums text-slate-400">
+            <span className="text-xs font-mono tabular-nums text-[#94A3B8]">
               Payoff {formatRatio(summary.payoffRatio, 'x')}
             </span>
           </div>
-          <div className="flex items-center justify-between text-[11px] font-mono tabular-nums pt-1.5 border-t border-slate-800/70">
-            <span className="text-emerald-400">
+          <div className="flex items-center justify-between text-[11px] font-mono tabular-nums pt-2 border-t border-[#23324B]">
+            <span className="text-[#10B981]">
               +{formatMoney(summary.grossProfitUsd, displayCurrency, liveUsdInrRate, false)}
             </span>
-            <span className="text-rose-400">
+            <span className="text-[#F87171]">
               -{formatMoney(Math.abs(summary.grossLossUsd), displayCurrency, liveUsdInrRate, false)}
             </span>
           </div>
         </div>
       </section>
 
-      {/* Top 4-Column KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
-        <div className="rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 space-y-1.5">
-          <div className="text-xs font-medium text-slate-400">Net Realized PnL</div>
+      {/* ROW 2: 4 Equal-Width Secondary Metric Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 space-y-2 flex flex-col justify-between">
+          <div className="text-xs font-medium text-[#94A3B8]">Net Realized PnL</div>
           <div className={`text-2xl font-semibold font-mono tabular-nums ${getPnlColorClass(summary.netPnlUsd)}`}>
             {formatMoney(summary.netPnlUsd, displayCurrency, liveUsdInrRate)}
           </div>
-          <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono tabular-nums pt-1 border-t border-slate-800/70">
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] font-mono tabular-nums pt-1.5 border-t border-[#23324B]">
             <span>
               {displayCurrency === 'INR'
                 ? formatMoney(summary.netPnlUsd, 'USD', liveUsdInrRate)
@@ -844,118 +869,127 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
           </div>
         </div>
 
-        <div className="rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 space-y-1.5">
-          <div className="text-xs font-medium text-slate-400">Win Rate & Expectancy</div>
+        <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 space-y-2 flex flex-col justify-between">
+          <div className="text-xs font-medium text-[#94A3B8]">Expectancy / Trade</div>
           <div className="flex items-baseline justify-between gap-2">
-            <span className="text-2xl font-semibold font-mono tabular-nums text-slate-100">
-              {summary.totalClosed > 0 ? `${summary.winRatePct.toFixed(1)}%` : '—'}
-            </span>
-            <span className={`text-xs font-mono tabular-nums ${getPnlColorClass(summary.expectancyUsd)}`}>
+            <span className={`text-2xl font-semibold font-mono tabular-nums ${getPnlColorClass(summary.expectancyUsd)}`}>
               {summary.totalClosed > 0
-                ? `${formatMoney(summary.expectancyUsd, displayCurrency, liveUsdInrRate)} / trade`
-                : 'No closed trades'}
+                ? formatMoney(summary.expectancyUsd, displayCurrency, liveUsdInrRate)
+                : '—'}
+            </span>
+            <span className="text-xs font-mono tabular-nums text-[#94A3B8]">
+              {summary.totalClosed > 0 ? `${summary.wins}W/${summary.losses}L` : 'No trades'}
             </span>
           </div>
-          <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono tabular-nums pt-1 border-t border-slate-800/70">
-            <span className="text-emerald-400">{summary.wins}W</span>
-            <span className="text-rose-400">{summary.losses}L</span>
-            <span className="text-slate-400">{summary.breakevens}BE</span>
-            <span>Streak {summary.currentStreakLabel}</span>
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] font-mono tabular-nums pt-1.5 border-t border-[#23324B]">
+            <span className="text-[#10B981]">{summary.wins}W</span>
+            <span className="text-[#F87171]">{summary.losses}L</span>
+            <span className="text-[#94A3B8]">{summary.breakevens}BE</span>
+            <span>{summary.currentStreakLabel}</span>
           </div>
         </div>
 
-        <div className="rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 space-y-1.5">
-          <div className="text-xs font-medium text-slate-400">Risk-Adjusted Return</div>
+        <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 space-y-2 flex flex-col justify-between">
+          <div className="text-xs font-medium text-[#94A3B8]">Sharpe Ratio</div>
           <div className="flex items-baseline justify-between gap-2">
-            <span className="text-2xl font-semibold font-mono tabular-nums text-cyan-300">
+            <span className="text-2xl font-semibold font-mono tabular-nums text-[#38BDF8]">
               {formatRatio(summary.sharpeRatio)}
             </span>
-            <span className="text-xs text-slate-400 font-mono">Sharpe ({granularityLabel})</span>
+            <span className="text-xs text-[#94A3B8] font-mono">{granularityLabel}</span>
           </div>
-          <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono tabular-nums pt-1 border-t border-slate-800/70">
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] font-mono tabular-nums pt-1.5 border-t border-[#23324B]">
             <span>Sortino {formatRatio(summary.sortinoRatio)}</span>
             <span>PF {formatRatio(summary.profitFactor)}</span>
           </div>
         </div>
 
-        <div className="rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 space-y-1.5">
-          <div className="text-xs font-medium text-slate-400">Max Drawdown & Payoff</div>
+        <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 space-y-2 flex flex-col justify-between">
+          <div className="text-xs font-medium text-[#94A3B8]">Max Drawdown</div>
           <div className="flex items-baseline justify-between gap-2">
-            <span className="text-2xl font-semibold font-mono tabular-nums text-rose-400">
+            <span className="text-2xl font-semibold font-mono tabular-nums text-[#F87171]">
               {summary.maxDrawdownUsd > 0
                 ? `-${formatMoney(summary.maxDrawdownUsd, displayCurrency, liveUsdInrRate, false)}`
                 : formatMoney(0, displayCurrency, liveUsdInrRate, false)}
             </span>
-            <span className="text-xs text-slate-400 font-mono tabular-nums">
+            <span className="text-xs text-[#94A3B8] font-mono tabular-nums">
               {summary.maxDrawdownPct > 0 ? `-${summary.maxDrawdownPct.toFixed(2)}%` : '0.00%'}
             </span>
           </div>
-          <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono tabular-nums pt-1 border-t border-slate-800/70">
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] font-mono tabular-nums pt-1.5 border-t border-[#23324B]">
             <span>Payoff {formatRatio(summary.payoffRatio, 'x')}</span>
             <span>Calmar {formatRatio(summary.calmarRatio)}</span>
           </div>
         </div>
       </div>
 
-      {/* Empty State vs Charts */}
+      {/* Empty State vs Spacious Full-Width & 2-Column Content */}
       {closedTrades.length === 0 ? (
-        <div className="rounded-xl bg-[#0B1220] border border-slate-800/90 p-10 text-center space-y-3">
-          <Calendar className="w-7 h-7 text-slate-500 mx-auto" />
-          <div className="space-y-1">
-            <h2 className="text-base font-semibold text-slate-100">No closed trades recorded yet</h2>
-            <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
-              {selectedSymbolFilter !== 'ALL'
-                ? `No completed trades found for ${selectedSymbolFilter}. Switch to All Pairs or close a position to populate Daily, Weekly, and Monthly PnL curves.`
-                : 'Daily, Weekly, and Monthly realized PnL charts, win-rate progression, and risk-adjusted ratios populate automatically once positions close.'}
-            </p>
+        <div className="space-y-5">
+          <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-10 text-center space-y-3">
+            <Calendar className="w-8 h-8 text-[#64748B] mx-auto" />
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold text-[#E2E8F0]">No closed trades recorded yet</h2>
+              <p className="text-xs text-[#94A3B8] max-w-md mx-auto leading-relaxed">
+                {selectedSymbolFilter !== 'ALL'
+                  ? `No completed trades found for ${selectedSymbolFilter}. Switch to All Pairs or close a position to populate Daily, Weekly, and Monthly PnL curves.`
+                  : 'Daily, Weekly, and Monthly realized PnL charts, win-rate progression, and risk-adjusted ratios populate automatically once positions close.'}
+              </p>
+            </div>
+            <div className="flex items-center justify-center gap-2 pt-2">
+              {selectedSymbolFilter !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedSymbolFilter('ALL')}
+                  className="px-4 py-2 rounded-lg bg-[#1B283E] hover:bg-[#23324B] border border-[#23324B] text-xs font-medium text-[#E2E8F0] transition-colors cursor-pointer"
+                >
+                  Show All Pairs
+                </button>
+              )}
+              {onNavigateToDesk && (
+                <button
+                  type="button"
+                  onClick={onNavigateToDesk}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-xs font-bold text-[#082F49] transition-colors cursor-pointer"
+                >
+                  <span>Open Trading Desk</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
           </div>
-          <div className="flex items-center justify-center gap-2 pt-2">
-            {selectedSymbolFilter !== 'ALL' && (
-              <button
-                type="button"
-                onClick={() => setSelectedSymbolFilter('ALL')}
-                className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-100 transition-colors cursor-pointer"
-              >
-                Show All Pairs
-              </button>
-            )}
-            {onNavigateToDesk && (
-              <button
-                type="button"
-                onClick={onNavigateToDesk}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-medium text-white transition-colors cursor-pointer"
-              >
-                <span>Open Trading Desk</span>
-                <ArrowUpRight className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
+          <ConvictionPnlHeatmap
+            history={mergedHistory}
+            currencyPrefix={displayCurrency === 'INR' ? '₹' : '$'}
+            exchangeRate={liveUsdInrRate}
+            tradingMode={tradingMode}
+            onNavigateToDesk={onNavigateToDesk}
+          />
         </div>
       ) : (
         <>
-          {/* Primary Chart: Daily / Weekly / Monthly Realized PnL + Cumulative Curve */}
-          <section className="rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 sm:p-5 space-y-4">
+          {/* Full-Width Primary Chart: Realized PnL & Cumulative Equity */}
+          <section className="rounded-lg bg-[#141E30] border border-[#23324B] p-5 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
-                <h2 className="text-sm font-semibold text-slate-100">
-                  {granularityLabel} Realized PnL & Cumulative Equity
+                <h2 className="text-base font-semibold text-[#E2E8F0]">
+                  {granularityLabel} Realized PnL &amp; Cumulative Equity
                 </h2>
-                <p className="text-xs text-slate-400">
-                  Net closed-trade PnL per {granularityLabel.toLowerCase()} bucket overlaid with cumulative realized curve
+                <p className="text-xs text-[#94A3B8]">
+                  Net closed-trade PnL per {granularityLabel.toLowerCase()} bucket with cumulative equity curve
                 </p>
               </div>
-              <div className="flex items-center gap-4 text-[11px] text-slate-400 font-mono">
+              <div className="flex items-center gap-4 text-xs text-[#94A3B8] font-mono shrink-0">
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500" />
-                  Profit Period
+                  <span className="w-2.5 h-2.5 rounded-sm bg-[#10B981]" />
+                  Profit
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-sm bg-rose-500" />
-                  Loss Period
+                  <span className="w-2.5 h-2.5 rounded-sm bg-[#F87171]" />
+                  Loss
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="w-3 h-0.5 bg-cyan-400" />
-                  Cumulative PnL
+                  <span className="w-3 h-0.5 bg-[#38BDF8]" />
+                  Cumulative
                 </span>
               </div>
             </div>
@@ -963,55 +997,55 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
             <div className="w-full h-[320px]">
               <ResponsiveContainer width="100%" height="100%">
                 <ComposedChart data={periodSeries} margin={{ top: 10, right: 16, left: 4, bottom: 4 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1E293B" vertical={false} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#23324B" vertical={false} />
                   <XAxis
                     dataKey="label"
                     stroke="#64748B"
-                    tick={{ fill: '#94A3B8', fontSize: 11, fontFamily: 'monospace' }}
+                    tick={{ fill: '#94A3B8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' }}
                     tickLine={false}
-                    axisLine={{ stroke: '#1E293B' }}
+                    axisLine={{ stroke: '#23324B' }}
                   />
                   <YAxis
                     stroke="#64748B"
-                    tick={{ fill: '#94A3B8', fontSize: 11, fontFamily: 'monospace' }}
+                    tick={{ fill: '#94A3B8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' }}
                     tickLine={false}
                     axisLine={false}
                     tickFormatter={(v) => formatAxisMoney(Number(v), displayCurrency, liveUsdInrRate)}
                     width={64}
                   />
-                  <ReferenceLine y={0} stroke="#475569" strokeDasharray="4 4" />
+                  <ReferenceLine y={0} stroke="#23324B" strokeDasharray="4 4" />
                   <Tooltip
-                    cursor={{ fill: 'rgba(148, 163, 184, 0.08)' }}
+                    cursor={{ fill: 'rgba(147, 160, 180, 0.08)' }}
                     content={({ active, payload }) => {
                       if (!active || !payload || payload.length === 0) return null;
                       const row = payload[0]?.payload as PeriodBucket | undefined;
                       if (!row) return null;
                       return (
-                        <div className="rounded-lg bg-[#060B14]/95 border border-slate-700 px-3 py-2.5 text-xs font-mono tabular-nums shadow-xl space-y-1">
-                          <div className="font-semibold text-slate-100 pb-1 border-b border-slate-800">
+                        <div className="rounded-lg bg-[#0E1626] border border-[#23324B] px-3 py-2.5 text-xs font-mono tabular-nums space-y-1">
+                          <div className="font-semibold text-[#E2E8F0] pb-1 border-b border-[#23324B]">
                             {row.label} · {row.trades} {row.trades === 1 ? 'trade' : 'trades'}
                           </div>
                           <div className="flex items-center justify-between gap-5">
-                            <span className="text-slate-400">Period PnL</span>
+                            <span className="text-[#94A3B8]">Period PnL</span>
                             <span className={`font-semibold ${getPnlColorClass(row.netPnlUsd)}`}>
                               {formatMoney(row.netPnlUsd, displayCurrency, liveUsdInrRate)}
                             </span>
                           </div>
                           <div className="flex items-center justify-between gap-5">
-                            <span className="text-slate-400">Cumulative</span>
-                            <span className="text-cyan-300 font-semibold">
+                            <span className="text-[#94A3B8]">Cumulative</span>
+                            <span className="text-[#38BDF8] font-semibold">
                               {formatMoney(row.cumulativePnlUsd, displayCurrency, liveUsdInrRate)}
                             </span>
                           </div>
                           <div className="flex items-center justify-between gap-5">
-                            <span className="text-slate-400">Win Rate</span>
-                            <span className="text-slate-200">
+                            <span className="text-[#94A3B8]">Win Rate</span>
+                            <span className="text-[#E2E8F0]">
                               {row.winRatePct.toFixed(1)}% ({row.wins}W / {row.losses}L)
                             </span>
                           </div>
                           <div className="flex items-center justify-between gap-5">
-                            <span className="text-slate-400">Fees Paid</span>
-                            <span className="text-amber-300">
+                            <span className="text-[#94A3B8]">Fees Paid</span>
+                            <span className="text-[#F59E0B]">
                               {formatMoney(row.feesUsd, displayCurrency, liveUsdInrRate, false)}
                             </span>
                           </div>
@@ -1027,7 +1061,7 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
                           entry.netPnlUsd > 0
                             ? '#10B981'
                             : entry.netPnlUsd < 0
-                            ? '#F43F5E'
+                            ? '#F87171'
                             : '#64748B'
                         }
                         fillOpacity={0.85}
@@ -1037,50 +1071,50 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
                   <Line
                     type="monotone"
                     dataKey="cumulativePnlUsd"
-                    stroke="#22D3EE"
+                    stroke="#38BDF8"
                     strokeWidth={2}
-                    dot={{ r: 2.5, fill: '#22D3EE', strokeWidth: 0 }}
-                    activeDot={{ r: 5, fill: '#22D3EE', stroke: '#060B14', strokeWidth: 2 }}
+                    dot={{ r: 2.5, fill: '#38BDF8', strokeWidth: 0 }}
+                    activeDot={{ r: 5, fill: '#38BDF8', stroke: '#060B14', strokeWidth: 2 }}
                   />
                 </ComposedChart>
               </ResponsiveContainer>
             </div>
           </section>
 
-          {/* Secondary Charts: Win-Rate Progression + Underwater Drawdown */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Secondary Charts: Balanced 2-Column Row (Win Rate + Drawdown) */}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
             {/* Win Rate & Outcome Mix */}
-            <section className="rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 sm:p-5 space-y-3">
+            <section className="rounded-lg bg-[#141E30] border border-[#23324B] p-5 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-semibold text-slate-100">
-                    {granularityLabel} Win Rate & Trade Outcomes
+                  <h2 className="text-sm font-semibold text-[#E2E8F0]">
+                    Win Rate &amp; Outcome Mix
                   </h2>
-                  <p className="text-xs text-slate-400">
-                    Stacked Wins, Losses, Breakevens with period Win Rate (%)
+                  <p className="text-xs text-[#94A3B8]">
+                    {granularityLabel} Wins / Losses / Breakevens with Win % trend
                   </p>
                 </div>
-                <span className="text-xs font-mono tabular-nums text-amber-300">
-                  Avg {summary.winRatePct.toFixed(1)}%
+                <span className="text-xs font-mono tabular-nums text-[#F59E0B] shrink-0">
+                  {summary.winRatePct.toFixed(1)}%
                 </span>
               </div>
 
-              <div className="w-full h-[230px]">
+              <div className="w-full h-[250px]">
                 <ResponsiveContainer width="100%" height="100%">
                   <ComposedChart data={periodSeries} margin={{ top: 8, right: 8, left: -12, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1E293B" vertical={false} />
+                    <CartesianGrid strokeDasharray="3 3" stroke="#23324B" vertical={false} />
                     <XAxis
                       dataKey="label"
                       stroke="#64748B"
-                      tick={{ fill: '#94A3B8', fontSize: 10.5, fontFamily: 'monospace' }}
+                      tick={{ fill: '#94A3B8', fontSize: 10.5, fontFamily: 'JetBrains Mono, monospace' }}
                       tickLine={false}
-                      axisLine={{ stroke: '#1E293B' }}
+                      axisLine={{ stroke: '#23324B' }}
                     />
                     <YAxis
                       yAxisId="counts"
                       stroke="#64748B"
                       allowDecimals={false}
-                      tick={{ fill: '#94A3B8', fontSize: 10.5, fontFamily: 'monospace' }}
+                      tick={{ fill: '#94A3B8', fontSize: 10.5, fontFamily: 'JetBrains Mono, monospace' }}
                       tickLine={false}
                       axisLine={false}
                       width={36}
@@ -1090,46 +1124,46 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
                       orientation="right"
                       domain={[0, 100]}
                       stroke="#64748B"
-                      tick={{ fill: '#F59E0B', fontSize: 10.5, fontFamily: 'monospace' }}
+                      tick={{ fill: '#F59E0B', fontSize: 10.5, fontFamily: 'JetBrains Mono, monospace' }}
                       tickLine={false}
                       axisLine={false}
                       tickFormatter={(v) => `${v}%`}
                       width={42}
                     />
-                    <ReferenceLine yAxisId="pct" y={50} stroke="#334155" strokeDasharray="3 3" />
+                    <ReferenceLine yAxisId="pct" y={50} stroke="#23324B" strokeDasharray="3 3" />
                     <Tooltip
-                      cursor={{ fill: 'rgba(148, 163, 184, 0.08)' }}
+                      cursor={{ fill: 'rgba(147, 160, 180, 0.08)' }}
                       content={({ active, payload }) => {
                         if (!active || !payload || payload.length === 0) return null;
                         const row = payload[0]?.payload as PeriodBucket | undefined;
                         if (!row) return null;
                         return (
-                          <div className="rounded-lg bg-[#060B14]/95 border border-slate-700 px-3 py-2 text-xs font-mono tabular-nums shadow-xl space-y-1">
-                            <div className="font-semibold text-slate-100 pb-1 border-b border-slate-800">
+                          <div className="rounded-lg bg-[#0E1626] border border-[#23324B] px-3 py-2 text-xs font-mono tabular-nums space-y-1">
+                            <div className="font-semibold text-[#E2E8F0] pb-1 border-b border-[#23324B]">
                               {row.label}
                             </div>
                             <div className="flex justify-between gap-4">
-                              <span className="text-emerald-400">Wins</span>
-                              <span className="text-slate-100">{row.wins}</span>
+                              <span className="text-[#10B981]">Wins</span>
+                              <span className="text-[#E2E8F0]">{row.wins}</span>
                             </div>
                             <div className="flex justify-between gap-4">
-                              <span className="text-rose-400">Losses</span>
-                              <span className="text-slate-100">{row.losses}</span>
+                              <span className="text-[#F87171]">Losses</span>
+                              <span className="text-[#E2E8F0]">{row.losses}</span>
                             </div>
                             <div className="flex justify-between gap-4">
-                              <span className="text-slate-400">Breakeven</span>
-                              <span className="text-slate-200">{row.breakevens}</span>
+                              <span className="text-[#94A3B8]">Breakeven</span>
+                              <span className="text-[#E2E8F0]">{row.breakevens}</span>
                             </div>
-                            <div className="flex justify-between gap-4 pt-1 border-t border-slate-800">
-                              <span className="text-amber-300">Win Rate</span>
-                              <span className="text-amber-200 font-semibold">{row.winRatePct.toFixed(1)}%</span>
+                            <div className="flex justify-between gap-4 pt-1 border-t border-[#23324B]">
+                              <span className="text-[#F59E0B]">Win Rate</span>
+                              <span className="text-[#F59E0B] font-semibold">{row.winRatePct.toFixed(1)}%</span>
                             </div>
                           </div>
                         );
                       }}
                     />
                     <Bar yAxisId="counts" dataKey="wins" stackId="a" fill="#10B981" maxBarSize={24} />
-                    <Bar yAxisId="counts" dataKey="losses" stackId="a" fill="#F43F5E" maxBarSize={24} />
+                    <Bar yAxisId="counts" dataKey="losses" stackId="a" fill="#F87171" maxBarSize={24} />
                     <Bar yAxisId="counts" dataKey="breakevens" stackId="a" fill="#64748B" maxBarSize={24} radius={[3, 3, 0, 0]} />
                     <Line
                       yAxisId="pct"
@@ -1145,66 +1179,66 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
             </section>
 
             {/* Underwater Drawdown Curve */}
-            <section className="rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 sm:p-5 space-y-3">
+            <section className="rounded-lg bg-[#141E30] border border-[#23324B] p-5 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-semibold text-slate-100">
-                    Peak-to-Trough Drawdown
+                  <h2 className="text-sm font-semibold text-[#E2E8F0]">
+                    Underwater Drawdown Curve
                   </h2>
-                  <p className="text-xs text-slate-400">
-                    Realized underwater drawdown curve across {granularityLabel.toLowerCase()} closures
+                  <p className="text-xs text-[#94A3B8]">
+                    Realized peak-to-trough drawdown depth across {granularityLabel.toLowerCase()} periods
                   </p>
                 </div>
-                <span className="text-xs font-mono tabular-nums text-rose-400">
-                  Max -{summary.maxDrawdownPct.toFixed(2)}%
+                <span className="text-xs font-mono tabular-nums text-[#F87171] shrink-0">
+                  -{summary.maxDrawdownPct.toFixed(2)}%
                 </span>
               </div>
 
-              <div className="w-full h-[230px]">
+              <div className="w-full h-[250px]">
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={periodSeries} margin={{ top: 8, right: 12, left: 4, bottom: 0 }}>
                     <defs>
                       <linearGradient id="perfDashDrawdownFill" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#F43F5E" stopOpacity={0.35} />
-                        <stop offset="95%" stopColor="#F43F5E" stopOpacity={0.02} />
+                        <stop offset="5%" stopColor="#F87171" stopOpacity={0.35} />
+                        <stop offset="95%" stopColor="#F87171" stopOpacity={0.02} />
                       </linearGradient>
                     </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1E293B" vertical={false} />
+                    <CartesianGrid strokeDasharray="3 3" stroke="#23324B" vertical={false} />
                     <XAxis
                       dataKey="label"
                       stroke="#64748B"
-                      tick={{ fill: '#94A3B8', fontSize: 10.5, fontFamily: 'monospace' }}
+                      tick={{ fill: '#94A3B8', fontSize: 10.5, fontFamily: 'JetBrains Mono, monospace' }}
                       tickLine={false}
-                      axisLine={{ stroke: '#1E293B' }}
+                      axisLine={{ stroke: '#23324B' }}
                     />
                     <YAxis
                       stroke="#64748B"
-                      tick={{ fill: '#94A3B8', fontSize: 10.5, fontFamily: 'monospace' }}
+                      tick={{ fill: '#94A3B8', fontSize: 10.5, fontFamily: 'JetBrains Mono, monospace' }}
                       tickLine={false}
                       axisLine={false}
                       tickFormatter={(v) => formatAxisMoney(Number(v), displayCurrency, liveUsdInrRate)}
                       width={60}
                     />
-                    <ReferenceLine y={0} stroke="#475569" />
+                    <ReferenceLine y={0} stroke="#23324B" />
                     <Tooltip
                       content={({ active, payload }) => {
                         if (!active || !payload || payload.length === 0) return null;
                         const row = payload[0]?.payload as PeriodBucket | undefined;
                         if (!row) return null;
                         return (
-                          <div className="rounded-lg bg-[#060B14]/95 border border-slate-700 px-3 py-2 text-xs font-mono tabular-nums shadow-xl space-y-1">
-                            <div className="font-semibold text-slate-100 pb-1 border-b border-slate-800">
+                          <div className="rounded-lg bg-[#0E1626] border border-[#23324B] px-3 py-2 text-xs font-mono tabular-nums space-y-1">
+                            <div className="font-semibold text-[#E2E8F0] pb-1 border-b border-[#23324B]">
                               {row.label}
                             </div>
                             <div className="flex justify-between gap-4">
-                              <span className="text-slate-400">Drawdown</span>
-                              <span className="text-rose-400 font-semibold">
+                              <span className="text-[#94A3B8]">Drawdown</span>
+                              <span className="text-[#F87171] font-semibold">
                                 {formatMoney(row.drawdownUsd, displayCurrency, liveUsdInrRate)}
                               </span>
                             </div>
                             <div className="flex justify-between gap-4">
-                              <span className="text-slate-400">Depth %</span>
-                              <span className="text-rose-300">{row.drawdownPct.toFixed(2)}%</span>
+                              <span className="text-[#94A3B8]">Depth %</span>
+                              <span className="text-[#F87171]">{row.drawdownPct.toFixed(2)}%</span>
                             </div>
                           </div>
                         );
@@ -1213,7 +1247,7 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
                     <Area
                       type="monotone"
                       dataKey="drawdownUsd"
-                      stroke="#F43F5E"
+                      stroke="#F87171"
                       strokeWidth={2}
                       fill="url(#perfDashDrawdownFill)"
                     />
@@ -1223,64 +1257,64 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
             </section>
           </div>
 
-          {/* Bottom Split: Risk-Adjusted Summary + Period/Symbol Performance Table */}
-          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
+          {/* Risk Summary & Performance Ledger: Balanced 2-Column Row */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
             {/* Risk-Adjusted Return Summary */}
-            <section className="xl:col-span-5 rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 sm:p-5 flex flex-col justify-between">
+            <section className="xl:col-span-5 rounded-lg bg-[#141E30] border border-[#23324B] p-5 flex flex-col justify-between">
               <div>
-                <h2 className="text-sm font-semibold text-slate-100">
+                <h2 className="text-sm font-display font-semibold text-[#E2E8F0]">
                   Risk-Adjusted Return Summary
                 </h2>
-                <p className="text-xs text-slate-400 mt-0.5 mb-3">
+                <p className="text-xs text-[#94A3B8] mt-0.5 mb-3">
                   Computed from {summary.totalClosed} closed trades across {periodSeries.length} {granularityLabel.toLowerCase()} periods
                 </p>
 
-                <dl className="divide-y divide-slate-800/70 text-xs font-mono tabular-nums">
+                <dl className="divide-y divide-[#23324B] text-xs font-mono tabular-nums">
                   {[
                     {
                       label: `Annualized Sharpe (${granularityLabel})`,
                       value: formatRatio(summary.sharpeRatio),
-                      tone: summary.sharpeRatio !== null && summary.sharpeRatio > 1 ? 'text-emerald-400' : 'text-slate-100',
+                      tone: summary.sharpeRatio !== null && summary.sharpeRatio > 1 ? 'text-[#10B981]' : 'text-[#E2E8F0]',
                     },
                     {
                       label: `Annualized Sortino (${granularityLabel})`,
                       value: formatRatio(summary.sortinoRatio),
-                      tone: summary.sortinoRatio !== null && summary.sortinoRatio > 1.5 ? 'text-emerald-400' : 'text-slate-100',
+                      tone: summary.sortinoRatio !== null && summary.sortinoRatio > 1.5 ? 'text-[#10B981]' : 'text-[#E2E8F0]',
                     },
                     {
                       label: 'Calmar Ratio',
                       value: formatRatio(summary.calmarRatio),
-                      tone: 'text-slate-100',
+                      tone: 'text-[#E2E8F0]',
                     },
                     {
                       label: 'Profit Factor',
                       value: formatRatio(summary.profitFactor),
-                      tone: summary.profitFactor >= 1.5 ? 'text-emerald-400' : summary.profitFactor < 1 ? 'text-rose-400' : 'text-slate-100',
+                      tone: summary.profitFactor >= 1.5 ? 'text-[#10B981]' : summary.profitFactor < 1 ? 'text-[#F87171]' : 'text-[#E2E8F0]',
                     },
                     {
                       label: 'Payoff Ratio (Avg Win / Avg Loss)',
                       value: formatRatio(summary.payoffRatio, 'x'),
-                      tone: 'text-slate-100',
+                      tone: 'text-[#E2E8F0]',
                     },
                     {
                       label: 'Recovery Factor',
                       value: formatRatio(summary.recoveryFactor),
-                      tone: 'text-slate-100',
+                      tone: 'text-[#E2E8F0]',
                     },
                     {
                       label: 'Average Winning Trade',
                       value: formatMoney(summary.avgWinUsd, displayCurrency, liveUsdInrRate),
-                      tone: 'text-emerald-400',
+                      tone: 'text-[#10B981]',
                     },
                     {
                       label: 'Average Losing Trade',
                       value: summary.avgLossUsd > 0 ? `-${formatMoney(summary.avgLossUsd, displayCurrency, liveUsdInrRate, false)}` : formatMoney(0, displayCurrency, liveUsdInrRate, false),
-                      tone: summary.avgLossUsd > 0 ? 'text-rose-400' : 'text-slate-400',
+                      tone: summary.avgLossUsd > 0 ? 'text-[#F87171]' : 'text-[#94A3B8]',
                     },
                     {
                       label: 'Best / Worst Closed Trade',
                       value: `${formatMoney(summary.bestTradeUsd, displayCurrency, liveUsdInrRate)} / ${formatMoney(summary.worstTradeUsd, displayCurrency, liveUsdInrRate)}`,
-                      tone: 'text-slate-200',
+                      tone: 'text-[#E2E8F0]',
                     },
                     {
                       label: `Best / Worst ${granularityLabel.slice(0, -2) || granularityLabel}`,
@@ -1288,16 +1322,16 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
                         summary.bestPeriod && summary.worstPeriod
                           ? `${summary.bestPeriod.label} (${formatMoney(summary.bestPeriod.netPnlUsd, displayCurrency, liveUsdInrRate)}) · ${summary.worstPeriod.label} (${formatMoney(summary.worstPeriod.netPnlUsd, displayCurrency, liveUsdInrRate)})`
                           : '—',
-                      tone: 'text-slate-200',
+                      tone: 'text-[#E2E8F0]',
                     },
                     {
                       label: 'Longest Win / Loss Streak',
                       value: `${summary.maxWinStreak}W / ${summary.maxLossStreak}L`,
-                      tone: 'text-slate-200',
+                      tone: 'text-[#E2E8F0]',
                     },
                   ].map((item) => (
                     <div key={item.label} className="py-2 flex items-center justify-between gap-3">
-                      <dt className="text-slate-400 font-sans">{item.label}</dt>
+                      <dt className="text-[#94A3B8] font-sans">{item.label}</dt>
                       <dd className={`font-semibold text-right ${item.tone}`}>{item.value}</dd>
                     </div>
                   ))}
@@ -1306,29 +1340,29 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
             </section>
 
             {/* Period / Instrument Breakdown Table with Click-to-Expand Trade History */}
-            <section className="xl:col-span-7 rounded-xl bg-[#0B1220] border border-slate-800/90 p-4 sm:p-5 flex flex-col">
-              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
+            <section className="xl:col-span-7 rounded-lg bg-[#141E30] border border-[#23324B] p-5 flex flex-col">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#23324B]">
                 <div>
-                  <h2 className="text-sm font-semibold text-slate-100">
+                  <h2 className="text-sm font-display font-semibold text-[#E2E8F0]">
                     {breakdownTab === 'PERIOD'
                       ? `${granularityLabel} Performance Ledger`
                       : breakdownTab === 'SYMBOL'
                       ? 'Instrument Performance Breakdown'
                       : 'Closed Trade Ledger (Click row to inspect)'}
                   </h2>
-                  <p className="text-xs text-slate-400">
+                  <p className="text-xs text-[#94A3B8]">
                     Click any trade row below to inspect detailed entry, exit, fees &amp; strategy metadata
                   </p>
                 </div>
 
-                <div className="inline-flex items-center p-0.5 rounded-lg bg-[#060B14] border border-slate-800">
+                <div className="inline-flex flex-wrap items-center p-0.5 rounded-md bg-[#060B14] border border-[#23324B]">
                   <button
                     type="button"
                     onClick={() => setBreakdownTab('PERIOD')}
                     className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       breakdownTab === 'PERIOD'
-                        ? 'bg-slate-800 text-slate-100'
-                        : 'text-slate-400 hover:text-slate-200'
+                        ? 'bg-[#1B283E] text-[#38BDF8]'
+                        : 'text-[#94A3B8] hover:text-[#E2E8F0]'
                     }`}
                   >
                     By {granularityLabel}
@@ -1338,20 +1372,11 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
                     onClick={() => setBreakdownTab('SYMBOL')}
                     className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       breakdownTab === 'SYMBOL'
-                        ? 'bg-slate-800 text-slate-100'
-                        : 'text-slate-400 hover:text-slate-200'
+                        ? 'bg-[#1B283E] text-[#38BDF8]'
+                        : 'text-[#94A3B8] hover:text-[#E2E8F0]'
                     }`}
                   >
-                    By Instrument
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setBreakdownTab('PERIOD' as any)}
-                    className="px-2.5 py-1 text-xs font-medium rounded-md text-cyan-300 hover:bg-cyan-500/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    title="Inspect individual closed trades"
-                    onClickCapture={() => setBreakdownTab('PERIOD' as any)}
-                  >
-                    All Fills ({closedTrades.length})
+                    By Instrument ({symbolBreakdown.length})
                   </button>
                 </div>
               </div>
@@ -1359,95 +1384,203 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
               <div className="overflow-x-auto mt-2 flex-1 max-h-[380px] overflow-y-auto">
                 <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
                   <thead>
-                    <tr className="sticky top-0 bg-[#0B1220] z-10 border-b border-slate-800 text-[11px] font-sans text-slate-400">
-                      <th className="py-2 pr-3 font-medium">Time / Instrument</th>
+                    <tr className="sticky top-0 bg-[#0E1626] z-10 border-b border-[#23324B] text-[11px] font-sans text-[#94A3B8]">
+                      <th className="sticky left-0 z-20 bg-[#0E1626] py-2 pr-3 pl-1 font-medium border-r border-[#23324B] sm:border-r-0 whitespace-nowrap">Time / Instrument</th>
                       <th className="py-2 px-2 text-center font-medium">Side</th>
                       <th className="py-2 px-2.5 text-right font-medium">Entry / Exit</th>
                       <th className="py-2 px-2.5 text-right font-medium">Size / Fees</th>
                       <th className="py-2 pl-2.5 text-right font-medium">Net PnL</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-800/60">
+                  <tbody className="divide-y divide-[#23324B]/70">
                     {breakdownTab === 'PERIOD' && closedTrades.length > 0 ? (
                       [...closedTrades].reverse().map((item, idx) => {
                         const tr = item.trade;
+                        const isMultiLegGroup = Boolean(
+                          tr.isStrategyGroupSummary && tr.childLegs && tr.childLegs.length > 0
+                        );
+                        const isExpanded = isMultiLegGroup && Boolean(expandedStrategyGroups[tr.id]);
                         const sideStr = String(tr.side || (Number(tr.realisedPnl || 0) >= 0 ? 'LONG' : 'SHORT')).toUpperCase();
                         const isLong = sideStr.includes('BUY') || sideStr.includes('LONG');
                         const entryPx = Number(tr.entryPrice || 0);
                         const exitPx = Number(tr.exitPrice || 0);
                         const badge = resolveTradeOutcomeStatusBadge(tr);
+                        const netInr = isMultiLegGroup
+                          ? Number(tr.netStrategyPnlInr ?? +(item.netPnlUsd * OPTIONS_USD_TO_INR_RATE).toFixed(2))
+                          : +(item.netPnlUsd * liveUsdInrRate).toFixed(2);
 
                         return (
-                          <tr
-                            key={`trade-row-${tr.fillId || tr.orderId || tr.id || idx}`}
-                            onClick={() => setSelectedTradeItem(tr)}
-                            className="hover:bg-cyan-950/20 transition-colors cursor-pointer group"
-                            title="Click to view detailed trade metadata, entry/exit prices, fees, and strategy tags"
-                          >
-                            <td className="py-2.5 pr-3 whitespace-nowrap">
-                              <div className="font-semibold text-slate-100 group-hover:text-cyan-300 transition-colors">
-                                {tr.symbol || 'PERP'}
-                              </div>
-                              <div className="text-[10px] text-slate-400">
-                                {new Date(Number(tr.closedAt || tr.openedAt || Date.now())).toLocaleString('en-IN', {
-                                  month: 'short',
-                                  day: '2-digit',
-                                  hour: '2-digit',
-                                  minute: '2-digit',
-                                  hour12: false,
-                                })}
-                              </div>
-                            </td>
-                            <td className="py-2 px-2 text-center whitespace-nowrap">
-                              <span
-                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                                  isLong
-                                    ? 'bg-emerald-950 text-emerald-300 border border-emerald-800/60'
-                                    : 'bg-rose-950 text-rose-300 border border-rose-800/60'
-                                }`}
-                              >
-                                {isLong ? 'LONG' : 'SHORT'}
-                              </span>
-                            </td>
-                            <td className="py-2 px-2.5 text-right whitespace-nowrap">
-                              <div className="text-slate-200">
-                                {entryPx > 0 ? `$${entryPx.toLocaleString()}` : '—'} → {exitPx > 0 ? `$${exitPx.toLocaleString()}` : '—'}
-                              </div>
-                              <div className="text-[10px] text-slate-400">
-                                {badge.label}
-                              </div>
-                            </td>
-                            <td className="py-2 px-2.5 text-right whitespace-nowrap">
-                              <div className="text-slate-300">{tr.size || 1}x</div>
-                              <div className="text-[10px] text-amber-300/90">
-                                Fee ${item.feeUsd.toFixed(2)}
-                              </div>
-                            </td>
-                            <td className={`py-2.5 pl-2.5 text-right font-semibold whitespace-nowrap ${getPnlColorClass(item.netPnlUsd)}`}>
-                              {formatMoney(item.netPnlUsd, displayCurrency, liveUsdInrRate)}
-                            </td>
-                          </tr>
+                          <React.Fragment key={`trade-row-${tr.fillId || tr.orderId || tr.id || idx}`}>
+                            <tr
+                              onClick={() =>
+                                isMultiLegGroup ? toggleStrategyGroup(tr.id) : setSelectedTradeItem(tr)
+                              }
+                              className={isMultiLegGroup ? 'bg-[#0E1626]/60 cursor-pointer' : 'cursor-pointer'}
+                              title={
+                                isMultiLegGroup
+                                  ? 'Click to expand individual multi-leg option fills'
+                                  : 'Click to view detailed trade metadata, entry/exit prices, fees, and strategy tags'
+                              }
+                            >
+                              <td className="sticky left-0 z-10 bg-[#141E30] py-2.5 pr-3 pl-1 whitespace-nowrap border-r border-[#23324B] sm:border-r-0">
+                                <div className="flex items-center gap-1.5">
+                                  {isMultiLegGroup && (
+                                    <span className="text-[#38BDF8] shrink-0">
+                                      {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                                    </span>
+                                  )}
+                                  <div>
+                                    <div className="font-semibold text-[#E2E8F0]">
+                                      {isMultiLegGroup
+                                        ? `${tr.strategyDisplayLabel || tr.strategyGroupName} (${tr.underlyingSymbol || 'OPT'})`
+                                        : tr.symbol || 'PERP'}
+                                    </div>
+                                    <div className="text-[10px] text-[#94A3B8]">
+                                      {new Date(Number(tr.closedAt || tr.openedAt || Date.now())).toLocaleString('en-IN', {
+                                        month: 'short',
+                                        day: '2-digit',
+                                        hour: '2-digit',
+                                        minute: '2-digit',
+                                        hour12: false,
+                                      })}
+                                      {isMultiLegGroup && (
+                                        <span className="ml-1.5 text-[#38BDF8]">
+                                          · {tr.strategyLegCount || tr.childLegs?.length} legs
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="py-2 px-2 text-center whitespace-nowrap">
+                                {isMultiLegGroup ? (
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${badge.badgeClass}`}
+                                  >
+                                    <span className={`w-1.5 h-1.5 rounded-full ${badge.dotClass}`} />
+                                    <span>{badge.label}</span>
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                      isLong
+                                        ? 'bg-[#0E1626] text-[#10B981] border border-[#23324B]'
+                                        : 'bg-[#0E1626] text-[#F87171] border border-[#23324B]'
+                                    }`}
+                                  >
+                                    {isLong ? 'LONG' : 'SHORT'}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2 px-2.5 text-right whitespace-nowrap">
+                                {isMultiLegGroup ? (
+                                  <div>
+                                    <div className="text-[#E2E8F0]">
+                                      {tr.expiryDdMmYy || 'Expiry Cycle'}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelectedTradeItem(tr);
+                                      }}
+                                      className="text-[10px] text-[#38BDF8] hover:text-[#7DD3FC] underline cursor-pointer"
+                                    >
+                                      Inspect Group
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <div className="text-[#E2E8F0]">
+                                      {entryPx > 0 ? `$${entryPx.toLocaleString()}` : '—'} → {exitPx > 0 ? `$${exitPx.toLocaleString()}` : '—'}
+                                    </div>
+                                    <div className="text-[10px] text-[#94A3B8]">
+                                      {badge.label}
+                                    </div>
+                                  </>
+                                )}
+                              </td>
+                              <td className="py-2 px-2.5 text-right whitespace-nowrap">
+                                <div className="text-[#E2E8F0]">{tr.size || 1}x</div>
+                                <div className="text-[10px] text-[#F59E0B]">
+                                  {isMultiLegGroup ? 'Fee+GST' : 'Fee'} ${item.feeUsd.toFixed(2)}
+                                </div>
+                              </td>
+                              <td className={`py-2.5 pl-2.5 text-right font-semibold whitespace-nowrap ${getPnlColorClass(item.netPnlUsd)}`}>
+                                {isMultiLegGroup ? (
+                                  <div className="leading-tight">
+                                    <div>
+                                      {item.netPnlUsd >= 0 ? '+$' : '-$'}{Math.abs(item.netPnlUsd).toFixed(2)}
+                                    </div>
+                                    <div className="text-[10px] opacity-85">
+                                      {netInr >= 0 ? '+₹' : '-₹'}{Math.abs(netInr).toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  formatMoney(item.netPnlUsd, displayCurrency, liveUsdInrRate)
+                                )}
+                              </td>
+                            </tr>
+                            {isMultiLegGroup && isExpanded && tr.childLegs?.map((leg, lIdx) => {
+                              const legPnl = Number(leg.realisedPnl || 0);
+                              const legInr = +(legPnl * OPTIONS_USD_TO_INR_RATE).toFixed(2);
+                              return (
+                                <tr
+                                  key={`pd-leg-${tr.id}-${leg.id || lIdx}`}
+                                  className="bg-[#060B14] text-[11px]"
+                                >
+                                  <td className="sticky left-0 z-10 bg-[#060B14] py-1.5 pr-3 pl-6 whitespace-nowrap">
+                                    <span className="text-[#64748B] mr-1.5">└</span>
+                                    <span className="font-semibold text-[#E2E8F0]">{leg.symbol}</span>
+                                  </td>
+                                  <td className="py-1.5 px-2 text-center whitespace-nowrap">
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold ${
+                                        leg.side === 'LONG'
+                                          ? 'bg-[#0E1626] text-[#10B981] border border-[#23324B]'
+                                          : 'bg-[#0E1626] text-[#F87171] border border-[#23324B]'
+                                      }`}
+                                    >
+                                      {leg.side}
+                                    </span>
+                                  </td>
+                                  <td className="py-1.5 px-2.5 text-right whitespace-nowrap text-[#E2E8F0]">
+                                    ${Number(leg.entryPrice || 0).toFixed(2)} → ${Number(leg.exitPrice || 0).toFixed(2)}
+                                  </td>
+                                  <td className="py-1.5 px-2.5 text-right whitespace-nowrap text-[#94A3B8]">
+                                    {leg.size}x · Fee ${Math.abs(Number(leg.commission || 0)).toFixed(2)}
+                                  </td>
+                                  <td className={`py-1.5 pl-2.5 text-right font-semibold whitespace-nowrap ${getPnlColorClass(legPnl)}`}>
+                                    <div>{legPnl >= 0 ? '+$' : '-$'}{Math.abs(legPnl).toFixed(2)}</div>
+                                    <div className="text-[9.5px] opacity-75">
+                                      {legInr >= 0 ? '+₹' : '-₹'}{Math.abs(legInr).toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </React.Fragment>
                         );
                       })
                     ) : breakdownTab === 'SYMBOL' ? (
                       symbolBreakdown.map((row) => (
-                        <tr key={row.symbol} className="hover:bg-slate-900/50 transition-colors">
-                          <td className="py-2.5 pr-3 font-semibold text-slate-100 whitespace-nowrap">
+                        <tr key={row.symbol}>
+                          <td className="py-2.5 pr-3 font-semibold text-[#E2E8F0] whitespace-nowrap">
                             {row.symbol}
                           </td>
-                          <td className="py-2.5 px-2.5 text-right text-slate-300">
-                            {row.trades} <span className="text-slate-500">({row.wins}W/{row.losses}L)</span>
+                          <td className="py-2.5 px-2.5 text-right text-[#E2E8F0]">
+                            {row.trades} <span className="text-[#64748B]">({row.wins}W/{row.losses}L)</span>
                           </td>
-                          <td className="py-2.5 px-2.5 text-right text-slate-200">
+                          <td className="py-2.5 px-2.5 text-right text-[#E2E8F0]">
                             {row.winRatePct.toFixed(1)}%
                           </td>
-                          <td className="py-2.5 px-2.5 text-right text-emerald-400">
+                          <td className="py-2.5 px-2.5 text-right text-[#10B981]">
                             {formatMoney(row.grossProfitUsd, displayCurrency, liveUsdInrRate)}
                           </td>
-                          <td className="py-2.5 px-2.5 text-right text-rose-400">
+                          <td className="py-2.5 px-2.5 text-right text-[#F87171]">
                             {formatMoney(row.grossLossUsd, displayCurrency, liveUsdInrRate)}
                           </td>
-                          <td className="py-2.5 px-2.5 text-right text-slate-300">
+                          <td className="py-2.5 px-2.5 text-right text-[#E2E8F0]">
                             {formatRatio(row.profitFactor)}
                           </td>
                           <td className={`py-2.5 pl-2.5 text-right font-semibold whitespace-nowrap ${getPnlColorClass(row.netPnlUsd)}`}>
@@ -1457,7 +1590,7 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
                       ))
                     ) : (
                       <tr>
-                        <td colSpan={7} className="py-8 text-center text-slate-500">
+                        <td colSpan={7} className="py-8 text-center text-[#64748B]">
                           No closed trades found.
                         </td>
                       </tr>
@@ -1466,6 +1599,17 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
                 </table>
               </div>
             </section>
+          </div>
+
+          {/* Full-Width Signal Grade Conviction vs Realized PnL Heatmap */}
+          <div className="w-full min-w-0">
+            <ConvictionPnlHeatmap
+              history={mergedHistory}
+              currencyPrefix={displayCurrency === 'INR' ? '₹' : '$'}
+              exchangeRate={liveUsdInrRate}
+              tradingMode={tradingMode}
+              onNavigateToDesk={onNavigateToDesk}
+            />
           </div>
         </>
       )}
@@ -1476,24 +1620,24 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
           role="dialog"
           aria-modal="true"
           aria-label="Trade Inspection Modal"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0A101D]/85 animate-fadeIn"
           onClick={() => setSelectedTradeItem(null)}
         >
           <div
-            className="w-full max-w-lg rounded-2xl bg-[#080D1A] border border-cyan-500/40 shadow-2xl p-5 space-y-4 font-sans text-left text-slate-200"
+            className="w-full max-w-lg rounded-md bg-[#141E30] border border-[#23324B] p-5 space-y-4 font-sans text-left text-[#E2E8F0] shadow-none"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+            <div className="flex items-center justify-between pb-3 border-b border-[#23324B]">
               <div className="flex items-center gap-2">
-                <span className="px-2 py-0.5 rounded bg-cyan-500/25 border border-cyan-400/50 text-cyan-200 font-mono font-bold text-xs">
+                <span className="px-2 py-0.5 rounded bg-[#1B283E] border border-[#38BDF8]/50 text-[#38BDF8] font-mono font-bold text-xs">
                   {selectedTradeItem.symbol || 'PERP'}
                 </span>
-                <h3 className="text-base font-semibold text-white">Trade Metadata Inspection</h3>
+                <h3 className="text-base font-display font-semibold text-[#E2E8F0]">Trade Metadata Inspection</h3>
               </div>
               <button
                 type="button"
                 onClick={() => setSelectedTradeItem(null)}
-                className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center text-sm transition"
+                className="w-7 h-7 rounded-md bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0] flex items-center justify-center text-sm transition cursor-pointer"
               >
                 ✕
               </button>
@@ -1501,9 +1645,19 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
 
             {(() => {
               const tr = selectedTradeItem;
+              const isGroupedOpt = Boolean(tr.isStrategyGroupSummary && tr.childLegs && tr.childLegs.length > 0);
               const rawPnl = Number(tr.realisedPnl || 0);
-              const fee = Math.abs(Number(tr.commission || 0));
-              const netPnl = tr.source === 'DELTA_FILL' && fee > 0 ? rawPnl - fee : rawPnl;
+              const fee = Math.abs(
+                Number(isGroupedOpt ? (tr.totalGroupFeesWithGstUsd ?? tr.commission ?? 0) : (tr.commission || 0))
+              );
+              const netPnl = isGroupedOpt
+                ? Number(tr.netStrategyPnlUsd ?? rawPnl)
+                : tr.source === 'DELTA_FILL' && fee > 0 && !tr.feesAlreadyDeducted
+                ? rawPnl - fee
+                : rawPnl;
+              const netInr = isGroupedOpt
+                ? Number(tr.netStrategyPnlInr ?? +(netPnl * OPTIONS_USD_TO_INR_RATE).toFixed(2))
+                : +(netPnl * liveUsdInrRate).toFixed(2);
               const badge = resolveTradeOutcomeStatusBadge(tr);
               const entry = Number(tr.entryPrice || 0);
               const exit = Number(tr.exitPrice || 0);
@@ -1512,56 +1666,103 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
               return (
                 <div className="space-y-3 font-mono text-xs tabular-nums">
                   <div className="grid grid-cols-2 gap-2.5">
-                    <div className="p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 space-y-1">
-                      <div className="text-[10px] text-slate-400 uppercase font-sans">Net Realized PnL</div>
-                      <div className={`text-lg font-bold ${getPnlColorClass(netPnl)}`}>
-                        {formatMoney(netPnl, displayCurrency, liveUsdInrRate)}
+                    <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-1">
+                      <div className="text-[10px] text-[#94A3B8] uppercase font-sans">
+                        {isGroupedOpt ? 'Net Strategy PnL (USD / INR)' : 'Net Realized PnL'}
                       </div>
-                      <div className="text-[10px] text-slate-500">
-                        Gross: ${rawPnl.toFixed(2)} · Fee: ${fee.toFixed(2)}
+                      <div className={`text-lg font-bold ${getPnlColorClass(netPnl)}`}>
+                        {isGroupedOpt ? (
+                          <span>
+                            {netPnl >= 0 ? '+$' : '-$'}{Math.abs(netPnl).toFixed(2)}{' '}
+                            <span className="text-xs opacity-85">
+                              ({netInr >= 0 ? '+₹' : '-₹'}{Math.abs(netInr).toLocaleString('en-IN', { maximumFractionDigits: 0 })})
+                            </span>
+                          </span>
+                        ) : (
+                          formatMoney(netPnl, displayCurrency, liveUsdInrRate)
+                        )}
+                      </div>
+                      <div className="text-[10px] text-[#64748B]">
+                        {isGroupedOpt
+                          ? `Group Fee + 18% GST: $${fee.toFixed(2)}`
+                          : `Gross: $${rawPnl.toFixed(2)} · Fee: $${fee.toFixed(2)}`}
                       </div>
                     </div>
-                    <div className="p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 space-y-1">
-                      <div className="text-[10px] text-slate-400 uppercase font-sans">Outcome &amp; Status</div>
+                    <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-1">
+                      <div className="text-[10px] text-[#94A3B8] uppercase font-sans">Outcome &amp; Status</div>
                       <div className="pt-0.5">
                         <span className={`px-2 py-1 rounded border text-[11px] font-bold ${badge.badgeClass}`}>
                           {badge.label}
                         </span>
                       </div>
-                      <div className="text-[10px] text-slate-500">
-                        Source: {tr.source || 'LEDGER'}
+                      <div className="text-[10px] text-[#64748B]">
+                        {isGroupedOpt
+                          ? `${tr.strategyDisplayLabel || tr.strategyGroupName} · 1 Scored Trade`
+                          : `Source: ${tr.source || 'LEDGER'}`}
                       </div>
                     </div>
                   </div>
 
-                  <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800/90 space-y-2">
-                    <div className="text-[11px] font-bold text-cyan-300 font-sans uppercase tracking-wider pb-1 border-b border-slate-800">
+                  {isGroupedOpt && tr.childLegs && (
+                    <div className="p-3 rounded-md bg-[#060B14] border border-[#38BDF8]/40 space-y-2">
+                      <div className="text-[11px] font-bold text-[#38BDF8] font-sans uppercase tracking-wider pb-1 border-b border-[#23324B]">
+                        Individual Strategy Leg Fills ({tr.childLegs.length})
+                      </div>
+                      <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                        {tr.childLegs.map((leg, lIdx) => {
+                          const legPnl = Number(leg.realisedPnl || 0);
+                          return (
+                            <div
+                              key={`modal-leg-${leg.id || lIdx}`}
+                              className="flex items-center justify-between text-[11px] py-1 border-b border-[#23324B]/70 last:border-b-0"
+                            >
+                              <div>
+                                <div className="text-[#E2E8F0] font-semibold">{leg.symbol}</div>
+                                <div className="text-[10px] text-[#94A3B8]">
+                                  {leg.side} · {leg.size}x · ${Number(leg.entryPrice || 0).toFixed(2)} → ${Number(leg.exitPrice || 0).toFixed(2)}
+                                </div>
+                              </div>
+                              <div className={`text-right font-bold ${getPnlColorClass(legPnl)}`}>
+                                <div>{legPnl >= 0 ? '+$' : '-$'}{Math.abs(legPnl).toFixed(2)}</div>
+                                <div className="text-[9.5px] text-[#64748B]">Fee ${Math.abs(Number(leg.commission || 0)).toFixed(2)}</div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B] space-y-2">
+                    <div className="text-[11px] font-bold text-[#38BDF8] font-sans uppercase tracking-wider pb-1 border-b border-[#23324B]">
                       Execution Geometry &amp; Identifiers
                     </div>
                     <div className="grid grid-cols-2 gap-y-1.5 gap-x-4 text-[11px]">
                       <div className="flex justify-between">
-                        <span className="text-slate-400">Entry Price:</span>
-                        <span className="text-slate-100 font-bold">{entry > 0 ? `$${entry.toLocaleString()}` : '—'}</span>
+                        <span className="text-[#94A3B8]">Entry Price:</span>
+                        <span className="text-[#E2E8F0] font-bold">{entry > 0 ? `$${entry.toLocaleString()}` : '—'}</span>
                       </div>
                       <div className="flex justify-between">
-                        <span className="text-slate-400">Exit Price:</span>
-                        <span className="text-slate-100 font-bold">{exit > 0 ? `$${exit.toLocaleString()}` : '—'}</span>
+                        <span className="text-[#94A3B8]">Exit Price:</span>
+                        <span className="text-[#E2E8F0] font-bold">{exit > 0 ? `$${exit.toLocaleString()}` : '—'}</span>
                       </div>
                       <div className="flex justify-between">
-                        <span className="text-slate-400">Contract Qty:</span>
-                        <span className="text-slate-200">{qty}x</span>
+                        <span className="text-[#94A3B8]">Contract Qty:</span>
+                        <span className="text-[#E2E8F0]">{qty}x</span>
                       </div>
                       <div className="flex justify-between">
-                        <span className="text-slate-400">Side / Type:</span>
-                        <span className="text-slate-200">{String(tr.side || 'LONG').toUpperCase()}</span>
+                        <span className="text-[#94A3B8]">Side / Type:</span>
+                        <span className="text-[#E2E8F0]">{String(tr.side || 'LONG').toUpperCase()}</span>
                       </div>
                       <div className="flex justify-between">
-                        <span className="text-slate-400">Fill ID:</span>
-                        <span className="text-cyan-400">{tr.fillId || tr.orderId || tr.id || '—'}</span>
+                        <span className="text-[#94A3B8]">{isGroupedOpt ? 'Group ID:' : 'Fill ID:'}</span>
+                        <span className="text-[#38BDF8] truncate max-w-[140px]">
+                          {isGroupedOpt ? (tr.strategyGroupId || tr.id) : (tr.fillId || tr.orderId || tr.id || '—')}
+                        </span>
                       </div>
                       <div className="flex justify-between">
-                        <span className="text-slate-400">Timestamp:</span>
-                        <span className="text-slate-300">
+                        <span className="text-[#94A3B8]">Timestamp:</span>
+                        <span className="text-[#E2E8F0]">
                           {new Date(Number(tr.closedAt || tr.openedAt || Date.now())).toLocaleString('en-IN', {
                             timeZone: 'Asia/Kolkata',
                             dateStyle: 'medium',
@@ -1573,9 +1774,9 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
                   </div>
 
                   {tr.reason && (
-                    <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1">
-                      <div className="text-[10px] text-slate-400 uppercase font-sans">Strategy &amp; Reason Tag</div>
-                      <div className="text-[11px] text-amber-200 font-mono break-words">
+                    <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-1">
+                      <div className="text-[10px] text-[#94A3B8] uppercase font-sans">Strategy &amp; Reason Tag</div>
+                      <div className="text-[11px] text-[#F59E0B] font-mono break-words">
                         {tr.reason}
                       </div>
                     </div>
@@ -1588,7 +1789,7 @@ export const PerformanceDashboard: React.FC<PerformanceDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => setSelectedTradeItem(null)}
-                className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-xs transition cursor-pointer shadow-md shadow-cyan-500/20"
+                className="px-4 py-2 rounded-md bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#082F49] font-semibold text-xs border-0 shadow-none transition cursor-pointer"
               >
                 Close Inspector
               </button>

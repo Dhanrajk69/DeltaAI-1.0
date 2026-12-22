@@ -76,20 +76,23 @@ function runTests() {
   ];
 
   const normalized = normalizeDeltaExchangeFills(rawFills);
-  assert.equal(normalized.length, 4, 'Should capture all 4 closed perpetual/option fills and ignore pure open fill');
+  const closingOnly = normalized.filter((t) => t.isClosingFill && !t.isOpeningFill);
+  const openingOnly = normalized.filter((t) => t.isOpeningFill);
+  assert.equal(closingOnly.length, 4, 'Should capture all 4 closed perpetual/option fills');
+  assert.equal(openingOnly.length, 1, 'Should tag pure open fill as isOpeningFill');
 
-  const btcFill = normalized.find((t) => t.fillId === '900101')!;
+  const btcFill = closingOnly.find((t) => t.fillId === '900101')!;
   assert.equal(btcFill.symbol, 'BTCUSD');
   assert.equal(btcFill.side, 'LONG');
   assert.equal(btcFill.realisedPnl, 48.25);
   assert.equal(btcFill.created_at, '2026-11-19T16:32:04.000Z');
   assert.equal(btcFill.mode, 'LIVE');
 
-  const ethFill = normalized.find((t) => t.fillId === '900102')!;
+  const ethFill = closingOnly.find((t) => t.fillId === '900102')!;
   assert.equal(ethFill.side, 'SHORT');
   assert.equal(ethFill.realisedPnl, -14.1);
 
-  const optFill = normalized.find((t) => t.fillId === '900104')!;
+  const optFill = closingOnly.find((t) => t.fillId === '900104')!;
   assert.equal(optFill.contractType, 'call_options');
   assert.equal(optFill.realisedPnl, 19.5);
 
@@ -116,7 +119,7 @@ function runTests() {
   ];
 
   const merged = mergeTradesDeduplicated(existingLocalTrades, normalized);
-  assert.equal(merged.length, 4, 'Matching orderId must deduplicate rather than duplicate');
+  assert.equal(merged.length, 5, 'Matching orderId must deduplicate rather than duplicate');
   const mergedBtc = merged.find((t) => t.orderId === 'ord-btc-1')!;
   assert.equal(mergedBtc.realisedPnl, 48.25, 'Exchange fill realized PnL should update local estimate');
   assert.equal(mergedBtc.fillId, '900101');
@@ -136,6 +139,22 @@ function runTests() {
     openedAt: 0,
     closedAt: 0,
     reason: 'Legacy corrupted record without timestamp',
+    mode: 'LIVE',
+  };
+  const expiredZeroOptionLeg: ClosedTrade = {
+    id: 'expired-opt-0',
+    symbol: 'P-BTC-88000-191126',
+    contractType: 'put_options',
+    side: 'SHORT',
+    size: 5,
+    entryPrice: 120,
+    exitPrice: 0,
+    realisedPnl: 0,
+    pnlPercent: 0,
+    openedAt: Date.parse('2026-11-19T06:00:00Z'),
+    closedAt: Date.parse('2026-11-19T12:00:00Z'),
+    created_at: '2026-11-19T12:00:00.000Z',
+    reason: 'Delta Exchange Option Settlement',
     mode: 'LIVE',
   };
 
@@ -182,7 +201,7 @@ function runTests() {
       tradesToday: 0,
       winRate: 0,
     },
-    history: [...merged, timestampLessLegacyTrade],
+    history: [...merged, timestampLessLegacyTrade, expiredZeroOptionLeg],
     positions: openPositions,
     exchangeRate: 1,
     tradingMode: 'LIVE',
@@ -195,13 +214,20 @@ function runTests() {
   assert.equal(seriesIst.length, 30);
   const nov19 = seriesIst.find((p) => p.dateKey === '2026-11-19')!;
   const nov20 = seriesIst.find((p) => p.dateKey === '2026-11-20')!;
+  const nov18 = seriesIst.find((p) => p.dateKey === '2026-11-18')!;
 
   assert.ok(nov19, 'Nov 19 cell must exist');
   assert.ok(nov20, 'Nov 20 cell must exist');
+  assert.ok(nov18, 'Nov 18 empty cell must exist');
   assert.equal(nov19.isToday, false);
   assert.equal(nov20.isToday, true);
 
-  // Nov 19 has 4 closed fills: +48.25, -14.10, +22.85, +19.50 => Net +76.50, 3W / 1L, 75% WR, 0 unrealized
+  // Nov 18 has 0 closed fills => must remain exact neutral $0.00 (never synthetic red/green)
+  assert.equal(nov18.tradesCount, 0);
+  assert.equal(nov18.dailyPnl, 0);
+  assert.equal(nov18.realizedPnl, 0);
+
+  // Nov 19 has 4 closed fills (excluding $0 expired option leg & pure opening fill): +48.25, -14.10, +22.85, +19.50 => Net +76.50, 3W / 1L, 75% WR, 0 unrealized
   assert.equal(nov19.tradesCount, 4);
   assert.equal(nov19.wins, 3);
   assert.equal(nov19.losses, 1);
@@ -211,8 +237,8 @@ function runTests() {
   assert.equal(nov19.dailyPnl, 76.5);
   assert.equal(nov19.openPositionsCount, 0);
 
-  // Nov 20 (TODAY LIVE) must NOT contain the $999.99 timestamp-less trade and MUST hold strictly the 2P -$60.38 floating PnL
-  assert.equal(nov20.tradesCount, 0, 'Timestamp-less trade must NOT be dumped into TODAY');
+  // Nov 20 (TODAY LIVE) must NOT contain the $999.99 timestamp-less trade or pure opening fill and MUST hold strictly the 2P -$60.38 floating PnL
+  assert.equal(nov20.tradesCount, 0, 'Timestamp-less trade and opening fill must NOT count as closed fills in TODAY');
   assert.equal(nov20.realizedPnl, 0);
   assert.equal(nov20.unrealizedPnl, -60.38, 'TODAY LIVE holds exact floating unrealized PnL');
   assert.equal(nov20.dailyPnl, -60.38);
@@ -223,7 +249,58 @@ function runTests() {
   assert.equal(formatDateKeyInTimezone(boundaryMs, 'UTC'), '2026-11-19');
   assert.equal(formatDateKeyInTimezone(boundaryMs, 'IST'), '2026-11-20');
 
-  console.log('ALL FILLS MERGE & 30-DAY DAILY PNL BUCKETING TESTS PASSED (6/6)');
+  // 5. Pair-specific symbolFilter check (ETHUSD vs BTCUSD including BTC options)
+  const ethSeries = buildSynchronized30DayPnlSeries({
+    portfolio: {
+      initialCapital: 1000,
+      dailyPnl: 0,
+      unrealisedPnlTotal: -60.38,
+      tradesToday: 0,
+      winRate: 0,
+    },
+    history: [...merged, timestampLessLegacyTrade, expiredZeroOptionLeg],
+    positions: openPositions,
+    exchangeRate: 1,
+    tradingMode: 'LIVE',
+    isLiveApiAuthenticated: true,
+    days: 30,
+    timezone: 'IST',
+    nowMs,
+    symbolFilter: 'ETHUSDT', // normalizes to ETHUSD
+  });
+  const ethNov19 = ethSeries.find((p) => p.dateKey === '2026-11-19')!;
+  const ethNov20 = ethSeries.find((p) => p.dateKey === '2026-11-20')!;
+  assert.equal(ethNov19.tradesCount, 1);
+  assert.equal(ethNov19.realizedPnl, -14.1);
+  assert.equal(ethNov20.openPositionsCount, 1);
+  assert.equal(ethNov20.unrealizedPnl, -22.26, 'ETH filter must isolate strictly ETH open position uPnL');
+
+  const btcSeries = buildSynchronized30DayPnlSeries({
+    portfolio: {
+      initialCapital: 1000,
+      dailyPnl: 0,
+      unrealisedPnlTotal: -60.38,
+      tradesToday: 0,
+      winRate: 0,
+    },
+    history: [...merged, timestampLessLegacyTrade, expiredZeroOptionLeg],
+    positions: openPositions,
+    exchangeRate: 1,
+    tradingMode: 'LIVE',
+    isLiveApiAuthenticated: true,
+    days: 30,
+    timezone: 'IST',
+    nowMs,
+    symbolFilter: 'BTCUSD',
+  });
+  const btcNov19 = btcSeries.find((p) => p.dateKey === '2026-11-19')!;
+  const btcNov20 = btcSeries.find((p) => p.dateKey === '2026-11-20')!;
+  assert.equal(btcNov19.tradesCount, 2, 'BTCUSD filter includes BTC perp + BTC option fill (excluding $0 expired leg)');
+  assert.equal(btcNov19.realizedPnl, 67.75);
+  assert.equal(btcNov20.openPositionsCount, 1);
+  assert.equal(btcNov20.unrealizedPnl, -38.12);
+
+  console.log('ALL FILLS MERGE & 30-DAY DAILY PNL BUCKETING TESTS PASSED');
 }
 
 runTests();

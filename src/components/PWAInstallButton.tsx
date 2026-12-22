@@ -9,14 +9,9 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = () => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
-  // If already running in standalone PWA mode, show subtle badge
+  // Suppress install prompt when already running in standalone PWA mode
   if (isInstalled) {
-    return (
-      <div className="hidden lg:flex items-center gap-1 px-2 py-0.5 text-[10px] font-mono font-semibold text-emerald-400 bg-emerald-950/40 border border-emerald-800/50 rounded">
-        <Smartphone className="w-3 h-3 text-emerald-400" />
-        <span>PWA Installed</span>
-      </div>
-    );
+    return null;
   }
 
   if (!isInstallable && !isIOS) return null;
@@ -34,37 +29,38 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = () => {
   return (
     <>
       <button
+        type="button"
         onClick={handleInstallClick}
-        className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs font-semibold text-emerald-300 bg-emerald-950/70 border border-emerald-700/80 rounded hover:bg-emerald-900/70 hover:border-emerald-600 transition-colors whitespace-nowrap cursor-pointer shadow-sm shadow-emerald-950/50"
-        title="Install Web App to Home Screen"
+        className="flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-0 md:h-8 px-2.5 text-xs font-semibold text-[#10B981] bg-[#0E1626] border border-[#23324B] rounded-md hover:bg-[#1B283E] hover:border-[#23324B] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        title="Install DeltaAI Web App to Home Screen"
       >
-        <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
+        <Smartphone className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
         <span className="hidden sm:inline">Install App</span>
-        <span className="sm:hidden">App</span>
-        <Download className="w-3 h-3 text-emerald-400 hidden sm:inline" />
+        <span className="sm:hidden">Install</span>
+        <Download className="w-3 h-3 text-[#10B981] hidden sm:inline shrink-0" />
       </button>
 
       {/* iOS Safari Fallback Guide */}
       {isIOS && showIOSGuide && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-          <div className="w-full max-w-sm rounded-lg bg-slate-900 border border-slate-700 p-5 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-              <h3 className="text-sm font-semibold text-white">Install on iPhone / iPad</h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#060B14]/80 p-4">
+          <div className="w-full max-w-sm rounded-md bg-[#141E30] border border-[#23324B] p-5">
+            <div className="flex items-center justify-between pb-3 border-b border-[#23324B]">
+              <h3 className="font-display text-sm font-semibold text-[#E2E8F0]">Install on iPhone / iPad</h3>
               <button
                 onClick={() => setShowIOSGuide(false)}
-                className="text-slate-400 hover:text-white"
+                className="text-[#94A3B8] hover:text-[#E2E8F0] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="mt-3 text-xs text-slate-300 space-y-2 leading-relaxed">
-              <p>1. Open Safari and tap the <strong>Share</strong> icon on the bottom toolbar.</p>
-              <p>2. Scroll down and select <strong>Add to Home Screen</strong>.</p>
-              <p>3. Tap <strong>Add</strong> in the top right to install DeltaAI as a standalone mobile terminal.</p>
+            <div className="mt-3 text-xs text-[#E2E8F0] space-y-2 leading-relaxed">
+              <p>1. Open Safari and tap the <strong className="text-[#38BDF8]">Share</strong> icon on the bottom toolbar.</p>
+              <p>2. Scroll down and select <strong className="text-[#38BDF8]">Add to Home Screen</strong>.</p>
+              <p>3. Tap <strong className="text-[#38BDF8]">Add</strong> in the top right to install DeltaAI as a standalone mobile terminal.</p>
             </div>
             <button
               onClick={() => setShowIOSGuide(false)}
-              className="mt-4 w-full rounded bg-slate-800 py-2 text-xs font-medium text-white hover:bg-slate-700"
+              className="mt-4 w-full rounded-md bg-[#1B283E] border border-[#23324B] py-2 text-xs font-medium text-[#E2E8F0] hover:border-[#38BDF8]/60 cursor-pointer"
             >
               Close Guide
             </button>

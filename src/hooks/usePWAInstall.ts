@@ -5,6 +5,10 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
+interface WindowWithPwaPrompt extends Window {
+  __deltaAiDeferredInstallPrompt?: BeforeInstallPromptEvent | null;
+}
+
 export function usePWAInstall() {
   const deferredPromptRef = useRef<BeforeInstallPromptEvent | null>(null);
   const [isInstallable, setIsInstallable] = useState(false);
@@ -12,11 +16,18 @@ export function usePWAInstall() {
   const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
+    const win = window as WindowWithPwaPrompt;
     // Detect standalone mode (already installed)
     const isStandalone =
       window.matchMedia('(display-mode: standalone)').matches ||
       (window.navigator as unknown as { standalone?: boolean }).standalone === true;
     setIsInstalled(isStandalone);
+
+    // Pick up any beforeinstallprompt fired before React mounted
+    if (win.__deltaAiDeferredInstallPrompt) {
+      deferredPromptRef.current = win.__deltaAiDeferredInstallPrompt;
+      setIsInstallable(true);
+    }
 
     // Detect iOS devices
     const userAgent = window.navigator.userAgent.toLowerCase();
@@ -25,12 +36,15 @@ export function usePWAInstall() {
 
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
-      deferredPromptRef.current = e as BeforeInstallPromptEvent;
+      const promptEvent = e as BeforeInstallPromptEvent;
+      win.__deltaAiDeferredInstallPrompt = promptEvent;
+      deferredPromptRef.current = promptEvent;
       setIsInstallable(true);
     };
 
     const handleAppInstalled = () => {
       setIsInstalled(true);
+      win.__deltaAiDeferredInstallPrompt = null;
       deferredPromptRef.current = null;
       setIsInstallable(false);
     };
@@ -45,13 +59,16 @@ export function usePWAInstall() {
   }, []);
 
   const install = async () => {
-    if (!deferredPromptRef.current) return false;
-    await deferredPromptRef.current.prompt();
-    const { outcome } = await deferredPromptRef.current.userChoice;
+    const win = window as WindowWithPwaPrompt;
+    const promptEvent = deferredPromptRef.current || win.__deltaAiDeferredInstallPrompt;
+    if (!promptEvent) return false;
+    await promptEvent.prompt();
+    const { outcome } = await promptEvent.userChoice;
+    win.__deltaAiDeferredInstallPrompt = null;
+    deferredPromptRef.current = null;
+    setIsInstallable(false);
     if (outcome === 'accepted') {
       setIsInstalled(true);
-      deferredPromptRef.current = null;
-      setIsInstallable(false);
       return true;
     }
     return false;

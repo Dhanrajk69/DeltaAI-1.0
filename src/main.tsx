@@ -9,17 +9,10 @@ import { ThemeProvider } from './context/ThemeContext.tsx';
 import { GlobalTradingProvider } from './context/GlobalTradingContext.tsx';
 import './index.css';
 
-// Proactively unregister any legacy PWA service workers and clear stale Workbox precaches
-// so production deployments always execute the latest bundle without stale cached JS.
+// Register the lightweight network-passthrough PWA Service Worker (/sw.js)
+// for standalone Android WebAPK / Chrome installability while pruning legacy Workbox caches.
 if (typeof window !== 'undefined') {
   try {
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.getRegistrations().then((registrations) => {
-        for (const registration of registrations) {
-          registration.unregister().catch(() => {});
-        }
-      }).catch(() => {});
-    }
     if ('caches' in window) {
       window.caches.keys().then((cacheNames) => {
         for (const name of cacheNames) {
@@ -28,6 +21,18 @@ if (typeof window !== 'undefined') {
           }
         }
       }).catch(() => {});
+    }
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker
+          .register('/sw.js', { scope: '/' })
+          .then((registration) => {
+            registration.update().catch(() => {});
+          })
+          .catch(() => {
+            // Ignore registration errors in restricted cross-origin iframes
+          });
+      });
     }
   } catch {
     // Ignore storage access errors in restricted iframes

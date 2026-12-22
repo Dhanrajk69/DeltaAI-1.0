@@ -1,9 +1,8 @@
 import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import { MarketTicker, TradingMode, AiAnalysisResult, SniperSignal, SniperExposureMode, Position } from '../types';
-import { Cpu, Crosshair, Sliders, Layers, ArrowUpRight, ShieldCheck, Terminal, X, Zap, ShieldAlert, ChevronDown, Activity, Sparkles, Share2, Check } from 'lucide-react';
+import { Cpu, Crosshair, Sliders, Layers, ArrowUpRight, ShieldCheck, Terminal, X, Zap, ShieldAlert, ChevronDown, Activity, Sparkles } from 'lucide-react';
 import { CamarillaSniperHub } from './CamarillaSniperHub';
 import { useSniperScalpingEngine } from '../hooks/useSniperScalpingEngine';
-import { OptionsStrategyEngine } from './OptionsStrategyEngine';
 import { getMarketTicker, resolveLiveUsdInrRate, formatInrFirstPnl } from '../utils/marketUtils';
 import { computeCamarillaLevels, formatCamarillaPrice, calculateAiConsensusScore } from '../utils/camarillaUtils';
 import { usePortfolio } from '../context/PortfolioContext';
@@ -12,6 +11,7 @@ import { useAiMatrixCorrelation } from '../context/AiMatrixCorrelationContext';
 import { useCapitalAllocation } from '../context/CapitalAllocationContext';
 import { MaSlopeTrendIndicator } from './MaSlopeTrendIndicator';
 import { CollapsibleTierPanel } from './CollapsibleTierPanel';
+import { PortalPopover } from './PortalPopover';
 import { getSideColorClasses } from '../utils/themeColors';
 
 interface StrategyEngineProps {
@@ -31,13 +31,12 @@ interface StrategyEngineProps {
   isAiLoading?: boolean;
   onRefreshAiAnalysis?: (symbol: string, timeframe: string) => Promise<void>;
   onNavigateToAi?: () => void;
+  onNavigateToOptionsLab?: () => void;
   isLiveApiAuthenticated?: boolean;
   onOpenSettings?: () => void;
   positions?: Position[];
   isExchangeHydrated?: boolean;
   appBootTimestamp?: number;
-  engineTabRequest?: { tab: 'SNIPER' | 'OPTIONS' | 'COMBINED'; nonce: number } | null;
-  onActiveTabChange?: (tab: 'SNIPER' | 'OPTIONS' | 'COMBINED') => void;
 }
 
 const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> = React.memo(({
@@ -57,13 +56,12 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
   isAiLoading = false,
   onRefreshAiAnalysis,
   onNavigateToAi,
+  onNavigateToOptionsLab,
   isLiveApiAuthenticated = false,
   onOpenSettings,
   positions = [],
   isExchangeHydrated = true,
   appBootTimestamp,
-  engineTabRequest,
-  onActiveTabChange,
 }) => {
   const {
     defaultLotSize,
@@ -90,50 +88,15 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
     [onSelectSymbol]
   );
 
-  const [activeEngineTab, setActiveEngineTabState] = useState<'SNIPER' | 'OPTIONS' | 'COMBINED'>('SNIPER');
-  const setActiveEngineTab = useCallback(
-    (tab: 'SNIPER' | 'OPTIONS' | 'COMBINED') => {
-      setActiveEngineTabState(tab);
-      onActiveTabChange?.(tab);
-    },
-    [onActiveTabChange]
-  );
-  useEffect(() => {
-    if (engineTabRequest?.tab) {
-      setActiveEngineTabState(engineTabRequest.tab);
-      onActiveTabChange?.(engineTabRequest.tab);
-    }
-  }, [engineTabRequest, onActiveTabChange]);
   const [localSignalStandby, setLocalSignalStandby] = useState<boolean>(false);
   const [isToolsDropdownOpen, setIsToolsDropdownOpen] = useState<boolean>(false);
-  const toolsDropdownRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!isToolsDropdownOpen) return;
-    function handleClickOutside(event: MouseEvent) {
-      if (toolsDropdownRef.current && !toolsDropdownRef.current.contains(event.target as Node)) {
-        setIsToolsDropdownOpen(false);
-      }
-    }
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        setIsToolsDropdownOpen(false);
-      }
-    }
-    document.addEventListener('mousedown', handleClickOutside);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [isToolsDropdownOpen]);
+  const toolsButtonRef = useRef<HTMLButtonElement>(null);
 
   const [validatorStatus, setValidatorStatus] = useState<{
     validated: boolean;
     message: string;
     timestamp: number;
   } | null>(null);
-  const [isSignalCopied, setIsSignalCopied] = useState<boolean>(false);
 
   const { latestDispatchedSignal, clearLatestDispatchedSignal, getCooldownRemaining } = useTradingIntelligence();
   const {
@@ -450,8 +413,7 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
         (base.validation?.emaStructure ?? true) &&
         (base.validation?.volumeConfirmation ?? true) &&
         (base.validation?.rsiMomentum ?? true) &&
-        (base.validation?.marketSentiment ?? true) &&
-        (base.validation?.riskRewardThreshold ?? true));
+        (base.validation?.marketSentiment ?? true));
 
     const marginUtilizationSafe = base.riskChecks?.marginUtilizationSafe ?? true;
     const microAntiChopPassed =
@@ -586,50 +548,68 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
     const hasLiveTrade = Boolean(activePosition);
 
     let camarillaVerdict: string;
+    const adx15mForVerdict = Number(base.riskChecks?.adx15m ?? base.regimeRouter?.adx14_15m ?? 0);
+    const maxAtrMultForVerdict = adx15mForVerdict >= 22 ? 1.0 : 0.8;
+    const isAntiExhaustionBlockedForVerdict =
+      effectiveExpMode !== 'MICRO_15' &&
+      Boolean(
+        base.riskChecks?.vwapStretchBlocked ||
+          base.riskChecks?.exhaustionTopBlocked ||
+          base.riskChecks?.exhaustionBottomBlocked ||
+          base.riskChecks?.barExhaustionBlocked
+      );
+
     if (isLiveUnverified) {
       camarillaVerdict = 'API Keys Required · Balances Inactive — Connect Delta Exchange API Keys in Settings to trade live.';
     } else if (!marginUtilizationSafe) {
       camarillaVerdict = `MARGIN CAP >= 65% (${(base.riskChecks?.accountMarginUtilizationPct ?? 65).toFixed(1)}% utilized) — Execution paused to preserve parallel Options Spread & Perp liquidity.`;
-    } else if (!microAntiChopPassed) {
+    } else if (effectiveExpMode !== 'MICRO_15' && !microAntiChopPassed) {
       const cdSec = base.riskChecks?.microSlCooldownRemainingSec ?? 0;
       const hrCnt = base.riskChecks?.microTradesLastHour ?? 0;
       camarillaVerdict =
         cdSec > 0
           ? `MICRO ANTI-CHOP: 10m Post-SL Cooldown active (${Math.floor(cdSec / 60)}m ${cdSec % 60}s left)`
           : `MICRO ANTI-CHOP: Hourly cap reached (${hrCnt}/3 Micro trades in rolling 1h window)`;
-    } else if (htfTrendLock) {
+    } else if (isAntiExhaustionBlockedForVerdict) {
+      camarillaVerdict = `BLOCKED: ANTI-EXHAUSTION (>${maxAtrMultForVerdict.toFixed(1)}x ATR) — Price overextended from 5m EMA20 / VWAP. Waiting for maker pullback into <= ${maxAtrMultForVerdict.toFixed(1)}x ATR zone.`;
+    } else if (effectiveExpMode !== 'MICRO_15' && htfTrendLock) {
       camarillaVerdict = isLong
-        ? `${htfVetoStatus} — AUTO-PILOT SAFEGUARD: Suppressed Long setup due to 1H Bearish Trend & Sub-VWAP drift`
-        : htfVetoStatus;
-    } else if (isWideCprBlocked) {
+        ? `BLOCKED: HTF 4H CONFLICT — ${htfVetoStatus}`
+        : `BLOCKED: HTF 4H CONFLICT — ${htfVetoStatus}`;
+    } else if (effectiveExpMode !== 'MICRO_15' && isWideCprBlocked) {
       camarillaVerdict = 'WIDE CPR - CHOP RISK - BREAKOUT SUPPRESSED';
-    } else if (isPairInCooldown) {
+    } else if (effectiveExpMode !== 'MICRO_15' && isPairInCooldown) {
       camarillaVerdict = `POST-STOP COOLDOWN ACTIVE (${Math.floor(cooldownRemainingSec / 60)}m ${cooldownRemainingSec % 60}s remaining) — Session protected against chop.`;
     } else if (!candleConfirmed) {
-      camarillaVerdict = isLong
-        ? `AWAITING 5M CANDLE CLOSE CONFIRMATION: Intra-candle touch protected. Auto-entry locked until 5m bar closes above H4 ($${camarilla.h4.toLocaleString()}).`
-        : `AWAITING 5M CANDLE CLOSE CONFIRMATION: Intra-candle touch protected. Auto-entry locked until 5m bar closes below L4 ($${camarilla.l4.toLocaleString()}).`;
+      const alreadyAboveOrBelowPivot = isLong ? activeMarket.markPrice >= camarilla.h4 : activeMarket.markPrice <= camarilla.l4;
+      camarillaVerdict = alreadyAboveOrBelowPivot
+        ? `AWAITING 5M CANDLE CLOSE: Price already holding ${isLong ? `above H4 ($${camarilla.h4.toLocaleString()})` : `below L4 ($${camarilla.l4.toLocaleString()})`} — waiting for current 5m bar close confirmation.`
+        : isLong
+        ? `AWAITING 5M CANDLE CLOSE: Intra-candle touch protected. Waiting for 5m candle confirmation at/above H4 ($${camarilla.h4.toLocaleString()}).`
+        : `AWAITING 5M CANDLE CLOSE: Intra-candle touch protected. Waiting for 5m candle confirmation at/below L4 ($${camarilla.l4.toLocaleString()}).`;
     } else if (isSignalStandbyActive) {
-      camarillaVerdict = 'STANDBY / SCANNING — Previous trade levels wiped to "---". Click "Validate Camarilla Signal" or "Confirm Signal" to hydrate targets.';
+      camarillaVerdict = 'STANDBY / SCANNING — Previous trade levels wiped to "---". Click "Validate Sniper Signal" or "Confirm Signal" to hydrate targets.';
     } else if (!allRiskGatesPassed) {
-      camarillaVerdict = 'SIGNAL REJECTED / STANDBY — Conviction (< 75%) or pre-entry risk protection gates not met. Execution targets cleared to "---".';
+      camarillaVerdict = base.regimeRouter?.isNoTrade
+        ? `${base.regimeRouter.statusLabel}: ${base.regimeRouter.noTradeReasons.join(' · ')}`
+        : 'SIGNAL REJECTED / STANDBY — Conviction (< 75%) or pre-entry risk protection gates not met. Execution targets cleared to "---".';
     } else if (effectiveExpMode === 'MICRO_15') {
       const cpr5mTxt = (base.cpr5mWidthPct ?? 0).toFixed(2);
       const contractsTxt = syncedContractsCount;
       const marginTxt = typeof base.estimatedMargin === 'number' && base.estimatedMargin > 0 ? `$${base.estimatedMargin.toFixed(2)}` : '$15';
-      camarillaVerdict = `DUAL-TF CAMARILLA SNIPER (${effectiveDirection}${narrowCprOverrideActive ? ` · 5m Narrow CPR ${cpr5mTxt}% <= 0.15%` : ''}): ${contractsTxt} cts (${lotSize.toFixed(3)} ${selectedAsset.replace('USDT', '')} · ${marginTxt} Margin @ ${base.leverage || 10}x) | Entry $${entryPrice.toLocaleString()} · SL $${initialStopLoss.toLocaleString()} · TP1 $${tp1.toLocaleString()} · TP2 $${tp2.toLocaleString()}`;
+      camarillaVerdict = `READY FOR MAKER PULLBACK ENTRY · DUAL-TF SNIPER ENGINE (${effectiveDirection}${narrowCprOverrideActive ? ` · 5m Narrow CPR ${cpr5mTxt}% <= 0.15%` : ''}): ${contractsTxt} cts (${lotSize.toFixed(3)} ${selectedAsset.replace('USDT', '')} · ${marginTxt} Margin @ ${base.leverage || 10}x) | Entry $${entryPrice.toLocaleString()} · SL $${initialStopLoss.toLocaleString()} · TP1 (1.5R) $${tp1.toLocaleString()} · TP2 (2.5R) $${tp2.toLocaleString()}`;
     } else if (effectiveExpMode === 'MICRO_50') {
       const tp1Fmt = formatInrFirstPnl(25.0, liveUsdInrRate, { showPlusSign: true });
       const tp2Fmt = formatInrFirstPnl(50.0, liveUsdInrRate, { showPlusSign: true });
       const tp3Fmt = formatInrFirstPnl(100.0, liveUsdInrRate, { showPlusSign: true });
       const tp4Fmt = formatInrFirstPnl(150.0, liveUsdInrRate, { showPlusSign: true });
       camarillaVerdict = isLong
-        ? `AI Command Signal Validator ($50 Standard Sniper LONG): Entry >= H4 ($${camarilla.h4.toLocaleString()}) · SL < H3 ($${camarilla.h3.toLocaleString()}) · TP1 $${tp1.toLocaleString()} (${hasLiveTrade ? tp1Fmt.combined : 'Break-Even Lock'}) · TP2 $${tp2.toLocaleString()} (${hasLiveTrade ? tp2Fmt.combined : 'Profit Lock'}) · TP3 $${tp3.toLocaleString()} (${hasLiveTrade ? tp3Fmt.combined : 'ATR Trail'}) · TP4 $${tp4.toLocaleString()} (${hasLiveTrade ? tp4Fmt.combined : 'Awaiting Execution'}). Trap Exit on 5m close < H3.`
-        : `AI Command Signal Validator ($50 Standard Sniper SHORT): Entry <= L4 ($${camarilla.l4.toLocaleString()}) · SL > L3 ($${camarilla.l3.toLocaleString()}) · TP1 $${tp1.toLocaleString()} (${hasLiveTrade ? tp1Fmt.combined : 'Break-Even Lock'}) · TP2 $${tp2.toLocaleString()} (${hasLiveTrade ? tp2Fmt.combined : 'Profit Lock'}) · TP3 $${tp3.toLocaleString()} (${hasLiveTrade ? tp3Fmt.combined : 'ATR Trail'}) · TP4 $${tp4.toLocaleString()} (${hasLiveTrade ? tp4Fmt.combined : 'Awaiting Execution'}). Trap Exit on 5m close > L3.`;
+        ? `READY FOR MAKER PULLBACK ENTRY · AI Command Signal Validator ($50 Standard Sniper LONG): Entry $${entryPrice.toLocaleString()} · SL $${initialStopLoss.toLocaleString()} · TP1 (1.5R · 40%) $${tp1.toLocaleString()} (${hasLiveTrade ? tp1Fmt.combined : 'SL -> BE +0.22% at +1.2R'}) · TP2 (2.5R · 30%) $${tp2.toLocaleString()} (${hasLiveTrade ? tp2Fmt.combined : 'SL -> TP1'}) · TP3 (3.5R · 20%) $${tp3.toLocaleString()} (${hasLiveTrade ? tp3Fmt.combined : 'SL -> TP2'}) · Runner (10% · 9-EMA Trail) $${tp4.toLocaleString()} (${hasLiveTrade ? tp4Fmt.combined : 'Active'}).`
+        : `READY FOR MAKER PULLBACK ENTRY · AI Command Signal Validator ($50 Standard Sniper SHORT): Entry $${entryPrice.toLocaleString()} · SL $${initialStopLoss.toLocaleString()} · TP1 (1.5R · 40%) $${tp1.toLocaleString()} (${hasLiveTrade ? tp1Fmt.combined : 'SL -> BE +0.22% at +1.2R'}) · TP2 (2.5R · 30%) $${tp2.toLocaleString()} (${hasLiveTrade ? tp2Fmt.combined : 'SL -> TP1'}) · TP3 (3.5R · 20%) $${tp3.toLocaleString()} (${hasLiveTrade ? tp3Fmt.combined : 'SL -> TP2'}) · Runner (10% · 9-EMA Trail) $${tp4.toLocaleString()} (${hasLiveTrade ? tp4Fmt.combined : 'Active'}).`;
     } else {
       camarillaVerdict = isLong
-        ? `AI Command Signal Validator (Institutional Macro LONG): Entry >= H4 ($${camarilla.h4.toLocaleString()}) · SL < H3 ($${camarilla.h3.toLocaleString()}) · TP1 Mid-H5 ($${tp1.toLocaleString()} · Break-Even Lock) · TP2 H5 ($${tp2.toLocaleString()}) · TP3 H5-Ext ($${tp3.toLocaleString()}) · TP4 H6 ($${tp4.toLocaleString()}) · Target Projection: ${hasLiveTrade ? 'Active' : 'Awaiting Execution'}. Trap Exit on 5m close < H3.`
-        : `AI Command Signal Validator (Institutional Macro SHORT): Entry <= L4 ($${camarilla.l4.toLocaleString()}) · SL > L3 ($${camarilla.l3.toLocaleString()}) · TP1 Mid-L5 ($${tp1.toLocaleString()} · Break-Even Lock) · TP2 L5 ($${tp2.toLocaleString()}) · TP3 L5-Ext ($${tp3.toLocaleString()}) · TP4 L6 ($${tp4.toLocaleString()}) · Target Projection: ${hasLiveTrade ? 'Active' : 'Awaiting Execution'}. Trap Exit on 5m close > L3.`;
+        ? `READY FOR MAKER PULLBACK ENTRY · AI Command Signal Validator (Institutional Macro LONG): Entry $${entryPrice.toLocaleString()} · SL $${initialStopLoss.toLocaleString()} · TP1 (1.5R · 40%) $${tp1.toLocaleString()} · TP2 (2.5R · 30%) $${tp2.toLocaleString()} · TP3 (3.5R · 20%) $${tp3.toLocaleString()} · Runner (10% · 9-EMA Trail) $${tp4.toLocaleString()}.`
+        : `READY FOR MAKER PULLBACK ENTRY · AI Command Signal Validator (Institutional Macro SHORT): Entry $${entryPrice.toLocaleString()} · SL $${initialStopLoss.toLocaleString()} · TP1 (1.5R · 40%) $${tp1.toLocaleString()} · TP2 (2.5R · 30%) $${tp2.toLocaleString()} · TP3 (3.5R · 20%) $${tp3.toLocaleString()} · Runner (10% · 9-EMA Trail) $${tp4.toLocaleString()}.`;
     }
 
     const camarillaSignalId =
@@ -754,63 +734,6 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
     onSendNotification,
   ]);
 
-  const handleShareSignal = useCallback(async () => {
-    const sig = camarillaSniperSignal;
-    const symbol = sig.symbol || selectedAsset;
-    const dir = sig.signal;
-    const scoreVal = sig.setupScore16 ?? (sig.confidence >= 90 ? 15 : sig.confidence >= 80 ? 13 : 11);
-    const gradeVal = sig.setupGrade ?? (scoreVal >= 13 ? 'A+' : scoreVal >= 10 ? 'A' : 'B');
-    const conviction = `${sig.confidence}% (${sig.confidenceStatus}) · Score ${scoreVal}/16 (Grade ${gradeVal})`;
-    const setupName = sig.activeSetupName || (sig.exposureMode === 'MICRO_15' ? '15M Micro Pullback' : 'Institutional Macro Camarilla');
-    const entry = sig.entryPrice > 0 ? `$${sig.entryPrice.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : `$${activeMarket.markPrice.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-    const sl = sig.initialStopLoss > 0 ? `$${sig.initialStopLoss.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : 'Structural';
-    const tp1 = sig.tp1 > 0 ? `$${sig.tp1.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (35% · BE Ratchet)` : 'TBD';
-    const tp2 = sig.tp2 > 0 ? `$${sig.tp2.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (35% · Bank Profit)` : 'TBD';
-    const tp3 = sig.tp3 > 0 ? `$${sig.tp3.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (ATR Trail)` : 'TBD';
-    const tp4 = sig.tp4 > 0 ? `$${sig.tp4.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (Macro Runner)` : 'TBD';
-    const rr = sig.riskRewardRatio ? `1:${sig.riskRewardRatio}` : '1:2.4';
-    const utcTime = new Date().toUTCString();
-
-    const template = [
-      `🎯 DELTAAI INSTITUTIONAL INTRADAY SIGNAL`,
-      `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`,
-      `Asset: ${symbol} · Direction: ${dir} (${tradingMode} Mode)`,
-      `Conviction: ${conviction}`,
-      `Setup: ${setupName}`,
-      `Entry: ${entry}`,
-      `Stop Loss: ${sl}`,
-      `Target 1: ${tp1}`,
-      `Target 2: ${tp2}`,
-      `Target 3: ${tp3}`,
-      `Target 4: ${tp4}`,
-      `Risk/Reward: ${rr} · Max Risk Cap: 0.25%`,
-      `Exchange: Delta Exchange India`,
-      `Generated: ${utcTime}`,
-      `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`,
-      `Institutional Execution Engine · DeltaAI`,
-    ].join('\n');
-
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(template);
-      } else {
-        const textarea = document.createElement('textarea');
-        textarea.value = template;
-        textarea.style.position = 'fixed';
-        textarea.style.opacity = '0';
-        document.body.appendChild(textarea);
-        textarea.select();
-        document.execCommand('copy');
-        document.body.removeChild(textarea);
-      }
-      setIsSignalCopied(true);
-      onSendNotification?.('Signal Copied', `${symbol} ${dir} signal details copied to clipboard`, 'INFO');
-      setTimeout(() => setIsSignalCopied(false), 2500);
-    } catch (err) {
-      console.warn('Clipboard write failed:', err);
-    }
-  }, [camarillaSniperSignal, selectedAsset, tradingMode, activeMarket.markPrice, onSendNotification]);
-
   const handleExecuteCamarillaSniper = useCallback(() => {
     if (isLiveUnverified) {
       onSendNotification(
@@ -856,212 +779,171 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
   // ═══════════════════════════════════════════════════════════
 
   return (
-    <div className="space-y-3 w-full min-w-0 max-w-full">
-      {/* Consolidated Trading Intelligence Control Dock */}
-      <div className="panel-delta panel-delta-body relative z-30 overflow-visible flex flex-wrap items-center justify-between gap-2.5 min-w-0 max-w-full">
-        <div className="flex items-center gap-2.5 min-w-0 max-w-full">
-          <div className="w-8 h-8 rounded-lg bg-cyan-500/15 border border-cyan-500/40 flex items-center justify-center shrink-0">
-            <Layers className="w-4 h-4 text-cyan-400" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap min-w-0">
-              <h1 className="text-xs font-bold text-slate-200 tracking-wider uppercase truncate" title="DeltaAI Trading Cockpit">
-                DeltaAI Trading Cockpit
-              </h1>
-              {(() => {
-                const matrixDir = activePosition ? activePosition.signal : effectiveDirection;
-                const isBearMatrix = matrixDir === 'SHORT';
-                return (
-                  <span className="hidden md:inline text-[11px] font-mono-numbers text-slate-400">
-                    · MTF Regime Router ·{' '}
-                    <span className={isBearMatrix ? 'text-rose-400 font-semibold' : 'text-emerald-400 font-semibold'}>
-                      Matrix {aiMatrixScore.total}/180 ({aiMatrixScore.convictionPct}% {isBearMatrix ? 'BEAR' : 'BULL'})
-                    </span>
-                  </span>
-                );
-              })()}
-              {maSlopeData && (
-                <MaSlopeTrendIndicator
-                  slopeData={maSlopeData}
-                  symbol={activeMarket?.symbol || maSlopeData.symbol}
-                  signalSide={correlatedSignal?.side}
-                  compact
-                  className="hidden md:inline-flex"
-                />
-              )}
-            </div>
-            <div className="flex items-center gap-2 text-[10px] text-slate-400 mt-0.5 break-words tabular-nums">
-              <span>15m Maker Pullback · 1.5x ATR Stop · 1 USD = ₹{liveUsdInrRate.toFixed(2)}</span>
-            </div>
-          </div>
+    <div className="space-y-4 w-full min-w-0 max-w-full">
+      {/* Unboxed Editorial Page Header */}
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-3 min-w-0">
+        <div className="min-w-0">
+          <h1 className="text-2xl sm:text-[26px] font-semibold tracking-tight text-[#F8FAFC] leading-tight font-display">
+            Sniper Engine
+          </h1>
+          <p className="text-sm text-[#94A3B8] mt-1">
+            Multi-timeframe breakout &amp; pullback execution engine with automated profit ladder.
+          </p>
         </div>
 
-        {/* Center/Right: Mode Tabs + INR-First Telemetry + Secondary Tools Dropdown */}
-        <div className="flex flex-wrap items-center gap-1.5 text-xs relative z-50 min-w-0 max-w-full">
-          {/* INR-First Live PnL Pill */}
-          <div className="flex items-center gap-1.5 px-2.5 h-9 rounded-lg bg-slate-900/70 border border-slate-800/80 text-[11px] font-mono-numbers">
-            <span className="text-[9px] text-slate-400 uppercase font-bold tracking-wider">
-              PNL:
+        {/* Right: INR-First Telemetry + Secondary Tools Dropdown */}
+        <div className="flex flex-wrap items-center gap-2 text-xs relative z-50 min-w-0 max-w-full shrink-0">
+          {/* INR-First Live PnL Tile */}
+          <div className="flex items-center gap-2 px-3.5 h-9 rounded-lg bg-[#0E1626] border border-[#23324B] text-xs font-mono tabular-nums">
+            <span className="text-[11px] text-[#94A3B8] font-medium">
+              Session PnL:
             </span>
             {activePosition || sniperSessionRealizedUsd !== 0 ? (
               <>
                 <span
-                  className={`font-extrabold ${
+                  className={`font-semibold ${
                     isLiveUnverified
-                      ? 'text-slate-500'
+                      ? 'text-[#64748B]'
                       : sniperNetSessionPnlUsd > 0
-                      ? 'text-emerald-400'
+                      ? 'text-[#10B981]'
                       : sniperNetSessionPnlUsd < 0
-                      ? 'text-rose-400'
-                      : 'text-slate-200'
+                      ? 'text-[#F87171]'
+                      : 'text-[#F8FAFC]'
                   }`}
                 >
                   {sniperNetSessionPnlFmt.inrText}
                 </span>
-                <span className="text-[10px] text-slate-400 font-semibold">
-                  (≈ {sniperNetSessionPnlFmt.usdText})
+                <span className="text-[11px] text-[#94A3B8]">
+                  ({sniperNetSessionPnlFmt.usdText})
                 </span>
               </>
             ) : (
-              <span className="font-bold text-slate-400 text-[10px]">Awaiting Execution</span>
+              <span className="font-medium text-[#94A3B8]">Awaiting Execution</span>
             )}
           </div>
-
-          {/* Engine Mode Tabs */}
-          <div className="flex items-center gap-1 p-1 bg-slate-900/70 border border-slate-800/80 rounded-lg">
-            <button
-              type="button"
-              onClick={() => setActiveEngineTab('SNIPER')}
-              className={`btn-delta-sm ${
-                activeEngineTab === 'SNIPER' ? 'btn-toggle-active' : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
-              }`}
-            >
-              <Crosshair className="w-3.5 h-3.5" />
-              <span>Sniper Engine</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveEngineTab('OPTIONS')}
-              className={`btn-delta-sm ${
-                activeEngineTab === 'OPTIONS' ? 'btn-toggle-active' : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
-              }`}
-            >
-              <Sliders className="w-3.5 h-3.5" />
-              <span>Options Lab</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveEngineTab('COMBINED')}
-              className={`btn-delta-sm ${
-                activeEngineTab === 'COMBINED' ? 'btn-toggle-active' : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
-              }`}
-            >
-              Combined
-            </button>
-          </div>
-
-          {/* Share Signal Button */}
-          <button
-            type="button"
-            onClick={handleShareSignal}
-            className={`btn-delta ${
-              isSignalCopied ? 'btn-toggle-active !text-emerald-300 !border-emerald-500/50' : 'btn-secondary text-slate-300 hover:text-white'
-            }`}
-            title="Share current signal details to clipboard"
-          >
-            {isSignalCopied ? (
-              <Check className="w-3.5 h-3.5 text-emerald-400" />
-            ) : (
-              <Share2 className="w-3.5 h-3.5 text-cyan-400" />
-            )}
-            <span>{isSignalCopied ? 'Copied!' : 'Share'}</span>
-          </button>
 
           {/* Secondary Tools Grouping Dropdown */}
-          <div className="relative z-50" ref={toolsDropdownRef}>
+          <div className="relative">
             <button
+              ref={toolsButtonRef}
               type="button"
               aria-haspopup="menu"
               aria-expanded={isToolsDropdownOpen}
               onClick={() => setIsToolsDropdownOpen(!isToolsDropdownOpen)}
-              className={`btn-delta ${
-                isToolsDropdownOpen ? 'btn-toggle-active' : 'btn-secondary'
+              className={`h-9 px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer ${
+                isToolsDropdownOpen
+                  ? 'bg-[#38BDF8] text-[#082F49] border border-[#38BDF8]'
+                  : 'bg-[#0E1626] hover:bg-[#141E30] text-[#E2E8F0] border border-[#23324B]'
               }`}
             >
-              <Activity className="w-3.5 h-3.5 text-cyan-400" />
-              <span>Tools & AI</span>
-              <ChevronDown className={`w-3.5 h-3.5 text-cyan-400 transition-transform duration-300 ease-in-out ${isToolsDropdownOpen ? '-rotate-180 text-cyan-200' : 'rotate-0'}`} />
+              <Activity className={`w-3.5 h-3.5 ${isToolsDropdownOpen ? 'text-[#082F49]' : 'text-[#38BDF8]'}`} />
+              <span>Tools &amp; AI</span>
+              <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-200 ${isToolsDropdownOpen ? '-rotate-180 text-[#082F49]' : 'rotate-0 text-[#94A3B8]'}`} />
             </button>
 
-            {isToolsDropdownOpen && (
-              <div
-                role="menu"
-                className="absolute right-0 top-full mt-2 z-50 w-72 bg-[#0d1424] border border-cyan-500/30 rounded-xl shadow-2xl shadow-black/90 p-2 space-y-1 font-sans"
+            <PortalPopover
+              isOpen={isToolsDropdownOpen}
+              onClose={() => setIsToolsDropdownOpen(false)}
+              triggerRef={toolsButtonRef}
+              align="right"
+              role="menu"
+              ariaLabel="Tools and AI menu"
+              className="w-72 bg-[#0E1626] border border-[#23324B] rounded-lg p-2 space-y-1 font-sans"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  handleValidateCamarillaSignal();
+                  setIsToolsDropdownOpen(false);
+                }}
+                className="w-full text-left flex items-center gap-2.5 px-3 py-2 rounded-md text-xs font-medium text-[#E2E8F0] hover:bg-[#1B283E] hover:text-[#38BDF8] transition cursor-pointer"
               >
+                <ShieldCheck className="w-4 h-4 text-[#10B981] shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-bold text-[#E2E8F0]">Validate Sniper Signal</div>
+                  <div className="text-[10px] text-[#94A3B8]">Run AI risk checks on L4/H4</div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  applyMatrixSignalToPad();
+                  setIsToolsDropdownOpen(false);
+                }}
+                className="w-full text-left flex items-center gap-2.5 px-3 py-2 rounded-md text-xs font-medium text-[#E2E8F0] hover:bg-[#1B283E] hover:text-[#38BDF8] transition cursor-pointer"
+              >
+                <Zap className="w-4 h-4 text-[#38BDF8] shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-bold text-[#E2E8F0]">Sync AI Matrix to Pad</div>
+                  <div className="text-[10px] text-[#94A3B8]">Populate lot size & targets</div>
+                </div>
+              </button>
+
+              {onNavigateToAi && (
                 <button
                   type="button"
                   onClick={() => {
-                    handleValidateCamarillaSignal();
+                    onNavigateToAi();
                     setIsToolsDropdownOpen(false);
                   }}
-                  className="w-full text-left flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-slate-200 hover:bg-cyan-500/15 hover:text-cyan-300 transition cursor-pointer"
+                  className="w-full text-left flex items-center gap-2.5 px-3 py-2 rounded-md text-xs font-medium text-[#E2E8F0] hover:bg-[#1B283E] hover:text-[#38BDF8] transition cursor-pointer"
                 >
-                  <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <Cpu className="w-4 h-4 text-[#38BDF8] shrink-0" />
                   <div className="min-w-0">
-                    <div className="font-bold text-white">Validate Camarilla Signal</div>
-                    <div className="text-[10px] text-slate-400">Run AI risk checks on L4/H4</div>
+                    <div className="font-bold text-[#E2E8F0]">23-Module AI Command</div>
+                    <div className="text-[10px] text-[#94A3B8]">Multi-agent consensus grid</div>
                   </div>
                 </button>
+              )}
 
+              {onNavigateToOptionsLab && (
                 <button
                   type="button"
                   onClick={() => {
-                    applyMatrixSignalToPad();
+                    onNavigateToOptionsLab();
                     setIsToolsDropdownOpen(false);
                   }}
-                  className="w-full text-left flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-slate-200 hover:bg-cyan-500/15 hover:text-cyan-300 transition cursor-pointer"
+                  className="w-full text-left flex items-center gap-2.5 px-3 py-2 rounded-md text-xs font-medium text-[#E2E8F0] hover:bg-[#1B283E] hover:text-[#38BDF8] transition cursor-pointer"
                 >
-                  <Zap className="w-4 h-4 text-cyan-400 shrink-0" />
+                  <Sliders className="w-4 h-4 text-[#10B981] shrink-0" />
                   <div className="min-w-0">
-                    <div className="font-bold text-white">Sync AI Matrix to Pad</div>
-                    <div className="text-[10px] text-slate-400">Populate lot size & targets</div>
+                    <div className="font-bold text-[#E2E8F0]">Open Options Lab</div>
+                    <div className="text-[10px] text-[#94A3B8]">Dedicated CPR multi-leg options page</div>
                   </div>
                 </button>
-
-                {onNavigateToAi && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onNavigateToAi();
-                      setIsToolsDropdownOpen(false);
-                    }}
-                    className="w-full text-left flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-slate-200 hover:bg-cyan-500/15 hover:text-cyan-300 transition cursor-pointer"
-                  >
-                    <Cpu className="w-4 h-4 text-blue-400 shrink-0" />
-                    <div className="min-w-0">
-                      <div className="font-bold text-white">23-Module AI Command</div>
-                      <div className="text-[10px] text-slate-400">Multi-agent consensus grid</div>
-                    </div>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveEngineTab('OPTIONS');
-                    setIsToolsDropdownOpen(false);
-                  }}
-                  className="w-full text-left flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-slate-200 hover:bg-cyan-500/15 hover:text-cyan-300 transition cursor-pointer"
-                >
-                  <Sliders className="w-4 h-4 text-teal-400 shrink-0" />
-                  <div className="min-w-0">
-                    <div className="font-bold text-white">Options Strategy Lab</div>
-                    <div className="text-[10px] text-slate-400">Iron condors & straddles</div>
-                  </div>
-                </button>
-              </div>
-            )}
+              )}
+            </PortalPopover>
           </div>
+        </div>
+      </div>
+
+      {/* Compact MTF Matrix & Regime Telemetry Strip */}
+      <div className="panel-delta px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums">
+        <div className="flex items-center gap-2.5 flex-wrap min-w-0">
+          <span className="text-[#94A3B8] font-sans font-medium">MTF Regime Router</span>
+          <span className="text-[#23324B]">·</span>
+          {(() => {
+            const matrixDir = activePosition ? activePosition.signal : effectiveDirection;
+            const isBearMatrix = matrixDir === 'SHORT';
+            return (
+              <span className={isBearMatrix ? 'badge-delta badge-delta-danger' : 'badge-delta badge-delta-live'}>
+                Matrix {aiMatrixScore.total}/180 · {aiMatrixScore.convictionPct}% {isBearMatrix ? 'BEAR' : 'BULL'}
+              </span>
+            );
+          })()}
+          {maSlopeData && (
+            <MaSlopeTrendIndicator
+              slopeData={maSlopeData}
+              symbol={activeMarket?.symbol || maSlopeData.symbol}
+              signalSide={correlatedSignal?.side}
+              compact
+              className="hidden md:inline-flex"
+            />
+          )}
+        </div>
+        <div className="text-[11px] text-[#94A3B8]">
+          15m Maker Pullback · 1.5x ATR Stop · 1 USD = ₹{liveUsdInrRate.toFixed(2)}
         </div>
       </div>
 
@@ -1071,8 +953,8 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
           id="strategy-ai-conduit-dispatch"
           title="AI Conduit: Dispatched Signal"
           tierLabel="TIER 3 · SIGNAL"
-          icon={<Cpu className="w-4 h-4 text-cyan-300" />}
-          accentClass="border-cyan-500/45"
+          icon={<Cpu className="w-4 h-4 text-[#38BDF8]" />}
+          accentClass="border-[#38BDF8]/40"
           bodyClassName="p-3.5"
           defaultExpandedWhenIdle={!activePosition}
           summary={
@@ -1086,10 +968,10 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
               >
                 {latestDispatchedSignal.direction} {latestDispatchedSignal.symbol}
               </span>
-              <span className="text-cyan-300 font-bold">
+              <span className="text-[#38BDF8] font-bold">
                 {latestDispatchedSignal.convictionScore}/180 ({latestDispatchedSignal.confidencePct}% · Gr {latestDispatchedSignal.grade})
               </span>
-              <span className="text-slate-600">·</span>
+              <span className="text-[#64748B]">·</span>
               <span>Entry ${latestDispatchedSignal.entryPrice.toLocaleString()}</span>
             </>
           }
@@ -1122,8 +1004,8 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
             </div>
           }
         >
-          <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs font-mono-numbers min-w-0 max-w-full">
-            <div className="flex items-center gap-3 min-w-[260px] max-w-full flex-1">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs font-mono tabular-nums min-w-0 max-w-full">
+            <div className="flex items-center gap-3 min-w-0 max-w-full flex-1">
               <div className="min-w-0 max-w-full flex-1">
                 <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                   <span className={`px-2 py-0.5 rounded text-[10px] font-bold whitespace-normal break-words ${getSideColorClasses(latestDispatchedSignal.direction).badge}`}>
@@ -1133,24 +1015,24 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
                     VEHICLE: {latestDispatchedSignal.targetVehicle}
                   </span>
                 </div>
-                <div className="text-slate-300 text-[11px] mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5">
-                  <span>Entry: <strong className="text-white">${latestDispatchedSignal.entryPrice.toLocaleString()}</strong></span>
-                  <span className="text-slate-600">·</span>
-                  <span>SL: <strong className="text-rose-400">${latestDispatchedSignal.stopLoss.toLocaleString()}</strong></span>
-                  <span className="text-slate-600">·</span>
-                  <span>TP1: <strong className="text-emerald-400">${latestDispatchedSignal.tp1.toLocaleString()}</strong></span>
-                  <span className="text-slate-600">·</span>
-                  <span>TP2: <strong className="text-emerald-400">${latestDispatchedSignal.tp2.toLocaleString()}</strong></span>
-                  <span className="text-slate-600">·</span>
-                  <span>TP4: <strong className="text-cyan-300">${latestDispatchedSignal.tp4.toLocaleString()}</strong></span>
-                  <span className="text-slate-600">·</span>
-                  <span className="text-slate-400 text-[10px] inline-flex items-center gap-1.5">
+                <div className="text-[#94A3B8] text-[11px] mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                  <span>Entry: <strong className="text-[#E2E8F0]">${latestDispatchedSignal.entryPrice.toLocaleString()}</strong></span>
+                  <span className="text-[#64748B]">·</span>
+                  <span>SL: <strong className="text-[#F87171]">${latestDispatchedSignal.stopLoss.toLocaleString()}</strong></span>
+                  <span className="text-[#64748B]">·</span>
+                  <span>TP1: <strong className="text-[#10B981]">${latestDispatchedSignal.tp1.toLocaleString()}</strong></span>
+                  <span className="text-[#64748B]">·</span>
+                  <span>TP2: <strong className="text-[#10B981]">${latestDispatchedSignal.tp2.toLocaleString()}</strong></span>
+                  <span className="text-[#64748B]">·</span>
+                  <span>TP4: <strong className="text-[#38BDF8]">${latestDispatchedSignal.tp4.toLocaleString()}</strong></span>
+                  <span className="text-[#64748B]">·</span>
+                  <span className="text-[#94A3B8] text-[10px] inline-flex items-center gap-1.5">
                     {latestDispatchedSignal.source === 'AUTO_SCAN' ? (
-                      <span className="inline-flex items-center gap-1 text-cyan-300">
+                      <span className="inline-flex items-center gap-1 text-[#38BDF8]">
                         <Cpu className="w-3 h-3" /> Autonomous Loop
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1 text-cyan-300">
+                      <span className="inline-flex items-center gap-1 text-[#38BDF8]">
                         <Terminal className="w-3 h-3" /> Manual Dispatch
                       </span>
                     )}
@@ -1177,12 +1059,12 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
                 <Crosshair className="w-3.5 h-3.5" />
                 <span>Load into Cockpit</span>
               </button>
-              {latestDispatchedSignal.targetVehicle.includes('Spread') && (
+              {latestDispatchedSignal.targetVehicle.includes('Spread') && onNavigateToOptionsLab && (
                 <button
                   type="button"
                   onClick={() => {
                     setSelectedAsset(latestDispatchedSignal.symbol);
-                    setActiveEngineTab('OPTIONS');
+                    onNavigateToOptionsLab();
                   }}
                   className="btn-delta btn-toggle-active"
                 >
@@ -1195,12 +1077,12 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
       )}
 
       {validatorStatus && (
-        <div className="bg-slate-950/90 border border-emerald-700/70 rounded-lg px-3.5 py-2 text-xs font-mono-numbers flex flex-wrap items-center justify-between gap-2 text-emerald-300 min-w-0 max-w-full">
+        <div className="bg-[#0E1626] border border-[#23324B] rounded-lg px-3.5 py-2 text-xs font-mono tabular-nums flex flex-wrap items-center justify-between gap-2 text-[#10B981] min-w-0 max-w-full">
           <div className="flex items-center gap-2 min-w-0 flex-1">
-            <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+            <ShieldCheck className="w-4 h-4 text-[#10B981] shrink-0" />
             <span className="break-words min-w-0">{validatorStatus.message}</span>
           </div>
-          <span className="text-[10px] text-slate-400 shrink-0">
+          <span className="text-[10px] text-[#94A3B8] shrink-0">
             VERIFIED {new Date(validatorStatus.timestamp).toLocaleTimeString()}
           </span>
         </div>
@@ -1208,9 +1090,9 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
 
       {/* Requirement 4: Yellow Auto-Pilot Safeguard Diagnostic Badge */}
       {camarillaSniperSignal?.aiVerdict?.includes('AUTO-PILOT SAFEGUARD') && (
-        <div className="panel-delta panel-delta-body border-orange-500/60 flex flex-wrap items-center justify-between gap-2 text-xs font-mono min-w-0 max-w-full">
+        <div className="panel-delta panel-delta-body border-[#23324B] flex flex-wrap items-center justify-between gap-2 text-xs font-mono min-w-0 max-w-full">
           <div className="flex items-center gap-2.5 min-w-0 flex-1">
-            <div className="w-7 h-7 rounded-lg bg-orange-500/15 border border-orange-500/40 text-orange-300 flex items-center justify-center shrink-0">
+            <div className="w-7 h-7 rounded-lg bg-[#1B283E] border border-[#23324B] text-[#F59E0B] flex items-center justify-center shrink-0">
               <ShieldAlert className="w-4 h-4" />
             </div>
             <div className="min-w-0 flex-1">
@@ -1218,11 +1100,11 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
                 <span className="badge-delta badge-delta-warning">
                   AUTO-PILOT SAFEGUARD
                 </span>
-                <span className="text-orange-200 font-bold break-words min-w-0">
+                <span className="text-[#F59E0B] font-bold break-words min-w-0">
                   AUTO-PILOT SAFEGUARD: Suppressed Long setup due to 1H Bearish Trend &amp; Sub-VWAP drift
                 </span>
               </div>
-              <div className="text-slate-400 text-[11px] mt-0.5 break-words">
+              <div className="text-[#94A3B8] text-[11px] mt-0.5 break-words">
                 HTF Veto Active: Mark ${(activeMarket.markPrice || 0).toLocaleString()} &lt; 1H EMA50 or Session VWAP. Auto-pilot entries locked to prevent falling-knife execution.
               </div>
             </div>
@@ -1233,88 +1115,65 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
         </div>
       )}
 
-      {/* INTRADAY SNIPER SCALPING ENGINE */}
-      {(activeEngineTab === 'SNIPER' || activeEngineTab === 'COMBINED') && (
-        <CamarillaSniperHub
-          markets={markets}
-          selectedSymbol={selectedAsset}
-          setSelectedSymbol={setSelectedAsset}
-          tradingMode={tradingMode}
-          currentSignal={camarillaSniperSignal}
-          activeTrade={activePosition}
-          isAutoSniperEnabled={baseSniper.isAutoSniperEnabled}
-          setIsAutoSniperEnabled={baseSniper.setIsAutoSniperEnabled}
-          isExecuting={baseSniper.isExecuting}
-          tradeLogs={baseSniper.tradeLogs}
-          onExecuteSniperTrade={handleExecuteCamarillaSniper}
-          onCloseSniperTrade={handleCloseSniperPosition}
-          onClearTradeLogs={baseSniper.clearTradeLogs}
-          currencyPrefix={currencyPrefix}
-          exchangeRate={exchangeRate}
-          packetGap={packetGap}
-          directionMode={baseSniper.directionMode}
-          setDirectionMode={baseSniper.setDirectionMode}
-          exposureMode={exposureMode}
-          setExposureMode={baseSniper.setExposureMode}
-          scalpTier={baseSniper.scalpTier}
-          setScalpTier={baseSniper.setScalpTier}
-          aiAnalysis={aiAnalysis}
-          isAiLoading={isAiLoading}
-          onRefreshAiAnalysis={onRefreshAiAnalysis}
-          signalSource={baseSniper.signalSource}
-          setSignalSource={baseSniper.setSignalSource}
-          isLiveApiAuthenticated={isLiveApiAuthenticated}
-          onOpenSettings={onOpenSettings}
-          isSignalStandby={isSignalStandbyActive}
-          onConfirmSignal={handleConfirmSignal}
-          onRefreshSignal={baseSniper.refreshSignalSnapshot}
-          pairCooldowns={baseSniper.pairCooldowns}
-          consecutiveStopsCount={baseSniper.consecutiveStopsCount}
-          circuitBreakerTripped={baseSniper.circuitBreakerTripped}
-          circuitBreakerReason={baseSniper.circuitBreakerReason}
-          dailyLossPercent={baseSniper.dailyLossPercent}
-          postSlCooldownUntilMs={baseSniper.postSlCooldownUntilMs}
-          onResetCircuitBreaker={baseSniper.resetCircuitBreaker}
-          simulate5mCandleClose={baseSniper.simulate5mCandleClose}
-          clearPairCooldown={baseSniper.clearPairCooldown}
-          bypassHtfFilter={baseSniper.bypassHtfFilter}
-          setBypassHtfFilter={baseSniper.setBypassHtfFilter}
-          cycleRealizedPnL={baseSniper.cycleRealizedPnL}
-          harvestTargetHit={baseSniper.harvestTargetHit}
-          cycleWindowRemaining={baseSniper.cycleWindowRemaining}
-          isTransitionWindow={baseSniper.isTransitionWindow}
-          manualLotSize={baseSniper.manualLotSize}
-          setManualLotSize={baseSniper.setManualLotSize}
-          pendingLimitOrder={baseSniper.pendingLimitOrder}
-          onCancelPendingLimitOrder={baseSniper.cancelPendingLimitOrder}
-          sniperStrategyMode={baseSniper.sniperStrategyMode}
-          setSniperStrategyMode={baseSniper.setSniperStrategyMode}
-        />
-      )}
-
-      {/* OPTIONS STRATEGY ENGINE */}
-      <div className={activeEngineTab === 'OPTIONS' || activeEngineTab === 'COMBINED' ? 'block' : 'hidden'}>
-        <OptionsStrategyEngine
-          markets={markets}
-          tradingMode={tradingMode}
-          selectedSymbol={selectedAsset}
-          onSelectSymbol={setSelectedAsset}
-          onSendNotification={onSendNotification}
-          onPlaySound={onPlaySound}
-          currencyPrefix={currencyPrefix}
-          exchangeRate={exchangeRate}
-          aiAnalysis={aiAnalysis}
-          onRefreshAiAnalysis={onRefreshAiAnalysis}
-          isAiLoading={isAiLoading}
-          isLiveApiAuthenticated={isLiveApiAuthenticated}
-          onOpenSettings={onOpenSettings}
-          sniperSignal={camarillaSniperSignal}
-          correlatedSignal={correlatedSignal}
-          isExchangeHydrated={isExchangeHydrated}
-          appBootTimestamp={appBootTimestamp}
-        />
-      </div>
-
+      {/* DEDICATED PERPETUALS SNIPER ENGINE (Zero Options Lab components mixed in) */}
+      <CamarillaSniperHub
+        markets={markets}
+        selectedSymbol={selectedAsset}
+        setSelectedSymbol={setSelectedAsset}
+        tradingMode={tradingMode}
+        currentSignal={camarillaSniperSignal}
+        activeTrade={activePosition}
+        isAutoSniperEnabled={baseSniper.isAutoSniperEnabled}
+        setIsAutoSniperEnabled={baseSniper.setIsAutoSniperEnabled}
+        isExecuting={baseSniper.isExecuting}
+        tradeLogs={baseSniper.tradeLogs}
+        onExecuteSniperTrade={handleExecuteCamarillaSniper}
+        onCloseSniperTrade={handleCloseSniperPosition}
+        onClearTradeLogs={baseSniper.clearTradeLogs}
+        currencyPrefix={currencyPrefix}
+        exchangeRate={exchangeRate}
+        packetGap={packetGap}
+        directionMode={baseSniper.directionMode}
+        setDirectionMode={baseSniper.setDirectionMode}
+        exposureMode={exposureMode}
+        setExposureMode={baseSniper.setExposureMode}
+        scalpTier={baseSniper.scalpTier}
+        setScalpTier={baseSniper.setScalpTier}
+        aiAnalysis={aiAnalysis}
+        isAiLoading={isAiLoading}
+        onRefreshAiAnalysis={onRefreshAiAnalysis}
+        signalSource={baseSniper.signalSource}
+        setSignalSource={baseSniper.setSignalSource}
+        isLiveApiAuthenticated={isLiveApiAuthenticated}
+        onOpenSettings={onOpenSettings}
+        isSignalStandby={isSignalStandbyActive}
+        onConfirmSignal={handleConfirmSignal}
+        onRefreshSignal={baseSniper.refreshSignalSnapshot}
+        pairCooldowns={baseSniper.pairCooldowns}
+        consecutiveStopsCount={baseSniper.consecutiveStopsCount}
+        circuitBreakerTripped={baseSniper.circuitBreakerTripped}
+        circuitBreakerReason={baseSniper.circuitBreakerReason}
+        dailyLossPercent={baseSniper.dailyLossPercent}
+        postSlCooldownUntilMs={baseSniper.postSlCooldownUntilMs}
+        onResetCircuitBreaker={baseSniper.resetCircuitBreaker}
+        simulate5mCandleClose={baseSniper.simulate5mCandleClose}
+        clearPairCooldown={baseSniper.clearPairCooldown}
+        bypassHtfFilter={baseSniper.bypassHtfFilter}
+        setBypassHtfFilter={baseSniper.setBypassHtfFilter}
+        cycleRealizedPnL={baseSniper.cycleRealizedPnL}
+        harvestTargetHit={baseSniper.harvestTargetHit}
+        cycleWindowRemaining={baseSniper.cycleWindowRemaining}
+        isTransitionWindow={baseSniper.isTransitionWindow}
+        manualLotSize={baseSniper.manualLotSize}
+        setManualLotSize={baseSniper.setManualLotSize}
+        pendingLimitOrder={baseSniper.pendingLimitOrder}
+        onCancelPendingLimitOrder={baseSniper.cancelPendingLimitOrder}
+        sniperStrategyMode={baseSniper.sniperStrategyMode}
+        setSniperStrategyMode={baseSniper.setSniperStrategyMode}
+        candles5m={baseSniper.candles5m}
+        candles15m={baseSniper.candles15m}
+        candles1h={baseSniper.candles1h}
+      />
     </div>
   );
 });

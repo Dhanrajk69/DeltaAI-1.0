@@ -1,4 +1,5 @@
 import type { UnifiedRegimeRouterResult, Ema921MomentumCrossResult } from './utils/aiMatrixEngine';
+import type { UnifiedGatesResult } from './utils/unifiedConfluence';
 
 export type TradingMode = 'PAPER' | 'LIVE';
 
@@ -48,6 +49,10 @@ export interface Position {
   leverage: number;
   margin: number;
   margin_inr?: number;
+  usedMarginUsd?: number;
+  usedMarginInr?: number;
+  walletPct?: number;
+  romPct?: number;
   unrealisedPnl: number;
   unrealized_pnl?: number;
   unrealized_pnl_inr?: number;
@@ -110,6 +115,10 @@ export interface ClosedTrade {
   reason: string;
   mode?: TradingMode;
   strategyMode?: '$50 Target · 15m MTF' | '$25 Target · Camarilla' | '$15 Target · 5m EMA' | 'Legacy / Unclassified' | string;
+  usedMarginUsd?: number;
+  usedMarginInr?: number;
+  romPct?: number;
+  leverage?: number;
   notes?: string;
   sentimentTag?: TradeSentimentTag;
   tags?: string[];
@@ -118,6 +127,29 @@ export interface ClosedTrade {
   isOpeningFill?: boolean;
   isClosingFill?: boolean;
   reduceOnly?: boolean;
+  reconciledStatus?: 'ACTIVE_OPEN' | 'CLOSED_ENTRY' | 'CLOSED';
+  linkedExitPrice?: number;
+  linkedRealizedPnl?: number;
+  linkedCloseOrderId?: string;
+  linkedClosedAt?: number;
+  linkedCloseLabel?: string;
+  partialFillCount?: number;
+  mergedFillIds?: string[];
+  clientOrderId?: string;
+  feesAlreadyDeducted?: boolean;
+  strategyGroupId?: string;
+  strategyGroupName?: string;
+  strategyDisplayLabel?: string;
+  strategyLegCount?: number;
+  underlyingSymbol?: string;
+  expiryDdMmYy?: string;
+  isStrategyGroupSummary?: boolean;
+  childLegs?: ClosedTrade[];
+  totalGroupFeesUsd?: number;
+  totalGroupFeesWithGstUsd?: number;
+  netStrategyPnlUsd?: number;
+  netStrategyPnlInr?: number;
+  strategyOutcome?: 'WIN' | 'LOSS';
 }
 
 export interface RiskEvaluationResult {
@@ -179,6 +211,8 @@ export interface AiMatrixScore {
   max: number; // 180
   grade: 'A+' | 'A' | 'B+' | 'B';
   direction?: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  directionalBias?: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  signedDirectionalScore?: number; // -100 to +100
   gradeWithDirection?: string; // e.g. "Grade A+ (BULLISH)" or "Grade A (BEARISH)"
   convictionPct: number; // e.g. 89%
   agents: {
@@ -376,6 +410,19 @@ export interface RiskSettings {
   maxDrawdownPercent: number;
   killSwitchArmed: boolean;
   autoHedgeEnabled: boolean;
+  requireCrtConfluence?: boolean;
+  // Anti-Whipsaw & Execution Guardrails
+  tier1WhitelistOnly?: boolean;
+  allowedPerpPairs?: string[];
+  maxBidAskSpreadPct?: number;
+  perpSymbolCooldownMinutes?: number;
+  maxConcurrentPerpPositions?: number;
+  // Strategy Quality & Drawdown Cap Filters
+  maxDailyPerpTrades?: number;
+  maxConsecutiveLosses?: number;
+  deadChopAdxVetoThreshold?: number;
+  minAiConvictionScore?: number;
+  requireAiCommandConfluence?: boolean;
 }
 
 export type StrategyAutomationMode = 'MANUAL_ASSIST' | 'SEMI_AUTO' | 'FULLY_AUTO';
@@ -406,6 +453,9 @@ export interface Candle {
   vwap?: number;
 }
 
+export type NotificationCategory = 'EXECUTIONS' | 'LADDER' | 'MACRO';
+export type NotificationSeverity = 'NORMAL' | 'WARNING' | 'CRITICAL';
+
 export interface AppNotification {
   id: string;
   timestamp: number;
@@ -413,6 +463,25 @@ export interface AppNotification {
   message: string;
   type: 'INFO' | 'TRADE' | 'RISK' | 'AI';
   read: boolean;
+  category?: NotificationCategory;
+  severity?: NotificationSeverity;
+  symbol?: string;
+  strategy?: string;
+  rung?: string;
+  pnlUsd?: number;
+  pnlInr?: number;
+  macroBadge?: string;
+}
+
+export interface UpcomingHighImpactEvent {
+  id: string;
+  shortLabel: string;
+  title: string;
+  timestampMs: number;
+  minutesUntil: number;
+  status: 'LIVE' | 'IMMINENT' | 'UPCOMING';
+  badgeText: string;
+  source: string;
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -517,6 +586,10 @@ export interface SniperValidationCriteria {
   fibonacciConfluence?: boolean;
   fibonacciConfluenceStatus?: string;
   fibonacciConfluenceDesc?: string;
+  camarillaLadderBonus?: boolean;
+  camarillaLadderBonusPts?: number;
+  camarillaLadderStatus?: string;
+  htf4hStatus?: string;
 }
 
 export type AiDirectionalBias = 'BULLISH' | 'BEARISH' | 'NEUTRAL';
@@ -574,26 +647,94 @@ export interface SniperRiskChecks {
   gate8StatusLabel?: string;
   gate8Reason?: string;
   gate8Code?: 'ALIGNED' | 'COUNTER_TREND_OVERRIDE' | 'COUNTER_TREND_BLOCKED' | 'NEUTRAL_BIAS_BLOCKED';
+  gate8StrongOppositeConflict?: boolean;
   postTpCooldownRemainingSec?: number;
   postSlCooldownRemainingSec?: number;
   cooldownReason?: string;
   sl24hCount?: number;
   daily3SlHalted?: boolean;
   adx15m?: number;
+  prevAdx15m?: number;
   adxPassed?: boolean;
+  unifiedRegime?: 'RANGE_THETA' | 'EARLY_EXPANSION' | 'MODERATE_TREND' | 'STRONG_TREND';
+  regimeLabel?: string;
+  perpAllowed?: boolean;
+  maxAtrMultiplier?: 0.8 | 1.0;
+  emaDistanceAtr?: number;
+  antiExhaustionPass?: boolean;
+  pullbackTarget?: number;
+  optionsRecommendation?: string;
   ema15mAligned?: boolean;
   ema15mDirection?: 'LONG' | 'SHORT' | 'NEUTRAL';
   vwapStretchBlocked?: boolean;
+  exhaustionTopBlocked?: boolean;
+  exhaustionBottomBlocked?: boolean;
+  pullbackZoneClear?: boolean;
+  pullbackZoneReason?: string;
+  mtf15mUptrend?: boolean;
+  mtf15mDowntrend?: boolean;
+  mtf15mChoppy?: boolean;
+  mtf15mReason?: string;
+  reclaimConfirmed?: boolean;
   consecutiveSameDirBars?: number;
   barExhaustionBlocked?: boolean;
   cprWideChopBlocked?: boolean;
   dynamicSlDistance?: number;
+  close1h?: number;
+  ema50_1h?: number;
+  htfBelow1hEma50?: boolean;
+  hasBearish1hCrt?: boolean;
+  crt1hBias?: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  crt1hSweepPrice?: number | null;
+  htfBearishLongBlocked?: boolean;
+  htfBearishBlockReason?: string | null;
+  barsSinceEmaCross?: number;
+  isFreshCrossGrace?: boolean;
+  microStructureConfirmed?: boolean;
+  microStructureTags?: string[];
+  microHtfOverrideActive?: boolean;
+  camarillaDisabledByTrend?: boolean;
+  camarillaDisabledReason?: string | null;
 }
 
 export type SniperScalpTier = 'TIER_50' | 'TIER_25' | 'TIER_15';
 export type SniperExposureMode = 'MACRO' | 'MICRO_50' | 'MICRO_25' | 'MICRO_15';
 export type SniperExecutionTriggerMode = 'IMMEDIATE_TOUCH' | 'CANDLE_CLOSE';
-export type SniperStrategyMode = 'UNIFIED_MTF_PULLBACK' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M';
+export type SniperStrategyMode = 'UNIFIED_MTF_PULLBACK' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M' | 'SMC_FVG_SWEEP';
+
+export interface StrategyTargetsConfig {
+  micro15Usd: number;
+  snapback25Usd: number;
+  swing50Usd: number;
+  fvgSweepUsd: number;
+  extendedRunnerEnabled: boolean;
+}
+
+export interface NetProfitBreakdown {
+  selectedTargetUsd: number;
+  grossPnlUsd: number;
+  entryFeeUsd: number;
+  estimatedExitFeeUsd: number;
+  gstUsd: number;
+  fundingUsd: number;
+  slippageUsd: number;
+  totalCostsUsd: number;
+  estimatedNetPnlUsd: number;
+  realizedNetPnlUsd: number;
+  targetExitPrice: number;
+  targetProgressPct: number;
+}
+
+export interface TargetProfitMilestone {
+  stepNumber: 0 | 1 | 2 | 3 | 4;
+  code: 'STEP_00' | 'STEP_01' | 'STEP_02' | 'STEP_03' | 'STEP_04';
+  label: string;
+  targetPctOfGoal: number;
+  targetNetPnlUsd: number;
+  protectedFloorNetUsd: number;
+  action: string;
+  completed: boolean;
+}
 
 export interface SniperFrictionData {
   entryNotional: number;
@@ -662,6 +803,9 @@ export interface SniperSignal {
   validation: SniperValidationCriteria;
   riskChecks: SniperRiskChecks;
   aiVerdict: string;
+  signalScore?: number;
+  signalGrade?: string;
+  signalGradeLabel?: string;
   timestamp: number;
   signalSource?: 'COMMAND_CENTER' | 'QUANT_ALGO';
   commandCenterAgentConsensus?: {
@@ -702,6 +846,9 @@ export interface SniperSignal {
   ema20?: number;
   ema21?: number;
   vwap5m?: number;
+  emaDistanceAtr?: number;
+  maxAtrMultiplier?: 0.8 | 1.0;
+  pullbackTarget?: number;
   virginCpr?: VirginCprConfluence;
   cpr5mWidthPct?: number;
   cpr4hWidthPct?: number;
@@ -722,6 +869,8 @@ export interface SniperSignal {
   feeAdjustedBePrice?: number;
   sniperStrategyMode?: SniperStrategyMode;
   ema921Cross?: Ema921MomentumCrossResult | null;
+  unifiedGatesResult?: UnifiedGatesResult | null;
+  allGatesPassed?: boolean;
   partialTakeProfitPct?: number;
   trailBasis?: '5M_EMA21' | '15M_EMA20';
   setupScore16?: number;
@@ -742,6 +891,10 @@ export interface SniperSignal {
   suitabilityStripText?: string;
   camarillaSnapback?: {
     isValid: boolean;
+    filtersPassed?: boolean;
+    zoneTested?: boolean;
+    hasRejectionPattern?: boolean;
+    rsiExtremePassed?: boolean;
     side: 'LONG' | 'SHORT' | 'NEUTRAL';
     rsi5m: number;
     rsi14_5m: number;
@@ -756,6 +909,21 @@ export interface SniperSignal {
     tp4Price: number;
     statusLabel: string;
   };
+  selectedTargetUsd?: number;
+  selectedTargetProfile?: string;
+  extendedRunnerEnabled?: boolean;
+  fvgZone?: { bottom: number; top: number; ceMidpoint: number; type: 'BULLISH' | 'BEARISH' } | null;
+  fvgCePrice?: number;
+  liquiditySweepRef?: { dayKey: string; high: number; low: number; sweepExtreme: number } | null;
+  displacementScore?: number;
+  fvgIntelligence?: {
+    qualityGrade: 'A+' | 'A' | 'B' | 'C';
+    qualityScore: number;
+    displacementScore: number;
+    zoneType: 'PREMIUM' | 'DISCOUNT' | 'EQUILIBRIUM';
+    eqhEqlDetected: boolean;
+    notes: string[];
+  } | null;
 }
 
 export type SniperTradeStatus = 
@@ -976,6 +1144,13 @@ export interface SniperActiveTrade {
   hybridRunnerFloorSl?: number;
   hybridRunnerTrailSl?: number;
   lastRunner5mBarTime?: number;
+  ownerStrategyId?: string;
+  selectedTargetProfile?: string;
+  selectedTargetUsd?: number;
+  extendedRunnerEnabled?: boolean;
+  netProfitBreakdown?: NetProfitBreakdown;
+  fvgCePrice?: number;
+  liquiditySweepRef?: string;
 }
 
 export interface SniperLogEntry {
@@ -1013,6 +1188,244 @@ export type OptionStrategyCategory =
   | 'VOL_BUYING' 
   | 'ADVANCED';
 
+export type OptionProfitTargetBasis =
+  | 'PCT_OF_MAX_PROFIT'
+  | 'FIXED_NET_USD'
+  | 'PREMIUM_ROI_PCT'
+  | 'MARGIN_ROI_PCT';
+
+export type OptionValuationSource =
+  | 'EXCHANGE_CONFIRMED'
+  | 'ESTIMATED_MODEL'
+  | 'SIMULATED'
+  | 'MISSING';
+
+export type OptionStrategyLifecycleState =
+  | 'IDLE'
+  | 'VALIDATING'
+  | 'LOCKED'
+  | 'ORDER_PENDING'
+  | 'PARTIALLY_FILLED'
+  | 'POSITION_ACTIVE'
+  | 'EXIT_PENDING'
+  | 'RECONCILING'
+  | 'RECOVERY_REQUIRED'
+  | 'CLOSED'
+  | 'ROLLED_BACK'
+  | 'REJECTED';
+
+export interface OptionsEmergencyRiskPolicy {
+  enabled: boolean;
+  maxStrategyLossUsd: number | null; // e.g., $100 hard strategy loss monitor (NOT per-leg SL)
+  maxDrawdownPctOfMargin: number | null; // e.g., 45% of margin/premium at risk
+  marginExhaustionCeilingPct: number; // default 85% account margin utilization emergency trigger
+  unhedgedShortAlert: boolean; // flag short legs missing protective wing
+  autoTriggerCoordinatedExit: boolean; // deterministic action independent of AI
+}
+
+export interface OptionsPayoffMetrics {
+  isMaxProfitBounded: boolean;
+  maxProfitStatus: 'FINITE' | 'UNBOUNDED_UPSIDE' | 'INVALID_SPECS';
+  maxPossibleGrossProfitUsd: number | null;
+  maxPossibleNetProfitUsd: number | null;
+  isMaxLossBounded: boolean;
+  maxLossStatus: 'FINITE' | 'UNDEFINED_RISK' | 'INVALID_SPECS';
+  maxDefinedLossUsd: number | null;
+  breakevens: number[];
+  netDebitOrCreditUsd: number; // + for net credit collected, - for net debit paid
+  isNetCredit: boolean;
+  grossPnlUsd: number;
+  entryFeesUsd: number;
+  estimatedExitFeesUsd: number;
+  totalEstimatedFeesUsd: number;
+  estimatedNetPnlUsd: number;
+  realizedNetPnlUsd: number;
+  targetBasis: OptionProfitTargetBasis;
+  pctOfMaxProfitApplicable: boolean;
+  pctOfMaxProfitLabel: string;
+  configuredTargetPct: number;
+  alternativeTargetValue: number | null;
+  configuredTargetUsd: number | null;
+  targetProgressPct: number;
+  remainingEstimatedProfitToTargetUsd: number | null;
+  isProfitTargetReached: boolean;
+  marginRequiredUsd: number;
+  availableMarginUsd: number;
+  marginUtilizationPct: number;
+  activationBlocked: boolean;
+  requiresAlternativeTargetBasis: boolean;
+  blockReasons: string[];
+  hasUndefinedRiskShortLeg: boolean;
+  valuationSource: OptionValuationSource;
+}
+
+export interface OptionsLegGreeksSnapshot {
+  legId: string;
+  symbol: string;
+  type: 'CALL' | 'PUT';
+  action: 'BUY' | 'SELL';
+  contracts: number;
+  contractValue: number;
+  strike: number;
+  deltaPerUnit: number | null;
+  gammaPerUnit: number | null;
+  thetaPerDayPerUnit: number | null;
+  vegaPer1PctPerUnit: number | null;
+  positionDelta: number | null;
+  positionGamma: number | null;
+  positionTheta: number | null;
+  positionVega: number | null;
+  ivPct: number | null;
+  greeksSource: OptionValuationSource;
+  ivSource: OptionValuationSource;
+  missingFields: string[];
+}
+
+export interface OptionsGreeksReport {
+  legs: OptionsLegGreeksSnapshot[];
+  netDelta: number | null;
+  netGamma: number | null;
+  netTheta: number | null;
+  netVega: number | null;
+  averageIvPct: number | null;
+  dataConfidence: 'HIGH' | 'MODEL_ESTIMATED' | 'INCOMPLETE';
+  missingGreeksLegs: string[];
+  hasEstimatedGreeks: boolean;
+  hasMissingGreeks: boolean;
+  thetaStatus: 'Positive' | 'Neutral' | 'Negative' | 'Unavailable';
+  vegaStatus: 'Healthy' | 'Elevated' | 'High Risk' | 'Unavailable';
+}
+
+export interface OptionsScenarioMatrixCell {
+  spotShockPct: number;
+  targetSpot: number;
+  ivShockPct: number;
+  estimatedGrossPnlUsd: number;
+  estimatedNetPnlUsd: number;
+  estimatedDelta: number | null;
+  valuationSource: 'SIMULATED';
+}
+
+export interface OptionsScenarioMatrix {
+  spotShocksPct: number[];
+  ivShocksPct: number[];
+  cells: OptionsScenarioMatrixCell[];
+  generatedAt: number;
+  disclaimer: string;
+}
+
+export interface OptionsLiquidityQualityReport {
+  passed: boolean;
+  score: number; // 0..100
+  regime: 'LOW_IV_BUYERS' | 'NEUTRAL' | 'ELEVATED_SELLERS' | 'IV_CRUSH_RISK' | 'EXTREME_EVENT';
+  meanIvPct: number | null;
+  historicalVolPct: number | null;
+  ivMinusHvSpread: number | null;
+  ivRankStatus: 'COMPUTED' | 'INSUFFICIENT_HISTORY';
+  ivRankPct: number | null;
+  callPutSkewPct: number | null;
+  maxSpreadPct: number;
+  staleLegs: string[];
+  illiquidLegs: string[];
+  unbalancedDepthLegs: string[];
+  warnings: string[];
+  blockReasons: string[];
+}
+
+export interface OptionsTradeDnaRecord {
+  dnaId: string;
+  strategyGroupId: string;
+  strategyName: OptionStrategyName;
+  mode: 'PAPER' | 'LIVE';
+  underlying: string;
+  expiry: string;
+  expiryMode: '0-DTE' | '2-DTE' | 'OTHER';
+  openedAt: number;
+  closedAt: number | null;
+  lifecycleState: OptionStrategyLifecycleState;
+  entrySpot: number;
+  exitSpot: number | null;
+  legs: Array<{
+    symbol: string;
+    productId?: number;
+    type: 'CALL' | 'PUT';
+    action: 'BUY' | 'SELL';
+    strike: number;
+    contracts: number;
+    contractValue: number;
+    entryFillPrice: number;
+    exitFillPrice: number | null;
+    entryFeeUsd: number;
+    exitFeeUsd: number;
+    slippageUsd: number;
+    partialFillOccurred: boolean;
+  }>;
+  entryGreeks?: {
+    netDelta: number | null;
+    netGamma: number | null;
+    netTheta: number | null;
+    netVega: number | null;
+    avgIvPct: number | null;
+    source: OptionValuationSource;
+  };
+  exitGreeks?: {
+    netDelta: number | null;
+    netGamma: number | null;
+    netTheta: number | null;
+    netVega: number | null;
+    avgIvPct: number | null;
+    source: OptionValuationSource;
+  };
+  maxPossibleNetProfitUsd: number | null;
+  targetBasis: OptionProfitTargetBasis;
+  configuredTargetPct: number;
+  configuredTargetUsd: number | null;
+  triggerReason: string | null;
+  partialFillsCount: number;
+  recoveryTriggered: boolean;
+  grossRealizedPnlUsd: number;
+  totalFeesAndGstUsd: number;
+  realizedNetPnlUsd: number;
+  roiPctOfMargin: number;
+  volatilityRegime: string;
+  configSnapshot: Record<string, unknown>;
+}
+
+export interface OptionsPerformanceAnalytics {
+  totalTrades: number;
+  winningTrades: number;
+  losingTrades: number;
+  winRatePct: number;
+  realizedNetPnlUsd: number;
+  totalFeesPaidUsd: number;
+  avgWinUsd: number;
+  avgLossUsd: number;
+  profitFactor: number;
+  expectancyUsd: number;
+  maxDrawdownUsd: number;
+  avgHoldMinutes: number;
+  byStrategy: Record<string, { trades: number; wins: number; netPnlUsd: number; winRatePct: number }>;
+  byExpiryMode: Record<string, { trades: number; wins: number; netPnlUsd: number; winRatePct: number }>;
+  byVolRegime: Record<string, { trades: number; wins: number; netPnlUsd: number; winRatePct: number }>;
+}
+
+export interface OptionsAiAnalystReport {
+  generatedAt: number;
+  engine: 'GEMINI_ADVISORY' | 'DETERMINISTIC_FALLBACK';
+  advisoryOnly: true;
+  canExecuteTrade: false;
+  canOverrideRiskLimits: false;
+  canModifyOrRemoveSl: false;
+  canOverrideExpiryRule: false;
+  canOverrideProfitFormula: false;
+  strategyName: string;
+  facts: string[];
+  estimates: string[];
+  assumptions: string[];
+  recommendations: string[];
+  riskWarnings: string[];
+}
+
 export interface OptionLeg {
   id: string;
   symbol?: string;
@@ -1025,6 +1438,13 @@ export interface OptionLeg {
   dte: number;
   premiumEntry: number;
   premiumCurrent: number;
+  bestBid?: number;
+  bestAsk?: number;
+  bidSize?: number;
+  askSize?: number;
+  openInterest?: number;
+  volume24h?: number;
+  quoteTimestampMs?: number;
   takeProfitPremium?: number;
   stopLossPremium?: number;
   tpOrderId?: string | number | null;
@@ -1035,6 +1455,8 @@ export interface OptionLeg {
   theta: number;
   vega: number;
   iv: number;
+  greeksSource?: OptionValuationSource;
+  ivSource?: OptionValuationSource;
   contracts: number;
   contractValue?: number;
   signedSizeBtc?: number;
@@ -1048,7 +1470,15 @@ export interface OptionLeg {
   feesAndCashflowsUsd?: number;
   pnlSource?: 'EXCHANGE_LIVE' | 'THEORETICAL';
   marginUsd?: number;
+  usedMarginUsd?: number;
+  usedMarginInr?: number;
+  projectedUpnlUsd?: number;
+  projectedUpnlInr?: number;
+  projectedRomPct?: number;
   expiryTimestampUtc?: number;
+  status?: 'OPEN' | 'CLOSED';
+  strategyGroupId?: string;
+  strategyGroupName?: string;
 }
 
 export interface OptionGreeksSummary {
@@ -1059,10 +1489,14 @@ export interface OptionGreeksSummary {
   averageIv: number;
   thetaStatus: 'Positive' | 'Neutral' | 'Negative';
   vegaStatus: 'Healthy' | 'Elevated' | 'High Risk';
+  dataConfidence?: 'HIGH' | 'MODEL_ESTIMATED' | 'INCOMPLETE';
+  missingGreeksLegs?: string[];
 }
 
 export interface OptionStrategyPosition {
   id: string;
+  strategyGroupId?: string;
+  strategyGroupName?: string;
   strategyName: OptionStrategyName;
   category: OptionStrategyCategory;
   symbol: string;
@@ -1083,6 +1517,10 @@ export interface OptionStrategyPosition {
   realisedPnlUsd: number;
   maxRiskUsd: number;
   maxProfitUsd: number;
+  usedMarginUsd?: number;
+  usedMarginInr?: number;
+  projectedUpnlUsd?: number;
+  projectedRomPct?: number;
   legs: OptionLeg[];
   greeks: OptionGreeksSummary;
   riskStatus: 'Normal' | 'Elevated' | 'Critical';
@@ -1098,6 +1536,14 @@ export interface OptionStrategyPosition {
   aiVerdict: string;
   netDebitPaidUsd?: number;
   preExpiryCloseHours?: number;
+  lifecycleState?: OptionStrategyLifecycleState;
+  targetBasis?: OptionProfitTargetBasis;
+  targetBasisValue?: number | null;
+  estimatedExitCostUsd?: number;
+  realizedNetPnlUsd?: number;
+  payoffMetrics?: OptionsPayoffMetrics;
+  emergencyPolicy?: OptionsEmergencyRiskPolicy;
+  mode?: 'PAPER' | 'LIVE';
 }
 
 export interface OptionStrategyTemplate {

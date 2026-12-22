@@ -47,73 +47,73 @@ const AVAILABLE_SENTIMENT_TAGS: {
   {
     tag: 'DISCIPLINED',
     label: 'Disciplined',
-    color: 'text-emerald-400',
-    bg: 'bg-emerald-950/40',
-    border: 'border-emerald-500/50',
+    color: 'text-[#10B981]',
+    bg: 'bg-[#0E1626]',
+    border: 'border-[#23324B]',
     description: 'Executed strictly according to strategy plan & risk parameters',
   },
   {
     tag: 'SYSTEM_PLAY',
     label: 'System Play',
-    color: 'text-cyan-400',
-    bg: 'bg-cyan-950/40',
-    border: 'border-cyan-500/50',
+    color: 'text-[#38BDF8]',
+    bg: 'bg-[#1B283E]',
+    border: 'border-[#38BDF8]/40',
     description: 'Triggered by AI Command / Trading Intelligence signal',
   },
   {
     tag: 'PERFECT_EXECUTION',
     label: 'Perfect Execution',
-    color: 'text-amber-300',
-    bg: 'bg-amber-950/40',
-    border: 'border-amber-500/50',
+    color: 'text-[#F59E0B]',
+    bg: 'bg-[#0E1626]',
+    border: 'border-[#23324B]',
     description: 'Flawless entry timing, scale-outs, and profit target completion',
   },
   {
     tag: 'EARLY_EXIT',
     label: 'Early Exit',
-    color: 'text-amber-400',
-    bg: 'bg-amber-950/30',
-    border: 'border-amber-600/40',
+    color: 'text-[#F59E0B]',
+    bg: 'bg-[#0E1626]',
+    border: 'border-[#23324B]',
     description: 'Closed prematurely before structural target due to impatience',
   },
   {
     tag: 'FOMO',
     label: 'FOMO Entry',
-    color: 'text-rose-400',
-    bg: 'bg-rose-950/40',
-    border: 'border-rose-500/50',
+    color: 'text-[#F87171]',
+    bg: 'bg-[#0E1626]',
+    border: 'border-[#23324B]',
     description: 'Chased an extended price move without waiting for pullback',
   },
   {
     tag: 'REVENGE',
     label: 'Revenge Trade',
-    color: 'text-red-500',
-    bg: 'bg-red-950/50',
-    border: 'border-red-600/60',
+    color: 'text-[#F87171]',
+    bg: 'bg-[#0E1626]',
+    border: 'border-[#23324B]',
     description: 'Emotional re-entry attempting to recover from previous loss',
   },
   {
     tag: 'CHOPPY_EXIT',
     label: 'Choppy Invalidation',
-    color: 'text-slate-400',
-    bg: 'bg-slate-900',
-    border: 'border-slate-700',
+    color: 'text-[#94A3B8]',
+    bg: 'bg-[#141E30]',
+    border: 'border-[#23324B]',
     description: 'Exited due to regime change into sideways compression',
   },
   {
     tag: 'BULLISH',
     label: 'Bullish Continuation',
-    color: 'text-emerald-300',
-    bg: 'bg-emerald-950/30',
-    border: 'border-emerald-700/40',
+    color: 'text-[#10B981]',
+    bg: 'bg-[#0E1626]',
+    border: 'border-[#23324B]',
     description: 'High-conviction trend follower on upper momentum',
   },
   {
     tag: 'BEARISH',
     label: 'Bearish Breakdown',
-    color: 'text-rose-300',
-    bg: 'bg-rose-950/30',
-    border: 'border-rose-700/40',
+    color: 'text-[#F87171]',
+    bg: 'bg-[#0E1626]',
+    border: 'border-[#23324B]',
     description: 'Short breakdown or rejection at resistance',
   },
 ];
@@ -280,24 +280,24 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
   };
 
   const content = (
-    <div className="space-y-4 font-sans text-slate-100">
+    <div className="space-y-4 font-sans text-[#E2E8F0]">
       {/* 1. Header & KPI strip */}
       <div className="panel-delta p-3 sm:p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#23324B]">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400">
+            <div className="w-9 h-9 rounded-lg bg-[#1B283E] border border-[#38BDF8]/40 flex items-center justify-center text-[#38BDF8]">
               <BookOpen className="w-5 h-5" />
             </div>
             <div>
               <div className="flex items-center gap-2 flex-wrap">
-                <h1 className="panel-delta-title text-white">
+                <h1 className="panel-delta-title text-[#E2E8F0]">
                   TRADE JOURNAL &amp; POST-TRADE PSYCHOLOGY
                 </h1>
                 <span className="badge-delta badge-delta-armed font-mono">
                   {journalStats.journaledCount} / {journalStats.total} LOGGED
                 </span>
               </div>
-              <p className="text-[11px] text-slate-400 mt-0.5">
+              <p className="text-[11px] text-[#94A3B8] mt-0.5">
                 Attach retrospective notes, execution tags, and behavioral psychology insights to closed trades.
               </p>
             </div>
@@ -316,40 +316,40 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
 
         {/* 4 Mini Metrics */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mt-3 font-mono">
-          <div className="p-2.5 rounded bg-slate-950/80 border border-slate-800">
-            <span className="text-[10px] text-slate-400 uppercase font-semibold">Journaled Depth</span>
-            <div className="text-base font-bold text-white mt-0.5">
+          <div className="p-2.5 rounded-md bg-[#141E30] border border-[#23324B] shadow-none">
+            <span className="text-[10px] text-[#94A3B8] uppercase font-semibold">Journaled Depth</span>
+            <div className="text-base font-bold text-[#E2E8F0] mt-0.5">
               {journalStats.journaledPct}%
             </div>
-            <div className="text-[10px] text-slate-400">
+            <div className="text-[10px] text-[#94A3B8]">
               {journalStats.journaledCount} of {journalStats.total} closed
             </div>
           </div>
 
-          <div className="p-2.5 rounded bg-slate-950/80 border border-slate-800">
-            <span className="text-[10px] text-slate-400 uppercase font-semibold">Discipline Index</span>
-            <div className="text-base font-bold text-emerald-400 mt-0.5">
+          <div className="p-2.5 rounded-md bg-[#141E30] border border-[#23324B] shadow-none">
+            <span className="text-[10px] text-[#94A3B8] uppercase font-semibold">Discipline Index</span>
+            <div className="text-base font-bold text-[#10B981] mt-0.5">
               {journalStats.disciplineScore}%
             </div>
-            <div className="text-[10px] text-slate-400">
+            <div className="text-[10px] text-[#94A3B8]">
               {journalStats.disciplinedCount} disciplined executions
             </div>
           </div>
 
-          <div className="p-2.5 rounded bg-slate-950/80 border border-slate-800">
-            <span className="text-[10px] text-slate-400 uppercase font-semibold">Emotional Deviations</span>
+          <div className="p-2.5 rounded-md bg-[#141E30] border border-[#23324B] shadow-none">
+            <span className="text-[10px] text-[#94A3B8] uppercase font-semibold">Emotional Deviations</span>
             <div className={`text-base font-bold mt-0.5 ${
-              journalStats.fomoRevengeCount === 0 ? 'text-emerald-400' : 'text-rose-400'
+              journalStats.fomoRevengeCount === 0 ? 'text-[#10B981]' : 'text-[#F87171]'
             }`}>
               {journalStats.fomoRevengeCount}
             </div>
-            <div className="text-[10px] text-slate-400">FOMO / Revenge flags</div>
+            <div className="text-[10px] text-[#94A3B8]">FOMO / Revenge flags</div>
           </div>
 
-          <div className="p-2.5 rounded bg-slate-950/80 border border-slate-800">
-            <span className="text-[10px] text-slate-400 uppercase font-semibold">Storage Engine</span>
-            <div className="text-base font-bold text-cyan-300 mt-0.5">Unified Context</div>
-            <div className="text-[10px] text-slate-400">Persistent Delta Cache</div>
+          <div className="p-2.5 rounded-md bg-[#141E30] border border-[#23324B] shadow-none">
+            <span className="text-[10px] text-[#94A3B8] uppercase font-semibold">Storage Engine</span>
+            <div className="text-base font-bold text-[#38BDF8] mt-0.5">Unified Context</div>
+            <div className="text-[10px] text-[#94A3B8]">Persistent Delta Cache</div>
           </div>
         </div>
       </div>
@@ -361,13 +361,13 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
           {/* Search & Filter Controls */}
           <div className="space-y-2">
             <div className="relative">
-              <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-slate-400" />
+              <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-[#94A3B8]" />
               <input
                 type="text"
                 placeholder="Search symbol, notes, or #tag..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full h-9 pl-8 pr-3 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                className="w-full h-9 pl-8 pr-3 bg-[#060B14] border border-[#23324B] rounded-md text-xs text-[#E2E8F0] placeholder-[#64748B] focus:outline-none focus:border-[#38BDF8]"
               />
             </div>
 
@@ -407,7 +407,7 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
               <select
                 value={filterSentiment}
                 onChange={(e) => setFilterSentiment(e.target.value)}
-                className="h-7 bg-slate-950 border border-slate-800 rounded-lg px-2 text-[11px] text-slate-300 focus:outline-none focus:border-cyan-500"
+                className="h-7 bg-[#060B14] border border-[#23324B] rounded-md px-2 text-[11px] text-[#E2E8F0] focus:outline-none focus:border-[#38BDF8]"
               >
                 <option value="ALL">All Sentiments</option>
                 <option value="UNTAGGED">Untagged</option>
@@ -423,7 +423,7 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
           {/* Trade List Scroll Container */}
           <div className="flex-1 overflow-y-auto space-y-1.5 pr-1 font-mono text-xs">
             {filteredTrades.length === 0 ? (
-              <div className="p-6 text-center text-slate-500 text-xs border border-dashed border-slate-800 rounded">
+              <div className="p-6 text-center text-[#64748B] text-xs border border-dashed border-[#23324B] rounded">
                 No closed trades match filter. Execute trades or adjust filter criteria.
               </div>
             ) : (
@@ -445,10 +445,10 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                   <div
                     key={trade.id}
                     onClick={() => setSelectedTradeId(trade.id)}
-                    className={`p-2.5 rounded-lg border transition cursor-pointer flex items-center justify-between gap-2 ${
+                    className={`p-2.5 rounded-md border transition cursor-pointer flex items-center justify-between gap-2 ${
                       isSelected
-                        ? 'bg-slate-900 border-cyan-500/80 shadow-sm'
-                        : 'bg-slate-950/60 border-slate-800/80 hover:bg-slate-900/60 hover:border-slate-700'
+                        ? 'bg-[#1B283E] border-[#38BDF8]'
+                        : 'bg-[#060B14] border-[#23324B]'
                     }`}
                   >
                     <div className="min-w-0">
@@ -456,13 +456,13 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                         <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${getSideColorClasses(trade.side).badge}`}>
                           {trade.side}
                         </span>
-                        <span className="font-bold text-white text-xs">{trade.symbol}</span>
-                        <span className="text-[10px] text-slate-500">
+                        <span className="font-bold text-[#E2E8F0] text-xs">{trade.symbol}</span>
+                        <span className="text-[10px] text-[#64748B]">
                           {dateStr} {timeStr}
                         </span>
                       </div>
 
-                      <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-400">
+                      <div className="flex items-center gap-2 mt-1 text-[11px] text-[#94A3B8]">
                         <span>{trade.size} Lots</span>
                         <span>•</span>
                         <span>Entry: ${trade.entryPrice.toLocaleString()}</span>
@@ -477,12 +477,12 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                             {tagObj.label}
                           </span>
                         ) : (
-                          <span className="px-1.5 py-0.2 rounded text-[9px] text-slate-500 bg-slate-900 border border-slate-800">
+                          <span className="px-1.5 py-0.2 rounded text-[9px] text-[#64748B] bg-[#141E30] border border-[#23324B]">
                             No Tag
                           </span>
                         )}
                         {(journal?.notes || trade.notes) && (
-                          <span className="px-1.5 py-0.2 rounded text-[9px] text-cyan-300 bg-cyan-950/40 border border-cyan-700/50 flex items-center gap-0.5">
+                          <span className="px-1.5 py-0.2 rounded text-[9px] text-[#38BDF8] bg-[#1B283E] border border-[#38BDF8]/40 flex items-center gap-0.5">
                             <FileText className="w-2.5 h-2.5" />
                             <span>Notes Logged</span>
                           </span>
@@ -494,10 +494,10 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                       <div
                         className={`font-bold text-xs ${
                           trade.realisedPnl > 0
-                            ? 'text-emerald-400'
+                            ? 'text-[#10B981]'
                             : trade.realisedPnl < 0
-                            ? 'text-rose-400'
-                            : 'text-slate-300'
+                            ? 'text-[#F87171]'
+                            : 'text-[#E2E8F0]'
                         }`}
                       >
                         {trade.realisedPnl > 0 ? '+' : trade.realisedPnl < 0 ? '-' : ''}
@@ -507,16 +507,16 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                       <div
                         className={`text-[10px] ${
                           trade.pnlPercent > 0
-                            ? 'text-emerald-400/80'
+                            ? 'text-[#10B981]/80'
                             : trade.pnlPercent < 0
-                            ? 'text-rose-400/80'
-                            : 'text-slate-400'
+                            ? 'text-[#F87171]/80'
+                            : 'text-[#94A3B8]'
                         }`}
                       >
                         {trade.pnlPercent > 0 ? '+' : trade.pnlPercent < 0 ? '-' : ''}
                         {Math.abs(trade.pnlPercent).toFixed(2)}%
                       </div>
-                      <ChevronRight className="w-3.5 h-3.5 text-slate-500 ml-auto mt-1" />
+                      <ChevronRight className="w-3.5 h-3.5 text-[#64748B] ml-auto mt-1" />
                     </div>
                   </div>
                 );
@@ -530,29 +530,29 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
           {activeTrade ? (
             <>
               {/* Trade Summary Banner */}
-              <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-xs flex flex-wrap items-center justify-between gap-3">
+              <div className="p-3 rounded-md bg-[#141E30] border border-[#23324B] font-mono text-xs flex flex-wrap items-center justify-between gap-3 shadow-none">
                 <div className="flex items-center gap-2">
                   <span className={`badge-delta ${
                     activeTrade.side === 'LONG' ? 'badge-delta-live' : 'badge-delta-danger'
                   }`}>
                     {activeTrade.side}
                   </span>
-                  <span className="text-base font-extrabold text-white">{activeTrade.symbol}</span>
-                  <span className="text-[11px] text-slate-400">
+                  <span className="text-base font-extrabold text-[#E2E8F0]">{activeTrade.symbol}</span>
+                  <span className="text-[11px] text-[#94A3B8]">
                     ID: {activeTrade.id.slice(0, 10)}
                   </span>
                 </div>
 
                 <div className="flex items-center gap-3">
                   <div>
-                    <span className="text-[10px] text-slate-500 uppercase">Realized P&L</span>
+                    <span className="text-[10px] text-[#64748B] uppercase">Realized P&L</span>
                     <div
                       className={`text-sm font-extrabold ${
                         activeTrade.realisedPnl > 0
-                          ? 'text-emerald-400'
+                          ? 'text-[#10B981]'
                           : activeTrade.realisedPnl < 0
-                          ? 'text-rose-400'
-                          : 'text-slate-300'
+                          ? 'text-[#F87171]'
+                          : 'text-[#E2E8F0]'
                       }`}
                     >
                       {activeTrade.realisedPnl > 0 ? '+' : activeTrade.realisedPnl < 0 ? '-' : ''}
@@ -564,8 +564,8 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                   </div>
 
                   <div>
-                    <span className="text-[10px] text-slate-500 uppercase">Exit Reason</span>
-                    <div className="text-xs font-semibold text-slate-300 truncate max-w-[140px]" title={activeTrade.reason}>
+                    <span className="text-[10px] text-[#64748B] uppercase">Exit Reason</span>
+                    <div className="text-xs font-semibold text-[#E2E8F0] truncate max-w-[140px]" title={activeTrade.reason}>
                       {activeTrade.reason || 'Manual / Target'}
                     </div>
                   </div>
@@ -574,8 +574,8 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
 
               {/* 1. Sentiment Tag Selector */}
               <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
-                  <Smile className="w-3.5 h-3.5 text-cyan-400" />
+                <label className="text-xs font-bold text-[#E2E8F0] uppercase tracking-wider flex items-center gap-1.5">
+                  <Smile className="w-3.5 h-3.5 text-[#38BDF8]" />
                   <span>Execution Psychology & Sentiment Tag</span>
                 </label>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
@@ -588,16 +588,16 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                         onClick={() => setEditSentiment(isSelected ? undefined : s.tag)}
                         className={`p-2 rounded border text-left transition cursor-pointer ${
                           isSelected
-                            ? `${s.bg} ${s.border} ${s.color} ring-1 ring-cyan-400 shadow-sm font-bold`
-                            : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                            ? `${s.bg} ${s.border} ${s.color} ring-1 ring-[#38BDF8] font-bold`
+                            : 'bg-[#060B14] border-[#23324B] text-[#94A3B8] hover:border-[#38BDF8]/50 hover:text-[#E2E8F0]'
                         }`}
                         title={s.description}
                       >
                         <div className="text-xs flex items-center justify-between">
                           <span>{s.label}</span>
-                          {isSelected && <CheckCircle className="w-3 h-3 text-cyan-300 shrink-0" />}
+                          {isSelected && <CheckCircle className="w-3 h-3 text-[#38BDF8] shrink-0" />}
                         </div>
-                        <div className="text-[9px] text-slate-500 truncate mt-0.5">
+                        <div className="text-[9px] text-[#64748B] truncate mt-0.5">
                           {s.description}
                         </div>
                       </button>
@@ -608,8 +608,8 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
 
               {/* 2. Trade Reflection & Post-Mortem Notes */}
               <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
-                  <Edit3 className="w-3.5 h-3.5 text-cyan-400" />
+                <label className="text-xs font-bold text-[#E2E8F0] uppercase tracking-wider flex items-center gap-1.5">
+                  <Edit3 className="w-3.5 h-3.5 text-[#38BDF8]" />
                   <span>Post-Trade Reflection & Tactical Notes</span>
                 </label>
                 <textarea
@@ -617,14 +617,14 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                   value={editNotes}
                   onChange={(e) => setEditNotes(e.target.value)}
                   placeholder="Record your execution thought process: Why was this entry taken? Was risk kept strictly under 0.50%? Did you hold for full TP1/TP2 or exit early?"
-                  className="w-full p-2.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500 font-sans"
+                  className="w-full p-2.5 bg-[#060B14] border border-[#23324B] rounded-md text-xs text-[#E2E8F0] placeholder-[#64748B] focus:outline-none focus:border-[#38BDF8] font-sans"
                 />
               </div>
 
               {/* 3. Lessons Learned / Rule Reaffirmation */}
               <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
-                  <Award className="w-3.5 h-3.5 text-amber-400" />
+                <label className="text-xs font-bold text-[#E2E8F0] uppercase tracking-wider flex items-center gap-1.5">
+                  <Award className="w-3.5 h-3.5 text-[#F59E0B]" />
                   <span>Key Rule or Discipline Lesson Learned</span>
                 </label>
                 <input
@@ -632,14 +632,14 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                   value={editLessons}
                   onChange={(e) => setEditLessons(e.target.value)}
                   placeholder="e.g. Always verify 5m CPR width before market breakout orders."
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-amber-400 font-sans"
+                  className="w-full px-3 py-2 bg-[#060B14] border border-[#23324B] rounded text-xs text-[#E2E8F0] placeholder-[#64748B] focus:outline-none focus:border-[#F59E0B] font-sans"
                 />
               </div>
 
               {/* 4. Categorical Tags */}
               <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
-                  <Tag className="w-3.5 h-3.5 text-cyan-400" />
+                <label className="text-xs font-bold text-[#E2E8F0] uppercase tracking-wider flex items-center gap-1.5">
+                  <Tag className="w-3.5 h-3.5 text-[#38BDF8]" />
                   <span>Setup & Strategy Tags</span>
                 </label>
 
@@ -648,13 +648,13 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                   {editTags.map((t) => (
                     <span
                       key={t}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-950/60 border border-cyan-700/60 text-cyan-300 text-xs font-mono"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#1B283E] border border-[#38BDF8]/40 text-[#38BDF8] text-xs font-mono"
                     >
                       <span>{t}</span>
                       <button
                         type="button"
                         onClick={() => handleRemoveTag(t)}
-                        className="hover:text-rose-400 cursor-pointer"
+                        className="hover:text-[#F87171] cursor-pointer"
                       >
                         <X className="w-3 h-3" />
                       </button>
@@ -694,7 +694,7 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                       }
                     }}
                     placeholder="Type custom #tag and press Enter..."
-                    className="flex-1 h-9 px-2.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-300 placeholder-slate-500 focus:outline-none focus:border-cyan-500 font-mono"
+                    className="flex-1 h-9 px-2.5 bg-[#060B14] border border-[#23324B] rounded-md text-xs text-[#E2E8F0] placeholder-[#64748B] focus:outline-none focus:border-[#38BDF8] font-mono"
                   />
                   <button
                     type="button"
@@ -709,14 +709,14 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
               </div>
 
               {/* Save Button & Status Banner */}
-              <div className="pt-3 border-t border-slate-800 flex items-center justify-between gap-3">
+              <div className="pt-3 border-t border-[#23324B] flex items-center justify-between gap-3">
                 {saveSuccess ? (
-                  <div className="text-xs text-emerald-400 font-bold flex items-center gap-1.5">
-                    <CheckCircle className="w-4 h-4 text-emerald-400" />
+                  <div className="text-xs text-[#10B981] font-bold flex items-center gap-1.5">
+                    <CheckCircle className="w-4 h-4 text-[#10B981]" />
                     <span>Journal Metadata Saved to Portfolio Context &amp; Local Storage</span>
                   </div>
                 ) : (
-                  <div className="text-[11px] text-slate-500">
+                  <div className="text-[11px] text-[#64748B]">
                     Changes persist across platform sessions.
                   </div>
                 )}
@@ -724,7 +724,7 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
                 <button
                   type="button"
                   onClick={handleSaveJournal}
-                  className="btn-delta btn-primary uppercase tracking-wider"
+                  className="btn-delta bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#082F49] font-semibold border border-[#38BDF8] uppercase tracking-wider shadow-none"
                 >
                   <Save className="w-3.5 h-3.5" />
                   <span>Save Journal Entry</span>
@@ -732,7 +732,7 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
               </div>
             </>
           ) : (
-            <div className="p-12 text-center text-slate-500">
+            <div className="p-12 text-center text-[#64748B]">
               Select a closed trade from the left column to view or attach journal metadata.
             </div>
           )}
@@ -743,8 +743,8 @@ export const TradeJournal: React.FC<TradeJournalProps> = ({
 
   if (isOpenModal) {
     return (
-      <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
-        <div className="panel-delta max-w-5xl w-full max-h-[92vh] overflow-y-auto p-4 sm:p-5 shadow-2xl">
+      <div className="fixed inset-0 z-50 bg-[#0A101D]/85 flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
+        <div className="panel-delta max-w-5xl w-full max-h-[92vh] overflow-y-auto p-4 sm:p-5">
           {content}
         </div>
       </div>

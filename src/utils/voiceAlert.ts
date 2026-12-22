@@ -1,4 +1,5 @@
 import { isGlobalAudioMuted } from '../hooks/useSoundEffects';
+import { shouldDispatchVoiceAlert } from './notificationGuard';
 
 export const AI_VOICE_URI_STORAGE_KEY = 'delta_ai_voice_uri';
 export const VOICE_ENABLED_STORAGE_KEY = 'delta_voice_assistant_enabled';
@@ -446,6 +447,17 @@ export function speakVoiceAlert(
   const rawEventKey = options.eventKey ? String(options.eventKey).trim() : '';
 
   if (!options.bypassCooldown) {
+    if (
+      !shouldDispatchVoiceAlert({
+        text: cleanText,
+        eventKey: rawEventKey || undefined,
+        force: options.force,
+        bypassCooldown: options.bypassCooldown,
+        nowMs: now,
+      })
+    ) {
+      return false;
+    }
     if (rawEventKey && hasAnnouncedVoiceEvent(rawEventKey)) {
       return false;
     }
@@ -490,7 +502,7 @@ export function announceVoiceActivated(): boolean {
 export function announceTestVoice(): boolean {
   autoplayUnlocked = true;
   return speakVoiceAlert(
-    'DeltaAI English voice alerts active. Order execution, stop loss, profit booking, and 4-stage ladder notifications are online.',
+    'DeltaAI English voice alerts active. Order execution, stop loss, profit booking, and Profit Ladder notifications are online.',
     { force: true, bypassCooldown: true, urgent: true }
   );
 }

@@ -9,9 +9,11 @@ export type HistoricalBacktestStrategyMode =
   | 'UNIFIED_MTF_PULLBACK'
   | 'CAMARILLA_SNAPBACK_25'
   | 'EMA_9_21_MOMENTUM_5M'
+  | 'SMC_FVG_SWEEP'
   | 'WAREHOUSE_SIGNALS_REPLAY'
   | 'CAMARILLA_CPR_SNIPER'
-  | 'AI_MATRIX_CONSENSUS';
+  | 'AI_MATRIX_CONSENSUS'
+  | 'CRT_FVG_SNIPER';
 
 export interface DeltaOhlcvCandle {
   time: number; // UNIX seconds
@@ -518,7 +520,8 @@ export function runHistoricalBacktest(params: {
   const initialCapitalUsd = Math.max(50, Number(params.initialCapitalUsd || 1000));
   const leverage = Math.max(1, Math.min(20, Number(params.leverage || 10)));
   const riskPerTradePct = Math.max(0.25, Math.min(3, Number(params.riskPerTradePct || 1.0)));
-  const feeRate = params.feeRate ?? DELTA_TAKER_FEE_RATE;
+  const takerFeeRate = params.feeRate ?? DELTA_TAKER_FEE_RATE;
+  const makerFeeRate = 0.0002; // 0.02% post_only limit entries & TP limit exits
   const gstRate = params.gstRate ?? DELTA_GST_RATE;
   const slippageRate = (params.slippageBps ?? DEFAULT_SLIPPAGE_BPS) / 10_000;
   const usdInrRate = params.usdInrRate && params.usdInrRate > 0 ? params.usdInrRate : 89.0;
@@ -605,9 +608,21 @@ export function runHistoricalBacktest(params: {
     entryPrice: number;
     stopLoss: number;
     initialStopLoss: number;
-    takeProfit: number;
+    tp1Price: number;
+    tp2Price: number;
+    takeProfit: number; // TP3 (3.2R)
+    feeBePrice: number;
     movedToBe: boolean;
+    tp1Booked: boolean;
+    tp2Booked: boolean;
+    remainingFraction: number;
+    partialGrossUsd: number;
+    partialFeeUsd: number;
+    partialGstUsd: number;
+    partialNetUsd: number;
+    realizedExitNotionalWeighted: number;
     contracts: number;
+    riskPerUnitWithFees: number;
     signalId?: string;
     grade?: string;
   }
@@ -623,44 +638,79 @@ export function runHistoricalBacktest(params: {
   const rawEquityCurve: BacktestEquityPoint[] = [];
   const dailyEndEquity = new Map<string, number>();
 
+  const bookReplayPartialLeg = (exitPrice: number, fractionToClose: number) => {
+    if (!openTrade || fractionToClose <= 0 || openTrade.remainingFraction <= 0) return;
+    const closeFraction = Math.min(fractionToClose, openTrade.remainingFraction);
+    const totalCoinQty = openTrade.contracts * contractVal;
+    const legCoinQty = totalCoinQty * closeFraction;
+    const entryNotional = openTrade.entryPrice * legCoinQty;
+    const exitNotional = exitPrice * legCoinQty;
+    const grossPnlUsd =
+      openTrade.side === 'LONG'
+        ? (exitPrice - openTrade.entryPrice) * legCoinQty
+        : (openTrade.entryPrice - exitPrice) * legCoinQty;
+    // Limit entry (Maker 0.02%) + TP limit exit (Maker 0.02%) + 18% GST, zero slippage
+    const feeUsd = (entryNotional + exitNotional) * makerFeeRate;
+    const gstUsd = feeUsd * gstRate;
+    const netPnlUsd = grossPnlUsd - feeUsd - gstUsd;
+
+    equity = Math.max(1, equity + netPnlUsd);
+    if (equity > peakEquity) peakEquity = equity;
+
+    openTrade.partialGrossUsd += grossPnlUsd;
+    openTrade.partialFeeUsd += feeUsd;
+    openTrade.partialGstUsd += gstUsd;
+    openTrade.partialNetUsd += netPnlUsd;
+    openTrade.realizedExitNotionalWeighted += exitNotional;
+    openTrade.remainingFraction = Math.max(0, +(openTrade.remainingFraction - closeFraction).toFixed(4));
+  };
+
   const closeOpenTrade = (
     bar: DeltaOhlcvCandle,
     rawExitPrice: number,
-    exitReason: BacktestTradeRecord['exitReason']
+    exitReason: BacktestTradeRecord['exitReason'],
+    isMakerExit: boolean
   ) => {
     if (!openTrade) return;
-    // Apply realistic slippage against fill direction
-    const exitPrice =
+    const exitPrice = isMakerExit
+      ? rawExitPrice
+      : openTrade.side === 'LONG'
+      ? rawExitPrice * (1 - slippageRate)
+      : rawExitPrice * (1 + slippageRate);
+    const totalCoinQty = openTrade.contracts * contractVal;
+    const remCoinQty = totalCoinQty * openTrade.remainingFraction;
+    const entryNotional = openTrade.entryPrice * remCoinQty;
+    const exitNotional = exitPrice * remCoinQty;
+    const avgNotional =
+      (openTrade.entryPrice * totalCoinQty + exitNotional + openTrade.realizedExitNotionalWeighted) / 2;
+
+    const remGrossPnlUsd =
       openTrade.side === 'LONG'
-        ? rawExitPrice * (1 - slippageRate)
-        : rawExitPrice * (1 + slippageRate);
-    const coinQty = openTrade.contracts * contractVal;
-    const entryNotional = openTrade.entryPrice * coinQty;
-    const exitNotional = exitPrice * coinQty;
-    const avgNotional = (entryNotional + exitNotional) / 2;
+        ? (exitPrice - openTrade.entryPrice) * remCoinQty
+        : (openTrade.entryPrice - exitPrice) * remCoinQty;
 
-    const grossPnlUsd =
-      openTrade.side === 'LONG'
-        ? (exitPrice - openTrade.entryPrice) * coinQty
-        : (openTrade.entryPrice - exitPrice) * coinQty;
+    // Maker (0.02%) on limit entry & TP exits; Taker (0.059%) reserved ONLY for Stop-Loss / EOD exits
+    const exitFeeRate = isMakerExit ? makerFeeRate : takerFeeRate;
+    const remFeeUsd = entryNotional * makerFeeRate + exitNotional * exitFeeRate;
+    const remGstUsd = remFeeUsd * gstRate;
+    const remSlippageUsd = isMakerExit ? 0 : exitNotional * slippageRate;
+    const remNetPnlUsd = remGrossPnlUsd - remFeeUsd - remGstUsd;
 
-    // Exact Delta Exchange India fee (0.059% per side) + 18% GST on fee
-    const feeUsd = (entryNotional + exitNotional) * feeRate;
-    const gstUsd = feeUsd * gstRate;
-    const slippageUsd = (entryNotional + exitNotional) * slippageRate;
-    const netPnlUsd = grossPnlUsd - feeUsd - gstUsd;
-    const netPnlInr = netPnlUsd * usdInrRate;
-
-    const riskDist = Math.max(Math.abs(openTrade.entryPrice - openTrade.initialStopLoss), openTrade.entryPrice * 0.002);
-    const riskDollars = Math.max(0.01, riskDist * coinQty);
-    const rMultiple = +(netPnlUsd / riskDollars).toFixed(2);
-
-    equity = Math.max(1, equity + netPnlUsd);
+    equity = Math.max(1, equity + remNetPnlUsd);
     if (equity > peakEquity) peakEquity = equity;
     const ddUsd = Math.max(0, peakEquity - equity);
     const ddPct = peakEquity > 0 ? (ddUsd / peakEquity) * 100 : 0;
     if (ddUsd > maxDrawdownUsd) maxDrawdownUsd = ddUsd;
     if (ddPct > maxDrawdownPct) maxDrawdownPct = ddPct;
+
+    const totalGrossUsd = openTrade.partialGrossUsd + remGrossPnlUsd;
+    const totalFeeUsd = openTrade.partialFeeUsd + remFeeUsd;
+    const totalGstUsd = openTrade.partialGstUsd + remGstUsd;
+    const totalNetPnlUsd = openTrade.partialNetUsd + remNetPnlUsd;
+    const netPnlInr = totalNetPnlUsd * usdInrRate;
+
+    const riskDollars = Math.max(0.01, openTrade.riskPerUnitWithFees * totalCoinQty);
+    const rMultiple = +(totalNetPnlUsd / riskDollars).toFixed(2);
 
     trades.push({
       id: `bt-${trades.length + 1}-${bar.time}`,
@@ -678,11 +728,11 @@ export function runHistoricalBacktest(params: {
       takeProfit: +openTrade.takeProfit.toFixed(openTrade.takeProfit >= 100 ? 2 : 4),
       contracts: openTrade.contracts,
       notionalUsd: +avgNotional.toFixed(2),
-      grossPnlUsd: +grossPnlUsd.toFixed(4),
-      feeUsd: +feeUsd.toFixed(4),
-      gstUsd: +gstUsd.toFixed(4),
-      slippageUsd: +slippageUsd.toFixed(4),
-      netPnlUsd: +netPnlUsd.toFixed(4),
+      grossPnlUsd: +totalGrossUsd.toFixed(4),
+      feeUsd: +totalFeeUsd.toFixed(4),
+      gstUsd: +totalGstUsd.toFixed(4),
+      slippageUsd: +remSlippageUsd.toFixed(4),
+      netPnlUsd: +totalNetPnlUsd.toFixed(4),
       netPnlInr: +netPnlInr.toFixed(2),
       rMultiple,
       exitReason,
@@ -697,31 +747,83 @@ export function runHistoricalBacktest(params: {
     const bar = candles[i];
     const dayKey = new Date(bar.time * 1000).toISOString().slice(0, 10);
 
-    // 1. Evaluate open trade intrabar SL/TP conservatively (check SL before TP on same bar)
+    // 1. Evaluate open trade intrabar SL/TP conservatively (NEVER move SL to BE before TP1 +1.5R)
     if (openTrade) {
-      const riskDist = Math.abs(openTrade.entryPrice - openTrade.initialStopLoss);
       if (openTrade.side === 'LONG') {
         if (bar.low <= openTrade.stopLoss) {
-          closeOpenTrade(bar, openTrade.stopLoss, openTrade.movedToBe ? 'BE_STOP' : 'SL_HIT');
-          cooldownUntilIdx = i + 2;
+          const reason: BacktestTradeRecord['exitReason'] =
+            openTrade.tp2Booked && openTrade.stopLoss >= openTrade.tp1Price
+              ? 'TP_HIT'
+              : openTrade.movedToBe
+              ? 'BE_STOP'
+              : 'SL_HIT';
+          closeOpenTrade(bar, openTrade.stopLoss, reason, false);
+          if (reason === 'SL_HIT') cooldownUntilIdx = i + 2;
         } else if (bar.high >= openTrade.takeProfit) {
-          closeOpenTrade(bar, openTrade.takeProfit, 'TP_HIT');
+          if (!openTrade.tp1Booked) {
+            bookReplayPartialLeg(openTrade.tp1Price, 0.5);
+            openTrade.tp1Booked = true;
+            openTrade.movedToBe = true;
+          }
+          if (!openTrade.tp2Booked) {
+            bookReplayPartialLeg(openTrade.tp2Price, 0.3);
+            openTrade.tp2Booked = true;
+          }
+          closeOpenTrade(bar, openTrade.takeProfit, 'TP_HIT', true);
           cooldownUntilIdx = i + 1;
-        } else if (!openTrade.movedToBe && riskDist > 0 && bar.high >= openTrade.entryPrice + riskDist * 1.1) {
-          // Move stop-loss to break-even + fee buffer once +1.1R reached
-          openTrade.stopLoss = openTrade.entryPrice * (1 + feeRate * 2.5);
-          openTrade.movedToBe = true;
+        } else {
+          if (!openTrade.tp1Booked && bar.high >= openTrade.tp1Price) {
+            bookReplayPartialLeg(openTrade.tp1Price, 0.5);
+            openTrade.tp1Booked = true;
+            openTrade.stopLoss = Math.max(openTrade.stopLoss, openTrade.feeBePrice);
+            openTrade.movedToBe = true;
+          }
+          if (openTrade.tp1Booked && !openTrade.tp2Booked && bar.high >= openTrade.tp2Price) {
+            bookReplayPartialLeg(openTrade.tp2Price, 0.3);
+            openTrade.tp2Booked = true;
+            openTrade.stopLoss = Math.max(openTrade.stopLoss, openTrade.tp1Price);
+          }
+          if (openTrade.tp2Booked && ema9[i] > openTrade.stopLoss && ema9[i] < bar.close) {
+            openTrade.stopLoss = ema9[i];
+          }
         }
       } else {
         if (bar.high >= openTrade.stopLoss) {
-          closeOpenTrade(bar, openTrade.stopLoss, openTrade.movedToBe ? 'BE_STOP' : 'SL_HIT');
-          cooldownUntilIdx = i + 2;
+          const reason: BacktestTradeRecord['exitReason'] =
+            openTrade.tp2Booked && openTrade.stopLoss <= openTrade.tp1Price
+              ? 'TP_HIT'
+              : openTrade.movedToBe
+              ? 'BE_STOP'
+              : 'SL_HIT';
+          closeOpenTrade(bar, openTrade.stopLoss, reason, false);
+          if (reason === 'SL_HIT') cooldownUntilIdx = i + 2;
         } else if (bar.low <= openTrade.takeProfit) {
-          closeOpenTrade(bar, openTrade.takeProfit, 'TP_HIT');
+          if (!openTrade.tp1Booked) {
+            bookReplayPartialLeg(openTrade.tp1Price, 0.5);
+            openTrade.tp1Booked = true;
+            openTrade.movedToBe = true;
+          }
+          if (!openTrade.tp2Booked) {
+            bookReplayPartialLeg(openTrade.tp2Price, 0.3);
+            openTrade.tp2Booked = true;
+          }
+          closeOpenTrade(bar, openTrade.takeProfit, 'TP_HIT', true);
           cooldownUntilIdx = i + 1;
-        } else if (!openTrade.movedToBe && riskDist > 0 && bar.low <= openTrade.entryPrice - riskDist * 1.1) {
-          openTrade.stopLoss = openTrade.entryPrice * (1 - feeRate * 2.5);
-          openTrade.movedToBe = true;
+        } else {
+          if (!openTrade.tp1Booked && bar.low <= openTrade.tp1Price) {
+            bookReplayPartialLeg(openTrade.tp1Price, 0.5);
+            openTrade.tp1Booked = true;
+            openTrade.stopLoss = Math.min(openTrade.stopLoss, openTrade.feeBePrice);
+            openTrade.movedToBe = true;
+          }
+          if (openTrade.tp1Booked && !openTrade.tp2Booked && bar.low <= openTrade.tp2Price) {
+            bookReplayPartialLeg(openTrade.tp2Price, 0.3);
+            openTrade.tp2Booked = true;
+            openTrade.stopLoss = Math.min(openTrade.stopLoss, openTrade.tp1Price);
+          }
+          if (openTrade.tp2Booked && ema9[i] < openTrade.stopLoss && ema9[i] > bar.close) {
+            openTrade.stopLoss = ema9[i];
+          }
         }
       }
     }
@@ -841,30 +943,43 @@ export function runHistoricalBacktest(params: {
       }
 
       if (entryCandidate) {
-        const entryWithSlippage =
-          entryCandidate.side === 'LONG'
-            ? entryCandidate.entryPrice * (1 + slippageRate)
-            : entryCandidate.entryPrice * (1 - slippageRate);
+        const entryPrice = entryCandidate.entryPrice;
         const riskBudgetUsd = equity * (riskPerTradePct / 100);
         const stopDist = Math.max(
-          Math.abs(entryWithSlippage - entryCandidate.stopLoss),
-          entryWithSlippage * 0.0025
+          Math.abs(entryPrice - entryCandidate.stopLoss),
+          entryPrice * 0.0025
         );
-        const riskContracts = Math.floor(riskBudgetUsd / (stopDist * contractVal));
+        const roundTripFeePerUnit =
+          entryPrice * ((makerFeeRate + takerFeeRate) * (1 + gstRate) + slippageRate);
+        const riskPerUnitWithFees = stopDist + roundTripFeePerUnit;
+        const riskContracts = Math.floor(riskBudgetUsd / (riskPerUnitWithFees * contractVal));
         const maxMarginContracts = Math.floor(
-          (equity * 0.85 * leverage) / (entryWithSlippage * contractVal)
+          (equity * 0.85 * leverage) / (entryPrice * contractVal)
         );
         const contracts = Math.max(1, Math.min(riskContracts, Math.max(1, maxMarginContracts)));
+        const sign = entryCandidate.side === 'LONG' ? 1 : -1;
 
         openTrade = {
           side: entryCandidate.side,
           entryTime: bar.time,
-          entryPrice: entryWithSlippage,
+          entryPrice,
           stopLoss: entryCandidate.stopLoss,
           initialStopLoss: entryCandidate.stopLoss,
-          takeProfit: entryCandidate.takeProfit,
+          tp1Price: entryPrice + sign * (stopDist * 1.5),
+          tp2Price: entryPrice + sign * (stopDist * 2.5),
+          takeProfit: entryPrice + sign * (stopDist * 3.5),
+          feeBePrice: entryPrice * (1 + sign * 0.0028),
           movedToBe: false,
+          tp1Booked: false,
+          tp2Booked: false,
+          remainingFraction: 1,
+          partialGrossUsd: 0,
+          partialFeeUsd: 0,
+          partialGstUsd: 0,
+          partialNetUsd: 0,
+          realizedExitNotionalWeighted: 0,
           contracts,
+          riskPerUnitWithFees,
           signalId: entryCandidate.signalId,
           grade: entryCandidate.grade,
         };
@@ -885,7 +1000,7 @@ export function runHistoricalBacktest(params: {
 
   // Close any open position at the final bar close
   if (openTrade) {
-    closeOpenTrade(candles[candles.length - 1], candles[candles.length - 1].close, 'END_OF_RANGE');
+    closeOpenTrade(candles[candles.length - 1], candles[candles.length - 1].close, 'END_OF_RANGE', false);
     const lastBar = candles[candles.length - 1];
     const ddPctNow = peakEquity > 0 ? Math.max(0, ((peakEquity - equity) / peakEquity) * 100) : 0;
     rawEquityCurve[rawEquityCurve.length - 1] = {
@@ -1003,7 +1118,7 @@ export function backtestTradesToCsv(trades: BacktestTradeRecord[]): string {
     'contracts',
     'notional_usd',
     'gross_pnl_usd',
-    'fee_usd_0_059pct',
+    'fee_usd_maker_taker',
     'gst_usd_18pct',
     'slippage_usd',
     'net_pnl_usd',

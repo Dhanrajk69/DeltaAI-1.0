@@ -98,6 +98,27 @@ export function useSoundEffects(externalMuted = false) {
     setTimeout(() => playRawTone(1567.98, 'triangle', 0.36, 0.07), 220); // G6
   }, [playRawTone]);
 
+  const playGradeASignalAlert = useCallback(() => {
+    // Distinct institutional 3-note ascending crystal arpeggio (F#5 -> B5 -> E6 + delicate harmonic shimmer)
+    // Intentionally distinct from standard 2-tone D5->A5 trade fill chord
+    playTone(739.99, 'triangle', 0.16, 0.075); // F#5
+    setTimeout(() => playTone(987.77, 'sine', 0.2, 0.07), 95); // B5
+    setTimeout(() => {
+      playTone(1318.51, 'sine', 0.32, 0.07); // E6
+      playTone(1975.53, 'sine', 0.26, 0.024); // B6 subtle upper shimmer
+    }, 190);
+  }, [playTone]);
+
+  const previewGradeASignalAlert = useCallback(() => {
+    // User-initiated preview chime from the Grade A alert settings popover
+    playRawTone(739.99, 'triangle', 0.16, 0.075); // F#5
+    setTimeout(() => playRawTone(987.77, 'sine', 0.2, 0.07), 95); // B5
+    setTimeout(() => {
+      playRawTone(1318.51, 'sine', 0.32, 0.07); // E6
+      playRawTone(1975.53, 'sine', 0.26, 0.024); // B6 subtle upper shimmer
+    }, 190);
+  }, [playRawTone]);
+
   return {
     muted,
     effectiveMuted,
@@ -108,5 +129,7 @@ export function useSoundEffects(externalMuted = false) {
     playFlashBeep,
     playVolatilitySpike,
     playVolatilityBreachChime,
+    playGradeASignalAlert,
+    previewGradeASignalAlert,
   };
 }

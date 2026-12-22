@@ -128,11 +128,44 @@ function nextFomcUtcTimestamp(nowMs: number): number {
 }
 
 /**
+ * Finds the next FOMC Minutes / Chair Powell Policy Speech release (~21 days after FOMC at 18:00 UTC).
+ */
+function nextFomcMinutesUtcTimestamp(nowMs: number): number {
+  const scheduledFomcMinutesUtc = [
+    '2025-05-28T18:00:00Z',
+    '2025-07-09T18:00:00Z',
+    '2025-08-20T18:00:00Z',
+    '2025-10-08T18:00:00Z',
+    '2025-11-19T19:00:00Z',
+    '2025-12-30T19:00:00Z',
+    '2026-02-18T19:00:00Z',
+    '2026-04-08T18:00:00Z',
+    '2026-05-20T18:00:00Z',
+    '2026-07-08T18:00:00Z',
+    '2026-08-19T18:00:00Z',
+    '2026-10-07T18:00:00Z',
+    '2026-11-18T19:00:00Z',
+    '2026-12-30T19:00:00Z',
+    '2027-02-17T19:00:00Z',
+    '2027-04-07T18:00:00Z',
+  ];
+
+  for (const iso of scheduledFomcMinutesUtc) {
+    const ts = Date.parse(iso);
+    if (ts > nowMs - 20 * 60 * 1000) {
+      return ts;
+    }
+  }
+  return nextNthWeekdayOfMonthUtc(2, 3, 18, 0, nowMs);
+}
+
+/**
  * Generates verified upcoming crypto & macro catalyst schedules across all 4 categories:
  * MACRO, UNLOCK, PROTOCOL, and CONFERENCE.
  */
 function buildVerifiedCatalystSchedule(nowMs: number): MarketCatalystEvent[] {
   const fomcTs = nextFomcUtcTimestamp(nowMs);
+  const fomcMinutesTs = nextFomcMinutesUtcTimestamp(nowMs);
   const cpiTs = nextMonthlyUtcDate(12, 12, 30, nowMs); // US CPI 8:30 AM ET
   const nfpTs = nextNthWeekdayOfMonthUtc(1, 5, 12, 30, nowMs); // 1st Friday 8:30 AM ET
   const pceTs = nextNthWeekdayOfMonthUtc(4, 5, 12, 30, nowMs); // Last Friday Core PCE 8:30 AM ET
@@ -180,6 +213,16 @@ function buildVerifiedCatalystSchedule(nowMs: number): MarketCatalystEvent[] {
       timestampMs: fomcTs,
       pairs: ['BTCUSD', 'ETHUSD', 'SOLUSD', 'PAXGUSD', 'XRPUSD', 'AVAXUSD', 'DOGEUSD'],
       summary: 'Federal Reserve benchmark interest rate decision followed by Chair Powell press briefing at +30m. Extreme volatility across BTC, altcoins, and PAXG gold.',
+      source: 'Federal Reserve Calendar',
+    },
+    {
+      id: `macro-fomc-minutes-${new Date(fomcMinutesTs).toISOString().slice(0, 10)}`,
+      title: 'FOMC Minutes & Fed Chair Powell Speech',
+      category: 'MACRO',
+      impact: 'HIGH',
+      timestampMs: fomcMinutesTs,
+      pairs: ['BTCUSD', 'ETHUSD', 'SOLUSD', 'PAXGUSD', 'XRPUSD', 'AVAXUSD', 'DOGEUSD'],
+      summary: 'Federal Reserve FOMC policy minutes release and policy remarks signaling rate path and quantitative tightening outlook.',
       source: 'Federal Reserve Calendar',
     },
     {
@@ -490,3 +533,28 @@ export async function getUpcomingMarketEvents(forceRefresh = false): Promise<Mar
     serverTimeMs: nowMs,
   };
 }
+
+/**
+ * Strictly returns ONLY HIGH-PRIORITY macro & regulatory catalysts for the
+ * Real-Time Notification & Macro Warning Engine:
+ * - FOMC Rate Decision
+ * - FOMC Minutes / Fed Chair Powell Speech
+ * - US CPI Inflation
+ * - US Non-Farm Payrolls (NFP)
+ * - SEC / Spot ETF Major Decisions
+ * Filters out all LOW/MEDIUM news, token unlocks, conferences, and minor protocol updates.
+ */
+export function getHighPriorityMacroCatalysts(nowMs: number = Date.now()): MarketCatalystEvent[] {
+  const events = buildVerifiedCatalystSchedule(nowMs);
+  return events.filter((ev) => {
+    if (ev.impact !== 'HIGH') return false;
+    const id = ev.id.toLowerCase();
+    return (
+      id.startsWith('macro-fomc-') ||
+      id.startsWith('macro-cpi-') ||
+      id.startsWith('macro-nfp-') ||
+      id.startsWith('protocol-xrp-etf-')
+    );
+  });
+}
+

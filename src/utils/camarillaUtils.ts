@@ -56,8 +56,8 @@ export function formatCamarillaPrice(val: number, referencePrice?: number): numb
  * - SHORT Break-Even SL: entryPrice - pointDrag
  * Guarantees ₹0.00 net loss after Delta Exchange taker fees, 18% GST, and slippage are deducted.
  */
-export const NET_ZERO_FRICTION_FACTOR = 0.0016;
-export const PEGGED_USD_INR_RATE = 85.0;
+export const NET_ZERO_FRICTION_FACTOR = 0.0018;
+export const PEGGED_USD_INR_RATE = DEFAULT_USD_INR_RATE;
 
 export function computeNetZeroBreakEvenPrice(
   entryPrice: number,
@@ -513,7 +513,7 @@ export function classifyDualTimeframeCprRegime(params: {
     ? computeEmaFromCloses(effectiveCloses, 20, ref)
     : formatCamarillaPrice(vwapApprox + (ref - vwapApprox) * 0.24, ref);
 
-  const isNarrow5mCpr = cpr5m.widthPct <= 0.15;
+  const isNarrow5mCpr = cpr5m.widthPct > 0 && cpr5m.widthPct < 0.25;
   const isWide4hCpr = cpr4h.widthPct >= 0.45 || (dailyCprWidthRatio !== undefined && dailyCprWidthRatio >= 0.0045);
 
   const regimeRouterMode: DualTimeframeCprClassification['regimeRouterMode'] =

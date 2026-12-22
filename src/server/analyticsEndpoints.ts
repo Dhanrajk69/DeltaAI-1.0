@@ -1,5 +1,10 @@
 import type { Request, Response } from 'express';
 import { loadSignalLedger } from './signalLedger';
+import {
+  extractStrategyGroupFromClientOrderId,
+  groupMultiLegOptionsTrades,
+  OPTIONS_USD_TO_INR_RATE,
+} from '../utils/optionsStrategyGrouper';
 
 export function initAnalyticsEndpoints(
   app: any,
@@ -162,6 +167,11 @@ export function initAnalyticsEndpoints(
             strategyMode = '$15 Target · 5m EMA';
           }
 
+          const extractedGroupId =
+            extractStrategyGroupFromClientOrderId(entry.clientOrderId) ||
+            extractStrategyGroupFromClientOrderId(clientOrderId) ||
+            undefined;
+
           roundTrips.push({
             id: `rt-${entry.timeMs}-${timeMs}`,
             symbol: sym,
@@ -171,27 +181,48 @@ export function initAnalyticsEndpoints(
             exitPrice: exitPx,
             grossPnlUsd: +grossPdl.toFixed(4),
             feesUsd: +totalFees.toFixed(4),
+            commission: +totalFees.toFixed(4),
+            realisedPnl: +netPnlUsd.toFixed(4),
             netPnlUsd: +netPnlUsd.toFixed(4),
-            netPnlInr: +netPnlInr.toFixed(2),
+            netPnlInr: +(netPnlUsd * OPTIONS_USD_TO_INR_RATE).toFixed(2),
+            feesAlreadyDeducted: true,
+            pnlPercent: 0,
             openedAt: entry.timeMs,
             closedAt: timeMs,
             durationSec,
             tier: decodedTier,
             strategy: decodedStrat,
             strategyMode,
+            reason: `${strategyMode} · Delta Live Fill`,
             aiBias: decodedBias,
-            clientOrderId,
+            clientOrderId: entry.clientOrderId || clientOrderId,
+            strategyGroupId: extractedGroupId,
+            isClosingFill: true,
+            isOpeningFill: false,
           });
         } else {
           queue.push({ side, size, price, fee, timeMs, clientOrderId });
         }
       }
 
+      const groupedRoundTrips = groupMultiLegOptionsTrades(roundTrips as any[]).map((rt: any) => ({
+        ...rt,
+        netPnlUsd: Number((rt.isStrategyGroupSummary ? rt.netStrategyPnlUsd : rt.netPnlUsd ?? rt.realisedPnl ?? 0).toFixed(2)),
+        netPnlInr: Number(
+          (
+            rt.isStrategyGroupSummary
+              ? rt.netStrategyPnlInr
+              : (rt.netPnlUsd ?? rt.realisedPnl ?? 0) * OPTIONS_USD_TO_INR_RATE
+          ).toFixed(2)
+        ),
+        feesUsd: Number((rt.isStrategyGroupSummary ? rt.totalGroupFeesWithGstUsd : rt.feesUsd ?? rt.commission ?? 0).toFixed(4)),
+      }));
+
       res.json({
         success: true,
         fillsCount: allFills.length,
-        roundTripsCount: roundTrips.length,
-        roundTrips: roundTrips.reverse(), // Newest first
+        roundTripsCount: groupedRoundTrips.length,
+        roundTrips: groupedRoundTrips, // Newest first
       });
     } catch (err: any) {
       res.status(500).json({

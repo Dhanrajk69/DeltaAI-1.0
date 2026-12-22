@@ -1,0 +1,979 @@
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
+import {
+  Sparkles,
+  X,
+  Send,
+  Trash2,
+  AlertTriangle,
+  RefreshCw,
+  ShieldCheck,
+  ShieldAlert,
+  Activity,
+  ChevronRight,
+  Bot,
+  Loader2,
+} from 'lucide-react';
+import { useAiMatrixCorrelation } from '../context/AiMatrixCorrelationContext';
+
+export interface CopilotMessage {
+  id: string;
+  role: 'user' | 'model';
+  text: string;
+  timestamp: number;
+  isError?: boolean;
+  isRateLimited?: boolean;
+}
+
+export interface DeltaAiCopilotDrawerProps {
+  markets: Record<string, any>;
+  selectedSymbol: string;
+  tradingMode: 'PAPER' | 'LIVE';
+  portfolio?: {
+    equity?: number;
+    availableMargin?: number;
+    usedMargin?: number;
+    unrealizedPnl?: number;
+    realizedPnlToday?: number;
+  } | null;
+  positions: any[];
+  sniperCurrentSignal?: any;
+  sniperActiveTrade?: any;
+  cprConfluenceStatus?: {
+    label?: string;
+    tone?: string;
+    isInsideVirginCpr?: boolean;
+    isVirginCprDetected?: boolean;
+    title?: string;
+  } | null;
+  cprStrengthMetric?: {
+    ratio?: number;
+    dailyRange?: number;
+    cprWidth?: number;
+    isCompressed?: boolean;
+    stateLabel?: string;
+  } | null;
+  controlState?: {
+    killSwitchActive?: boolean;
+    threeSlLocked?: boolean;
+    sniperStrategyMode?: string;
+    autoRegimeEnabled?: boolean;
+    autoExecuteEnabled?: boolean;
+  } | null;
+  externalOpen?: boolean;
+  onExternalOpenChange?: (open: boolean) => void;
+}
+
+const CONTEXT_CHIPS = [
+  'Why are gates blocked right now?',
+  'Audit my open positions & risk',
+  'Should I trade perp or Iron Condor now?',
+] as const;
+
+function renderFormattedLine(line: string, lineKey: string): React.ReactNode {
+  const parts = line.split(/(\*\*[^*]+\*\*)/g);
+  return (
+    <React.Fragment key={lineKey}>
+      {parts.map((part, idx) => {
+        if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+          return (
+            <strong key={`${lineKey}-b-${idx}`} className="font-semibold text-[#E2E8F0]">
+              {part.slice(2, -2)}
+            </strong>
+          );
+        }
+        return <React.Fragment key={`${lineKey}-t-${idx}`}>{part}</React.Fragment>;
+      })}
+    </React.Fragment>
+  );
+}
+
+function CopilotMessageContent({ text }: { text: string }) {
+  const lines = text.split('\n');
+  return (
+    <div className="space-y-1.5 text-[12px] leading-relaxed text-[#E2E8F0] break-words">
+      {lines.map((rawLine, idx) => {
+        const trimmed = rawLine.trim();
+        if (!trimmed) {
+          return <div key={`sp-${idx}`} className="h-1" />;
+        }
+        const bulletMatch = trimmed.match(/^[-*•]\s+(.*)$/);
+        if (bulletMatch) {
+          return (
+            <div key={`li-${idx}`} className="flex items-start gap-1.5 pl-0.5">
+              <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-[#38BDF8]" />
+              <span className="flex-1">{renderFormattedLine(bulletMatch[1], `li-${idx}`)}</span>
+            </div>
+          );
+        }
+        const numberedMatch = trimmed.match(/^(\d+\.)\s+(.*)$/);
+        if (numberedMatch) {
+          return (
+            <div key={`ol-${idx}`} className="flex items-start gap-1.5 pl-0.5">
+              <span className="shrink-0 font-mono text-[11px] font-semibold text-[#38BDF8]">
+                {numberedMatch[1]}
+              </span>
+              <span className="flex-1">{renderFormattedLine(numberedMatch[2], `ol-${idx}`)}</span>
+            </div>
+          );
+        }
+        return (
+          <p key={`p-${idx}`} className="text-[#E2E8F0]">
+            {renderFormattedLine(trimmed, `p-${idx}`)}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
+function formatCompactPrice(val?: number | null): string {
+  if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return '—';
+  return `$${val.toLocaleString(undefined, {
+    minimumFractionDigits: val >= 1000 ? 1 : 2,
+    maximumFractionDigits: val >= 1000 ? 1 : 3,
+  })}`;
+}
+
+export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
+  markets,
+  selectedSymbol,
+  tradingMode,
+  portfolio,
+  positions,
+  sniperCurrentSignal,
+  sniperActiveTrade,
+  cprConfluenceStatus,
+  cprStrengthMetric,
+  controlState,
+  externalOpen,
+  onExternalOpenChange,
+}) => {
+  const prefersReducedMotion = useReducedMotion();
+  const [internalOpen, setInternalOpen] = useState(false);
+  const isOpen = externalOpen !== undefined ? externalOpen : internalOpen;
+  const setIsOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved = typeof next === 'function' ? next(isOpen) : next;
+      if (onExternalOpenChange) {
+        onExternalOpenChange(resolved);
+      } else {
+        setInternalOpen(resolved);
+      }
+    },
+    [isOpen, onExternalOpenChange]
+  );
+  const [messages, setMessages] = useState<CopilotMessage[]>([]);
+  const [inputValue, setInputValue] = useState('');
+  const [isLoading, setIsLoading] = useState(false);
+  const [rateLimitNotice, setRateLimitNotice] = useState<string | null>(null);
+  const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
+
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  const {
+    aiMatrixScore,
+    agentScores,
+    totalMatrixScore,
+    matrixMaxScore,
+    tradeGrade,
+    convictionPct,
+    directionalBias,
+    directionalSide,
+    directionalStrengthLabel,
+    correlatedSignal,
+    lockedActiveSignal,
+    signalValidity,
+    riskEvaluation,
+    dailyLossPct,
+    consecutiveStopouts,
+    isCircuitBreakerTripped,
+    circuitBreakerReason,
+    cuedPadSetup,
+    maSlopeData,
+  } = useAiMatrixCorrelation();
+
+  const activeMarket = useMemo(() => {
+    const direct = markets?.[selectedSymbol];
+    if (direct) return direct;
+    const base = selectedSymbol?.replace(/USDT$|USD$/i, '') || 'BTC';
+    return markets?.[`${base}USDT`] || markets?.[`${base}USD`] || markets?.BTCUSDT || null;
+  }, [markets, selectedSymbol]);
+
+  const activeAdx15m = useMemo(() => {
+    const adxVal =
+      sniperCurrentSignal?.adx15m ??
+      sniperCurrentSignal?.adx ??
+      sniperCurrentSignal?.indicators?.adx15m ??
+      sniperCurrentSignal?.indicators?.adx ??
+      null;
+    return typeof adxVal === 'number' && Number.isFinite(adxVal) ? Number(adxVal.toFixed(1)) : null;
+  }, [sniperCurrentSignal]);
+
+  const openPositionsSummary = useMemo(() => {
+    const safeList = Array.isArray(positions) ? positions : [];
+    const perpCount = safeList.filter(
+      (p) => p?.contract_type !== 'call_options' && p?.contract_type !== 'put_options'
+    ).length;
+    const optionsCount = safeList.length - perpCount;
+    return { total: safeList.length, perpCount, optionsCount };
+  }, [positions]);
+
+  // Escape key dismissal
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen]);
+
+  // Focus input on drawer open
+  useEffect(() => {
+    if (isOpen) {
+      const timer = setTimeout(() => {
+        inputRef.current?.focus();
+      }, 120);
+      return () => clearTimeout(timer);
+    }
+  }, [isOpen]);
+
+  // Scroll to bottom on new message or loading change
+  useEffect(() => {
+    if (isOpen) {
+      messagesEndRef.current?.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth' });
+    }
+  }, [messages, isLoading, isOpen, prefersReducedMotion]);
+
+  // Abort in-flight chat request on unmount
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  // Build strictly sanitized live telemetry snapshot ON DEMAND (zero background polling)
+  const buildClientTelemetrySnapshot = useCallback(() => {
+    const pickSafeMarket = (sym: string) => {
+      const m = markets?.[sym];
+      if (!m) return null;
+      return {
+        symbol: m.symbol || sym,
+        markPrice: typeof m.markPrice === 'number' ? Number(m.markPrice.toFixed(4)) : null,
+        change24hPct: typeof m.change24h === 'number' ? Number(m.change24h.toFixed(2)) : null,
+        fundingRatePct: typeof m.fundingRate === 'number' ? Number(m.fundingRate.toFixed(4)) : null,
+      };
+    };
+
+    const activeSignal = lockedActiveSignal || correlatedSignal || null;
+    const safePositions = (Array.isArray(positions) ? positions : []).slice(0, 15).map((p) => {
+      const isOption =
+        p?.contract_type === 'call_options' ||
+        p?.contract_type === 'put_options' ||
+        /^(C|P)-/i.test(String(p?.symbol || ''));
+      return {
+        symbol: String(p?.symbol || ''),
+        type: isOption ? (p?.contract_type || 'option') : 'perpetual',
+        side: p?.side || (Number(p?.size || 0) >= 0 ? 'LONG' : 'SHORT'),
+        size: Number(p?.size ?? p?.contracts ?? 0),
+        entryPrice: Number(p?.entryPrice ?? p?.entry_price ?? 0),
+        markPrice: Number(p?.markPrice ?? p?.mark_price ?? 0),
+        stopLoss: p?.stopLoss ?? p?.stop_loss ?? null,
+        takeProfit: p?.takeProfit ?? p?.take_profit ?? null,
+        unrealizedPnl: Number(p?.unrealizedPnl ?? p?.unrealized_pnl ?? 0),
+        leverage: p?.leverage ?? null,
+        strikePrice: isOption ? (p?.strike_price ?? p?.strikePrice ?? null) : undefined,
+        delta: isOption ? (p?.greeks?.delta ?? p?.delta ?? null) : undefined,
+      };
+    });
+
+    const gateBlockReasons: string[] = [];
+    if (controlState?.killSwitchActive) gateBlockReasons.push('Global Kill Switch is ACTIVE');
+    if (controlState?.threeSlLocked) gateBlockReasons.push('3-SL Daily Lockout is ACTIVE');
+    if (isCircuitBreakerTripped) {
+      gateBlockReasons.push(circuitBreakerReason || 'Circuit breaker tripped');
+    }
+    if (riskEvaluation && !riskEvaluation.approved) {
+      if (riskEvaluation.gateFailed) {
+        gateBlockReasons.push(`Gate failed: ${riskEvaluation.gateFailed}`);
+      }
+      if (riskEvaluation.rejectionReason) {
+        gateBlockReasons.push(String(riskEvaluation.rejectionReason));
+      }
+    }
+    if (signalValidity && signalValidity.status === 'OVERDUE' && signalValidity.reason) {
+      gateBlockReasons.push(`Signal validity (${signalValidity.status}): ${signalValidity.reason}`);
+    }
+    if (Array.isArray(sniperCurrentSignal?.gateFailures)) {
+      gateBlockReasons.push(...sniperCurrentSignal.gateFailures);
+    }
+
+    const stagedEntry =
+      cuedPadSetup?.price ??
+      lockedActiveSignal?.entryPrice ??
+      correlatedSignal?.entryPrice ??
+      sniperCurrentSignal?.entryPrice ??
+      null;
+    const stagedSl =
+      cuedPadSetup?.stopLoss ??
+      lockedActiveSignal?.stopLoss ??
+      correlatedSignal?.stopLoss ??
+      sniperCurrentSignal?.stopLoss ??
+      null;
+    const stagedTp1 =
+      cuedPadSetup?.takeProfit ??
+      lockedActiveSignal?.tp1 ??
+      correlatedSignal?.tp1 ??
+      sniperCurrentSignal?.tp1 ??
+      null;
+    const stagedTp2 =
+      lockedActiveSignal?.tp2 ?? correlatedSignal?.tp2 ?? sniperCurrentSignal?.tp2 ?? null;
+    const stagedTp3 =
+      lockedActiveSignal?.tp3 ?? correlatedSignal?.tp3 ?? sniperCurrentSignal?.tp3 ?? null;
+
+    return {
+      selectedSymbol,
+      tradingMode,
+      markets: {
+        BTCUSDT: pickSafeMarket('BTCUSDT') || pickSafeMarket('BTCUSD'),
+        ETHUSDT: pickSafeMarket('ETHUSDT') || pickSafeMarket('ETHUSD'),
+        selected: activeMarket
+          ? {
+              symbol: activeMarket.symbol || selectedSymbol,
+              markPrice: activeMarket.markPrice,
+              change24hPct: activeMarket.change24h,
+              fundingRatePct: activeMarket.fundingRate,
+            }
+          : null,
+      },
+      aiMatrix: {
+        score: totalMatrixScore,
+        maxScore: matrixMaxScore,
+        compositeIndex: aiMatrixScore,
+        grade: tradeGrade,
+        convictionPct,
+        directionalBias,
+        directionalSide,
+        strengthLabel: directionalStrengthLabel,
+        agents: agentScores
+          ? {
+              trend: agentScores.trend,
+              smartMoney: agentScores.smartMoney,
+              options: agentScores.options,
+              risk: agentScores.risk,
+            }
+          : null,
+      },
+      cpr: (() => {
+        const cam = sniperCurrentSignal?.camarilla;
+        const refMark =
+          typeof activeMarket?.markPrice === 'number' && activeMarket.markPrice > 0
+            ? activeMarket.markPrice
+            : 0;
+        const dailyRange =
+          typeof cam?.range === 'number' && cam.range > 0
+            ? cam.range
+            : refMark > 0
+            ? Number((refMark * 0.022).toFixed(2))
+            : null;
+        const rawCprWidth =
+          typeof cam?.cprWidth === 'number' && cam.cprWidth > 0
+            ? cam.cprWidth
+            : dailyRange
+            ? Number((dailyRange * 0.16).toFixed(2))
+            : null;
+        const computedRatio =
+          cprStrengthMetric?.ratio ??
+          (dailyRange && rawCprWidth
+            ? Number((dailyRange / Math.max(rawCprWidth, dailyRange * 0.02)).toFixed(1))
+            : null);
+        const computedCompressed =
+          cprStrengthMetric?.isCompressed ??
+          (typeof computedRatio === 'number' ? computedRatio >= 5.5 : false);
+        const computedState =
+          cprStrengthMetric?.stateLabel ??
+          (typeof computedRatio === 'number'
+            ? computedCompressed
+              ? 'Compressed'
+              : 'Stretched'
+            : null);
+        const virgin = sniperCurrentSignal?.virginCpr;
+        return {
+          confluenceLabel:
+            cprConfluenceStatus?.label ||
+            virgin?.summary ||
+            (cam?.cprRegime ? `${cam.cprRegime} CPR` : null),
+          confluenceTone: cprConfluenceStatus?.tone || null,
+          isInsideVirginCpr: Boolean(cprConfluenceStatus?.isInsideVirginCpr),
+          hasVirginCprWarning: Boolean(virgin?.hasWarning),
+          hasVirginCprConfluence: Boolean(virgin?.hasConfluence),
+          strengthRatio: computedRatio,
+          strengthState: computedState,
+          isCompressed: computedCompressed,
+          camarillaRegime: cam?.cprRegime || null,
+          cprWidthRatioPct:
+            typeof cam?.cprWidthRatio === 'number'
+              ? Number((cam.cprWidthRatio * 100).toFixed(3))
+              : null,
+          pivot5m: sniperCurrentSignal?.cpr5m?.pivot ?? cam?.pivot ?? null,
+          pivot4h: sniperCurrentSignal?.cpr4h?.pivot ?? null,
+          tc: cam?.tc ?? null,
+          bc: cam?.bc ?? null,
+        };
+      })(),
+      indicators: {
+        adx15m: activeAdx15m,
+        maSlope15m: maSlopeData
+          ? {
+              slopePct: maSlopeData.slopePct,
+              slopeFormatted: maSlopeData.slopeFormatted,
+              direction: maSlopeData.direction,
+              confidencePct: maSlopeData.confidencePct,
+              signalAlignment: maSlopeData.signalAlignment,
+            }
+          : null,
+        strategyMode: controlState?.sniperStrategyMode || sniperCurrentSignal?.strategyMode || null,
+        autoRegimeEnabled: Boolean(controlState?.autoRegimeEnabled),
+        autoExecuteEnabled: Boolean(controlState?.autoExecuteEnabled),
+      },
+      riskGates: {
+        approved: riskEvaluation?.approved ?? null,
+        gateFailed: riskEvaluation?.gateFailed ?? null,
+        rejectionReason: riskEvaluation?.rejectionReason ?? null,
+        maxDollarRisk: riskEvaluation?.maxDollarRisk ?? null,
+        riskRewardRatio: riskEvaluation?.riskRewardRatio ?? null,
+        killSwitchActive: Boolean(controlState?.killSwitchActive),
+        threeSlLocked: Boolean(controlState?.threeSlLocked),
+        circuitBreakerTripped: Boolean(isCircuitBreakerTripped),
+        dailyLossPct,
+        consecutiveStopouts,
+        blockReasons: Array.from(new Set(gateBlockReasons.filter(Boolean))).slice(0, 12),
+        signalValidity: signalValidity
+          ? {
+              status: signalValidity.status,
+              driftPct: signalValidity.driftPct,
+              isExpiredByTime: signalValidity.isExpiredByTime,
+              isMissedEntryDrift: signalValidity.isMissedEntryDrift,
+              isTargetOrStopBreached: signalValidity.isTargetOrStopBreached,
+              reason: signalValidity.reason,
+            }
+          : null,
+      },
+      stagedSetup: {
+        symbol: cuedPadSetup?.symbol || activeSignal?.symbol || selectedSymbol,
+        side:
+          cuedPadSetup?.side ||
+          directionalSide ||
+          lockedActiveSignal?.direction ||
+          correlatedSignal?.side ||
+          null,
+        entryPrice: stagedEntry,
+        stopLoss: stagedSl,
+        tp1: stagedTp1,
+        tp2: stagedTp2,
+        tp3: stagedTp3,
+        riskRewardRatio:
+          correlatedSignal?.riskRewardRatio ??
+          riskEvaluation?.riskRewardRatio ??
+          sniperCurrentSignal?.riskRewardRatio ??
+          null,
+      },
+      sniperActiveTrade: sniperActiveTrade
+        ? {
+            symbol: sniperActiveTrade.symbol,
+            side: sniperActiveTrade.side,
+            entryPrice: sniperActiveTrade.entryPrice,
+            stopLoss: sniperActiveTrade.stopLoss,
+            tp1: sniperActiveTrade.tp1,
+            tp2: sniperActiveTrade.tp2,
+            status: sniperActiveTrade.status,
+          }
+        : null,
+      account: portfolio
+        ? {
+            equityUsd: portfolio.equity,
+            availableMarginUsd: portfolio.availableMargin,
+            usedMarginUsd: portfolio.usedMargin,
+            unrealizedPnlUsd: portfolio.unrealizedPnl,
+            realizedPnlTodayUsd: portfolio.realizedPnlToday,
+          }
+        : null,
+      openPositions: safePositions,
+    };
+  }, [
+    markets,
+    selectedSymbol,
+    tradingMode,
+    activeMarket,
+    totalMatrixScore,
+    matrixMaxScore,
+    aiMatrixScore,
+    tradeGrade,
+    convictionPct,
+    directionalBias,
+    directionalSide,
+    directionalStrengthLabel,
+    agentScores,
+    cprConfluenceStatus,
+    cprStrengthMetric,
+    sniperCurrentSignal,
+    activeAdx15m,
+    maSlopeData,
+    controlState,
+    riskEvaluation,
+    isCircuitBreakerTripped,
+    circuitBreakerReason,
+    dailyLossPct,
+    consecutiveStopouts,
+    signalValidity,
+    cuedPadSetup,
+    lockedActiveSignal,
+    correlatedSignal,
+    sniperActiveTrade,
+    portfolio,
+    positions,
+  ]);
+
+  const sendMessage = useCallback(
+    async (rawText: string) => {
+      const trimmed = rawText.trim();
+      if (!trimmed || isLoading) return;
+
+      setRateLimitNotice(null);
+      setLastFailedPrompt(null);
+      setInputValue('');
+
+      const userMsg: CopilotMessage = {
+        id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        role: 'user',
+        text: trimmed,
+        timestamp: Date.now(),
+      };
+
+      const historyPayload = messages
+        .filter((m) => !m.isError)
+        .slice(-14)
+        .map((m) => ({ role: m.role, text: m.text }));
+
+      setMessages((prev) => [...prev, userMsg]);
+      setIsLoading(true);
+
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      try {
+        const clientTelemetry = buildClientTelemetrySnapshot();
+        const res = await fetch('/api/ai/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            message: trimmed,
+            history: historyPayload,
+            clientTelemetry,
+          }),
+        });
+
+        const data = await res.json().catch(() => ({}));
+
+        if (res.status === 429 || data?.code === 'RATE_LIMITED' || data?.code === '429 RATE_LIMIT') {
+          const notice = data?.error || data?.detail || 'Free tier rate limit reached — retry in a few seconds';
+          setRateLimitNotice(notice);
+          setLastFailedPrompt(trimmed);
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `e-${Date.now()}`,
+              role: 'model',
+              text: notice,
+              timestamp: Date.now(),
+              isError: true,
+              isRateLimited: true,
+            },
+          ]);
+          return;
+        }
+
+        if (!res.ok || !data?.success || typeof data?.reply !== 'string') {
+          const errDetail = data?.detail || data?.error;
+          const errText =
+            data?.code && errDetail
+              ? `[${data.code}] ${errDetail}`
+              : errDetail || 'Unable to get a response from DeltaAI Co-Pilot right now. Please retry.';
+          setLastFailedPrompt(trimmed);
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `e-${Date.now()}`,
+              role: 'model',
+              text: errText,
+              timestamp: Date.now(),
+              isError: true,
+            },
+          ]);
+          return;
+        }
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `m-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            role: 'model',
+            text: data.reply,
+            timestamp: data.timestamp || Date.now(),
+          },
+        ]);
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
+        setLastFailedPrompt(trimmed);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `e-${Date.now()}`,
+            role: 'model',
+            text: 'Connection interrupted while reaching DeltaAI Co-Pilot. Please retry.',
+            timestamp: Date.now(),
+            isError: true,
+          },
+        ]);
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [isLoading, messages, buildClientTelemetrySnapshot]
+  );
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage(inputValue);
+    }
+  };
+
+  const handleClearChat = () => {
+    abortControllerRef.current?.abort();
+    setIsLoading(false);
+    setMessages([]);
+    setRateLimitNotice(null);
+    setLastFailedPrompt(null);
+  };
+
+  const gatesBlocked =
+    Boolean(controlState?.killSwitchActive) ||
+    Boolean(controlState?.threeSlLocked) ||
+    Boolean(isCircuitBreakerTripped) ||
+    riskEvaluation?.approved === false;
+
+  const biasToneClass =
+    directionalSide === 'LONG'
+      ? 'text-[#10B981]'
+      : directionalSide === 'SHORT'
+      ? 'text-[#F87171]'
+      : 'text-[#94A3B8]';
+
+  return (
+    <>
+      {/* Slide-Over 360px Drawer (Triggered cleanly from top Header [AI Co-Pilot] button) */}
+      <AnimatePresence>
+        {isOpen && (
+          <>
+            {/* Subtle Backdrop (click to close on mobile/desktop) */}
+            <motion.div
+              key="copilot-backdrop"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: prefersReducedMotion ? 0 : 0.16 }}
+              onClick={() => setIsOpen(false)}
+              className="fixed inset-0 z-[105] bg-[#060B14]/75"
+              aria-hidden="true"
+            />
+
+            {/* Drawer Container */}
+            <motion.aside
+              key="copilot-drawer"
+              role="dialog"
+              aria-label="DeltaAI Co-Pilot"
+              initial={prefersReducedMotion ? { opacity: 0 } : { x: 380, opacity: 0.7 }}
+              animate={prefersReducedMotion ? { opacity: 1 } : { x: 0, opacity: 1 }}
+              exit={prefersReducedMotion ? { opacity: 0 } : { x: 380, opacity: 0.7 }}
+              transition={{ type: 'spring', stiffness: 340, damping: 32 }}
+              className="fixed top-2 bottom-2 right-2 sm:top-3 sm:bottom-3 sm:right-3 z-[110] w-[calc(100vw-16px)] sm:w-[360px] flex flex-col rounded-md bg-[#0E1626] border border-[#23324B] overflow-hidden"
+            >
+              {/* Header */}
+              <div className="flex items-center justify-between gap-2 px-3.5 py-3 border-b border-[#23324B] bg-[#0E1626] shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[#1B283E] border border-[#38BDF8]/45 text-[#38BDF8]">
+                    <Bot className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <h2 className="text-[13px] font-display font-bold tracking-tight text-[#E2E8F0] truncate">
+                        DeltaAI Co-Pilot
+                      </h2>
+                      <span className="rounded px-1.5 py-0.5 text-[9px] font-mono font-semibold uppercase tracking-wider bg-[#141E30] text-[#38BDF8] border border-[#23324B] shrink-0">
+                        2.5 Flash
+                      </span>
+                    </div>
+                    <p className="text-[10px] text-[#94A3B8] truncate">
+                      On-demand desk analyst · Live telemetry attached
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  {messages.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearChat}
+                      title="Clear conversation"
+                      aria-label="Clear conversation"
+                      className="flex min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 sm:h-7 sm:w-7 items-center justify-center rounded-md border border-transparent text-[#94A3B8] hover:border-[#23324B] hover:bg-[#141E30] hover:text-[#E2E8F0] transition cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setIsOpen(false)}
+                    title="Close Co-Pilot (Esc)"
+                    aria-label="Close Co-Pilot"
+                    className="flex min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 sm:h-7 sm:w-7 items-center justify-center rounded-md border border-transparent text-[#94A3B8] hover:border-[#23324B] hover:bg-[#141E30] hover:text-[#E2E8F0] transition cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Compact Live Telemetry Context Strip (Zero Polling — purely reads cockpit state) */}
+              <div className="grid grid-cols-4 gap-1.5 px-3 py-2 border-b border-[#23324B] bg-[#060B14] text-[10px] shrink-0">
+                <div className="rounded-md bg-[#141E30] border border-[#23324B] px-2 py-1 min-w-0">
+                  <div className="text-[9px] uppercase tracking-wider text-[#94A3B8] truncate">
+                    {selectedSymbol.replace(/USDT$/i, '')}
+                  </div>
+                  <div className="font-mono font-semibold text-[#E2E8F0] truncate">
+                    {formatCompactPrice(activeMarket?.markPrice)}
+                  </div>
+                </div>
+                <div className="rounded-md bg-[#141E30] border border-[#23324B] px-2 py-1 min-w-0">
+                  <div className="text-[9px] uppercase tracking-wider text-[#94A3B8] truncate">
+                    Matrix
+                  </div>
+                  <div className={`font-mono font-semibold truncate ${biasToneClass}`}>
+                    {convictionPct}% {tradeGrade}
+                  </div>
+                </div>
+                <div className="rounded-md bg-[#141E30] border border-[#23324B] px-2 py-1 min-w-0">
+                  <div className="text-[9px] uppercase tracking-wider text-[#94A3B8] truncate">
+                    15m ADX
+                  </div>
+                  <div className="font-mono font-semibold text-[#E2E8F0] truncate">
+                    {activeAdx15m !== null ? activeAdx15m : '—'}
+                  </div>
+                </div>
+                <div className="rounded-md bg-[#141E30] border border-[#23324B] px-2 py-1 min-w-0">
+                  <div className="text-[9px] uppercase tracking-wider text-[#94A3B8] truncate">
+                    Gates
+                  </div>
+                  <div
+                    className={`flex items-center gap-1 font-mono font-semibold truncate ${
+                      gatesBlocked ? 'text-[#F59E0B]' : 'text-[#10B981]'
+                    }`}
+                  >
+                    {gatesBlocked ? (
+                      <ShieldAlert className="w-3 h-3 shrink-0" />
+                    ) : (
+                      <ShieldCheck className="w-3 h-3 shrink-0" />
+                    )}
+                    <span>{gatesBlocked ? 'BLOCK' : 'CLEAR'}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Scrollable Message Thread */}
+              <div className="flex-1 overflow-y-auto px-3.5 py-3 space-y-3 scrollbar-thin">
+                {messages.length === 0 ? (
+                  <div className="flex flex-col justify-between h-full gap-4 py-1">
+                    <div className="rounded-md bg-[#141E30] border border-[#23324B] p-3.5 space-y-2">
+                      <div className="flex items-center gap-2 text-[#38BDF8] text-xs font-semibold">
+                        <Activity className="w-3.5 h-3.5 shrink-0" />
+                        <span>Live Cockpit Context Ready</span>
+                      </div>
+                      <p className="text-[11.5px] leading-relaxed text-[#E2E8F0]">
+                        Ask anything about your active{' '}
+                        <span className="font-mono text-[#38BDF8]">{selectedSymbol}</span> setup,
+                        Risk Gates, 5M/4H CPR, or{' '}
+                        <span className="font-mono text-[#38BDF8]">
+                          {openPositionsSummary.total}
+                        </span>{' '}
+                        open position{openPositionsSummary.total === 1 ? '' : 's'}. Queries run
+                        strictly on-demand with sanitized telemetry.
+                      </p>
+                    </div>
+
+                    {/* 3 One-Tap Context Chips */}
+                    <div className="space-y-2">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] px-0.5">
+                        One-Tap Desk Prompts
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        {CONTEXT_CHIPS.map((chip) => (
+                          <button
+                            key={chip}
+                            type="button"
+                            disabled={isLoading}
+                            onClick={() => sendMessage(chip)}
+                            className="flex items-center justify-between gap-2 w-full text-left rounded-md border border-[#23324B] bg-[#141E30] hover:bg-[#1B283E] px-3 py-2.5 text-[12px] font-medium text-[#E2E8F0] hover:text-[#38BDF8] transition cursor-pointer disabled:opacity-50"
+                          >
+                            <span>{chip}</span>
+                            <ChevronRight className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    {messages.map((msg) => {
+                      const isUser = msg.role === 'user';
+                      return (
+                        <div
+                          key={msg.id}
+                          className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
+                        >
+                          <div
+                            className={`max-w-[92%] rounded-md px-3 py-2.5 ${
+                              isUser
+                                ? 'bg-[#1B283E] border border-[#38BDF8]/45 text-[#E2E8F0]'
+                                : msg.isRateLimited
+                                ? 'bg-[#0E1626] border border-[#23324B] text-[#F59E0B]'
+                                : msg.isError
+                                ? 'bg-[#0E1626] border border-[#23324B] text-[#F87171]'
+                                : 'bg-[#141E30] border border-[#23324B] text-[#E2E8F0]'
+                            }`}
+                          >
+                            {isUser ? (
+                              <p className="text-[12px] leading-relaxed whitespace-pre-wrap break-words">
+                                {msg.text}
+                              </p>
+                            ) : msg.isError ? (
+                              <div className="flex items-start gap-2 text-[12px] leading-relaxed">
+                                <AlertTriangle
+                                  className={`w-3.5 h-3.5 mt-0.5 shrink-0 ${
+                                    msg.isRateLimited ? 'text-[#F59E0B]' : 'text-[#F87171]'
+                                  }`}
+                                />
+                                <span>{msg.text}</span>
+                              </div>
+                            ) : (
+                              <CopilotMessageContent text={msg.text} />
+                            )}
+                          </div>
+                          <span className="mt-1 px-1 text-[9px] font-mono text-[#94A3B8]">
+                            {new Date(msg.timestamp).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                        </div>
+                      );
+                    })}
+
+                    {isLoading && (
+                      <div className="flex items-start">
+                        <div className="flex items-center gap-2 rounded-md bg-[#141E30] border border-[#23324B] px-3 py-2.5 text-[11.5px] text-[#38BDF8]">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          <span>Analyzing live telemetry…</span>
+                        </div>
+                      </div>
+                    )}
+                    <div ref={messagesEndRef} />
+                  </>
+                )}
+              </div>
+
+              {/* Rate-Limit / Retry Notice Bar */}
+              {(rateLimitNotice || lastFailedPrompt) && !isLoading && (
+                <div className="mx-3 mb-2 flex items-center justify-between gap-2 rounded-md border border-[#23324B] bg-[#1B283E] px-2.5 py-2 text-[11px] text-[#F59E0B] shrink-0">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+                    <span className="truncate">
+                      {rateLimitNotice || 'Last message failed to send.'}
+                    </span>
+                  </div>
+                  {lastFailedPrompt && (
+                    <button
+                      type="button"
+                      onClick={() => sendMessage(lastFailedPrompt)}
+                      className="flex items-center gap-1 rounded bg-[#141E30] hover:bg-[#1B283E] border border-[#23324B] px-2 py-1 text-[10px] font-semibold text-[#F59E0B] shrink-0 cursor-pointer transition"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      Retry
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Compact Quick Chips Row when conversation is already active */}
+              {messages.length > 0 && (
+                <div className="flex items-center gap-1.5 px-3 pb-1.5 overflow-x-auto no-scrollbar shrink-0">
+                  {CONTEXT_CHIPS.map((chip) => (
+                    <button
+                      key={`mini-${chip}`}
+                      type="button"
+                      disabled={isLoading}
+                      onClick={() => sendMessage(chip)}
+                      className="shrink-0 rounded-md border border-[#23324B] bg-[#141E30] hover:border-[#38BDF8]/50 hover:text-[#38BDF8] px-2 py-1 text-[10px] font-medium text-[#E2E8F0] transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {chip}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Input Composer */}
+              <div className="p-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-[#23324B] bg-[#0E1626] shrink-0">
+                <div className="flex items-end gap-2 rounded-md border border-[#23324B] bg-[#060B14] focus-within:border-[#38BDF8] px-2.5 py-2 transition">
+                  <textarea
+                    ref={inputRef}
+                    rows={1}
+                    value={inputValue}
+                    onChange={(e) => setInputValue(e.target.value)}
+                    onKeyDown={handleKeyDown}
+                    disabled={isLoading}
+                    maxLength={2000}
+                    placeholder="Ask about gates, risk, or perps vs Iron Condor…"
+                    className="flex-1 max-h-24 resize-none bg-transparent text-[13px] sm:text-[12px] text-[#E2E8F0] placeholder-[#94A3B8]/60 focus:outline-none leading-snug py-1"
+                  />
+                  <button
+                    type="button"
+                    disabled={isLoading || !inputValue.trim()}
+                    onClick={() => sendMessage(inputValue)}
+                    aria-label="Send message"
+                    className="flex min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 sm:h-7 sm:w-7 shrink-0 items-center justify-center rounded-md bg-[#38BDF8] hover:bg-[#7DD3FC] disabled:bg-[#141E30] disabled:text-[#94A3B8]/40 text-[#082F49] font-semibold transition cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    {isLoading ? (
+                      <Loader2 className="w-4 h-4 sm:w-3.5 sm:h-3.5 animate-spin" />
+                    ) : (
+                      <Send className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                    )}
+                  </button>
+                </div>
+                <div className="mt-1.5 flex items-center justify-between text-[9.5px] text-[#94A3B8] px-0.5">
+                  <span>Enter to send · Shift+Enter newline</span>
+                  <span className="font-mono text-[#94A3B8]">{tradingMode} MODE</span>
+                </div>
+              </div>
+            </motion.aside>
+          </>
+        )}
+      </AnimatePresence>
+    </>
+  );
+};

@@ -98,9 +98,13 @@ export function useAiConsensusEngine({
     getCooldownRemaining,
   } = useTradingIntelligence();
 
-  const [isAutoScanActive, setIsAutoScanActive] = useState<boolean>(true);
+  // Background AUTO-SCAN Gemini polling is disabled by default to prevent 429 Free Tier quota burn.
+  // Deterministic 180-Point Matrix, MTF Alignment, ADX Regime, and 1H CRT + 5M FVG evaluate locally at 0 API cost.
+  const [isAutoScanActive, setIsAutoScanActive] = useState<boolean>(false);
   const [countdownSec, setCountdownSec] = useState<number>(60);
   const countdownSecRef = useRef<number>(60);
+  const [manualScanCooldownSec, setManualScanCooldownSec] = useState<number>(0);
+  const manualScanCooldownRef = useRef<number>(0);
   const [lastScanReason, setLastScanReason] = useState<ScanTriggerReason>('INITIAL');
   const [lastEvaluatedAt, setLastEvaluatedAt] = useState<number>(Date.now());
   const [lastDispatchedInfo, setLastDispatchedInfo] = useState<SignalDispatchTelemetry | null>(null);
@@ -158,10 +162,15 @@ export function useAiConsensusEngine({
     }
   }, [markPrice]);
 
-  // Second-level ticker for cooldown & cascade pause countdown
+  // Second-level ticker for 60s manual Gemini cooldown & cascade pause countdown
   useEffect(() => {
     const timer = setInterval(() => {
       const now = Date.now();
+
+      if (manualScanCooldownRef.current > 0) {
+        manualScanCooldownRef.current = Math.max(0, manualScanCooldownRef.current - 1);
+        setManualScanCooldownSec(manualScanCooldownRef.current);
+      }
 
       // Cascade pause countdown
       if (cascadePauseExpiryRef.current > now && consolidationBarsCountRef.current < 3) {
@@ -530,10 +539,15 @@ export function useAiConsensusEngine({
     onSendNotification,
   ]);
 
-  // Execute continuous scan function
+  // Execute scan function: ONLY calls Gemini API on explicit MANUAL click (with 60s cooldown lock).
+  // All background/candle-close evaluations run deterministically in local TypeScript at 0 API cost.
   const triggerScan = useCallback(
     async (reason: ScanTriggerReason) => {
       if (isScanningRef.current || isLoading) return;
+      if (reason === 'MANUAL' && manualScanCooldownRef.current > 0) {
+        return;
+      }
+
       isScanningRef.current = true;
       setLastScanReason(reason);
       countdownSecRef.current = 60;
@@ -552,8 +566,12 @@ export function useAiConsensusEngine({
       }
 
       try {
-        await onRefreshAnalysis(selectedSymbolRef.current, timeframeRef.current);
-      } catch (err) {
+        if (reason === 'MANUAL') {
+          manualScanCooldownRef.current = 60;
+          setManualScanCooldownSec(60);
+          await onRefreshAnalysis(selectedSymbolRef.current, timeframeRef.current);
+        }
+      } catch {
         // Handled gracefully by upstream fallback
       } finally {
         isScanningRef.current = false;
@@ -564,52 +582,41 @@ export function useAiConsensusEngine({
     [isLoading, markPrice, onRefreshAnalysis]
   );
 
-  // Manual instant scan override
+  // Manual instant scan override (enforces 60s cooldown lock)
   const triggerManualScan = useCallback(() => {
-    triggerScan('MANUAL');
+    if (manualScanCooldownRef.current > 0) return;
+    void triggerScan('MANUAL');
   }, [triggerScan]);
 
-  // 1-second background scanning heartbeat loop
+  // Local deterministic evaluation loop (0 Gemini API calls)
   useEffect(() => {
-    if (!isAutoScanActive) return;
-
     const interval = setInterval(() => {
       if (isScanningRef.current || isLoading) return;
 
       const now = Date.now();
       const currentCandleBucket = Math.floor(now / (5 * 60 * 1000));
 
-      // Trigger A: Every confirmed 5-minute candle close
+      // Trigger A: Every confirmed 5-minute candle close (local 0-API evaluation)
       if (currentCandleBucket > lastCandleBucketRef.current) {
         lastCandleBucketRef.current = currentCandleBucket;
-        triggerScan('5M_CANDLE_CLOSE');
+        void triggerScan('5M_CANDLE_CLOSE');
         return;
       }
 
-      // Trigger B: Dynamic price momentum displacement (>= 0.25% from last evaluated price)
+      // Trigger B: Dynamic price momentum displacement (>= 0.25% from last evaluated price, local 0-API evaluation)
       if (markPrice > 0 && lastEvaluatedPriceRef.current > 0) {
         const displacement =
           Math.abs(markPrice - lastEvaluatedPriceRef.current) / lastEvaluatedPriceRef.current;
         if (displacement >= 0.0025) {
           lastEvaluatedPriceRef.current = markPrice;
-          triggerScan('MOMENTUM_DISPLACEMENT');
+          void triggerScan('MOMENTUM_DISPLACEMENT');
           return;
         }
-      }
-
-      // Trigger C: Fallback interval heartbeat every 60 seconds
-      if (countdownSecRef.current <= 1) {
-        countdownSecRef.current = 60;
-        setCountdownSec(60);
-        void triggerScan('HEARTBEAT_60S');
-      } else {
-        countdownSecRef.current -= 1;
-        setCountdownSec(countdownSecRef.current);
       }
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [isAutoScanActive, isLoading, markPrice, triggerScan]);
+  }, [isLoading, markPrice, triggerScan]);
 
   // Re-evaluates gating whenever analysis, markPrice, or gating parameters change
   const prevAnalysisRef = useRef<AiAnalysisResult | null>(null);
@@ -630,6 +637,7 @@ export function useAiConsensusEngine({
     isAutoDispatchEnabled,
     setIsAutoDispatchEnabled,
     countdownSec,
+    manualScanCooldownSec,
     triggerManualScan,
     lastScanReason,
     lastEvaluatedAt,

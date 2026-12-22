@@ -116,22 +116,22 @@ function getCategoryStyle(category: CatalystCategory): {
   switch (category) {
     case 'MACRO':
       return {
-        badge: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/40',
+        badge: 'bg-[#1B283E] text-[#38BDF8] border-[#38BDF8]/50',
         icon: <Landmark className="w-3 h-3" />,
       };
     case 'UNLOCK':
       return {
-        badge: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
+        badge: 'bg-[#0E1626] text-[#F59E0B] border-[#23324B]',
         icon: <Unlock className="w-3 h-3" />,
       };
     case 'PROTOCOL':
       return {
-        badge: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40',
+        badge: 'bg-[#0E1626] text-[#10B981] border-[#23324B]',
         icon: <Cpu className="w-3 h-3" />,
       };
     case 'CONFERENCE':
       return {
-        badge: 'bg-violet-500/15 text-violet-300 border-violet-500/40',
+        badge: 'bg-[#1B283E] text-[#E2E8F0] border-[#23324B]',
         icon: <Mic className="w-3 h-3" />,
       };
   }
@@ -142,17 +142,17 @@ function getImpactStyle(impact: CatalystImpact): { label: string; className: str
     case 'HIGH':
       return {
         label: 'HIGH IMPACT',
-        className: 'bg-rose-500/15 text-rose-400 border-rose-500/40',
+        className: 'bg-[#0E1626] text-[#F87171] border-[#23324B]',
       };
     case 'MEDIUM':
       return {
         label: 'MEDIUM',
-        className: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
+        className: 'bg-[#0E1626] text-[#F59E0B] border-[#23324B]',
       };
     default:
       return {
         label: 'LOW',
-        className: 'bg-slate-500/10 text-slate-400 border-slate-500/30',
+        className: 'bg-[#1B283E] text-[#94A3B8] border-[#23324B]',
       };
   }
 }
@@ -236,26 +236,26 @@ export const MarketCatalystTracker: React.FC<MarketCatalystTrackerProps> = ({
   return (
     <div className="panel-delta p-4 space-y-3.5">
       {/* Header Row */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#23324B]">
         <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-rose-500/15 border border-rose-500/35 flex items-center justify-center shrink-0">
-            <CalendarClock className="w-4 h-4 text-rose-400" />
+          <div className="w-8 h-8 rounded-md bg-[#1B283E] border border-[#23324B] flex items-center justify-center shrink-0">
+            <CalendarClock className="w-4 h-4 text-[#F87171]" />
           </div>
           <div>
             <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-sm font-extrabold text-white tracking-tight">
+              <h3 className="text-sm font-extrabold text-[#E2E8F0] tracking-tight">
                 Upcoming Crypto Market Events
               </h3>
-              <span className="px-2 py-0.5 rounded text-[10px] font-bold font-mono-numbers bg-rose-500/15 text-rose-400 border border-rose-500/40">
+              <span className="px-2 py-0.5 rounded text-[10px] font-bold font-mono-numbers bg-[#1B283E] text-[#F87171] border border-[#23324B]">
                 {highImpactCount} HIGH IMPACT
               </span>
               {imminentCount > 0 && (
-                <span className="px-2 py-0.5 rounded text-[10px] font-bold font-mono-numbers bg-rose-600 text-white animate-pulse">
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold font-mono-numbers bg-[#F87171] text-[#1C1C1C]">
                   {imminentCount} WITHIN 2H
                 </span>
               )}
             </div>
-            <p className="text-[11px] text-slate-400 mt-0.5">
+            <p className="text-[11px] text-[#94A3B8] mt-0.5">
               Live IST catalyst radar across Macro (FOMC/CPI/NFP), Token Unlocks, Protocol Upgrades &amp; Global Conferences
             </p>
           </div>
@@ -267,10 +267,10 @@ export const MarketCatalystTracker: React.FC<MarketCatalystTrackerProps> = ({
             type="button"
             onClick={() => void setNewsMacroBlackoutGuard(!newsMacroBlackoutGuard)}
             title="When ON, pauses new Auto-Pilot entries 15m before/after HIGH IMPACT FOMC/CPI/MACRO events while keeping protective SL ratcheting and Auto-Hedge active."
-            className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1.5 transition cursor-pointer ${
+            className={`px-2.5 py-1.5 rounded-md border text-[11px] font-bold flex items-center gap-1.5 transition cursor-pointer ${
               newsMacroBlackoutGuard
-                ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
-                : 'bg-slate-900 border-slate-700/80 text-slate-400 hover:text-white'
+                ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0]'
             }`}
           >
             <ShieldAlert className="w-3.5 h-3.5" />
@@ -292,12 +292,12 @@ export const MarketCatalystTracker: React.FC<MarketCatalystTrackerProps> = ({
 
       {/* Active Macro Blackout Alert Banner */}
       {activeBlackout?.inBlackout && (
-        <div className="p-3 rounded-lg bg-rose-950/50 border border-rose-500/50 flex items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-2 text-rose-300 font-semibold">
-            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 animate-pulse" />
+        <div className="p-3 rounded-md bg-[#0E1626] border border-[#23324B] flex items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2 text-[#F87171] font-semibold">
+            <AlertTriangle className="w-4 h-4 text-[#F87171] shrink-0" />
             <span>{activeBlackout.reason}</span>
           </div>
-          <span className="px-2 py-0.5 rounded font-mono-numbers text-[10px] font-extrabold bg-rose-500/20 border border-rose-400/50 text-rose-200 shrink-0">
+          <span className="px-2 py-0.5 rounded font-mono-numbers text-[10px] font-extrabold bg-[#1B283E] border border-[#23324B] text-[#F87171] shrink-0">
             {newsMacroBlackoutGuard ? 'ENTRIES PAUSED (±15M)' : 'GUARD OFF'}
           </span>
         </div>
@@ -315,8 +315,8 @@ export const MarketCatalystTracker: React.FC<MarketCatalystTrackerProps> = ({
                 onClick={() => setActiveCategory(tab.id)}
                 className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
                   isActive
-                    ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-200'
-                    : 'bg-slate-900/80 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
+                    ? 'bg-[#1B283E] border-[#38BDF8]/50 text-[#38BDF8]'
+                    : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0] hover:border-[#38BDF8]/35'
                 }`}
               >
                 {tab.label}
@@ -330,8 +330,8 @@ export const MarketCatalystTracker: React.FC<MarketCatalystTrackerProps> = ({
           onClick={() => setHighImpactOnly((prev) => !prev)}
           className={`px-2.5 py-1 rounded-md text-[11px] font-bold border flex items-center gap-1.5 transition cursor-pointer ${
             highImpactOnly
-              ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
-              : 'bg-slate-900/80 border-slate-800 text-slate-400 hover:text-white'
+              ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+              : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0]'
           }`}
         >
           <Filter className="w-3 h-3" />
@@ -341,15 +341,15 @@ export const MarketCatalystTracker: React.FC<MarketCatalystTrackerProps> = ({
 
       {/* Events List */}
       {loading ? (
-        <div className="py-8 text-center text-xs text-slate-400 font-mono-numbers">
+        <div className="py-8 text-center text-xs text-[#94A3B8] font-mono-numbers">
           Loading upcoming crypto &amp; macro catalysts...
         </div>
       ) : error ? (
-        <div className="py-6 text-center text-xs text-rose-400 font-mono-numbers">
+        <div className="py-6 text-center text-xs text-[#F87171] font-mono-numbers">
           {error}
         </div>
       ) : displayedEvents.length === 0 ? (
-        <div className="py-8 text-center text-xs text-slate-500 font-mono-numbers">
+        <div className="py-8 text-center text-xs text-[#64748B] font-mono-numbers">
           No catalysts match the selected filter criteria.
         </div>
       ) : (
@@ -362,10 +362,10 @@ export const MarketCatalystTracker: React.FC<MarketCatalystTrackerProps> = ({
             return (
               <div
                 key={ev.id}
-                className={`p-3 rounded-lg border transition-colors flex flex-col justify-between gap-2.5 ${
+                className={`p-3 rounded-md border flex flex-col justify-between gap-2.5 ${
                   countdown.isImminent2h && ev.impact === 'HIGH'
-                    ? 'bg-rose-950/25 border-rose-500/50'
-                    : 'bg-slate-950/75 border-slate-800/80 hover:border-slate-700'
+                    ? 'bg-[#0E1626] border-[#23324B]'
+                    : 'bg-[#060B14] border-[#23324B]'
                 }`}
               >
                 {/* Top Row: Category + Impact + Live Countdown */}
@@ -387,10 +387,10 @@ export const MarketCatalystTracker: React.FC<MarketCatalystTrackerProps> = ({
                   <div
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-mono-numbers text-[11px] font-extrabold ${
                       countdown.isLive
-                        ? 'bg-rose-600 text-white border-rose-400 animate-pulse'
+                        ? 'bg-[#F87171] text-[#1C1C1C] border-[#F87171]'
                         : countdown.isImminent2h
-                        ? 'bg-rose-500/20 text-rose-300 border-rose-500/50'
-                        : 'bg-slate-900 text-cyan-300 border-slate-700/80'
+                        ? 'bg-[#0E1626] text-[#F87171] border-[#23324B]'
+                        : 'bg-[#0E1626] text-[#38BDF8] border-[#23324B]'
                     }`}
                   >
                     <Clock className="w-3 h-3" />
@@ -400,10 +400,10 @@ export const MarketCatalystTracker: React.FC<MarketCatalystTrackerProps> = ({
 
                 {/* Title & Summary */}
                 <div>
-                  <h4 className="text-xs sm:text-[13px] font-bold text-white leading-snug">
+                  <h4 className="text-xs sm:text-[13px] font-bold text-[#E2E8F0] leading-snug">
                     {ev.title}
                   </h4>
-                  <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                  <p className="text-[11px] text-[#94A3B8] mt-1 leading-relaxed">
                     {ev.summary}
                   </p>
                 </div>
@@ -412,17 +412,17 @@ export const MarketCatalystTracker: React.FC<MarketCatalystTrackerProps> = ({
                 {(ev.unlockPctSupply !== undefined || ev.unlockUsdValue !== undefined || ev.speakerWindow) && (
                   <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono-numbers">
                     {ev.unlockPctSupply !== undefined && (
-                      <span className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 font-semibold">
+                      <span className="px-2 py-0.5 rounded bg-[#1B283E] border border-[#23324B] text-[#F59E0B] font-semibold">
                         Supply Unlock: {ev.unlockPctSupply.toFixed(2)}%
                       </span>
                     )}
                     {ev.unlockUsdValue !== undefined && (
-                      <span className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-200 font-semibold">
+                      <span className="px-2 py-0.5 rounded bg-[#1B283E] border border-[#23324B] text-[#F59E0B] font-semibold">
                         Est. Value: {formatCompactUsd(ev.unlockUsdValue)}
                       </span>
                     )}
                     {ev.speakerWindow && (
-                      <span className="px-2 py-0.5 rounded bg-violet-500/10 border border-violet-500/30 text-violet-300 font-semibold">
+                      <span className="px-2 py-0.5 rounded bg-[#1B283E] border border-[#38BDF8]/50 text-[#38BDF8] font-semibold">
                         {ev.speakerWindow}
                       </span>
                     )}
@@ -430,12 +430,12 @@ export const MarketCatalystTracker: React.FC<MarketCatalystTrackerProps> = ({
                 )}
 
                 {/* Bottom Row: IST Timestamp + Affected Pair Tags */}
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/70">
-                  <div className="text-[10.5px] font-mono-numbers text-slate-300 flex items-center gap-1.5">
-                    <span className="text-slate-500">IST:</span>
-                    <span className="font-semibold text-slate-200">{formatIstTimestamp(ev.timestampMs)}</span>
-                    <span className="text-slate-600">·</span>
-                    <span className="text-slate-500">{ev.source}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#23324B]">
+                  <div className="text-[10.5px] font-mono-numbers text-[#94A3B8] flex items-center gap-1.5">
+                    <span className="text-[#64748B]">IST:</span>
+                    <span className="font-semibold text-[#E2E8F0]">{formatIstTimestamp(ev.timestampMs)}</span>
+                    <span className="text-[#64748B]">·</span>
+                    <span className="text-[#64748B]">{ev.source}</span>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1">
@@ -444,7 +444,7 @@ export const MarketCatalystTracker: React.FC<MarketCatalystTrackerProps> = ({
                         key={`${ev.id}-${pair}`}
                         type="button"
                         onClick={() => onSelectSymbol?.(pair)}
-                        className="px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700/80 hover:border-cyan-500/50 text-[10px] font-mono-numbers font-bold text-slate-200 transition cursor-pointer"
+                        className="px-1.5 py-0.5 rounded bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] hover:border-[#38BDF8]/50 text-[10px] font-mono-numbers font-bold text-[#E2E8F0] transition cursor-pointer"
                         title={`Switch active pair to ${pair}`}
                       >
                         {pair}
@@ -459,9 +459,9 @@ export const MarketCatalystTracker: React.FC<MarketCatalystTrackerProps> = ({
       )}
 
       {/* Footer Note */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/60 text-[10.5px] text-slate-500 font-mono-numbers">
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#23324B] text-[10.5px] text-[#64748B] font-mono-numbers">
         <div className="flex items-center gap-1.5">
-          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+          <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981]" />
           <span>
             Server-cached every 15m · HIGH IMPACT catalysts within 2h automatically surface in LIVE PULSE
           </span>

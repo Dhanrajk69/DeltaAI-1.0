@@ -46,10 +46,10 @@ const DEFAULT_CONFIG: CapitalAllocationConfig = {
   defaultLotSize: 10,
   fixedRiskUsd: 50,
   equityPercent: 5,
-  maxRiskPerTradePct: 1,
+  maxRiskPerTradePct: 0.5,
   maxDailyLossPct: 3,
   maxDailyLossUsd: 1500,
-  maxTradesPerDay: 25,
+  maxTradesPerDay: 3,
   maxPositionSizePercent: 20,
   maxDrawdownPercent: 8,
   killSwitchArmed: true,
@@ -164,10 +164,32 @@ function sanitizeConfig(parsed: any): CapitalAllocationConfig {
     defaultLotSize: sanitizedContracts,
     fixedRiskUsd: numInRange(parsed?.fixedRiskUsd, 1, 50000, DEFAULT_CONFIG.fixedRiskUsd, 2),
     equityPercent: numInRange(parsed?.equityPercent, 0.5, 100, DEFAULT_CONFIG.equityPercent, 2),
-    maxRiskPerTradePct: numInRange(parsed?.maxRiskPerTradePct, 0.1, 25, DEFAULT_CONFIG.maxRiskPerTradePct, 2),
+    maxRiskPerTradePct: numInRange(
+      parsed?.riskDefaultPolicyVersion === 'v3_050pct'
+        ? parsed?.maxRiskPerTradePct
+        : Number(parsed?.maxRiskPerTradePct) === 3 || Number(parsed?.maxRiskPerTradePct) === 1
+        ? DEFAULT_CONFIG.maxRiskPerTradePct
+        : parsed?.maxRiskPerTradePct,
+      0.1,
+      5,
+      DEFAULT_CONFIG.maxRiskPerTradePct,
+      2
+    ),
     maxDailyLossPct: numInRange(parsed?.maxDailyLossPct, 0.5, 50, DEFAULT_CONFIG.maxDailyLossPct, 2),
     maxDailyLossUsd: numInRange(parsed?.maxDailyLossUsd, 50, 1000000, DEFAULT_CONFIG.maxDailyLossUsd, 2),
-    maxTradesPerDay: Math.round(numInRange(parsed?.maxTradesPerDay, 1, 500, DEFAULT_CONFIG.maxTradesPerDay, 0)),
+    maxTradesPerDay: Math.round(
+      numInRange(
+        parsed?.riskDefaultPolicyVersion === 'v3_050pct'
+          ? parsed?.maxTradesPerDay
+          : Number(parsed?.maxTradesPerDay) === 25
+          ? DEFAULT_CONFIG.maxTradesPerDay
+          : parsed?.maxTradesPerDay,
+        1,
+        500,
+        DEFAULT_CONFIG.maxTradesPerDay,
+        0
+      )
+    ),
     maxPositionSizePercent: numInRange(parsed?.maxPositionSizePercent, 1, 100, DEFAULT_CONFIG.maxPositionSizePercent, 1),
     maxDrawdownPercent: numInRange(parsed?.maxDrawdownPercent, 1, 50, DEFAULT_CONFIG.maxDrawdownPercent, 1),
     killSwitchArmed: typeof parsed?.killSwitchArmed === 'boolean' ? parsed.killSwitchArmed : DEFAULT_CONFIG.killSwitchArmed,
@@ -259,7 +281,8 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
           maxRiskPerTradePct: nextCfg.maxRiskPerTradePct,
           maxDailyLossPct: nextCfg.maxDailyLossPct,
           lotSizingMode: nextCfg.lotSizingMode,
-          riskSettings: riskPayload,
+          riskDefaultPolicyVersion: 'v2_1pct',
+          riskSettings: { ...riskPayload, riskDefaultPolicyVersion: 'v2_1pct' },
         }),
       })
         .then((res) => {

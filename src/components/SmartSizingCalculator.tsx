@@ -174,14 +174,14 @@ export const SmartSizingCalculator: React.FC<SmartSizingCalculatorProps> = ({
       {/* Header Strip with Toggle */}
       <div
         onClick={() => setIsExpanded((prev) => !prev)}
-        className="panel-delta-header cursor-pointer select-none hover:bg-slate-900/60 transition"
+        className="panel-delta-header cursor-pointer select-none"
       >
         <div className="flex items-center gap-2 min-w-0">
-          <div className="w-5 h-5 rounded-md bg-cyan-950 border border-cyan-500/40 flex items-center justify-center text-cyan-400 shrink-0">
-            <Calculator className="w-3 h-3 text-cyan-300" />
+          <div className="w-5 h-5 rounded-md bg-[#1B283E] border border-[#38BDF8]/40 flex items-center justify-center text-[#38BDF8] shrink-0">
+            <Calculator className="w-3 h-3 text-[#38BDF8]" />
           </div>
           <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-            <span className="panel-delta-title text-white">
+            <span className="panel-delta-title text-[#E2E8F0]">
               Smart Sizing
             </span>
             <span className="badge-delta badge-delta-armed font-mono-numbers">
@@ -191,18 +191,18 @@ export const SmartSizingCalculator: React.FC<SmartSizingCalculatorProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
-          <span className="text-[10px] font-mono-numbers text-slate-400 hidden sm:inline">
-            Equity: <strong className="text-white">${effectiveBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+          <span className="text-[10px] font-mono-numbers text-[#94A3B8] hidden sm:inline">
+            Equity: <strong className="text-[#E2E8F0]">${effectiveBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
           </span>
           <button
             type="button"
-            className="text-slate-400 hover:text-white p-0.5 rounded transition"
+            className="text-[#94A3B8] hover:text-[#E2E8F0] p-0.5 rounded transition"
             aria-label="Toggle Smart Sizing Calculator"
           >
             {isExpanded ? (
-              <ChevronUp className="w-4 h-4 text-cyan-400" />
+              <ChevronUp className="w-4 h-4 text-[#38BDF8]" />
             ) : (
-              <ChevronDown className="w-4 h-4 text-slate-400" />
+              <ChevronDown className="w-4 h-4 text-[#94A3B8]" />
             )}
           </button>
         </div>
@@ -210,15 +210,15 @@ export const SmartSizingCalculator: React.FC<SmartSizingCalculatorProps> = ({
 
       {/* Expandable Calculator Body */}
       {isExpanded && (
-        <div className="p-3 space-y-2.5 text-xs font-sans animate-in fade-in duration-150">
+        <div className="p-3 space-y-2.5 text-xs font-sans">
           {/* Risk Percentage Selector Controls */}
           <div>
-            <div className="flex items-center justify-between text-[10.5px] text-slate-400 mb-1">
+            <div className="flex items-center justify-between text-[10.5px] text-[#94A3B8] mb-1">
               <span className="flex items-center gap-1 font-medium">
-                <Percent className="w-3 h-3 text-cyan-400" />
+                <Percent className="w-3 h-3 text-[#38BDF8]" />
                 <span>Risk per Trade (% of Balance)</span>
               </span>
-              <span className="text-cyan-300 font-mono-numbers font-bold">
+              <span className="text-[#38BDF8] font-mono-numbers font-bold">
                 ${dollarRiskBudget.toFixed(2)} Risk Budget
               </span>
             </div>
@@ -248,7 +248,7 @@ export const SmartSizingCalculator: React.FC<SmartSizingCalculatorProps> = ({
                   value={customRiskInput}
                   onChange={(e) => handleCustomRiskChange(e.target.value)}
                   placeholder="%"
-                  className="w-full h-7 text-center bg-slate-900 border border-slate-700 rounded-lg text-[10px] font-mono-numbers text-white font-bold focus:border-cyan-400 focus:outline-none"
+                  className="w-full h-7 text-center bg-[#060B14] border border-[#23324B] rounded-md text-[10px] font-mono-numbers text-[#E2E8F0] font-bold focus:border-[#38BDF8] focus:outline-none"
                   title="Custom Risk %"
                 />
               </div>
@@ -256,7 +256,7 @@ export const SmartSizingCalculator: React.FC<SmartSizingCalculatorProps> = ({
           </div>
 
           {/* Sizing Model Mode Tabs */}
-          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-950/80 rounded-lg border border-slate-800/80">
+          <div className="grid grid-cols-2 gap-1 p-1 bg-[#060B14] rounded-md border border-[#23324B]">
             <button
               type="button"
               onClick={() => setSizingMode('RISK_TO_STOP')}
@@ -265,7 +265,7 @@ export const SmartSizingCalculator: React.FC<SmartSizingCalculatorProps> = ({
               }`}
               title="Sizes contract lots so that hitting your Stop Loss incurs exactly your dollar risk budget"
             >
-              <ShieldCheck className="w-3 h-3 text-cyan-400 shrink-0" />
+              <ShieldCheck className="w-3 h-3 text-[#38BDF8] shrink-0" />
               <span className="truncate">Risk-to-Stop</span>
             </button>
             <button
@@ -276,27 +276,27 @@ export const SmartSizingCalculator: React.FC<SmartSizingCalculatorProps> = ({
               }`}
               title="Sizes contracts based on committing Risk % of equity as margin with leverage"
             >
-              <Scale className="w-3 h-3 text-cyan-400 shrink-0" />
+              <Scale className="w-3 h-3 text-[#38BDF8] shrink-0" />
               <span className="truncate">Margin % Equity</span>
             </button>
           </div>
 
           {/* Calculation Telemetry Display Card */}
-          <div className="rounded-lg bg-black/50 border border-slate-800 p-2.5 font-mono-numbers space-y-1.5 text-[10.5px]">
+          <div className="rounded-md bg-[#060B14] border border-[#23324B] p-2.5 font-mono-numbers space-y-1.5 text-[10.5px]">
             {/* Suggested Size Banner */}
-            <div className="flex items-center justify-between pb-1.5 border-b border-slate-800/80">
-              <span className="text-slate-400 font-sans font-medium flex items-center gap-1">
-                <Sparkles className="w-3 h-3 text-emerald-400" />
+            <div className="flex items-center justify-between pb-1.5 border-b border-[#23324B]">
+              <span className="text-[#94A3B8] font-sans font-medium flex items-center gap-1">
+                <Sparkles className="w-3 h-3 text-[#10B981]" />
                 <span>Suggested Position Size:</span>
               </span>
               <div className="flex items-baseline gap-1">
-                <span className="text-sm font-black text-emerald-400 tracking-tight">
+                <span className="text-sm font-black text-[#10B981] tracking-tight">
                   {suggestedSize}
                 </span>
-                <span className="text-[10px] text-slate-400 font-sans font-bold uppercase">
+                <span className="text-[10px] text-[#94A3B8] font-sans font-bold uppercase">
                   {cleanSymbolName}
                 </span>
-                <span className="text-[9.5px] text-slate-500 ml-1">
+                <span className="text-[9.5px] text-[#64748B] ml-1">
                   (≈ ${notionalValue.toLocaleString(undefined, { maximumFractionDigits: 1 })})
                 </span>
               </div>
@@ -304,27 +304,27 @@ export const SmartSizingCalculator: React.FC<SmartSizingCalculatorProps> = ({
 
             {/* Invalidation Distance & Max Loss Metrics */}
             <div className="grid grid-cols-2 gap-2 text-[10px] pt-0.5">
-              <div className="flex justify-between items-center text-slate-400">
+              <div className="flex justify-between items-center text-[#94A3B8]">
                 <span>Stop Loss Buffer:</span>
-                <span className="text-white font-semibold">
+                <span className="text-[#E2E8F0] font-semibold">
                   ${stopDistance.toFixed(1)} ({stopDistancePct.toFixed(2)}%)
                 </span>
               </div>
-              <div className="flex justify-between items-center text-slate-400">
+              <div className="flex justify-between items-center text-[#94A3B8]">
                 <span>Max Dollar Loss:</span>
-                <span className="text-rose-400 font-bold">
+                <span className="text-[#F87171] font-bold">
                   -${maxLossAtStop.toFixed(2)} ({((maxLossAtStop / effectiveBalance) * 100).toFixed(2)}%)
                 </span>
               </div>
-              <div className="flex justify-between items-center text-slate-400">
+              <div className="flex justify-between items-center text-[#94A3B8]">
                 <span>Margin Required ({leverage}x):</span>
-                <span className="text-cyan-300 font-semibold">
+                <span className="text-[#38BDF8] font-semibold">
                   ${marginRequired.toFixed(2)} ({((marginRequired / effectiveBalance) * 100).toFixed(1)}%)
                 </span>
               </div>
-              <div className="flex justify-between items-center text-slate-400">
+              <div className="flex justify-between items-center text-[#94A3B8]">
                 <span>Account Balance:</span>
-                <span className="text-slate-200">
+                <span className="text-[#E2E8F0]">
                   ${effectiveBalance.toFixed(2)}
                 </span>
               </div>
@@ -332,15 +332,15 @@ export const SmartSizingCalculator: React.FC<SmartSizingCalculatorProps> = ({
 
             {/* Context Notice for Estimated vs Actual Stop */}
             {isUsingEstimatedStop && sizingMode === 'RISK_TO_STOP' && (
-              <div className="text-[9px] text-amber-300/80 pt-1 border-t border-slate-800/60 font-sans leading-tight flex items-center gap-1">
-                <AlertTriangle className="w-3 h-3 text-amber-400 shrink-0" />
+              <div className="text-[9px] text-[#F59E0B] pt-1 border-t border-[#23324B] font-sans leading-tight flex items-center gap-1">
+                <AlertTriangle className="w-3 h-3 text-[#F59E0B] shrink-0" />
                 <span>Estimated 0.60% stop distance applied. Enter an exact Stop Loss price below for surgical sizing.</span>
               </div>
             )}
 
             {isMarginConstrained && (
-              <div className="text-[9px] text-rose-300/90 pt-1 border-t border-rose-900/40 font-sans leading-tight flex items-center gap-1">
-                <AlertTriangle className="w-3 h-3 text-rose-400 shrink-0" />
+              <div className="text-[9px] text-[#F87171] pt-1 border-t border-[#23324B] font-sans leading-tight flex items-center gap-1">
+                <AlertTriangle className="w-3 h-3 text-[#F87171] shrink-0" />
                 <span>Size capped at 95% available account margin capacity.</span>
               </div>
             )}

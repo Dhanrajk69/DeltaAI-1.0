@@ -1,5 +1,13 @@
 import { initializeApp, getApps } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, signOut as fbSignOut, onAuthStateChanged, User } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut as fbSignOut,
+  onAuthStateChanged,
+  User,
+} from 'firebase/auth';
 import config from '../../firebase-applet-config.json';
 
 const firebaseConfig = {
@@ -14,6 +22,9 @@ const firebaseConfig = {
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApps()[0];
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+
+export { signInWithPopup, signInWithRedirect, fbSignOut, onAuthStateChanged };
+export type { User };
 
 export async function getAuthToken(): Promise<string | null> {
   const user = auth.currentUser;

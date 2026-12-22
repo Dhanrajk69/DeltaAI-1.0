@@ -53,26 +53,154 @@ export function resolveAiDirectionalBias(aiAnalysis?: AiAnalysisResult | null): 
   return 'NEUTRAL';
 }
 
+export interface OptionalAiCommandConflictResult {
+  aiBias: AiDirectionalBias;
+  isUncachedOrNoTrade: boolean;
+  isExplicitNoTrade: boolean;
+  convictionScore: number;
+  isLowConviction: boolean;
+  isStrongOppositeConflict: boolean;
+  reason: string;
+}
+
 /**
- * Gate #8: Directional Confluence Gate Evaluator.
- * - allowCounterTrendScalps === false (default):
- *   - BEARISH: only SHORT permitted; LONG blocked (COUNTER_TREND_BLOCKED).
- *   - BULLISH: only LONG permitted; SHORT blocked (COUNTER_TREND_BLOCKED).
- *   - NEUTRAL:
- *       - MICRO_15: permitted in either direction provided other 7 gates pass.
- *       - STANDARD_50: blocked (NEUTRAL_BIAS_BLOCKED).
- * - allowCounterTrendScalps === true:
- *   - Permitted across all tiers with COUNTER_TREND_OVERRIDE flagged when overriding a block.
+ * Evaluates AI Command Signal confluence:
+ * - Blocks whenever AI Command Signal explicitly outputs 'No Trade' / 'NO_TRADE' / 'WAIT' / 'NEUTRAL'.
+ * - Blocks whenever convictionScore < 75.
+ * - Blocks whenever AI Command Signal expresses an opposite-direction bias.
+ */
+export function evaluateOptionalAiCommandConflict(
+  aiAnalysis?: AiAnalysisResult | null,
+  signalDirection: 'LONG' | 'SHORT' = 'LONG',
+  minConvictionScore: number = 75
+): OptionalAiCommandConflictResult {
+  if (!aiAnalysis) {
+    return {
+      aiBias: 'NEUTRAL',
+      isUncachedOrNoTrade: true,
+      isExplicitNoTrade: false,
+      convictionScore: 0,
+      isLowConviction: false,
+      isStrongOppositeConflict: false,
+      reason: 'AI Command Signal awaiting refresh — server conviction >= 75 required',
+    };
+  }
+
+  const rawAction = String(aiAnalysis.tradeCard?.action || '').trim().toUpperCase();
+  const isNoTradeAction =
+    !rawAction ||
+    rawAction === 'NO_TRADE' ||
+    rawAction === 'NO TRADE' ||
+    rawAction === 'WAIT' ||
+    rawAction === 'HOLD' ||
+    rawAction === 'NEUTRAL' ||
+    rawAction === 'STANDBY';
+
+  const bullPct = Number(aiAnalysis.sentiment?.bullishPercent);
+  const bearPct = Number(aiAnalysis.sentiment?.bearishPercent);
+  const hasSentiment = Number.isFinite(bullPct) && Number.isFinite(bearPct);
+  const spread = hasSentiment ? bullPct - bearPct : 0;
+  const cardConfidence = Number(aiAnalysis.confidenceScore ?? 0);
+  const aiBias = resolveAiDirectionalBias(aiAnalysis);
+
+  if (isNoTradeAction) {
+    return {
+      aiBias: 'NEUTRAL',
+      isUncachedOrNoTrade: true,
+      isExplicitNoTrade: true,
+      convictionScore: cardConfidence,
+      isLowConviction: cardConfidence < minConvictionScore,
+      isStrongOppositeConflict: false,
+      reason: `BLOCKED: AI Command Signal outputs 'No Trade' (conviction ${cardConfidence}/100)`,
+    };
+  }
+
+  const isLowConviction = Number.isFinite(cardConfidence) && cardConfidence > 0 && cardConfidence < minConvictionScore;
+
+  const isOppositeBull = signalDirection === 'SHORT' && aiBias === 'BULLISH';
+  const isOppositeBear = signalDirection === 'LONG' && aiBias === 'BEARISH';
+
+  const oppositeCard =
+    (signalDirection === 'SHORT' && (rawAction === 'BUY_LONG' || rawAction === 'LONG' || rawAction === 'BUY')) ||
+    (signalDirection === 'LONG' && (rawAction === 'SELL_SHORT' || rawAction === 'SHORT' || rawAction === 'SELL'));
+  const strongOppositeSentiment =
+    (isOppositeBull && spread >= 12) || (isOppositeBear && spread <= -12);
+
+  const isStrongOppositeConflict = oppositeCard || strongOppositeSentiment;
+
+  return {
+    aiBias,
+    isUncachedOrNoTrade: aiBias === 'NEUTRAL',
+    isExplicitNoTrade: false,
+    convictionScore: cardConfidence,
+    isLowConviction,
+    isStrongOppositeConflict,
+    reason: isStrongOppositeConflict
+      ? `BLOCKED: AI Command Signal conflict (${aiBias} vs ${signalDirection})`
+      : isLowConviction
+      ? `BLOCKED: AI Command Conviction ${cardConfidence} < ${minConvictionScore} required`
+      : `AI Command Confluence Verified (${aiBias} · Conviction ${cardConfidence}/100)`,
+  };
+}
+
+/**
+ * Gate #8: Strict AI Command Signal Confluence Gate Evaluator.
+ * - Requires convictionScore >= 75 (minConvictionScore) AND blocks automated perpetual entries
+ *   whenever AI Command Signal outputs 'No Trade' or conflicts with trade direction.
  */
 export function evaluateGate8DirectionalConfluence(params: {
   signalDirection: 'LONG' | 'SHORT';
   aiBias: AiDirectionalBias;
   sniperTier: Gate8SniperTier;
   allowCounterTrendScalps: boolean;
+  aiMatrixScore?: number;
+  sevenGatesPassed?: boolean;
+  isStrongOppositeConflict?: boolean;
+  isExplicitNoTrade?: boolean;
+  convictionScore?: number;
+  minConvictionScore?: number;
 }): Gate8EvaluationResult {
-  const { signalDirection, aiBias, sniperTier, allowCounterTrendScalps } = params;
+  const {
+    signalDirection,
+    aiBias,
+    sniperTier,
+    allowCounterTrendScalps,
+    isExplicitNoTrade,
+    convictionScore,
+    minConvictionScore = 75,
+  } = params;
 
-  // Evaluate natural (non-override) alignment
+  // Hard Rule: NEVER enter when AI Command Signal outputs 'No Trade'
+  if (isExplicitNoTrade) {
+    return {
+      passed: false,
+      aiBias: 'NEUTRAL',
+      sniperTier,
+      signalDirection,
+      allowCounterTrendScalps,
+      isCounterTrendOverride: false,
+      code: 'NEUTRAL_BIAS_BLOCKED',
+      statusLabel: 'AI Command Gate: BLOCKED (AI = NO TRADE)',
+      reason: "Gate #8 Blocked: AI Command Signal outputs 'No Trade' — perpetual auto-entries disabled",
+    };
+  }
+
+  // Hard Rule: Require convictionScore >= 75
+  if (typeof convictionScore === 'number' && Number.isFinite(convictionScore) && convictionScore > 0 && convictionScore < minConvictionScore) {
+    return {
+      passed: false,
+      aiBias,
+      sniperTier,
+      signalDirection,
+      allowCounterTrendScalps,
+      isCounterTrendOverride: false,
+      code: 'NEUTRAL_BIAS_BLOCKED',
+      statusLabel: `AI Command Gate: BLOCKED (Conviction ${Math.round(convictionScore)} < ${minConvictionScore})`,
+      reason: `Gate #8 Blocked: Conviction score ${Math.round(convictionScore)}/100 is below minimum ${minConvictionScore} threshold`,
+    };
+  }
+
+  // Evaluate natural alignment
   if (aiBias === 'BEARISH') {
     if (signalDirection === 'SHORT') {
       return {
@@ -83,8 +211,8 @@ export function evaluateGate8DirectionalConfluence(params: {
         allowCounterTrendScalps,
         isCounterTrendOverride: false,
         code: 'ALIGNED',
-        statusLabel: 'AI Bias Gate: ALIGNED (SHORT = BEARISH)',
-        reason: 'Gate #8 Aligned: SHORT matches BEARISH AI Bias',
+        statusLabel: 'AI Command Gate: ALIGNED (SHORT = BEARISH)',
+        reason: 'Gate #8 Aligned: SHORT matches BEARISH AI Command Signal (>=75 conviction)',
       };
     }
 
@@ -97,7 +225,7 @@ export function evaluateGate8DirectionalConfluence(params: {
         allowCounterTrendScalps,
         isCounterTrendOverride: true,
         code: 'COUNTER_TREND_OVERRIDE',
-        statusLabel: 'AI Bias Gate: ALIGNED (COUNTER-TREND OVERRIDE · LONG)',
+        statusLabel: 'AI Command Gate: ALIGNED (COUNTER-TREND OVERRIDE · LONG)',
         reason: '[COUNTER-TREND OVERRIDE] LONG scalp permitted against BEARISH AI Bias',
       };
     }
@@ -110,8 +238,8 @@ export function evaluateGate8DirectionalConfluence(params: {
       allowCounterTrendScalps,
       isCounterTrendOverride: false,
       code: 'COUNTER_TREND_BLOCKED',
-      statusLabel: 'AI Bias Gate: BLOCKED (LONG vs BEARISH AI VIEW)',
-      reason: 'Gate #8 Blocked: AI Bias is BEARISH — LONG Entries Disabled',
+      statusLabel: 'AI Command Gate: BLOCKED (LONG vs BEARISH AI)',
+      reason: 'Gate #8 Blocked: BEARISH AI Command Signal — LONG Entries Disabled',
     };
   }
 
@@ -125,8 +253,8 @@ export function evaluateGate8DirectionalConfluence(params: {
         allowCounterTrendScalps,
         isCounterTrendOverride: false,
         code: 'ALIGNED',
-        statusLabel: 'AI Bias Gate: ALIGNED (LONG = BULLISH)',
-        reason: 'Gate #8 Aligned: LONG matches BULLISH AI Bias',
+        statusLabel: 'AI Command Gate: ALIGNED (LONG = BULLISH)',
+        reason: 'Gate #8 Aligned: LONG matches BULLISH AI Command Signal (>=75 conviction)',
       };
     }
 
@@ -139,7 +267,7 @@ export function evaluateGate8DirectionalConfluence(params: {
         allowCounterTrendScalps,
         isCounterTrendOverride: true,
         code: 'COUNTER_TREND_OVERRIDE',
-        statusLabel: 'AI Bias Gate: ALIGNED (COUNTER-TREND OVERRIDE · SHORT)',
+        statusLabel: 'AI Command Gate: ALIGNED (COUNTER-TREND OVERRIDE · SHORT)',
         reason: '[COUNTER-TREND OVERRIDE] SHORT scalp permitted against BULLISH AI Bias',
       };
     }
@@ -152,41 +280,12 @@ export function evaluateGate8DirectionalConfluence(params: {
       allowCounterTrendScalps,
       isCounterTrendOverride: false,
       code: 'COUNTER_TREND_BLOCKED',
-      statusLabel: 'AI Bias Gate: BLOCKED (SHORT vs BULLISH AI VIEW)',
-      reason: 'Gate #8 Blocked: AI Bias is BULLISH — SHORT Entries Disabled',
+      statusLabel: 'AI Command Gate: BLOCKED (SHORT vs BULLISH AI)',
+      reason: 'Gate #8 Blocked: BULLISH AI Command Signal — SHORT Entries Disabled',
     };
   }
 
-  // aiBias === 'NEUTRAL'
-  if (sniperTier === 'MICRO_15') {
-    return {
-      passed: true,
-      aiBias,
-      sniperTier,
-      signalDirection,
-      allowCounterTrendScalps,
-      isCounterTrendOverride: false,
-      code: 'ALIGNED',
-      statusLabel: 'AI Bias Gate: ALIGNED (NEUTRAL · $15 MICRO SCALP)',
-      reason: 'Gate #8 Aligned: NEUTRAL Range — $15 Micro Scalp Permitted',
-    };
-  }
-
-  // aiBias === 'NEUTRAL' && sniperTier === 'STANDARD_50'
-  if (allowCounterTrendScalps) {
-    return {
-      passed: true,
-      aiBias,
-      sniperTier,
-      signalDirection,
-      allowCounterTrendScalps,
-      isCounterTrendOverride: true,
-      code: 'COUNTER_TREND_OVERRIDE',
-      statusLabel: 'AI Bias Gate: ALIGNED (COUNTER-TREND OVERRIDE · $50 STD)',
-      reason: '[COUNTER-TREND OVERRIDE] $50 Standard scalp permitted in NEUTRAL session',
-    };
-  }
-
+  // aiBias === 'NEUTRAL' (No Trade or neutral range) -> BLOCKED strictly
   return {
     passed: false,
     aiBias,
@@ -195,7 +294,7 @@ export function evaluateGate8DirectionalConfluence(params: {
     allowCounterTrendScalps,
     isCounterTrendOverride: false,
     code: 'NEUTRAL_BIAS_BLOCKED',
-    statusLabel: 'AI Bias Gate: BLOCKED (NEUTRAL · $50 STD PAUSED)',
-    reason: 'Gate #8 Blocked: AI Bias is NEUTRAL — $50 Standard Waiting for Directional Bias',
+    statusLabel: 'AI Command Gate: BLOCKED (AI = NO TRADE / NEUTRAL)',
+    reason: 'Gate #8 Blocked: AI Command Signal is NEUTRAL / No Trade — perpetual auto-entry vetoed',
   };
 }

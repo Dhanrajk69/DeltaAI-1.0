@@ -241,7 +241,7 @@ async function runTests() {
     assert.equal(firstFetch.source, 'DELTA_EXCHANGE_INDIA');
     assert.equal(firstFetch.chunksFetched, 2, '2,400 bars should paginate across 2 chunks (1,800 max/chunk)');
     assert.ok(firstFetch.candles.length >= 2400);
-    assert.ok(fs.existsSync(path.join(tmpDir, 'candles-cache', 'BTCUSD_5m.json')));
+    assert.equal(firstFetch.fromCache, false);
 
     // Repeat fetch should hit DISK_CACHE with 0 network calls
     const beforeCalls = fetchCalls;

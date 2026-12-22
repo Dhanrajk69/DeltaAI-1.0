@@ -16,25 +16,25 @@ export const ConvictionGauge: React.FC<ConvictionGaugeProps> = ({
   const tier =
     clampedPct < 50
       ? {
-          barClass: 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.65)]',
-          textClass: 'text-rose-400',
-          borderClass: 'border-rose-500/35',
-          bgClass: 'bg-rose-950/50',
+          barClass: 'bg-[#F87171]',
+          textClass: 'text-[#F87171]',
+          borderClass: 'border-[#23324B]',
+          bgClass: 'bg-[#0E1626]',
           label: 'Low',
         }
       : clampedPct <= 80
       ? {
-          barClass: 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.6)]',
-          textClass: 'text-amber-300',
-          borderClass: 'border-amber-500/35',
-          bgClass: 'bg-amber-950/40',
+          barClass: 'bg-[#F59E0B]',
+          textClass: 'text-[#F59E0B]',
+          borderClass: 'border-[#23324B]',
+          bgClass: 'bg-[#0E1626]',
           label: 'Moderate',
         }
       : {
-          barClass: 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.65)]',
-          textClass: 'text-emerald-300',
-          borderClass: 'border-emerald-500/35',
-          bgClass: 'bg-emerald-950/45',
+          barClass: 'bg-[#10B981]',
+          textClass: 'text-[#10B981]',
+          borderClass: 'border-[#23324B]',
+          bgClass: 'bg-[#0E1626]',
           label: 'High',
         };
 
@@ -49,13 +49,13 @@ export const ConvictionGauge: React.FC<ConvictionGaugeProps> = ({
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={clampedPct}
-        className="w-16 sm:w-20 h-1.5 rounded-full bg-slate-800/90 overflow-hidden relative"
+        className="w-16 sm:w-20 h-1.5 rounded-full bg-[#060B14] overflow-hidden relative"
       >
         <motion.div
           initial={{ scaleX: 0 }}
           animate={{ scaleX: clampedPct / 100 }}
           transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
-          className={`h-full w-full origin-left rounded-full transition-[background-color,box-shadow] duration-500 ease-in-out ${tier.barClass}`}
+          className={`h-full w-full origin-left rounded-full transition-[background-color] duration-500 ease-in-out ${tier.barClass}`}
         />
       </div>
       <span

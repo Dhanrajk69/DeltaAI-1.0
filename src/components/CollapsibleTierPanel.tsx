@@ -33,7 +33,7 @@ export const CollapsibleTierPanel: React.FC<CollapsibleTierPanelProps> = ({
   icon,
   summary,
   headerActions,
-  accentClass = 'border-slate-800/80 hover:border-slate-700/90',
+  accentClass = 'border-[#23324B]',
   defaultExpandedWhenIdle = false,
   className = '',
   bodyClassName = '',
@@ -86,7 +86,7 @@ export const CollapsibleTierPanel: React.FC<CollapsibleTierPanelProps> = ({
   return (
     <section
       data-tier-panel={id}
-      className={`min-w-0 max-w-full rounded-2xl border bg-[#0b1220]/95 shadow-lg transition-colors ${accentClass} ${className}`}
+      className={`min-w-0 max-w-full rounded-lg border bg-[#141E30] transition-colors ${accentClass} ${className}`}
     >
       <div
         role="button"
@@ -101,31 +101,31 @@ export const CollapsibleTierPanel: React.FC<CollapsibleTierPanelProps> = ({
         }}
         className={`w-full flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5 cursor-pointer select-none transition-colors ${
           isOpen
-            ? 'border-b border-slate-800/80 bg-[#0f172a]/70 rounded-t-2xl'
-            : 'rounded-2xl hover:bg-slate-900/60'
+            ? 'border-b border-[#23324B] bg-[#0E1626] rounded-t-lg'
+            : 'rounded-lg'
         }`}
       >
         <div className="flex flex-wrap items-center gap-2.5 min-w-[220px] flex-1">
           {icon && (
-            <div className="shrink-0 w-7 h-7 rounded-lg bg-slate-900/90 border border-slate-800 flex items-center justify-center">
+            <div className="shrink-0 w-7 h-7 rounded-md bg-[#060B14] border border-[#23324B] flex items-center justify-center">
               {icon}
             </div>
           )}
           <div className="flex flex-wrap items-center gap-2 min-w-0">
-            <span className="text-[11px] font-black uppercase tracking-wider text-slate-200">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-[#E2E8F0]">
               {title}
             </span>
-            <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-900/90 border border-slate-700/70 text-slate-400">
+            <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-[#0E1626] border border-[#23324B] text-[#94A3B8]">
               {tierLabel}
             </span>
             {!isOpen && effectiveCompact && hasActiveLivePosition && layoutMode === 'AUTO' && (
-              <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300">
+              <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-[#1B283E] border border-[#23324B] text-[#F59E0B]">
                 Auto-Collapsed · Live Position
               </span>
             )}
           </div>
           {summary && (
-            <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-400 min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-[#94A3B8] min-w-0">
               {summary}
             </div>
           )}
@@ -139,10 +139,10 @@ export const CollapsibleTierPanel: React.FC<CollapsibleTierPanelProps> = ({
           <button
             type="button"
             onClick={() => setIsOpen((prev) => !prev)}
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[10px] font-bold uppercase tracking-wider transition-all ${
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[10px] font-bold uppercase tracking-wider transition-colors cursor-pointer ${
               isOpen
-                ? 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white hover:border-slate-500'
-                : 'bg-cyan-500/10 border-cyan-500/35 text-cyan-300 hover:bg-cyan-500/20'
+                ? 'bg-[#141E30] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0] hover:border-[#38BDF8]/50'
+                : 'bg-[#1B283E] border-[#38BDF8]/50 text-[#38BDF8] hover:bg-[#1B283E]/80'
             }`}
           >
             {isOpen ? (

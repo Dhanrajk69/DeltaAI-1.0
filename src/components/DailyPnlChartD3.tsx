@@ -6,6 +6,7 @@ import {
   buildSynchronized30DayPnlSeries,
   type CalendarTimezoneMode,
   type DailyPnlBucketPoint,
+  type InstrumentScopeFilter,
 } from '../utils/dailyPnlBucketing';
 
 export type DailyPnlPoint = DailyPnlBucketPoint;
@@ -20,6 +21,8 @@ interface DailyPnlChartD3Props {
   isLiveApiAuthenticated?: boolean;
   timezone?: CalendarTimezoneMode;
   historicalPnl?: any;
+  instrumentScope?: InstrumentScopeFilter;
+  symbolFilter?: string;
 }
 
 export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
@@ -32,6 +35,8 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
   isLiveApiAuthenticated = false,
   timezone = 'IST',
   historicalPnl,
+  instrumentScope = 'ALL',
+  symbolFilter = 'ALL',
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -64,6 +69,8 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
       days: 30,
       timezone,
       historicalPnl,
+      instrumentScope,
+      symbolFilter,
     });
   }, [
     portfolio,
@@ -74,11 +81,15 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
     isLiveApiAuthenticated,
     timezone,
     historicalPnl,
+    instrumentScope,
+    symbolFilter,
   ]);
 
   // 30-Day Institutional Summary Metrics (strictly reconciled to the 30 daily net buckets + live floating uPnL)
   const summary = useMemo(() => {
-    const activeDays = data.filter((d) => d.tradesCount > 0 || d.openPositionsCount > 0 || Math.abs(d.dailyPnl) > 0);
+    const activeDays = data.filter(
+      (d) => d.tradesCount > 0 || (d.isToday && (d.openPositionsCount > 0 || Math.abs(d.dailyPnl) > 0.005))
+    );
     const winDays = activeDays.filter((d) => d.dailyPnl > 0).length;
     const lossDays = activeDays.filter((d) => d.dailyPnl < 0).length;
     const totalActive = winDays + lossDays;
@@ -129,10 +140,10 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
       .attr('y1', '0%')
       .attr('x2', '0%')
       .attr('y2', '100%');
-    posGrad.append('stop').attr('offset', '0%').attr('stop-color', '#10b981').attr('stop-opacity', 0.95);
-    posGrad.append('stop').attr('offset', '100%').attr('stop-color', '#059669').attr('stop-opacity', 0.35);
+    posGrad.append('stop').attr('offset', '0%').attr('stop-color', '#10B981').attr('stop-opacity', 0.92);
+    posGrad.append('stop').attr('offset', '100%').attr('stop-color', '#064E3B').attr('stop-opacity', 0.5);
 
-    // Negative Bar Gradient (Rose)
+    // Negative Bar Gradient (Soft Coral)
     const negGrad = defs
       .append('linearGradient')
       .attr('id', 'd3-pnl-neg-grad')
@@ -140,10 +151,10 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
       .attr('y1', '0%')
       .attr('x2', '0%')
       .attr('y2', '100%');
-    negGrad.append('stop').attr('offset', '0%').attr('stop-color', '#e11d48').attr('stop-opacity', 0.35);
-    negGrad.append('stop').attr('offset', '100%').attr('stop-color', '#f43f5e').attr('stop-opacity', 0.95);
+    negGrad.append('stop').attr('offset', '0%').attr('stop-color', '#7F1D1D').attr('stop-opacity', 0.5);
+    negGrad.append('stop').attr('offset', '100%').attr('stop-color', '#F87171').attr('stop-opacity', 0.92);
 
-    // Cumulative Area Gradient (Cyan)
+    // Cumulative Area Gradient (Sky Cyan)
     const cumAreaGrad = defs
       .append('linearGradient')
       .attr('id', 'd3-cum-area-grad')
@@ -151,8 +162,8 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
       .attr('y1', '0%')
       .attr('x2', '0%')
       .attr('y2', '100%');
-    cumAreaGrad.append('stop').attr('offset', '0%').attr('stop-color', '#22d3ee').attr('stop-opacity', 0.28);
-    cumAreaGrad.append('stop').attr('offset', '100%').attr('stop-color', '#22d3ee').attr('stop-opacity', 0.0);
+    cumAreaGrad.append('stop').attr('offset', '0%').attr('stop-color', '#38BDF8').attr('stop-opacity', 0.22);
+    cumAreaGrad.append('stop').attr('offset', '100%').attr('stop-color', '#38BDF8').attr('stop-opacity', 0.0);
 
     const g = svg.append('g').attr('transform', `translate(${margin.left},${margin.top})`);
 
@@ -198,7 +209,7 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
       .attr('x2', innerWidth)
       .attr('y1', (d) => primaryYScale(d))
       .attr('y2', (d) => primaryYScale(d))
-      .attr('stroke', '#1e293b')
+      .attr('stroke', '#23324B')
       .attr('stroke-dasharray', '3,3')
       .attr('stroke-width', 1);
 
@@ -210,7 +221,7 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
         .attr('x2', innerWidth)
         .attr('y1', zeroY)
         .attr('y2', zeroY)
-        .attr('stroke', '#475569')
+        .attr('stroke', '#64748B')
         .attr('stroke-width', 1.2)
         .attr('stroke-dasharray', '4,2');
     }
@@ -233,9 +244,9 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
             ? 'url(#d3-pnl-pos-grad)'
             : d.dailyPnl < 0
             ? 'url(#d3-pnl-neg-grad)'
-            : '#475569'
+            : '#64748B'
         )
-        .attr('stroke', (d) => (d.dailyPnl > 0 ? '#10b981' : d.dailyPnl < 0 ? '#f43f5e' : '#64748b'))
+        .attr('stroke', (d) => (d.dailyPnl > 0 ? '#10B981' : d.dailyPnl < 0 ? '#F87171' : '#64748B'))
         .attr('stroke-width', 0.8);
     }
 
@@ -266,7 +277,7 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
       g.append('path')
         .datum(data)
         .attr('fill', 'none')
-        .attr('stroke', '#22d3ee')
+        .attr('stroke', '#38BDF8')
         .attr('stroke-width', 2.2)
         .attr('d', lineGenerator);
 
@@ -279,8 +290,8 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
         .attr('cx', (d) => (xScale(d.shortDate) || 0) + xScale.bandwidth() / 2)
         .attr('cy', (d) => activeCumScale(d.cumulativePnl))
         .attr('r', (_d, idx) => (idx === data.length - 1 ? 4 : 2.2))
-        .attr('fill', (_d, idx) => (idx === data.length - 1 ? '#22d3ee' : '#090d16'))
-        .attr('stroke', '#22d3ee')
+        .attr('fill', (_d, idx) => (idx === data.length - 1 ? '#38BDF8' : '#060B14'))
+        .attr('stroke', '#38BDF8')
         .attr('stroke-width', 1.6);
     }
 
@@ -293,11 +304,11 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
       .attr('transform', `translate(0,${innerHeight})`)
       .call(xAxis);
 
-    xAxisGroup.select('.domain').attr('stroke', '#334155');
-    xAxisGroup.selectAll('line').attr('stroke', '#334155');
+    xAxisGroup.select('.domain').attr('stroke', '#23324B');
+    xAxisGroup.selectAll('line').attr('stroke', '#23324B');
     xAxisGroup
       .selectAll('text')
-      .attr('fill', '#94a3b8')
+      .attr('fill', '#94A3B8')
       .attr('font-size', '10px')
       .attr('font-family', 'JetBrains Mono, monospace');
 
@@ -316,7 +327,7 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
     leftAxisGroup.selectAll('line').remove();
     leftAxisGroup
       .selectAll('text')
-      .attr('fill', '#94a3b8')
+      .attr('fill', '#94A3B8')
       .attr('font-size', '10px')
       .attr('font-family', 'JetBrains Mono, monospace');
 
@@ -328,7 +339,7 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
       rightAxisGroup.selectAll('line').remove();
       rightAxisGroup
         .selectAll('text')
-        .attr('fill', '#22d3ee')
+        .attr('fill', '#38BDF8')
         .attr('font-size', '10px')
         .attr('font-family', 'JetBrains Mono, monospace');
     }
@@ -338,7 +349,7 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
       .append('line')
       .attr('y1', 0)
       .attr('y2', innerHeight)
-      .attr('stroke', '#94a3b8')
+      .attr('stroke', '#94A3B8')
       .attr('stroke-width', 1)
       .attr('stroke-dasharray', '3,3')
       .style('opacity', 0)
@@ -372,21 +383,21 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
   return (
     <div className="panel-delta p-4 space-y-3.5">
       {/* Header Row */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-[#23324B]">
         <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-emerald-950/70 border border-emerald-700/70 flex items-center justify-center shrink-0">
-            <BarChart3 className="w-4 h-4 text-emerald-400" />
+          <div className="w-9 h-9 rounded-md bg-[#0E1626] border border-[#23324B] flex items-center justify-center shrink-0">
+            <BarChart3 className="w-4 h-4 text-[#10B981]" />
           </div>
           <div>
             <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="panel-delta-title text-white">
-                30-Day Daily P&L Performance & Cumulative Curve
+              <h2 className="panel-delta-title text-[#E2E8F0]">
+                30-Day Daily P&amp;L Performance &amp; Cumulative Curve
               </h2>
               <span className="badge-delta badge-delta-armed font-mono-numbers">
                 D3 QUANT TELEMETRY
               </span>
             </div>
-            <p className="text-[11px] text-slate-400 mt-0.5">
+            <p className="text-[11px] text-[#94A3B8] mt-0.5">
               Daily realised + floating net PnL distribution (bars) overlaid with 30-day compounding equity trajectory
             </p>
           </div>
@@ -394,7 +405,7 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
 
         {/* Mode Switcher */}
         <div className="flex items-center gap-1.5 self-start lg:self-center">
-          <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg">
+          <div className="flex items-center gap-1 p-1 bg-[#060B14] border border-[#23324B] rounded-md">
             <button
               onClick={() => setChartMode('COMBINED')}
               className={`btn-delta-sm ${
@@ -431,15 +442,15 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
 
       {/* 30-Day Analytics Summary Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 font-mono-numbers">
-        <div className="p-2.5 bg-slate-950/90 border border-slate-800/80 rounded">
-          <span className="text-[10px] text-slate-400 uppercase block">30D Cumulative Net PnL</span>
+        <div className="p-2.5 bg-[#060B14] border border-[#23324B] rounded-md">
+          <span className="text-[10px] text-[#94A3B8] uppercase block">30D Cumulative Net PnL</span>
           <span
             className={`text-sm font-bold mt-0.5 block ${
               (summary.totalNetPnl || 0) > 0
-                ? 'text-emerald-400'
+                ? 'text-[#10B981]'
                 : (summary.totalNetPnl || 0) < 0
-                ? 'text-rose-400'
-                : 'text-slate-300'
+                ? 'text-[#F87171]'
+                : 'text-[#E2E8F0]'
             }`}
           >
             {(summary.totalNetPnl || 0) > 0 ? '+' : (summary.totalNetPnl || 0) < 0 ? '-' : ''}
@@ -448,23 +459,23 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
           </span>
         </div>
 
-        <div className="p-2.5 bg-slate-950/90 border border-slate-800/80 rounded">
-          <span className="text-[10px] text-slate-400 uppercase block">Profitable Days</span>
-          <span className="text-sm font-bold text-white mt-0.5 block">
+        <div className="p-2.5 bg-[#060B14] border border-[#23324B] rounded-md">
+          <span className="text-[10px] text-[#94A3B8] uppercase block">Profitable Days</span>
+          <span className="text-sm font-bold text-[#E2E8F0] mt-0.5 block">
             {summary.winDays}W / {summary.lossDays}L{' '}
-            <span className="text-xs text-emerald-400">({summary.winDayRate}%)</span>
+            <span className="text-xs text-[#10B981]">({summary.winDayRate}%)</span>
           </span>
         </div>
 
-        <div className="p-2.5 bg-slate-950/90 border border-slate-800/80 rounded">
-          <span className="text-[10px] text-slate-400 uppercase block">Best Session ({summary.bestDay?.shortDate})</span>
+        <div className="p-2.5 bg-[#060B14] border border-[#23324B] rounded-md">
+          <span className="text-[10px] text-[#94A3B8] uppercase block">Best Session ({summary.bestDay?.shortDate})</span>
           <span
             className={`text-sm font-bold mt-0.5 block ${
               (summary.bestDay?.dailyPnl || 0) > 0
-                ? 'text-emerald-400'
+                ? 'text-[#10B981]'
                 : (summary.bestDay?.dailyPnl || 0) < 0
-                ? 'text-rose-400'
-                : 'text-slate-300'
+                ? 'text-[#F87171]'
+                : 'text-[#E2E8F0]'
             }`}
           >
             {(summary.bestDay?.dailyPnl || 0) > 0 ? '+' : (summary.bestDay?.dailyPnl || 0) < 0 ? '-' : ''}
@@ -473,15 +484,15 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
           </span>
         </div>
 
-        <div className="p-2.5 bg-slate-950/90 border border-slate-800/80 rounded">
-          <span className="text-[10px] text-slate-400 uppercase block">Max Daily Drawdown ({summary.worstDay?.shortDate})</span>
+        <div className="p-2.5 bg-[#060B14] border border-[#23324B] rounded-md">
+          <span className="text-[10px] text-[#94A3B8] uppercase block">Max Daily Drawdown ({summary.worstDay?.shortDate})</span>
           <span
             className={`text-sm font-bold mt-0.5 block ${
               (summary.worstDay?.dailyPnl || 0) > 0
-                ? 'text-emerald-400'
+                ? 'text-[#10B981]'
                 : (summary.worstDay?.dailyPnl || 0) < 0
-                ? 'text-rose-400'
-                : 'text-slate-300'
+                ? 'text-[#F87171]'
+                : 'text-[#E2E8F0]'
             }`}
           >
             {(summary.worstDay?.dailyPnl || 0) > 0 ? '+' : (summary.worstDay?.dailyPnl || 0) < 0 ? '-' : ''}
@@ -490,17 +501,17 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
           </span>
         </div>
 
-        <div className="p-2.5 bg-slate-950/90 border border-slate-800/80 rounded col-span-2 sm:col-span-1">
-          <span className="text-[10px] text-slate-400 uppercase block">Profit Factor · Avg Active Day</span>
-          <span className="text-sm font-bold text-slate-200 mt-0.5 block">
+        <div className="p-2.5 bg-[#060B14] border border-[#23324B] rounded-md col-span-2 sm:col-span-1">
+          <span className="text-[10px] text-[#94A3B8] uppercase block">Profit Factor · Avg Active Day</span>
+          <span className="text-sm font-bold text-[#E2E8F0] mt-0.5 block">
             {summary.profitFactor >= 99 ? 'MAX' : `${summary.profitFactor}x`} ·{' '}
             <span
               className={
                 summary.avgDailyPnl > 0
-                  ? 'text-emerald-400'
+                  ? 'text-[#10B981]'
                   : summary.avgDailyPnl < 0
-                  ? 'text-rose-400'
-                  : 'text-slate-300'
+                  ? 'text-[#F87171]'
+                  : 'text-[#E2E8F0]'
               }
             >
               {summary.avgDailyPnl > 0 ? '+' : summary.avgDailyPnl < 0 ? '-' : ''}
@@ -516,28 +527,28 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
 
       {/* Interactive Hover Inspection HUD Bar */}
       {activePoint && (
-        <div className="px-3 py-2 bg-[#060a12] border border-slate-800 rounded flex flex-wrap items-center justify-between gap-2 text-xs font-mono-numbers">
+        <div className="px-3 py-2 bg-[#060B14] border border-[#23324B] rounded-md flex flex-wrap items-center justify-between gap-2 text-xs font-mono-numbers">
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="inline-flex items-center gap-1 text-slate-300 font-semibold">
-              <Calendar className="w-3.5 h-3.5 text-cyan-400" />
+            <span className="inline-flex items-center gap-1 text-[#E2E8F0] font-semibold">
+              <Calendar className="w-3.5 h-3.5 text-[#38BDF8]" />
               <span>{activePoint.dateStr}</span>
-              <span className="text-[10px] text-slate-500">({timezone})</span>
+              <span className="text-[10px] text-[#64748B]">({timezone})</span>
               {activePoint.isToday ? (
                 <span className="badge-delta badge-delta-live">TODAY LIVE</span>
               ) : (
                 <span className="badge-delta badge-delta-armed">REALIZED</span>
               )}
             </span>
-            <span className="text-slate-600">|</span>
+            <span className="text-[#23324B]">|</span>
             <span>
               {activePoint.isToday ? 'Net PnL:' : 'Realized PnL:'}{' '}
               <strong
                 className={
                   activePoint.dailyPnl > 0
-                    ? 'text-emerald-400'
+                    ? 'text-[#10B981]'
                     : activePoint.dailyPnl < 0
-                    ? 'text-rose-400'
-                    : 'text-slate-300'
+                    ? 'text-[#F87171]'
+                    : 'text-[#E2E8F0]'
                 }
               >
                 {activePoint.dailyPnl > 0 ? '+' : activePoint.dailyPnl < 0 ? '-' : ''}
@@ -552,16 +563,16 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
             </span>
             {activePoint.isToday && (activePoint.openPositionsCount > 0 || Math.abs(activePoint.unrealizedPnl) > 0) && (
               <>
-                <span className="text-slate-600">|</span>
-                <span className="text-[11px] text-amber-300">
+                <span className="text-[#23324B]">|</span>
+                <span className="text-[11px] text-[#F59E0B]">
                   Floating:{' '}
                   <strong
                     className={
                       activePoint.unrealizedPnl > 0
-                        ? 'text-emerald-400'
+                        ? 'text-[#10B981]'
                         : activePoint.unrealizedPnl < 0
-                        ? 'text-rose-400'
-                        : 'text-slate-300'
+                        ? 'text-[#F87171]'
+                        : 'text-[#E2E8F0]'
                     }
                   >
                     {activePoint.openPositionsCount}P {activePoint.unrealizedPnl > 0 ? '+' : activePoint.unrealizedPnl < 0 ? '-' : ''}
@@ -574,16 +585,16 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
                 </span>
               </>
             )}
-            <span className="text-slate-600">|</span>
+            <span className="text-[#23324B]">|</span>
             <span>
               30D Cumulative:{' '}
               <strong
                 className={
                   activePoint.cumulativePnl > 0
-                    ? 'text-emerald-400'
+                    ? 'text-[#10B981]'
                     : activePoint.cumulativePnl < 0
-                    ? 'text-rose-400'
-                    : 'text-slate-300'
+                    ? 'text-[#F87171]'
+                    : 'text-[#E2E8F0]'
                 }
               >
                 {activePoint.cumulativePnl > 0 ? '+' : activePoint.cumulativePnl < 0 ? '-' : ''}
@@ -596,15 +607,15 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
             </span>
           </div>
 
-          <div className="flex items-center gap-3 text-[11px] text-slate-400">
+          <div className="flex items-center gap-3 text-[11px] text-[#94A3B8]">
             <span className="flex items-center gap-1">
-              <Activity className="w-3 h-3 text-emerald-400" />
+              <Activity className="w-3 h-3 text-[#10B981]" />
               <span>
                 {activePoint.tradesCount} Fills ({activePoint.wins}W/{activePoint.losses}L · {activePoint.winRate}% WR)
               </span>
             </span>
-            <span className="hidden md:flex items-center gap-1 text-slate-300">
-              <Award className="w-3 h-3 text-amber-400" />
+            <span className="hidden md:flex items-center gap-1 text-[#E2E8F0]">
+              <Award className="w-3 h-3 text-[#F59E0B]" />
               <span>Lead: {activePoint.topStrategy}</span>
             </span>
           </div>
@@ -622,22 +633,22 @@ export const DailyPnlChartD3: React.FC<DailyPnlChartD3Props> = ({
       </div>
 
       {/* Legend Footer */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-400 border-t border-slate-800/60">
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-[#94A3B8] border-t border-[#23324B]">
         <div className="flex items-center gap-4">
           <span className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-xs bg-emerald-500 inline-block" />
+            <span className="w-2.5 h-2.5 rounded-xs bg-[#10B981] inline-block" />
             <span>Profitable Session</span>
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-xs bg-rose-500 inline-block" />
+            <span className="w-2.5 h-2.5 rounded-xs bg-[#F87171] inline-block" />
             <span>Drawdown Session</span>
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="w-3 h-0.5 bg-cyan-400 inline-block" />
-            <span className="text-cyan-300">Cumulative 30D Equity Curve (Right Axis)</span>
+            <span className="w-3 h-0.5 bg-[#38BDF8] inline-block" />
+            <span className="text-[#38BDF8]">Cumulative 30D Equity Curve (Right Axis)</span>
           </span>
         </div>
-        <span className="font-mono-numbers text-[10px] text-slate-500">
+        <span className="font-mono-numbers text-[10px] text-[#64748B]">
           Hover over any session bar to inspect granular execution metrics
         </span>
       </div>

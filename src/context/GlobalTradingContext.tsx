@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useMemo, useCallback, useRef, useEffect } from 'react';
 import { getStoredDeltaCredentials } from '../services/deltaExchangeService';
+import { normalizeContractSymbol } from '../utils/positionMatcher';
 import {
   PAIR_SPECS,
   SUPPORTED_PERP_PAIRS,
@@ -33,6 +34,10 @@ import {
   announceOptionsDeltaRoll,
   announceTestVoice,
 } from '../utils/voiceAlert';
+import {
+  loadLadderManagementConfig,
+  saveLadderManagementConfig,
+} from '../utils/ladderManagementConfig';
 import type {
   MarketRegimeState,
   RangeThetaOptionsRecommendation,
@@ -77,6 +82,10 @@ export interface LockedLadderState {
   symbol: string;
   side: 'LONG' | 'SHORT';
   entryPrice: number;
+  /** Immutable Initial Stop Loss captured at entry (NEVER overwritten when lockedStopLoss trails) */
+  initialStopLoss?: number;
+  /** Immutable Initial 1R risk distance = |entryPrice - initialStopLoss| */
+  initialRiskDistance?: number;
   highestStepReached: LadderStepLevel;
   lockedStopLoss: number;
   confirmedStopLoss?: number;
@@ -87,6 +96,8 @@ export interface UpdateLockedLadderParams {
   symbol: string;
   side: 'LONG' | 'SHORT';
   entryPrice: number;
+  initialStopLoss?: number;
+  initialRiskDistance?: number;
   newlyReachedStep: LadderStepLevel;
   candidateStopLoss: number;
 }
@@ -102,9 +113,7 @@ export interface ModifySlOptions {
 const LOCKED_LADDER_STORAGE_KEY = 'deltaai_locked_ladder_state_v1';
 
 export function normalizeLadderSymbol(symbol: string): string {
-  const clean = String(symbol || 'BTCUSD').trim().toUpperCase();
-  if (clean.startsWith('C-') || clean.startsWith('P-')) return clean;
-  return clean.replace(/USDT$/, 'USD');
+  return normalizeContractSymbol(symbol || 'BTCUSD') || 'BTCUSD';
 }
 
 export function getDeltaTickSize(symbol?: string, referencePrice?: number): number {
@@ -158,12 +167,24 @@ function loadLockedLadderMap(): Record<string, LockedLadderState> {
           ? roundToDeltaTickSize(Number(item.confirmedStopLoss), sym)
           : undefined;
       const entry = Number(item.entryPrice);
+      const parsedInitialSl =
+        Number.isFinite(Number(item.initialStopLoss)) && Number(item.initialStopLoss) > 0
+          ? roundToDeltaTickSize(Number(item.initialStopLoss), sym)
+          : undefined;
+      const parsedInitialRisk =
+        Number.isFinite(Number(item.initialRiskDistance)) && Number(item.initialRiskDistance) > 0
+          ? Number(item.initialRiskDistance)
+          : parsedInitialSl && Number.isFinite(entry) && entry > 0
+          ? Math.abs(entry - parsedInitialSl)
+          : undefined;
       if (Number.isFinite(sl) && sl > 0 && Number.isFinite(entry) && entry > 0) {
         valid[k] = {
           positionKey: String(item.positionKey || k),
           symbol: sym,
           side: item.side === 'SHORT' ? 'SHORT' : 'LONG',
           entryPrice: entry,
+          initialStopLoss: parsedInitialSl,
+          initialRiskDistance: parsedInitialRisk,
           highestStepReached: step,
           lockedStopLoss: sl,
           confirmedStopLoss: confirmed,
@@ -265,24 +286,78 @@ export interface GlobalTradingContextType {
   // Per-pair Auto-Pilot state map (single source of truth; no global autoPilotArmed)
   autoPilotByPair: Record<string, boolean>;
   toggleAutoPilotForPair: (pair: string, armed: boolean) => Promise<boolean>;
+  autoPilotArmBlockReason: string | null;
+  clearAutoPilotArmBlockReason: () => void;
+
+  // 1-Hour Candle Close Auto-Re-Arm Scheduler state & Risk Settings toggle
+  autoRearm1hEnabled: boolean;
+  setAutoRearm1hEnabled: (enabled: boolean) => Promise<boolean>;
+  engineRearmState: {
+    autoPilotArmed: boolean;
+    disarmReason: 'CONSECUTIVE_STOPOUTS' | 'DAILY_DRAWDOWN_LIMIT' | 'API_ERROR' | 'MANUAL' | null;
+    consecutiveStopouts: number;
+    autoRearm1hEnabled: boolean;
+    nextRearmUtcMs: number | null;
+    nextRearmUtcLabel: string | null;
+    nextRearmIstLabel: string | null;
+    badgeLabel: string | null;
+    isWaitingFor1HClose: boolean;
+    recoveryRiskCapActive: boolean;
+    recoveryMaxRiskPct: number;
+    dailyLossPct: number;
+  } | null;
 
   // Configurable Auto-Hedge Shield drawdown trigger threshold (default -0.35R)
   autoHedgeTriggerR: number;
   setAutoHedgeTriggerR: (triggerR: number) => Promise<boolean>;
 
+  // Configurable Trailing Stop Offset % synchronized with the Profit Ladder (0 = Off, 0.10–5.00%)
+  trailingStopOffsetPct: number;
+  setTrailingStopOffsetPct: (offsetPct: number) => Promise<boolean>;
+
   // News/Macro Blackout Guard (pause new Auto-Pilot entries ±15m around HIGH IMPACT FOMC/CPI/MACRO events)
   newsMacroBlackoutGuard: boolean;
   setNewsMacroBlackoutGuard: (enabled: boolean) => Promise<boolean>;
 
-  // Entry Order Type ('maker_limit' post-only pullback default vs 'market_immediate') persisted in config.json
+  // Entry Order Type ('market_immediate' default for 7/7 Grade A/A+ setups vs 'maker_limit') persisted in config.json
   entryOrderType: 'maker_limit' | 'market_immediate';
   setEntryOrderType: (mode: 'maker_limit' | 'market_immediate') => Promise<boolean>;
 
   // Per-pair 30-minute Post-SL Cooldown timestamps (canonicalPair -> last SL hit timestamp ms)
   postSlCooldownByPair: Record<string, number>;
 
-  // Latest headless server engine gate telemetry (1H EMA-20, 5m Vol ratio, ADX(14), Camarilla switch, cooldown)
+  // Latest headless server engine gate telemetry & live diagnostic status
   serverGateEvaluation: any | null;
+  serverAutoDiagnostic: {
+    state: 'READY' | 'EXECUTING' | 'SKIPPED' | 'MANAGING' | 'STANDBY';
+    label: string;
+    reason: string;
+    primaryBlocker?: string;
+    passedCount?: number;
+    requiredCount?: number;
+    strategyMode?: string;
+    nextCandleCloseUtc?: string;
+    nextCandleCloseTs?: number;
+    symbol?: string;
+    updatedAt: number;
+  } | null;
+  serverPairDiagnostics: Record<string, {
+    symbol: string;
+    state: 'READY' | 'EXECUTING' | 'SKIPPED' | 'MANAGING' | 'STANDBY';
+    label: string;
+    reason: string;
+    primaryBlocker: string;
+    passedCount?: number;
+    requiredCount?: number;
+    strategyMode?: string;
+    nextCandleCloseUtc?: string;
+    nextCandleCloseTs?: number;
+    updatedAt: number;
+  }>;
+  serverLastExecution: any | null;
+  serverAutoAuditLogs: any[];
+  serverTradingMode: 'LIVE' | 'PAPER';
+  serverProfitLadderState: any | null;
   cprWidth5m: number;
   cprWidth4h: number;
 
@@ -292,11 +367,15 @@ export interface GlobalTradingContextType {
   routeToOptionsLab: (recommendation: RangeThetaOptionsRecommendation) => void;
   clearPendingOptionsLabRoute: () => void;
 
-  // Options Lab 0.50 Delta Automated Rolling Controls (persisted in ~/.deltaai-data/config.json)
+  // Options Lab 0.50 Delta Automated Rolling & Optional Auto-Theta (ADX < 18) Controls
   optionsAutoRollArmed: boolean;
   setOptionsAutoRollArmed: (armed: boolean) => Promise<boolean>;
+  autoThetaOptionsEnabled: boolean;
+  setAutoThetaOptionsEnabled: (enabled: boolean) => Promise<boolean>;
   optionsDeltaRollThreshold: number;
   setOptionsDeltaRollThreshold: (threshold: number) => Promise<boolean>;
+  optionsProfitTargetPct: number;
+  setOptionsProfitTargetPct: (pct: number) => Promise<boolean>;
   optionsRollCountByGroup: Record<string, number>;
 
   // Risk- & Margin-Governed Capital Allocation Mode ('risk_margin' default) + Per-Pair Fixed Lots Map
@@ -320,13 +399,22 @@ export const DEFAULT_AUTO_PILOT_BY_PAIR: Record<string, boolean> = {
   PAXGUSD: false,
 };
 
-export const AUTO_HEDGE_TRIGGER_PRESETS: readonly number[] = [-0.25, -0.35, -0.50, -0.65];
+export const AUTO_HEDGE_TRIGGER_PRESETS: readonly number[] = [-0.25, -0.35, -0.50, -0.65, -0.80];
 
 export function clampAutoHedgeTriggerR(raw: unknown): number {
   const num = Number(raw);
   if (!Number.isFinite(num)) return -0.35;
   const neg = num > 0 ? -num : num;
   return +Math.max(-0.95, Math.min(-0.1, neg)).toFixed(2);
+}
+
+export const TRAILING_STOP_OFFSET_PRESETS: readonly number[] = [0, 0.25, 0.5, 1.0, 1.5];
+
+export function clampTrailingStopOffsetPct(raw: unknown): number {
+  if (raw === null || raw === undefined || raw === '') return 0;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return +Math.max(0.1, Math.min(5.0, num)).toFixed(2);
 }
 
 /**
@@ -372,7 +460,9 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const lastAutoPilotToggleTsRef = useRef<number>(0);
   const lastHedgeTriggerUpdateTsRef = useRef<number>(0);
+  const lastTrailingOffsetUpdateTsRef = useRef<number>(0);
   const lastBlackoutGuardUpdateTsRef = useRef<number>(0);
+  const lastAutoRearm1hUpdateTsRef = useRef<number>(0);
   const lastEntryOrderTypeUpdateTsRef = useRef<number>(0);
   const lastOptionsAutoRollUpdateTsRef = useRef<number>(0);
 
@@ -434,6 +524,18 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     return -0.35;
   });
 
+  const [trailingStopOffsetPct, setTrailingStopOffsetPctState] = useState<number>(() => {
+    if (typeof window === 'undefined') return 0;
+    try {
+      const raw = localStorage.getItem('deltaai_trailing_stop_offset_pct');
+      if (raw !== null && raw !== '') {
+        return clampTrailingStopOffsetPct(raw);
+      }
+      return clampTrailingStopOffsetPct(loadLadderManagementConfig().trailingStopOffsetPct);
+    } catch {}
+    return 0;
+  });
+
   const [newsMacroBlackoutGuard, setNewsMacroBlackoutGuardState] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
@@ -443,19 +545,79 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   });
 
-  const [entryOrderType, setEntryOrderTypeState] = useState<'maker_limit' | 'market_immediate'>(() => {
-    if (typeof window === 'undefined') return 'maker_limit';
+  const [autoRearm1hEnabled, setAutoRearm1hEnabledState] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
     try {
-      return localStorage.getItem('deltaai_entry_order_type') === 'market_immediate'
-        ? 'market_immediate'
-        : 'maker_limit';
+      const raw = localStorage.getItem('deltaai_auto_rearm_1h_enabled');
+      return raw === null ? true : raw !== 'false';
     } catch {
-      return 'maker_limit';
+      return true;
+    }
+  });
+
+  const [autoPilotArmBlockReason, setAutoPilotArmBlockReason] = useState<string | null>(null);
+  const clearAutoPilotArmBlockReason = useCallback(() => {
+    setAutoPilotArmBlockReason(null);
+  }, []);
+
+  const [engineRearmState, setEngineRearmState] = useState<{
+    autoPilotArmed: boolean;
+    disarmReason: 'CONSECUTIVE_STOPOUTS' | 'DAILY_DRAWDOWN_LIMIT' | 'API_ERROR' | 'MANUAL' | null;
+    consecutiveStopouts: number;
+    autoRearm1hEnabled: boolean;
+    nextRearmUtcMs: number | null;
+    nextRearmUtcLabel: string | null;
+    nextRearmIstLabel: string | null;
+    badgeLabel: string | null;
+    isWaitingFor1HClose: boolean;
+    recoveryRiskCapActive: boolean;
+    recoveryMaxRiskPct: number;
+    dailyLossPct: number;
+  } | null>(null);
+
+  const [entryOrderType, setEntryOrderTypeState] = useState<'maker_limit' | 'market_immediate'>(() => {
+    if (typeof window === 'undefined') return 'market_immediate';
+    try {
+      return localStorage.getItem('deltaai_entry_order_type') === 'maker_limit'
+        ? 'maker_limit'
+        : 'market_immediate';
+    } catch {
+      return 'market_immediate';
     }
   });
 
   const [postSlCooldownByPair, setPostSlCooldownByPair] = useState<Record<string, number>>({});
   const [serverGateEvaluation, setServerGateEvaluation] = useState<any | null>(null);
+  const [serverAutoDiagnostic, setServerAutoDiagnostic] = useState<{
+    state: 'READY' | 'EXECUTING' | 'SKIPPED' | 'MANAGING' | 'STANDBY';
+    label: string;
+    reason: string;
+    primaryBlocker?: string;
+    passedCount?: number;
+    requiredCount?: number;
+    strategyMode?: string;
+    nextCandleCloseUtc?: string;
+    nextCandleCloseTs?: number;
+    symbol?: string;
+    updatedAt: number;
+  } | null>(null);
+  const [serverPairDiagnostics, setServerPairDiagnostics] = useState<Record<string, {
+    symbol: string;
+    state: 'READY' | 'EXECUTING' | 'SKIPPED' | 'MANAGING' | 'STANDBY';
+    label: string;
+    reason: string;
+    primaryBlocker: string;
+    passedCount?: number;
+    requiredCount?: number;
+    strategyMode?: string;
+    nextCandleCloseUtc?: string;
+    nextCandleCloseTs?: number;
+    updatedAt: number;
+  }>>({});
+  const [serverLastExecution, setServerLastExecution] = useState<any | null>(null);
+  const [serverAutoAuditLogs, setServerAutoAuditLogs] = useState<any[]>([]);
+  const [serverTradingMode, setServerTradingMode] = useState<'LIVE' | 'PAPER'>('LIVE');
+  const [serverProfitLadderState, setServerProfitLadderState] = useState<any | null>(null);
   const [pendingOptionsLabRoute, setPendingOptionsLabRoute] =
     useState<RangeThetaOptionsRecommendation | null>(null);
 
@@ -469,6 +631,15 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   });
 
+  const [autoThetaOptionsEnabled, setAutoThetaOptionsEnabledState] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return localStorage.getItem('deltaai_auto_theta_options_enabled') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
   const [optionsDeltaRollThreshold, setOptionsDeltaRollThresholdState] = useState<number>(() => {
     if (typeof window === 'undefined') return 0.5;
     try {
@@ -476,6 +647,15 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       if (Number.isFinite(raw) && raw >= 0.25 && raw <= 0.85) return +raw.toFixed(2);
     } catch {}
     return 0.5;
+  });
+
+  const [optionsProfitTargetPct, setOptionsProfitTargetPctState] = useState<number>(() => {
+    if (typeof window === 'undefined') return 50;
+    try {
+      const raw = Number(localStorage.getItem('deltaai_options_profit_target_pct'));
+      if (Number.isFinite(raw) && raw >= 10 && raw <= 100) return Math.round(raw);
+    } catch {}
+    return 50;
   });
 
   const [optionsRollCountByGroup, setOptionsRollCountByGroup] = useState<Record<string, number>>({});
@@ -519,15 +699,62 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
   const [serverEngineArmedPairs, setServerEngineArmedPairs] = useState<string[]>([]);
 
   useEffect(() => {
-    fetch('/api/autopilot/state', { cache: 'no-store' })
+    const buildRearmSnapshot = (es: any, rs?: any) => {
+      if (!es || typeof es !== 'object') return null;
+      const nextMs = typeof es.nextRearmUtcMs === 'number' && es.nextRearmUtcMs > 0 ? es.nextRearmUtcMs : null;
+      const badgeLabel =
+        rs?.badgeLabel ||
+        (es.nextRearmUtcLabel && es.nextRearmIstLabel
+          ? `AUTO-RE-ARM AT ${es.nextRearmUtcLabel} (${es.nextRearmIstLabel})`
+          : null);
+      const isWaiting =
+        typeof rs?.isWaitingFor1HClose === 'boolean'
+          ? rs.isWaitingFor1HClose
+          : Boolean(
+              es.autoRearm1hEnabled &&
+                !es.autoPilotArmed &&
+                es.disarmReason === 'CONSECUTIVE_STOPOUTS' &&
+                nextMs &&
+                nextMs > Date.now()
+            );
+      return {
+        autoPilotArmed: Boolean(es.autoPilotArmed),
+        disarmReason: es.disarmReason || null,
+        consecutiveStopouts: Number(es.consecutiveStopouts || 0),
+        autoRearm1hEnabled: typeof es.autoRearm1hEnabled === 'boolean' ? es.autoRearm1hEnabled : true,
+        nextRearmUtcMs: nextMs,
+        nextRearmUtcLabel: es.nextRearmUtcLabel || null,
+        nextRearmIstLabel: es.nextRearmIstLabel || null,
+        badgeLabel: isWaiting ? badgeLabel : null,
+        isWaitingFor1HClose: isWaiting,
+        recoveryRiskCapActive: Boolean(es.recoveryRiskCapActive),
+        recoveryMaxRiskPct: Number(es.recoveryMaxRiskPct || 0.5),
+        dailyLossPct: Number(es.dailyLossPct || 0),
+      };
+    };
+
+    fetch('/api/auto-engine/state', { cache: 'no-store' })
       .then((res) => res.json())
       .then((data) => {
         if (data?.success && data?.autoPilotByPair) {
-          if (Date.now() - lastAutoPilotToggleTsRef.current < 2500) return;
+          if (Date.now() - lastAutoPilotToggleTsRef.current < 3000) return;
           const normalized = normalizeAutoPilotMap(data.autoPilotByPair);
           setAutoPilotByPair(normalized);
           try {
             localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(normalized));
+          } catch {}
+        }
+        if (data?.engineState && Date.now() - lastAutoPilotToggleTsRef.current >= 3000) {
+          const snap = buildRearmSnapshot(data.engineState, data.rearmSchedule);
+          if (snap) setEngineRearmState(snap);
+        }
+        if (
+          typeof data?.autoRearm1hEnabled === 'boolean' &&
+          Date.now() - lastAutoRearm1hUpdateTsRef.current >= 3000
+        ) {
+          setAutoRearm1hEnabledState(data.autoRearm1hEnabled);
+          try {
+            localStorage.setItem('deltaai_auto_rearm_1h_enabled', String(data.autoRearm1hEnabled));
           } catch {}
         }
       })
@@ -539,12 +766,60 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
         const res = await fetch(`/api/server-auto-engine/status?_t=${Date.now()}`, { cache: 'no-store' });
         if (!res.ok || !mounted) return;
         const data = await res.json();
-        const tick = Number(data?.lastEngineTickAt || data?.lastCheckMs || 0);
+        const statusObj = data?.status || data;
+        const tick = Number(statusObj?.lastEngineTickAt || statusObj?.lastCheckMs || 0);
         if (tick > 0) setLastEngineTickAt(tick);
-        if (typeof data?.headlessActive === 'boolean') setHeadlessEngineActive(data.headlessActive);
-        if (Array.isArray(data?.armedPairs)) setServerEngineArmedPairs(data.armedPairs);
-        if (data?.lastGateEvaluation && typeof data.lastGateEvaluation === 'object') {
-          setServerGateEvaluation(data.lastGateEvaluation);
+        if (typeof statusObj?.headlessActive === 'boolean') setHeadlessEngineActive(statusObj.headlessActive);
+        const withinTogglePause = Date.now() - lastAutoPilotToggleTsRef.current < 3000;
+        if (!withinTogglePause) {
+          if (Array.isArray(statusObj?.armedPairs)) setServerEngineArmedPairs(statusObj.armedPairs);
+          if (statusObj?.autoPilotByPair && typeof statusObj.autoPilotByPair === 'object') {
+            const normalized = normalizeAutoPilotMap(statusObj.autoPilotByPair);
+            setAutoPilotByPair(normalized);
+            try {
+              localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(normalized));
+            } catch {}
+          }
+          const diag = statusObj?.diagnosticStatus || data?.diagnosticStatus;
+          if (diag && typeof diag === 'object' && diag.label) {
+            setServerAutoDiagnostic(diag);
+          }
+          const rawPairDiags = statusObj?.pairDiagnostics || data?.pairDiagnostics;
+          if (rawPairDiags && typeof rawPairDiags === 'object') {
+            const cleaned: Record<string, any> = {};
+            for (const [k, v] of Object.entries(rawPairDiags)) {
+              if (v && typeof v === 'object') {
+                cleaned[normalizePairKey(k)] = v;
+              }
+            }
+            setServerPairDiagnostics(cleaned);
+          }
+          if (statusObj?.engineState) {
+            const snap = buildRearmSnapshot(statusObj.engineState, statusObj.rearmSchedule);
+            if (snap) setEngineRearmState(snap);
+            if (
+              typeof statusObj.engineState.autoRearm1hEnabled === 'boolean' &&
+              Date.now() - lastAutoRearm1hUpdateTsRef.current >= 3000
+            ) {
+              setAutoRearm1hEnabledState(statusObj.engineState.autoRearm1hEnabled);
+            }
+          }
+        }
+        const gateEval = statusObj?.lastGateEvaluation || data?.lastGateEvaluation;
+        if (gateEval && typeof gateEval === 'object') {
+          setServerGateEvaluation(gateEval);
+        }
+        if (statusObj?.lastExecution && typeof statusObj.lastExecution === 'object') {
+          setServerLastExecution(statusObj.lastExecution);
+        }
+        if (Array.isArray(statusObj?.recentAuditLogs)) {
+          setServerAutoAuditLogs(statusObj.recentAuditLogs);
+        }
+        if (statusObj?.tradingMode === 'LIVE' || statusObj?.tradingMode === 'PAPER') {
+          setServerTradingMode(statusObj.tradingMode);
+        }
+        if (statusObj && 'profitLadderState' in statusObj) {
+          setServerProfitLadderState(statusObj.profitLadderState ?? null);
         }
       } catch {}
     };
@@ -675,15 +950,17 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
           const stageNum = Number(log?.stage || 0);
           const stepLabel = titleUpper.includes('AUTO-HEDGE') || logType === 'AUTO_HEDGE'
             ? 'Auto-Hedge 50% Shield'
-            : stageNum >= 1 && stageNum <= 4
-            ? `Step 0${stageNum}`
+            : stageNum >= 4 || titleUpper.includes('RUNNER')
+            ? 'RUNNER'
+            : stageNum >= 0 && stageNum <= 3 && log?.stage !== undefined
+            ? `STEP 0${stageNum + 1}`
             : titleUpper.includes('STEP 04') || titleUpper.includes('STEP 4')
-            ? 'Step 04'
+            ? 'STEP 04'
             : titleUpper.includes('STEP 03') || titleUpper.includes('STEP 3')
-            ? 'Step 03'
+            ? 'STEP 03'
             : titleUpper.includes('STEP 02') || titleUpper.includes('STEP 2')
-            ? 'Step 02'
-            : 'Step 01';
+            ? 'STEP 02'
+            : 'STEP 01';
           if (newSl > 0) {
             announceLadderStageUpdate({ eventId, pair, stepLabel, newStopLoss: newSl });
           } else {
@@ -762,9 +1039,13 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
   const toggleAutoPilotForPair = useCallback(async (pair: string, armed: boolean): Promise<boolean> => {
     const cleanPair = normalizePairKey(pair);
     const nextArmed = Boolean(armed);
+    // Pause background state-poll overwrites for 3 seconds while POST completes & settles
     lastAutoPilotToggleTsRef.current = Date.now();
+    setAutoPilotArmBlockReason(null);
+
     setAutoPilotByPair((prev) => {
-      const nextMap = { ...DEFAULT_AUTO_PILOT_BY_PAIR, ...prev, [cleanPair]: nextArmed };
+      const nextMap: Record<string, boolean> = { ...DEFAULT_AUTO_PILOT_BY_PAIR, ...prev };
+      nextMap[cleanPair] = nextArmed;
       if (typeof window !== 'undefined') {
         try {
           localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(nextMap));
@@ -772,36 +1053,152 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       }
       return nextMap;
     });
+
     try {
-      const res = await fetch('/api/autopilot/toggle', {
+      const res = await fetch('/api/auto-engine/state', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
-        body: JSON.stringify({ pair: cleanPair, armed: nextArmed }),
+        body: JSON.stringify({
+          pair: cleanPair,
+          armed: nextArmed,
+          autoPilotArmed: nextArmed,
+          preserveOtherPairs: true,
+          tradingMode: executionMode,
+        }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      // Refresh 3-second poll pause timestamp upon POST completion so in-flight polls cannot snap state back
+      lastAutoPilotToggleTsRef.current = Date.now();
+
       if (res.ok && data?.success && data?.autoPilotByPair) {
         const serverMap = normalizeAutoPilotMap(data.autoPilotByPair);
         setAutoPilotByPair(serverMap);
+        if (Array.isArray(data.armedPairs)) {
+          setServerEngineArmedPairs(data.armedPairs);
+        }
         if (typeof window !== 'undefined') {
           try {
             localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(serverMap));
           } catch {}
         }
+        if (nextArmed) {
+          // Immediately clear any residual local killSwitch / stopout latch so UI never reverts
+          setIsKillSwitchActiveState(false);
+          setCircuitBreakerTrippedState(false);
+          setCircuitBreakerReasonState(null);
+          setConsecutiveLossesState(0);
+          setManualHardLockState(false);
+          const next5mTs = Math.ceil((Date.now() + 1000) / 300_000) * 300_000;
+          const dIst = new Date(next5mTs + 19_800_000);
+          const nextIst = `${String(dIst.getUTCHours()).padStart(2, '0')}:${String(dIst.getUTCMinutes()).padStart(2, '0')} IST`;
+          setServerAutoDiagnostic({
+            state: 'READY',
+            label: `READY: Fires on ${nextIst} close`,
+            reason: `Auto-Pilot armed for ${cleanPair}. Residual latches cleared and persisted to engine_state.json.`,
+            symbol: cleanPair,
+            updatedAt: Date.now(),
+          });
+        }
+        if (data.engineState && typeof data.engineState === 'object') {
+          const es = data.engineState;
+          setEngineRearmState({
+            autoPilotArmed: Boolean(es.autoPilotArmed),
+            disarmReason: es.disarmReason || null,
+            consecutiveStopouts: Number(es.consecutiveStopouts || 0),
+            autoRearm1hEnabled: typeof es.autoRearm1hEnabled === 'boolean' ? es.autoRearm1hEnabled : true,
+            nextRearmUtcMs: es.nextRearmUtcMs || null,
+            nextRearmUtcLabel: es.nextRearmUtcLabel || null,
+            nextRearmIstLabel: es.nextRearmIstLabel || null,
+            badgeLabel: null,
+            isWaitingFor1HClose: false,
+            recoveryRiskCapActive: Boolean(es.recoveryRiskCapActive),
+            recoveryMaxRiskPct: Number(es.recoveryMaxRiskPct || 0.5),
+            dailyLossPct: Number(es.dailyLossPct || 0),
+          });
+        }
         return true;
       }
-      // If server rejected (e.g. Kill Switch active), revert to authoritative server state
-      const fallbackRes = await fetch('/api/autopilot/state', { cache: 'no-store' }).catch(() => null);
-      const fallbackJson = fallbackRes ? await fallbackRes.json().catch(() => null) : null;
-      if (fallbackJson?.success && fallbackJson?.autoPilotByPair) {
-        const reverted = normalizeAutoPilotMap(fallbackJson.autoPilotByPair);
+
+      // Hard rule blocked arming — display exact reason next to the button & revert cleanly
+      const blockReason = String(
+        data?.blockReason || data?.error || 'Auto-Pilot arming blocked by a hard risk rule.'
+      );
+      setAutoPilotArmBlockReason(blockReason);
+
+      if (data?.autoPilotByPair) {
+        const reverted = normalizeAutoPilotMap(data.autoPilotByPair);
         setAutoPilotByPair(reverted);
         try {
           localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(reverted));
         } catch {}
+      } else {
+        const fallbackRes = await fetch('/api/auto-engine/state', { cache: 'no-store' }).catch(() => null);
+        const fallbackJson = fallbackRes ? await fallbackRes.json().catch(() => null) : null;
+        if (fallbackJson?.success && fallbackJson?.autoPilotByPair) {
+          const reverted = normalizeAutoPilotMap(fallbackJson.autoPilotByPair);
+          setAutoPilotByPair(reverted);
+          try {
+            localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(reverted));
+          } catch {}
+        }
+      }
+      return false;
+    } catch (err: any) {
+      console.warn('[GlobalTradingContext] Failed to sync autopilot toggle to server:', err);
+      setAutoPilotArmBlockReason(`Network error arming Auto-Pilot: ${err?.message || 'retry shortly'}`);
+      return false;
+    }
+  }, []);
+
+  const setAutoRearm1hEnabled = useCallback(async (enabled: boolean): Promise<boolean> => {
+    const nextVal = Boolean(enabled);
+    lastAutoRearm1hUpdateTsRef.current = Date.now();
+    setAutoRearm1hEnabledState(nextVal);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('deltaai_auto_rearm_1h_enabled', String(nextVal));
+      } catch {}
+    }
+    try {
+      const [resEngine] = await Promise.all([
+        fetch('/api/auto-engine/state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+          body: JSON.stringify({ autoRearm1hEnabled: nextVal }),
+        }),
+        fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+          body: JSON.stringify({ autoRearm1hEnabled: nextVal, clientLabel: 'auto-rearm-1h-toggle' }),
+        }).catch(() => null),
+      ]);
+      const data = await resEngine.json().catch(() => ({}));
+      lastAutoRearm1hUpdateTsRef.current = Date.now();
+      if (resEngine.ok && data?.success) {
+        if (typeof data.autoRearm1hEnabled === 'boolean') {
+          setAutoRearm1hEnabledState(data.autoRearm1hEnabled);
+        }
+        if (data.engineState) {
+          setEngineRearmState((prev) => ({
+            autoPilotArmed: Boolean(data.engineState.autoPilotArmed),
+            disarmReason: data.engineState.disarmReason || null,
+            consecutiveStopouts: Number(data.engineState.consecutiveStopouts || 0),
+            autoRearm1hEnabled: nextVal,
+            nextRearmUtcMs: nextVal ? data.engineState.nextRearmUtcMs || null : null,
+            nextRearmUtcLabel: nextVal ? data.engineState.nextRearmUtcLabel || null : null,
+            nextRearmIstLabel: nextVal ? data.engineState.nextRearmIstLabel || null : null,
+            badgeLabel: nextVal ? prev?.badgeLabel || null : null,
+            isWaitingFor1HClose: nextVal ? Boolean(prev?.isWaitingFor1HClose) : false,
+            recoveryRiskCapActive: Boolean(data.engineState.recoveryRiskCapActive),
+            recoveryMaxRiskPct: Number(data.engineState.recoveryMaxRiskPct || 0.5),
+            dailyLossPct: Number(data.engineState.dailyLossPct || 0),
+          }));
+        }
+        return true;
       }
       return false;
     } catch (err) {
-      console.warn('[GlobalTradingContext] Failed to sync autopilot toggle to server:', err);
+      console.warn('[GlobalTradingContext] Failed to sync autoRearm1hEnabled to server:', err);
       return false;
     }
   }, []);
@@ -834,6 +1231,81 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       console.warn('[GlobalTradingContext] Failed to sync autoHedgeTriggerR to server:', err);
       return false;
     }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleEnforcedHedgeTrigger = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ triggerR?: number }>)?.detail;
+      if (typeof detail?.triggerR === 'number' && Number.isFinite(detail.triggerR)) {
+        const confirmed = clampAutoHedgeTriggerR(detail.triggerR);
+        setAutoHedgeTriggerRState(confirmed);
+        try {
+          localStorage.setItem('deltaai_auto_hedge_trigger_r', String(confirmed));
+        } catch {}
+      }
+    };
+    window.addEventListener('delta:auto-hedge-trigger-enforced', handleEnforcedHedgeTrigger);
+    return () => window.removeEventListener('delta:auto-hedge-trigger-enforced', handleEnforcedHedgeTrigger);
+  }, []);
+
+  const setTrailingStopOffsetPct = useCallback(async (offsetPct: number): Promise<boolean> => {
+    const clamped = clampTrailingStopOffsetPct(offsetPct);
+    lastTrailingOffsetUpdateTsRef.current = Date.now();
+    setTrailingStopOffsetPctState(clamped);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('deltaai_trailing_stop_offset_pct', String(clamped));
+        const curLadder = loadLadderManagementConfig();
+        if (Math.abs((curLadder.trailingStopOffsetPct || 0) - clamped) > 1e-4) {
+          saveLadderManagementConfig({ ...curLadder, trailingStopOffsetPct: clamped });
+        }
+      } catch {}
+    }
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        body: JSON.stringify({ trailingStopOffsetPct: clamped, clientLabel: 'trailing-stop-offset-pct' }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && data?.settings?.trailingStopOffsetPct !== undefined) {
+        const confirmed = clampTrailingStopOffsetPct(data.settings.trailingStopOffsetPct);
+        setTrailingStopOffsetPctState(confirmed);
+        try {
+          localStorage.setItem('deltaai_trailing_stop_offset_pct', String(confirmed));
+        } catch {}
+      }
+      return res.ok;
+    } catch (err) {
+      console.warn('[GlobalTradingContext] Failed to sync trailingStopOffsetPct to server:', err);
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleLadderConfigUpdate = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ trailingStopOffsetPct?: number }>)?.detail;
+      if (detail && typeof detail.trailingStopOffsetPct === 'number') {
+        const clamped = clampTrailingStopOffsetPct(detail.trailingStopOffsetPct);
+        setTrailingStopOffsetPctState((prev) => {
+          if (Math.abs(prev - clamped) < 1e-4) return prev;
+          lastTrailingOffsetUpdateTsRef.current = Date.now();
+          try {
+            localStorage.setItem('deltaai_trailing_stop_offset_pct', String(clamped));
+          } catch {}
+          void fetch('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+            body: JSON.stringify({ trailingStopOffsetPct: clamped, clientLabel: 'ladder-config-sync' }),
+          }).catch(() => {});
+          return clamped;
+        });
+      }
+    };
+    window.addEventListener('delta:ladder-config-updated', handleLadderConfigUpdate);
+    return () => window.removeEventListener('delta:ladder-config-updated', handleLadderConfigUpdate);
   }, []);
 
   const setNewsMacroBlackoutGuard = useCallback(async (enabled: boolean): Promise<boolean> => {
@@ -927,6 +1399,35 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   }, []);
 
+  const setAutoThetaOptionsEnabled = useCallback(async (enabled: boolean): Promise<boolean> => {
+    const nextVal = Boolean(enabled);
+    lastOptionsAutoRollUpdateTsRef.current = Date.now();
+    setAutoThetaOptionsEnabledState(nextVal);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('deltaai_auto_theta_options_enabled', String(nextVal));
+      } catch {}
+    }
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        body: JSON.stringify({
+          autoThetaOptionsEnabled: nextVal,
+          clientLabel: 'options-auto-theta-toggle',
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && typeof data?.settings?.autoThetaOptionsEnabled === 'boolean') {
+        setAutoThetaOptionsEnabledState(data.settings.autoThetaOptionsEnabled);
+      }
+      return res.ok;
+    } catch (err) {
+      console.warn('[GlobalTradingContext] Failed to sync autoThetaOptionsEnabled:', err);
+      return false;
+    }
+  }, []);
+
   const setOptionsDeltaRollThreshold = useCallback(async (threshold: number): Promise<boolean> => {
     const clamped = +Math.max(0.25, Math.min(0.85, Number(threshold) || 0.5)).toFixed(2);
     lastOptionsAutoRollUpdateTsRef.current = Date.now();
@@ -948,6 +1449,31 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       return res.ok;
     } catch (err) {
       console.warn('[GlobalTradingContext] Failed to sync optionsDeltaRollThreshold:', err);
+      return false;
+    }
+  }, []);
+
+  const setOptionsProfitTargetPct = useCallback(async (pct: number): Promise<boolean> => {
+    const clamped = Math.round(Math.max(10, Math.min(100, Number(pct) || 50)));
+    lastOptionsAutoRollUpdateTsRef.current = Date.now();
+    setOptionsProfitTargetPctState(clamped);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('deltaai_options_profit_target_pct', String(clamped));
+      } catch {}
+    }
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        body: JSON.stringify({
+          optionsProfitTargetPct: clamped,
+          clientLabel: 'options-profit-target-pct',
+        }),
+      });
+      return res.ok;
+    } catch (err) {
+      console.warn('[GlobalTradingContext] Failed to sync optionsProfitTargetPct:', err);
       return false;
     }
   }, []);
@@ -1099,13 +1625,31 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     }
 
     // Keep any locked ladder entry for this symbol reconciled with the exchange-confirmed stop
+    // If live exchange SL is NOT strictly beyond entry (LONG: > entry, SHORT: < entry), reset stale step progression to 0
     const currentMap = lockedLadderRef.current;
     let mutatedMap = false;
     const nextMap: Record<string, LockedLadderState> = { ...currentMap };
     for (const [k, st] of Object.entries(currentMap)) {
-      if (st.symbol === normSym && st.confirmedStopLoss !== rounded) {
-        nextMap[k] = { ...st, confirmedStopLoss: rounded, updatedAt: Date.now() };
-        mutatedMap = true;
+      if (st.symbol === normSym) {
+        const strictlyBeyondEntry =
+          st.entryPrice > 0 &&
+          (st.side === 'LONG' ? rounded > st.entryPrice : rounded < st.entryPrice);
+        const reconciledStep = strictlyBeyondEntry ? st.highestStepReached : 0;
+        const reconciledLockedSl = strictlyBeyondEntry ? st.lockedStopLoss : rounded;
+        if (
+          st.confirmedStopLoss !== rounded ||
+          st.highestStepReached !== reconciledStep ||
+          st.lockedStopLoss !== reconciledLockedSl
+        ) {
+          nextMap[k] = {
+            ...st,
+            confirmedStopLoss: rounded,
+            highestStepReached: reconciledStep,
+            lockedStopLoss: reconciledLockedSl,
+            updatedAt: Date.now(),
+          };
+          mutatedMap = true;
+        }
       }
     }
     if (mutatedMap) {
@@ -1194,6 +1738,36 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
           : Math.min(prev.lockedStopLoss, roundedCandidate);
     }
 
+    // Freeze immutable initialStopLoss & initialRiskDistance once captured on the risk side of entry
+    const rawIncomingInitSl = Number(params.initialStopLoss);
+    const incomingInitSlValid =
+      Number.isFinite(rawIncomingInitSl) &&
+      rawIncomingInitSl > 0 &&
+      Number.isFinite(cleanEntry) &&
+      cleanEntry > 0 &&
+      (cleanSide === 'SHORT' ? rawIncomingInitSl > cleanEntry : rawIncomingInitSl < cleanEntry);
+    const frozenInitialStopLoss =
+      prev?.initialStopLoss && prev.initialStopLoss > 0
+        ? prev.initialStopLoss
+        : incomingInitSlValid
+        ? roundToDeltaTickSize(rawIncomingInitSl, cleanSym)
+        : undefined;
+    const frozenInitialRiskDistance =
+      prev?.initialRiskDistance && prev.initialRiskDistance > 0
+        ? prev.initialRiskDistance
+        : typeof params.initialRiskDistance === 'number' &&
+          Number.isFinite(params.initialRiskDistance) &&
+          params.initialRiskDistance > 0
+        ? params.initialRiskDistance
+        : frozenInitialStopLoss && cleanEntry > 0
+        ? Math.abs(cleanEntry - frozenInitialStopLoss)
+        : undefined;
+
+    const initialRiskCaptured =
+      Boolean(prev) &&
+      !prev?.initialStopLoss &&
+      Boolean(frozenInitialStopLoss);
+
     const stepChanged = !prev || nextHighestStep > prev.highestStepReached;
     const slTightened =
       !prev ||
@@ -1202,7 +1776,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
           ? nextLockedSl > prev.lockedStopLoss + 1e-4
           : nextLockedSl < prev.lockedStopLoss - 1e-4));
 
-    if (!stepChanged && !slTightened && prev) {
+    if (!stepChanged && !slTightened && !initialRiskCaptured && prev) {
       return prev;
     }
 
@@ -1211,6 +1785,8 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       symbol: cleanSym,
       side: cleanSide,
       entryPrice: cleanEntry,
+      initialStopLoss: frozenInitialStopLoss,
+      initialRiskDistance: frozenInitialRiskDistance,
       highestStepReached: nextHighestStep,
       lockedStopLoss: nextLockedSl,
       confirmedStopLoss: prev?.confirmedStopLoss ?? confirmedBySymRef.current[cleanSym],
@@ -1312,7 +1888,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
           const pSym = normalizeLadderSymbol(p?.product_symbol || p?.rawSymbol || p?.symbol || '');
           if (!pSym) continue;
           openSyms.add(pSym);
-          const exSl = Number(p?.exchangeStopLoss ?? 0);
+          const exSl = Number(p?.exchangeStopLoss ?? p?.stop_loss_price ?? 0);
           if (Number.isFinite(exSl) && exSl > 0) {
             syncExchangeConfirmedStopLoss(pSym, exSl);
           }
@@ -1648,23 +2224,23 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
         if (data?.success && data?.settings) {
           const s = data.settings;
           const curSession = getCurrentSessionDate();
-          if (s.killSwitchSessionDate && s.killSwitchSessionDate !== curSession && !s.manualHardLock) {
-            setIsKillSwitchActiveState(false);
-            setCircuitBreakerTrippedState(false);
-            setCircuitBreakerReasonState(null);
-            setConsecutiveLossesState(0);
-            setManualHardLockState(false);
-            setKillSwitchSessionDateState(curSession);
-          } else {
-            setIsKillSwitchActiveState(Boolean(s.isKillSwitchActive));
-            setCircuitBreakerTrippedState(Boolean(s.circuitBreakerTripped));
-            if (s.circuitBreakerReason) setCircuitBreakerReasonState(s.circuitBreakerReason);
-            if (typeof s.consecutiveLosses === 'number') setConsecutiveLossesState(s.consecutiveLosses);
-            setManualHardLockState(Boolean(s.manualHardLock));
-            if (s.killSwitchSessionDate) setKillSwitchSessionDateState(s.killSwitchSessionDate);
-          }
-          if (s.autoPilotByPair && typeof s.autoPilotByPair === 'object') {
-            if (Date.now() - lastAutoPilotToggleTsRef.current >= 2500) {
+          if (Date.now() - lastAutoPilotToggleTsRef.current >= 3000) {
+            if (s.killSwitchSessionDate && s.killSwitchSessionDate !== curSession && !s.manualHardLock) {
+              setIsKillSwitchActiveState(false);
+              setCircuitBreakerTrippedState(false);
+              setCircuitBreakerReasonState(null);
+              setConsecutiveLossesState(0);
+              setManualHardLockState(false);
+              setKillSwitchSessionDateState(curSession);
+            } else {
+              setIsKillSwitchActiveState(Boolean(s.isKillSwitchActive));
+              setCircuitBreakerTrippedState(Boolean(s.circuitBreakerTripped));
+              if (s.circuitBreakerReason) setCircuitBreakerReasonState(s.circuitBreakerReason);
+              if (typeof s.consecutiveLosses === 'number') setConsecutiveLossesState(s.consecutiveLosses);
+              setManualHardLockState(Boolean(s.manualHardLock));
+              if (s.killSwitchSessionDate) setKillSwitchSessionDateState(s.killSwitchSessionDate);
+            }
+            if (s.autoPilotByPair && typeof s.autoPilotByPair === 'object') {
               const normalized = normalizeAutoPilotMap(s.autoPilotByPair);
               setAutoPilotByPair(normalized);
               try {
@@ -1673,7 +2249,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
             }
           }
           if (typeof s.autoHedgeTriggerR === 'number' && Number.isFinite(s.autoHedgeTriggerR)) {
-            if (Date.now() - lastHedgeTriggerUpdateTsRef.current >= 2500) {
+            if (Date.now() - lastHedgeTriggerUpdateTsRef.current >= 3000) {
               const clamped = clampAutoHedgeTriggerR(s.autoHedgeTriggerR);
               setAutoHedgeTriggerRState(clamped);
               try {
@@ -1681,11 +2257,32 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
               } catch {}
             }
           }
+          if (typeof s.trailingStopOffsetPct === 'number' && Number.isFinite(s.trailingStopOffsetPct)) {
+            if (Date.now() - lastTrailingOffsetUpdateTsRef.current >= 3000) {
+              const clampedOffset = clampTrailingStopOffsetPct(s.trailingStopOffsetPct);
+              setTrailingStopOffsetPctState(clampedOffset);
+              try {
+                localStorage.setItem('deltaai_trailing_stop_offset_pct', String(clampedOffset));
+                const curLadder = loadLadderManagementConfig();
+                if (Math.abs((curLadder.trailingStopOffsetPct || 0) - clampedOffset) > 1e-4) {
+                  saveLadderManagementConfig({ ...curLadder, trailingStopOffsetPct: clampedOffset });
+                }
+              } catch {}
+            }
+          }
           if (typeof s.newsMacroBlackoutGuard === 'boolean') {
-            if (Date.now() - lastBlackoutGuardUpdateTsRef.current >= 2500) {
+            if (Date.now() - lastBlackoutGuardUpdateTsRef.current >= 3000) {
               setNewsMacroBlackoutGuardState(s.newsMacroBlackoutGuard);
               try {
                 localStorage.setItem('deltaai_news_macro_blackout_guard', String(s.newsMacroBlackoutGuard));
+              } catch {}
+            }
+          }
+          if (typeof s.autoRearm1hEnabled === 'boolean') {
+            if (Date.now() - lastAutoRearm1hUpdateTsRef.current >= 3000) {
+              setAutoRearm1hEnabledState(s.autoRearm1hEnabled);
+              try {
+                localStorage.setItem('deltaai_auto_rearm_1h_enabled', String(s.autoRearm1hEnabled));
               } catch {}
             }
           }
@@ -1715,12 +2312,29 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
               } catch {}
             }
           }
+          if (typeof s.autoThetaOptionsEnabled === 'boolean') {
+            if (Date.now() - lastOptionsAutoRollUpdateTsRef.current >= 2500) {
+              setAutoThetaOptionsEnabledState(s.autoThetaOptionsEnabled);
+              try {
+                localStorage.setItem('deltaai_auto_theta_options_enabled', String(s.autoThetaOptionsEnabled));
+              } catch {}
+            }
+          }
           if (typeof s.optionsDeltaRollThreshold === 'number' && Number.isFinite(s.optionsDeltaRollThreshold)) {
             if (Date.now() - lastOptionsAutoRollUpdateTsRef.current >= 2500) {
               const clamped = +Math.max(0.25, Math.min(0.85, s.optionsDeltaRollThreshold)).toFixed(2);
               setOptionsDeltaRollThresholdState(clamped);
               try {
                 localStorage.setItem('deltaai_options_delta_roll_threshold', String(clamped));
+              } catch {}
+            }
+          }
+          if (typeof s.optionsProfitTargetPct === 'number' && Number.isFinite(s.optionsProfitTargetPct)) {
+            if (Date.now() - lastOptionsAutoRollUpdateTsRef.current >= 2500) {
+              const clamped = Math.round(Math.max(10, Math.min(100, s.optionsProfitTargetPct)));
+              setOptionsProfitTargetPctState(clamped);
+              try {
+                localStorage.setItem('deltaai_options_profit_target_pct', String(clamped));
               } catch {}
             }
           }
@@ -2059,14 +2673,27 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       clearLockedLadderState,
       autoPilotByPair,
       toggleAutoPilotForPair,
+      autoPilotArmBlockReason,
+      clearAutoPilotArmBlockReason,
+      autoRearm1hEnabled,
+      setAutoRearm1hEnabled,
+      engineRearmState,
       autoHedgeTriggerR,
       setAutoHedgeTriggerR,
+      trailingStopOffsetPct,
+      setTrailingStopOffsetPct,
       newsMacroBlackoutGuard,
       setNewsMacroBlackoutGuard,
       entryOrderType,
       setEntryOrderType,
       postSlCooldownByPair,
       serverGateEvaluation,
+      serverAutoDiagnostic,
+      serverPairDiagnostics,
+      serverLastExecution,
+      serverAutoAuditLogs,
+      serverTradingMode,
+      serverProfitLadderState,
       cprWidth5m,
       cprWidth4h,
       marketRegime,
@@ -2075,8 +2702,12 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       clearPendingOptionsLabRoute,
       optionsAutoRollArmed,
       setOptionsAutoRollArmed,
+      autoThetaOptionsEnabled,
+      setAutoThetaOptionsEnabled,
       optionsDeltaRollThreshold,
       setOptionsDeltaRollThreshold,
+      optionsProfitTargetPct,
+      setOptionsProfitTargetPct,
       optionsRollCountByGroup,
       capitalAllocationMode,
       lotSizeByPair,
@@ -2120,14 +2751,27 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       clearLockedLadderState,
       autoPilotByPair,
       toggleAutoPilotForPair,
+      autoPilotArmBlockReason,
+      clearAutoPilotArmBlockReason,
+      autoRearm1hEnabled,
+      setAutoRearm1hEnabled,
+      engineRearmState,
       autoHedgeTriggerR,
       setAutoHedgeTriggerR,
+      trailingStopOffsetPct,
+      setTrailingStopOffsetPct,
       newsMacroBlackoutGuard,
       setNewsMacroBlackoutGuard,
       entryOrderType,
       setEntryOrderType,
       postSlCooldownByPair,
       serverGateEvaluation,
+      serverAutoDiagnostic,
+      serverPairDiagnostics,
+      serverLastExecution,
+      serverAutoAuditLogs,
+      serverTradingMode,
+      serverProfitLadderState,
       cprWidth5m,
       cprWidth4h,
       marketRegime,
@@ -2136,8 +2780,12 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       clearPendingOptionsLabRoute,
       optionsAutoRollArmed,
       setOptionsAutoRollArmed,
+      autoThetaOptionsEnabled,
+      setAutoThetaOptionsEnabled,
       optionsDeltaRollThreshold,
       setOptionsDeltaRollThreshold,
+      optionsProfitTargetPct,
+      setOptionsProfitTargetPct,
       optionsRollCountByGroup,
       capitalAllocationMode,
       lotSizeByPair,

@@ -9,6 +9,7 @@ import {
   Cpu,
   Info,
   BellRing,
+  Award,
 } from 'lucide-react';
 import { AppNotification } from '../types';
 
@@ -32,6 +33,9 @@ interface ToastCardItemProps {
 
 const getToastVisuals = (toast: ToastItem) => {
   const combined = `${toast.title} ${toast.message}`.toLowerCase();
+  const isGradeASignal =
+    combined.includes('grade a') &&
+    (combined.includes('signal') || combined.includes('alert') || combined.includes('setup'));
   const isSavedOrSynced =
     combined.includes('saved') ||
     combined.includes('synced') ||
@@ -42,11 +46,20 @@ const getToastVisuals = (toast: ToastItem) => {
     combined.includes('closed');
   const isVolatility = combined.includes('volatility breach');
 
+  if (isGradeASignal) {
+    return {
+      borderClass: 'border-[#23324B]',
+      iconWrapClass: 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]',
+      progressClass: 'bg-[#F59E0B]',
+      icon: <Award className="w-4 h-4" aria-hidden="true" />,
+    };
+  }
+
   if (toast.type === 'RISK') {
     return {
-      borderClass: 'border-rose-500/55',
-      iconWrapClass: 'bg-rose-950/80 border-rose-500/50 text-rose-300',
-      progressClass: 'bg-rose-400',
+      borderClass: 'border-[#23324B]',
+      iconWrapClass: 'bg-[#0E1626] border-[#23324B] text-[#F87171]',
+      progressClass: 'bg-[#F87171]',
       icon: isVolatility ? (
         <BellRing className="w-4 h-4" aria-hidden="true" />
       ) : (
@@ -57,9 +70,9 @@ const getToastVisuals = (toast: ToastItem) => {
 
   if (toast.type === 'TRADE') {
     return {
-      borderClass: 'border-emerald-500/55',
-      iconWrapClass: 'bg-emerald-950/80 border-emerald-500/50 text-emerald-300',
-      progressClass: 'bg-emerald-400',
+      borderClass: 'border-[#23324B]',
+      iconWrapClass: 'bg-[#0E1626] border-[#23324B] text-[#10B981]',
+      progressClass: 'bg-[#10B981]',
       icon: isSavedOrSynced ? (
         <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
       ) : (
@@ -70,19 +83,19 @@ const getToastVisuals = (toast: ToastItem) => {
 
   if (toast.type === 'AI') {
     return {
-      borderClass: 'border-cyan-500/55',
-      iconWrapClass: 'bg-cyan-950/80 border-cyan-500/50 text-cyan-300',
-      progressClass: 'bg-cyan-400',
+      borderClass: 'border-[#38BDF8]/50',
+      iconWrapClass: 'bg-[#1B283E] border-[#38BDF8]/45 text-[#38BDF8]',
+      progressClass: 'bg-[#38BDF8]',
       icon: <Cpu className="w-4 h-4" aria-hidden="true" />,
     };
   }
 
   return {
-    borderClass: isSavedOrSynced ? 'border-emerald-500/45' : 'border-sky-500/45',
+    borderClass: isSavedOrSynced ? 'border-[#23324B]' : 'border-[#38BDF8]/45',
     iconWrapClass: isSavedOrSynced
-      ? 'bg-emerald-950/75 border-emerald-500/45 text-emerald-300'
-      : 'bg-sky-950/80 border-sky-500/45 text-sky-300',
-    progressClass: isSavedOrSynced ? 'bg-emerald-400' : 'bg-sky-400',
+      ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+      : 'bg-[#1B283E] border-[#38BDF8]/45 text-[#38BDF8]',
+    progressClass: isSavedOrSynced ? 'bg-[#10B981]' : 'bg-[#38BDF8]',
     icon: isSavedOrSynced ? (
       <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
     ) : (
@@ -164,31 +177,31 @@ const ToastCardItem: React.FC<ToastCardItemProps> = ({ toast, onDismiss }) => {
       onMouseLeave={() => setIsPaused(false)}
       onFocus={() => setIsPaused(true)}
       onBlur={() => setIsPaused(false)}
-      className={`pointer-events-auto relative overflow-hidden rounded-xl bg-[#0b1020]/96 border ${visuals.borderClass} shadow-[0_14px_36px_rgba(0,0,0,0.75)] backdrop-blur-md text-slate-100`}
+      className={`pointer-events-auto relative overflow-hidden rounded-lg bg-[#141E30] border ${visuals.borderClass} shadow-none text-[#E2E8F0]`}
     >
       <div className="flex items-start gap-2.5 px-3.5 pt-3 pb-3.5">
         <div
-          className={`w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 mt-0.5 ${visuals.iconWrapClass}`}
+          className={`w-7 h-7 rounded-md border flex items-center justify-center shrink-0 mt-0.5 ${visuals.iconWrapClass}`}
         >
           {visuals.icon}
         </div>
 
         <div className="min-w-0 flex-1">
           <div className="flex items-start justify-between gap-2">
-            <span className="text-xs font-bold text-white leading-snug truncate">
+            <span className="text-xs font-bold text-[#E2E8F0] leading-snug truncate">
               {toast.title}
             </span>
             <button
               type="button"
               onClick={handleClose}
               aria-label={`Close notification: ${toast.title}`}
-              className="shrink-0 -mt-0.5 -mr-1 p-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800/80 transition-colors cursor-pointer"
+              className="shrink-0 -mt-0.5 -mr-1 p-1 rounded-md text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1B283E] transition-colors cursor-pointer"
             >
               <X className="w-3.5 h-3.5" aria-hidden="true" />
             </button>
           </div>
 
-          <p className="mt-1 text-[11px] text-slate-300 leading-snug line-clamp-3 break-words">
+          <p className="mt-1 text-[11px] text-[#94A3B8] leading-snug line-clamp-3 break-words">
             {toast.message}
           </p>
 
@@ -210,7 +223,7 @@ const ToastCardItem: React.FC<ToastCardItemProps> = ({ toast, onDismiss }) => {
       </div>
 
       {/* Subtle 10s countdown progress bar (pauses on hover) */}
-      <div className="h-[2.5px] w-full bg-slate-800/85 overflow-hidden">
+      <div className="h-[2.5px] w-full bg-[#060B14] overflow-hidden">
         <div
           className={`h-full ${visuals.progressClass} transition-none`}
           style={{

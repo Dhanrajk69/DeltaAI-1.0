@@ -13,8 +13,13 @@ import {
   LockedSignalSnapshot,
   SignalValidityState,
 } from '../types';
+
+const EMPTY_POSITIONS: Position[] = [];
+const EMPTY_HISTORY: ClosedTrade[] = [];
+const EMPTY_MARKETS: Record<string, MarketTicker> = {};
 import { use15mMaSlope } from '../hooks/use15mMaSlope';
 import { speakSoftFemaleVoice } from '../hooks/useVoiceAlerts';
+import { normalizeStrategyContextId } from '../utils/strategyContext';
 
 export const SIGNAL_AGING_MS = 5 * 60 * 1000;
 export const SIGNAL_OVERDUE_MS = 15 * 60 * 1000;
@@ -187,6 +192,12 @@ export interface AiMatrixCorrelationContextType {
   matrixMaxScore: number;
   tradeGrade: 'A+' | 'A' | 'B+' | 'B';
   convictionPct: number;
+  // Single authoritative signed directional score driving Header, LIVE PULSE, Trading Intelligence, AI Matrix, and ExecutionCockpit
+  directionalBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  directionalSide: 'LONG' | 'SHORT' | 'NEUTRAL';
+  signedDirectionalScore: number; // -100 to +100 (positive = BULLISH, negative = BEARISH, 0 = NEUTRAL)
+  directionalStrengthPct: number; // 0 to 99 magnitude
+  directionalStrengthLabel: 'STRONG BULL' | 'MODERATE BULL' | 'STRONG BEAR' | 'MODERATE BEAR' | 'NEUTRAL';
 
   // 2. Correlated Signal (Master setup)
   correlatedSignal: CorrelatedSignal;
@@ -241,7 +252,7 @@ export interface AiMatrixCorrelationContextType {
 }
 
 const DEFAULT_INITIAL_CAPITAL = 1000.0;
-const INITIAL_RISK_CAP_PCT = 0.50; // Strict 0.50% account risk budget ($5.00 on $1,000)
+const INITIAL_RISK_CAP_PCT = 1.0; // Unified 1.0% account risk budget
 const DAILY_DRAWDOWN_LIMIT_PCT = 1.50; // 1.50% daily loss circuit breaker
 const MAX_CONSECUTIVE_STOPOUTS = 2; // Hard lock on 2 consecutive stop-outs
 const MIN_REWARD_RISK_RATIO = 1.50; // Mandatory 1.50R minimum
@@ -260,6 +271,8 @@ export interface AiMatrixCorrelationProviderProps {
   aiAnalysis?: AiAnalysisResult | null;
   activeSignalSide?: 'LONG' | 'SHORT';
   activeSignalId?: string;
+  sniperStrategyMode?: string;
+  strictMicroCrossDirection?: 'LONG' | 'SHORT' | 'NEUTRAL';
   onUpdatePositionSL?: (posId: string, newSL: number) => void;
   onScalePosition?: (posId: string, scalePct: number) => void;
   onSendNotification?: (title: string, message: string, type: 'INFO' | 'TRADE' | 'RISK' | 'AI') => void;
@@ -269,13 +282,15 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
   children,
   availableBalance = DEFAULT_INITIAL_CAPITAL,
   totalEquity = DEFAULT_INITIAL_CAPITAL,
-  positions = [],
-  history = [],
-  markets = {},
+  positions = EMPTY_POSITIONS,
+  history = EMPTY_HISTORY,
+  markets = EMPTY_MARKETS,
   selectedSymbol = 'BTCUSDT',
   aiAnalysis = null,
   activeSignalSide,
   activeSignalId,
+  sniperStrategyMode,
+  strictMicroCrossDirection,
   onUpdatePositionSL,
   onScalePosition,
   onSendNotification,
@@ -379,17 +394,61 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
   // 15-Minute Moving Average Slope & AI Signal Context Radar (computed early to harmonize directional bias)
   const maSlopeData = use15mMaSlope(selectedSymbol, markPrice, preliminarySide);
 
-  // Unified directional bias: prioritize explicit override / active Sniper signal, then 15m EMA slope, then AI Card / 24h momentum
+  const isStrictMicro15Mode =
+    normalizeStrategyContextId(sniperStrategyMode) === 'EMA_9_21_MOMENTUM_5M';
+  const hasStrictMicroOverride =
+    isStrictMicro15Mode &&
+    !signalOverride?.side &&
+    (strictMicroCrossDirection === 'LONG' ||
+      strictMicroCrossDirection === 'SHORT' ||
+      strictMicroCrossDirection === 'NEUTRAL');
+
+  // Unified directional bias:
+  // - In $15 Target mode without an active override, lock strictly to the authoritative 5m EMA 9/21
+  //   closed-candle crossover direction (LONG / SHORT on fresh <=1 bar cross, NEUTRAL on stale trends)
+  //   so Trading Intelligence and AI Matrix NEVER contradict each other.
+  // - In $25 / $50 modes, prioritize explicit override / active Sniper signal, then 15m EMA slope, then AI Card.
   const resolvedSide: 'LONG' | 'SHORT' =
     signalOverride?.side ||
-    activeSignalSide ||
-    (maSlopeData.direction === 'DOWN'
-      ? 'SHORT'
-      : maSlopeData.direction === 'UP'
-      ? 'LONG'
-      : preliminarySide);
+    (hasStrictMicroOverride
+      ? strictMicroCrossDirection === 'SHORT'
+        ? 'SHORT'
+        : strictMicroCrossDirection === 'LONG'
+        ? 'LONG'
+        : activeSignalSide || preliminarySide
+      : activeSignalSide ||
+        (maSlopeData.direction === 'DOWN'
+          ? 'SHORT'
+          : maSlopeData.direction === 'UP'
+          ? 'LONG'
+          : preliminarySide));
 
-  const matrixDirection: 'BULLISH' | 'BEARISH' = resolvedSide === 'SHORT' ? 'BEARISH' : 'BULLISH';
+  // Single authoritative directional bias driving all panels simultaneously
+  const hasExplicitDirectionalSignal = Boolean(signalOverride?.side || activeSignalSide);
+  const directionalBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = hasStrictMicroOverride
+    ? strictMicroCrossDirection === 'LONG'
+      ? 'BULLISH'
+      : strictMicroCrossDirection === 'SHORT'
+      ? 'BEARISH'
+      : 'NEUTRAL'
+    : hasExplicitDirectionalSignal
+    ? resolvedSide === 'SHORT'
+      ? 'BEARISH'
+      : 'BULLISH'
+    : maSlopeData.direction === 'DOWN'
+    ? 'BEARISH'
+    : maSlopeData.direction === 'UP'
+    ? 'BULLISH'
+    : !aiAnalysis?.tradeCard?.action && Math.abs(curMarket.change24h ?? 0) < 0.15
+    ? 'NEUTRAL'
+    : resolvedSide === 'SHORT'
+    ? 'BEARISH'
+    : 'BULLISH';
+
+  const directionalSide: 'LONG' | 'SHORT' | 'NEUTRAL' =
+    directionalBias === 'BEARISH' ? 'SHORT' : directionalBias === 'BULLISH' ? 'LONG' : 'NEUTRAL';
+
+  const matrixDirection: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = directionalBias;
 
   const agentScores = useMemo(() => {
     const directionalStrength =
@@ -419,17 +478,44 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
   const tradeGrade: 'A+' | 'A' | 'B+' | 'B' =
     totalMatrixScore >= 162 ? 'A+' : totalMatrixScore >= 148 ? 'A' : totalMatrixScore >= 135 ? 'B+' : 'B';
 
+  // Signed directional score derived directly from totalMatrixScore & directionalBias:
+  // e.g. 160/180 BEARISH -> 78% Bear (-56); 160/180 BULLISH -> 78% Bull (+56); NEUTRAL -> 0% Neutral (0)
+  const rawStrengthPct = Math.min(99, Math.max(51, Math.round(((totalMatrixScore - 90) / 0.9))));
+  const rawSignedMagnitude = Math.min(100, Math.max(10, Math.round(Math.max(0, totalMatrixScore - 90) * 0.8)));
+
+  const signedDirectionalScore: number =
+    directionalBias === 'NEUTRAL'
+      ? 0
+      : directionalBias === 'BEARISH'
+      ? -rawSignedMagnitude
+      : rawSignedMagnitude;
+
+  const directionalStrengthPct: number = directionalBias === 'NEUTRAL' ? 50 : rawStrengthPct;
+
+  const directionalStrengthLabel: 'STRONG BULL' | 'MODERATE BULL' | 'STRONG BEAR' | 'MODERATE BEAR' | 'NEUTRAL' =
+    directionalBias === 'NEUTRAL'
+      ? 'NEUTRAL'
+      : directionalBias === 'BULLISH'
+      ? signedDirectionalScore >= 45
+        ? 'STRONG BULL'
+        : 'MODERATE BULL'
+      : Math.abs(signedDirectionalScore) >= 45
+      ? 'STRONG BEAR'
+      : 'MODERATE BEAR';
+
   const aiMatrixScore: AiMatrixScore = useMemo(
     () => ({
       total: totalMatrixScore,
       max: matrixMaxScore,
       grade: tradeGrade,
       direction: matrixDirection,
+      directionalBias,
+      signedDirectionalScore,
       gradeWithDirection: `Grade ${tradeGrade} (${matrixDirection})`,
       convictionPct,
       agents: agentScores,
     }),
-    [totalMatrixScore, tradeGrade, matrixDirection, convictionPct, agentScores]
+    [totalMatrixScore, tradeGrade, matrixDirection, directionalBias, signedDirectionalScore, convictionPct, agentScores]
   );
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -634,6 +720,13 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
   }, [signalCooldown, nowTick]);
 
   useEffect(() => {
+    if (isStrictMicro15Mode && directionalSide === 'NEUTRAL') {
+      if (lockedSignalRef.current !== null) {
+        lockedSignalRef.current = null;
+        setLockedActiveSignal(null);
+      }
+      return;
+    }
     if (!hasLiveMarkets || !(candidateEntry > 0)) return;
     if (signalCooldownRef.current && Date.now() < signalCooldownRef.current.until) {
       return;
@@ -662,6 +755,8 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
       setLockedActiveSignal(snapshot);
     }
   }, [
+    isStrictMicro15Mode,
+    directionalSide,
     hasLiveMarkets,
     matrixSetupKey,
     selectedSymbol,
@@ -677,6 +772,7 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
   ]);
 
   const activeLockedSnapshot =
+    !(isStrictMicro15Mode && directionalSide === 'NEUTRAL') &&
     lockedActiveSignal &&
     lockedActiveSignal.id === matrixSetupKey &&
     lockedActiveSignal.symbol === selectedSymbol &&
@@ -688,6 +784,34 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
     () => positions.some((p) => p.symbol === selectedSymbol),
     [positions, selectedSymbol]
   );
+
+  // Auto-refresh AI Command Signal every 5 minutes on candle close so it never stalls at OVERDUE
+  const last5mCandleBucketRef = useRef<number>(Math.floor(Date.now() / 300_000));
+  useEffect(() => {
+    if (!hasLiveMarkets) return;
+    const current5mBucket = Math.floor(nowTick / 300_000);
+    const is5mCandleClose = current5mBucket !== last5mCandleBucketRef.current;
+    if (is5mCandleClose) {
+      last5mCandleBucketRef.current = current5mBucket;
+    }
+
+    const activeAgeMs =
+      activeLockedSnapshot && activeLockedSnapshot.timestamp > 0
+        ? nowTick - activeLockedSnapshot.timestamp
+        : 0;
+    const isPast5mWindow = activeAgeMs >= 5 * 60 * 1000;
+    const inActiveCooldown = Boolean(signalCooldownRef.current && nowTick < signalCooldownRef.current.until);
+
+    if (!hasActivePositionForSymbol && !inActiveCooldown && (is5mCandleClose || isPast5mWindow)) {
+      refreshLockedSignal();
+    }
+  }, [
+    nowTick,
+    hasLiveMarkets,
+    hasActivePositionForSymbol,
+    activeLockedSnapshot?.timestamp,
+    refreshLockedSignal,
+  ]);
 
   const signalValidity = useMemo<SignalValidityState>(() => {
     const base = evaluateLockedSignalValidity(activeLockedSnapshot, markPrice, nowTick, hasActivePositionForSymbol);
@@ -1165,6 +1289,11 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
       matrixMaxScore,
       tradeGrade,
       convictionPct,
+      directionalBias,
+      directionalSide,
+      signedDirectionalScore,
+      directionalStrengthPct,
+      directionalStrengthLabel,
 
       correlatedSignal,
       lockedActiveSignal: activeLockedSnapshot,
@@ -1207,6 +1336,11 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
       matrixMaxScore,
       tradeGrade,
       convictionPct,
+      directionalBias,
+      directionalSide,
+      signedDirectionalScore,
+      directionalStrengthPct,
+      directionalStrengthLabel,
       correlatedSignal,
       activeLockedSnapshot,
       signalValidity,
@@ -1250,6 +1384,10 @@ export const useAiMatrixCorrelation = (): AiMatrixCorrelationContextType => {
       total: 161,
       max: 180,
       grade: 'A+',
+      direction: 'BULLISH',
+      directionalBias: 'BULLISH',
+      signedDirectionalScore: 57,
+      gradeWithDirection: 'Grade A+ (BULLISH)',
       convictionPct: 89,
       agents: { trend: 41, smartMoney: 42, options: 39, risk: 39 },
     };
@@ -1260,6 +1398,11 @@ export const useAiMatrixCorrelation = (): AiMatrixCorrelationContextType => {
       matrixMaxScore: 180,
       tradeGrade: 'A+',
       convictionPct: 89,
+      directionalBias: 'BULLISH',
+      directionalSide: 'LONG',
+      signedDirectionalScore: 57,
+      directionalStrengthPct: 79,
+      directionalStrengthLabel: 'STRONG BULL',
       correlatedSignal: {
         id: 'fallback-matrix-signal',
         symbol: 'BTCUSDT',

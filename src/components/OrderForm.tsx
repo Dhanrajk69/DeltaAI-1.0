@@ -10,6 +10,8 @@ import { triggerHaptic } from '../utils/haptics';
 import { formatDiagnosticBadgeAndMessage } from '../services/deltaExchangeService';
 import { formatEnumLabel } from '../utils/enumFormatters';
 import { calculateProfitLadder } from '../utils/profitLadder';
+import { normalizeContractSymbol } from '../utils/positionMatcher';
+import { DEFAULT_USD_INR_RATE } from '../utils/frictionUtils';
 
 interface OrderFormProps {
   selectedSymbol: string;
@@ -577,7 +579,7 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
     <div className="panel-delta flex flex-col h-full relative overflow-hidden">
       <div className="panel-delta-header">
         <div className="panel-delta-title">
-          <Zap className="w-4 h-4 text-cyan-400 shrink-0" />
+          <Zap className="w-4 h-4 text-[#38BDF8] shrink-0" />
           <span>Buy / Sell Order Pad</span>
         </div>
 
@@ -588,7 +590,7 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
             className={`btn-delta-sm ${autoSyncEnabled ? 'btn-toggle-active' : 'btn-secondary'}`}
             title="Auto-synchronize direction, Entry, SL, and TP1 directly from lockedActiveSignal"
           >
-            <span className={`w-1.5 h-1.5 rounded-full ${autoSyncEnabled ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
+            <span className={`w-1.5 h-1.5 rounded-full ${autoSyncEnabled ? 'bg-[#10B981]' : 'bg-[#64748B]'}`} />
             <span>Auto-Sync AI</span>
           </button>
 
@@ -610,26 +612,26 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
 
       {/* Cued Pad Setup Banner (Auto-Sync from Flash Live Stream & AI Matrix Levels) */}
       {cuedPadSetup && (
-        <div className="mt-3 panel-delta p-3 border-cyan-500/60 bg-cyan-950/35 text-xs font-mono space-y-1.5">
-          <div className="flex items-center justify-between font-bold text-cyan-300">
+        <div className="mt-3 panel-delta p-3 border-[#38BDF8]/40 bg-[#141E30] text-xs font-mono space-y-1.5">
+          <div className="flex items-center justify-between font-bold text-[#38BDF8]">
             <span className="flex items-center gap-1.5">
-              <ShieldCheck className="w-4 h-4 text-cyan-400 shrink-0" />
+              <ShieldCheck className="w-4 h-4 text-[#38BDF8] shrink-0" />
               <span>⚡ AI MATRIX LEVEL SYNCHRONIZED</span>
             </span>
             <span className="badge-delta badge-delta-armed">
               {cuedPadSetup.levelType || 'AI Matrix'}
             </span>
           </div>
-          <div className="text-[11px] text-cyan-100/90 leading-tight">
+          <div className="text-[11px] text-[#E2E8F0] leading-tight">
             <strong>{cuedPadSetup.symbol} {cuedPadSetup.side}:</strong> {cuedPadSetup.reason || 'Auto-synced from live AI Matrix Conduit'}
             {cuedPadSetup.stopLoss && (
-              <span> · Suggested SL: <strong className="text-white">${cuedPadSetup.stopLoss.toLocaleString()}</strong></span>
+              <span> · Suggested SL: <strong className="text-[#E2E8F0]">${cuedPadSetup.stopLoss.toLocaleString()}</strong></span>
             )}
             {cuedPadSetup.takeProfit && (
-              <span> · TP: <strong className="text-emerald-400">${cuedPadSetup.takeProfit.toLocaleString()}</strong></span>
+              <span> · TP: <strong className="text-[#10B981]">${cuedPadSetup.takeProfit.toLocaleString()}</strong></span>
             )}
             {cuedPadSetup.size && (
-              <span> · Size: <strong className="text-cyan-300">{cuedPadSetup.size} Lots</strong></span>
+              <span> · Size: <strong className="text-[#38BDF8]">{cuedPadSetup.size} Lots</strong></span>
             )}
           </div>
           <div className="flex items-center gap-2 pt-1">
@@ -646,32 +648,32 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
 
       {/* Clear Gating Diagnostics (Universal Risk Management Gatekeeper) */}
       {!effectiveRiskEvaluation.approved && (
-        <div className="mt-3 panel-delta p-3 border-rose-500/60 bg-rose-950/35 text-xs font-mono text-rose-200 space-y-1.5">
-          <div className="flex items-center justify-between font-bold text-rose-300">
+        <div className="mt-3 panel-delta p-3 border-[#23324B] bg-[#141E30] text-xs font-mono text-[#F87171] space-y-1.5">
+          <div className="flex items-center justify-between font-bold text-[#F87171]">
             <span className="flex items-center gap-1.5">
-              <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
+              <ShieldAlert className="w-4 h-4 text-[#F87171] shrink-0" />
               <span>🛑 RISK ENGINE GATING DIAGNOSTICS</span>
             </span>
             <span className="badge-delta badge-delta-danger whitespace-nowrap shrink-0">
               {formatEnumLabel(effectiveRiskEvaluation.gateFailed, 'Gated')}
             </span>
           </div>
-          <div className="text-[11px] leading-tight text-rose-200">
+          <div className="text-[11px] leading-tight text-[#F87171]">
             <strong>Rejection Reason:</strong> {effectiveRiskEvaluation.rejectionReason}
           </div>
-          <div className="text-[10px] bg-black/40 p-2 rounded-lg border border-rose-900/60 text-slate-300 space-y-0.5">
-            <div>• Strict Account Risk Budget: <strong className="text-white">0.50% (${maxDollarRiskPerTrade.toFixed(2)})</strong></div>
-            <div>• Invalidation Distance: <strong className="text-white">${effectiveRiskEvaluation.invalidationDistance.toFixed(2)}</strong></div>
-            <div>• Sizing Formula: <code className="text-cyan-300">Size = Max Risk / (Stop Distance + Friction)</code></div>
+          <div className="text-[10px] bg-[#060B14] p-2 rounded-lg border border-[#23324B] text-[#E2E8F0] space-y-0.5">
+            <div>• Strict Account Risk Budget: <strong className="text-[#E2E8F0]">0.50% (${maxDollarRiskPerTrade.toFixed(2)})</strong></div>
+            <div>• Invalidation Distance: <strong className="text-[#E2E8F0]">${effectiveRiskEvaluation.invalidationDistance.toFixed(2)}</strong></div>
+            <div>• Sizing Formula: <code className="text-[#38BDF8]">Size = Max Risk / (Stop Distance + Friction)</code></div>
           </div>
         </div>
       )}
 
       {/* Circuit Breaker Hard-Lock Alert */}
       {isCircuitBreakerTripped && (
-        <div className="mt-3 panel-delta p-3 border-rose-500/60 bg-rose-950/35 text-xs font-mono text-rose-200 space-y-1">
-          <div className="flex items-center gap-1.5 font-bold text-rose-300">
-            <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
+        <div className="mt-3 panel-delta p-3 border-[#23324B] bg-[#141E30] text-xs font-mono text-[#F87171] space-y-1">
+          <div className="flex items-center gap-1.5 font-bold text-[#F87171]">
+            <ShieldAlert className="w-4 h-4 text-[#F87171] shrink-0" />
             <span className="uppercase tracking-wider">🛑 Circuit Breaker Hard-Lock</span>
           </div>
           <div className="text-[11px] leading-tight">
@@ -682,21 +684,23 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
 
       {/* Quick Asset Selector */}
       <div className="space-y-1.5 my-2">
-        <div className="flex items-center justify-between text-[11px] text-slate-400">
-          <span className="font-semibold text-slate-300">Quick Asset Selection</span>
+        <div className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+          <span className="font-semibold text-[#E2E8F0]">Quick Asset Selection</span>
           <span className="badge-delta badge-delta-live">Delta India Live</span>
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
           {[
-            { sym: 'BTCUSDT', short: 'BTC', icon: '₿', color: 'text-amber-400' },
-            { sym: 'ETHUSDT', short: 'ETH', icon: 'Ξ', color: 'text-cyan-400' },
-            { sym: 'SOLUSDT', short: 'SOL', icon: '◎', color: 'text-rose-400' },
-            { sym: 'XRPUSDT', short: 'XRP', icon: '✕', color: 'text-purple-400' },
+            { sym: 'BTCUSDT', short: 'BTC', icon: '₿', color: 'text-[#F59E0B]' },
+            { sym: 'ETHUSDT', short: 'ETH', icon: 'Ξ', color: 'text-[#38BDF8]' },
+            { sym: 'SOLUSDT', short: 'SOL', icon: '◎', color: 'text-[#F87171]' },
+            { sym: 'XRPUSDT', short: 'XRP', icon: '✕', color: 'text-[#A78BFA]' },
           ].map((coin) => {
-            const isCoinSelected = selectedSymbol === coin.sym || selectedSymbol.replace(/USDT$/, 'USD') === coin.sym.replace(/USDT$/, 'USD');
-            const m = markets[coin.sym] || markets[coin.sym.replace(/USDT$/, 'USD')];
+            const isCoinSelected =
+              selectedSymbol === coin.sym ||
+              normalizeContractSymbol(selectedSymbol) === normalizeContractSymbol(coin.sym);
+            const m = markets[coin.sym] || markets[normalizeContractSymbol(coin.sym)];
             const p = m?.markPrice || (coin.sym === 'BTCUSDT' ? 81702.5 : coin.sym === 'ETHUSDT' ? 2184.2 : coin.sym === 'SOLUSDT' ? 142.8 : 2.15);
-            const inrPrice = p * 85.0;
+            const inrPrice = p * DEFAULT_USD_INR_RATE;
             const inrSubLabel =
               inrPrice >= 1000
                 ? `≈ ₹${Math.round(inrPrice / 1000).toLocaleString()}k`
@@ -706,25 +710,25 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
                 key={coin.sym}
                 type="button"
                 onClick={() => setSelectedSymbol(coin.sym)}
-                className={`min-w-0 p-1.5 rounded-lg border text-left transition-all cursor-pointer flex flex-col gap-0.5 overflow-hidden active:scale-[0.98] ${
+                className={`min-w-0 p-1.5 rounded-lg border text-left transition-colors cursor-pointer flex flex-col gap-0.5 overflow-hidden active:scale-[0.98] ${
                   isCoinSelected
-                    ? 'bg-cyan-500/15 border-cyan-400/60 shadow-[0_0_12px_rgba(6,182,212,0.2)]'
-                    : 'bg-slate-800/50 hover:bg-slate-800/90 border-slate-700/70'
+                    ? 'bg-[#1B283E] border-[#38BDF8]/50'
+                    : 'bg-[#141E30] hover:bg-[#1B283E] border-[#23324B]'
                 }`}
               >
                 <div className="flex items-center gap-1 min-w-0 w-full">
-                  <span className={`w-4 h-4 rounded bg-[#0B111E] border border-slate-700/80 flex items-center justify-center font-bold text-[10px] shrink-0 ${coin.color}`}>
+                  <span className={`w-4 h-4 rounded bg-[#0E1626] border border-[#23324B] flex items-center justify-center font-bold text-[10px] shrink-0 ${coin.color}`}>
                     {coin.icon}
                   </span>
-                  <span className="text-[11px] font-bold text-white leading-tight truncate">
+                  <span className="text-[11px] font-bold text-[#E2E8F0] leading-tight truncate">
                     {coin.short}
                   </span>
                 </div>
                 <div className="font-mono-numbers min-w-0 w-full">
-                  <span className="text-[10px] font-bold text-slate-200 block leading-tight truncate">
+                  <span className="text-[10px] font-bold text-[#E2E8F0] block leading-tight truncate">
                     ${p > 10 ? p.toLocaleString(undefined, { maximumFractionDigits: 0 }) : p.toFixed(2)}
                   </span>
-                  <span className="text-[8.5px] text-slate-500 block leading-tight truncate">
+                  <span className="text-[8.5px] text-[#64748B] block leading-tight truncate">
                     {inrSubLabel}
                   </span>
                 </div>
@@ -743,7 +747,11 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
               setAutoSyncEnabled(false);
               setSide('LONG');
             }}
-            className={`btn-delta ${side === 'LONG' ? 'btn-primary' : 'btn-secondary'}`}
+            className={`btn-delta ${
+              side === 'LONG'
+                ? 'bg-[#10B981] hover:bg-[#34D399] text-[#022C22] font-semibold border-0 shadow-none'
+                : 'btn-secondary'
+            }`}
           >
             <ArrowUpRight className="w-4 h-4" />
             <span>BUY / LONG</span>
@@ -756,7 +764,7 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
             }}
             className={`btn-delta ${
               side === 'SHORT'
-                ? 'btn-danger border-rose-400/70 bg-rose-500/25 text-rose-100'
+                ? 'bg-[#F87171] hover:bg-[#FCA5A5] text-[#1C1C1C] font-semibold border-0 shadow-none'
                 : 'btn-secondary'
             }`}
           >
@@ -767,14 +775,14 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
 
         {/* Order Type: Market vs Limit */}
         <div className="flex items-center gap-2">
-          <div className="flex-1 flex gap-1 p-1 bg-slate-900/70 border border-slate-800/80 rounded-lg">
+          <div className="flex-1 flex gap-1 p-1 bg-[#141E30] border border-[#23324B] rounded-lg">
             <button
               type="button"
               onClick={() => setOrderType('MARKET')}
               className={`flex-1 btn-delta-sm ${
                 orderType === 'MARKET'
                   ? 'btn-toggle-active'
-                  : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
+                  : 'btn-secondary !bg-transparent !border-transparent text-[#94A3B8]'
               }`}
             >
               Market
@@ -785,7 +793,7 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
               className={`flex-1 btn-delta-sm ${
                 orderType === 'LIMIT'
                   ? 'btn-toggle-active'
-                  : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
+                  : 'btn-secondary !bg-transparent !border-transparent text-[#94A3B8]'
               }`}
             >
               Limit
@@ -799,7 +807,7 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
                 value={limitPrice}
                 onChange={(e) => setLimitPrice(e.target.value)}
                 placeholder="Price"
-                className="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1 text-white font-mono-numbers text-xs"
+                className="w-full bg-[#141E30] border border-[#23324B] focus:border-[#38BDF8] focus:outline-none rounded px-2.5 py-1 text-[#E2E8F0] font-mono-numbers text-xs"
               />
             </div>
           )}
@@ -809,19 +817,19 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
         <div>
           <div className="flex justify-between items-center text-[11px] mb-1 gap-1.5 flex-wrap">
             <div className="flex items-center gap-1.5">
-              <span className="text-slate-400">Leverage</span>
+              <span className="text-[#94A3B8]">Leverage</span>
               <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border uppercase font-mono-numbers ${
                 leverageSyncLocked
-                  ? 'bg-emerald-950/70 border-emerald-700/70 text-emerald-300'
-                  : 'bg-amber-950/70 border-amber-700/70 text-amber-300'
+                  ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                  : 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
               }`}>
                 {leverageSyncLocked ? 'GLOBAL SYNC LOCKED' : `CAP ${maxLeverageCap}x`}
               </span>
-              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-cyan-300 uppercase font-mono-numbers">
+              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-[#141E30] border border-[#23324B] text-[#38BDF8] uppercase font-mono-numbers">
                 {marginMode}
               </span>
             </div>
-            <span className="text-emerald-400 font-mono-numbers font-semibold">{leverage}x</span>
+            <span className="text-[#10B981] font-mono-numbers font-semibold">{leverage}x</span>
           </div>
           <input
             type="range"
@@ -833,11 +841,11 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
               if (leverageSyncLocked) return;
               setLeverage(Math.min(maxLeverageCap, Math.max(1, Number(e.target.value))));
             }}
-            className={`w-full accent-emerald-500 bg-slate-800 h-1.5 rounded ${
+            className={`w-full accent-[#10B981] bg-[#23324B] h-1.5 rounded ${
               leverageSyncLocked ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
             }`}
           />
-          <div className="flex justify-between text-[10px] text-slate-500 font-mono-numbers mt-1">
+          <div className="flex justify-between text-[10px] text-[#64748B] font-mono-numbers mt-1">
             {[1, 5, 10, 20, 30, 50].map((preset) => {
               const blocked = leverageSyncLocked || preset > maxLeverageCap;
               return (
@@ -848,10 +856,10 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
                   onClick={() => !blocked && setLeverage(preset)}
                   className={`transition ${
                     leverage === preset
-                      ? 'text-emerald-400 font-bold'
+                      ? 'text-[#10B981] font-bold'
                       : blocked
-                      ? 'text-slate-700 cursor-not-allowed'
-                      : 'hover:text-slate-300 cursor-pointer'
+                      ? 'text-[#64748B]/40 cursor-not-allowed'
+                      : 'hover:text-[#E2E8F0] cursor-pointer'
                   }`}
                 >
                   {preset}x
@@ -880,12 +888,12 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
         <div>
           <div className="flex justify-between items-center text-[11px] mb-1 gap-1.5 flex-wrap">
             <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="text-slate-400">Position Size</span>
-              <span className="text-[10px] font-mono-numbers font-bold text-cyan-300 bg-cyan-950/50 border border-cyan-500/30 px-1.5 py-0.5 rounded">
+              <span className="text-[#94A3B8]">Position Size</span>
+              <span className="text-[10px] font-mono-numbers font-bold text-[#38BDF8] bg-[#1B283E] border border-[#23324B] px-1.5 py-0.5 rounded">
                 {getContractsCount(selectedSymbol, parseFloat(size) || defaultLotSize)} cts
               </span>
             </div>
-            <span className="text-slate-400 font-mono-numbers">
+            <span className="text-[#94A3B8] font-mono-numbers">
               ≈ {currencyPrefix}{(notionalValue * exchangeRate).toFixed(2)}
             </span>
           </div>
@@ -895,17 +903,17 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
             value={size}
             onChange={(e) => setSize(e.target.value)}
             placeholder={defaultLotSize.toString()}
-            className="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1.5 text-white font-mono-numbers text-xs focus:border-emerald-500 focus:outline-none"
+            className="w-full bg-[#141E30] border border-[#23324B] rounded px-2.5 py-1.5 text-[#E2E8F0] font-mono-numbers text-xs focus:border-[#38BDF8] focus:outline-none"
           />
           {/* Quick Lot Presets */}
-          <div className="flex items-center justify-between text-[10px] text-slate-400 mt-1.5 mb-1">
+          <div className="flex items-center justify-between text-[10px] text-[#94A3B8] mt-1.5 mb-1">
             <span className="flex items-center gap-1.5">
               <span>Global Lot Presets:</span>
-              <span className="text-[9px] font-bold text-cyan-300 bg-cyan-950/80 px-1 py-0.2 rounded border border-cyan-800/60 uppercase">
+              <span className="text-[9px] font-bold text-[#38BDF8] bg-[#1B283E] px-1 py-0.2 rounded border border-[#23324B] uppercase">
                 {sizingMethod === 'EQUITY_PERCENT' ? `${equityPercent}% Eq` : `Risk ${maxRiskPerTradePct}%`}
               </span>
             </span>
-            <span className="text-cyan-400 font-mono text-[9.5px]">Syncs Globally</span>
+            <span className="text-[#38BDF8] font-mono text-[9.5px]">Syncs Globally</span>
           </div>
           <div className="grid grid-cols-6 gap-1 mb-1.5">
             {[0.01, 0.05, 0.10, 0.25, 0.50, 1.0].map((l) => (
@@ -944,7 +952,7 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
         {/* Take Profit & Stop Loss Bracket */}
         <div className="grid grid-cols-2 gap-2">
           <div>
-            <label className="text-[11px] text-slate-400 block mb-1">Take Profit ($)</label>
+            <label className="text-[11px] text-[#94A3B8] block mb-1">Take Profit ($)</label>
             <input
               type="number"
               step="any"
@@ -954,11 +962,11 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
                 setTakeProfit(e.target.value);
               }}
               placeholder="Target Price"
-              className="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1 text-white font-mono-numbers text-xs"
+              className="w-full bg-[#141E30] border border-[#23324B] focus:border-[#38BDF8] focus:outline-none rounded px-2.5 py-1 text-[#E2E8F0] font-mono-numbers text-xs"
             />
           </div>
           <div>
-            <label className="text-[11px] text-slate-400 block mb-1">Stop Loss ($)</label>
+            <label className="text-[11px] text-[#94A3B8] block mb-1">Stop Loss ($)</label>
             <input
               type="number"
               step="any"
@@ -968,51 +976,51 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
                 setStopLoss(e.target.value);
               }}
               placeholder="Stop Price"
-              className="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1 text-white font-mono-numbers text-xs"
+              className="w-full bg-[#141E30] border border-[#23324B] focus:border-[#38BDF8] focus:outline-none rounded px-2.5 py-1 text-[#E2E8F0] font-mono-numbers text-xs"
             />
           </div>
         </div>
 
         {/* Risk/Reward Ratio Display */}
         {rrRatio !== null && (
-          <div className={`flex items-center justify-between p-2 rounded border ${rrRatio < 1.5 ? 'bg-rose-950/40 border-rose-500/50' : 'bg-slate-950 border-slate-800'} text-xs`}>
-            <span className={rrRatio < 1.5 ? 'text-rose-200 font-bold' : 'text-slate-400'}>
+          <div className={`flex items-center justify-between p-2 rounded border ${rrRatio < 1.5 ? 'bg-[#0E1626] border-[#23324B]' : 'bg-[#141E30] border-[#23324B]'} text-xs`}>
+            <span className={rrRatio < 1.5 ? 'text-[#F87171] font-bold' : 'text-[#94A3B8]'}>
               {rrRatio < 1.5 ? '⚠️ Unfavorable R/R:' : 'Risk/Reward Ratio:'}
             </span>
-            <span className={`font-bold font-mono-numbers ${rrRatio >= 2 ? 'text-emerald-400' : rrRatio >= 1.5 ? 'text-amber-400' : 'text-rose-400'}`}>
+            <span className={`font-bold font-mono-numbers ${rrRatio >= 2 ? 'text-[#10B981]' : rrRatio >= 1.5 ? 'text-[#F59E0B]' : 'text-[#F87171]'}`}>
               1 : {rrRatio.toFixed(2)}
             </span>
           </div>
         )}
 
         {/* Margin & Liquidation Summary */}
-        <div className="bg-slate-950 border border-slate-800/80 rounded p-2.5 text-[11px] font-mono-numbers space-y-1">
+        <div className="bg-[#141E30] border border-[#23324B] rounded p-2.5 text-[11px] font-mono-numbers space-y-1">
           <div className="flex justify-between">
-            <span className="text-slate-400">Available Margin:</span>
-            <span className="text-white">
+            <span className="text-[#94A3B8]">Available Margin:</span>
+            <span className="text-[#E2E8F0]">
               {currencyPrefix}{(effectiveAvailableMargin * exchangeRate).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </span>
           </div>
           <div className="flex justify-between">
-            <span className="text-slate-400">Margin Req:</span>
-            <span className={hasEnoughBalance ? 'text-slate-200' : 'text-rose-400 font-bold'}>
+            <span className="text-[#94A3B8]">Margin Req:</span>
+            <span className={hasEnoughBalance ? 'text-[#E2E8F0]' : 'text-[#F87171] font-bold'}>
               {currencyPrefix}{(marginRequired * exchangeRate).toFixed(2)}
             </span>
           </div>
           <div className="flex justify-between">
-            <span className="text-slate-400">Est. Liquidation:</span>
-            <span className="text-amber-400">{currencyPrefix}{(estLiqPrice * exchangeRate).toFixed(2)}</span>
+            <span className="text-[#94A3B8]">Est. Liquidation:</span>
+            <span className="text-[#F59E0B]">{currencyPrefix}{(estLiqPrice * exchangeRate).toFixed(2)}</span>
           </div>
           <div className="flex justify-between text-[10px]">
-            <span className="text-slate-500">Margin Mode / Cap:</span>
-            <span className="text-cyan-300">{marginMode} · {leverage}x / {maxLeverageCap}x max</span>
+            <span className="text-[#64748B]">Margin Mode / Cap:</span>
+            <span className="text-[#38BDF8]">{marginMode} · {leverage}x / {maxLeverageCap}x max</span>
           </div>
           {formattedFooterDiag && (
-            <div className="pt-1.5 mt-1 border-t border-rose-800/60 flex items-center justify-between gap-1.5 text-[10px] text-rose-300">
-              <span className="px-1.5 py-0.5 rounded bg-rose-950/90 border border-rose-500/60 font-bold text-rose-200 shrink-0">
+            <div className="pt-1.5 mt-1 border-t border-[#23324B] flex items-center justify-between gap-1.5 text-[10px] text-[#F87171]">
+              <span className="px-1.5 py-0.5 rounded bg-[#1B283E] border border-[#23324B] font-bold text-[#F87171] shrink-0">
                 {formattedFooterDiag.label}
               </span>
-              <span className="truncate text-rose-300/90" title={formattedFooterDiag.message}>
+              <span className="truncate text-[#F87171]/90" title={formattedFooterDiag.message}>
                 {formattedFooterDiag.message}
               </span>
             </div>
@@ -1023,14 +1031,14 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
         {statusMessage && (
           <div
             role="status"
-            className="px-2.5 py-2 text-xs rounded-lg bg-slate-900 border border-slate-700 text-slate-200 flex items-start justify-between gap-2"
+            className="px-2.5 py-2 text-xs rounded-lg bg-[#141E30] border border-[#23324B] text-[#E2E8F0] flex items-start justify-between gap-2"
           >
             <span className="leading-snug">{statusMessage}</span>
             <button
               type="button"
               onClick={() => setStatusMessage(null)}
               aria-label="Close status message"
-              className="shrink-0 p-0.5 rounded text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              className="shrink-0 p-0.5 rounded text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1B283E] cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -1046,12 +1054,12 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
               <div
                 className={`px-2.5 py-1.5 rounded-lg border text-[10px] font-mono-numbers flex items-center justify-between gap-2 ${
                   isSlInvalidated || isPostSlCooldown
-                    ? 'bg-rose-950/75 border-rose-500/80 text-rose-200 animate-pulse'
+                    ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
                     : isTpCompleted
-                    ? 'bg-emerald-950/60 border-emerald-500/70 text-emerald-200'
+                    ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
                     : signalValidity.status === 'OVERDUE'
-                    ? 'bg-rose-950/60 border-rose-500/70 text-rose-200 animate-pulse'
-                    : 'bg-amber-950/50 border-amber-500/60 text-amber-200'
+                    ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                    : 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
                 }`}
                 title={signalValidity.reason || 'Signal lifecycle warning'}
               >
@@ -1059,10 +1067,10 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
                   <AlertTriangle
                     className={`w-3.5 h-3.5 shrink-0 ${
                       isTpCompleted
-                        ? 'text-emerald-400'
+                        ? 'text-[#10B981]'
                         : isSlInvalidated || isPostSlCooldown || signalValidity.status === 'OVERDUE'
-                        ? 'text-rose-400'
-                        : 'text-amber-400'
+                        ? 'text-[#F87171]'
+                        : 'text-[#F59E0B]'
                     }`}
                   />
                   <span className="font-bold truncate">
@@ -1084,8 +1092,8 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
                     }}
                     className={`px-2 py-0.5 rounded font-bold text-[9.5px] flex items-center gap-1 shrink-0 cursor-pointer border ${
                       isTpCompleted
-                        ? 'bg-emerald-500/20 hover:bg-emerald-500/35 border-emerald-400/60 text-emerald-100'
-                        : 'bg-rose-500/25 hover:bg-rose-500/40 border-rose-400/60 text-rose-100'
+                        ? 'bg-[#0E1626] hover:bg-[#1B283E] border-[#23324B] text-[#10B981]'
+                        : 'bg-[#141E30] hover:bg-[#1B283E] border-[#F87171]/50 text-[#F87171]'
                     }`}
                   >
                     <RefreshCw className="w-2.5 h-2.5" />
@@ -1095,14 +1103,14 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
               </div>
             )}
           {rrRatio !== null && rrRatio < 1.5 && (
-            <div className="text-[10px] text-center font-bold text-rose-400 animate-pulse space-y-1">
+            <div className="text-[10px] text-center font-bold text-[#F87171] space-y-1">
               <div>Warning: R/R below target threshold (1:1.5)</div>
-              <label className="flex items-center justify-center gap-1.5 cursor-pointer hover:text-rose-200">
+              <label className="flex items-center justify-center gap-1.5 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={overrideRrValidation}
                   onChange={(e) => setOverrideRrValidation(e.target.checked)}
-                  className="accent-rose-500"
+                  className="accent-[#F87171]"
                 />
                 <span>Confirm Anyway</span>
               </label>
@@ -1140,11 +1148,11 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
             className={`w-full btn-delta-lg uppercase ${
               isSignalExecutionBlocked || isCircuitBreakerTripped || !effectiveRiskEvaluation.approved || (rrRatio !== null && rrRatio < 1.5 && !overrideRrValidation)
                 ? isTpCompleted
-                  ? 'btn-secondary border-emerald-500/40 text-emerald-300'
+                  ? 'btn-secondary border-[#23324B] text-[#10B981]'
                   : 'btn-danger'
                 : side === 'LONG'
-                ? 'btn-primary'
-                : 'btn-danger border-rose-400/70 bg-rose-500/25 text-rose-100'
+                ? 'bg-[#10B981] hover:bg-[#34D399] text-[#022C22] font-semibold border-0 shadow-none'
+                : 'bg-[#F87171] hover:bg-[#FCA5A5] text-[#1C1C1C] font-semibold border-0 shadow-none'
             }`}
           >
             {isSlInvalidated || isPostSlCooldown

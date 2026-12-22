@@ -5,14 +5,14 @@
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
-    "dev": "tsx server.ts",
-    "build": "vite build",
-    "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.js && esbuild server.ts --bundle --platform=node --format=cjs --external:vite --outfile=dist-server/server.cjs",
+    "dev": "NODE_OPTIONS='--max-old-space-size=1536' tsx server.ts",
+    "build": "NODE_OPTIONS='--max-old-space-size=1536' vite build",
+    "build:server": "NODE_OPTIONS='--max-old-space-size=1536' esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.js && NODE_OPTIONS='--max-old-space-size=1536' esbuild server.ts --bundle --platform=node --format=cjs --external:vite --outfile=dist-server/server.cjs",
     "prebuild:mac": "npm run build:server",
     "build:mac": "vite build && npm run build:server && python3 scripts/build-macos-dmg.py",
     "build:mac:electron": "vite build && npm run build:server && electron-builder --mac dmg",
     "electron:start": "electron .",
-    "start": "tsx server.ts",
+    "start": "NODE_OPTIONS='--max-old-space-size=1536' tsx server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server release server.js",
     "lint": "tsc --noEmit",
@@ -21,6 +21,7 @@
   "dependencies": {
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/web-push": "^3.6.4",
     "@vitejs/plugin-react": "^6.1.1",
     "d3": "^7.9.0",
     "dotenv": "^17.2.3",
@@ -35,6 +36,7 @@
     "recharts": "^3.10.1",
     "undici": "^8.12.4",
     "vite": "^8.3.0",
+    "web-push": "^4.0.0",
     "ws": "^8.22.0"
   },
   "devDependencies": {

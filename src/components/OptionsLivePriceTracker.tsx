@@ -1,5 +1,5 @@
-import React, { useMemo } from 'react';
-import { OptionStrategyPosition } from '../types';
+import React, { useEffect, useMemo, useState } from 'react';
+import { OptionStrategyPosition, OptionsPayoffMetrics } from '../types';
 import { formatInrFirstPnl } from '../utils/marketUtils';
 import { getPnlTextClass } from '../utils/formatters';
 import {
@@ -10,8 +10,11 @@ import {
 } from '../utils/optionsProfitLadder';
 import {
   Compass,
-  MapPin,
   Target,
+  CheckCircle2,
+  Activity,
+  ShieldCheck,
+  Clock,
 } from 'lucide-react';
 import { CircularProgress } from './ProfitLadderDashdark';
 
@@ -21,7 +24,17 @@ interface OptionsLivePriceTrackerProps {
   currencyPrefix?: string;
   usdInrRate?: number;
   isPositionActive?: boolean;
+  onUpdateProfitTargetPct?: (pct: number) => void;
+  payoffMetrics?: OptionsPayoffMetrics | null;
+  compact?: boolean;
 }
+
+const PROFIT_TARGET_PRESETS: Array<{ value: number; label: string }> = [
+  { value: 25, label: '25%' },
+  { value: 50, label: '50%' },
+  { value: 75, label: '75%' },
+  { value: 100, label: '100% / Expiry' },
+];
 
 export const OptionsLivePriceTracker: React.FC<OptionsLivePriceTrackerProps> = ({
   position,
@@ -29,22 +42,32 @@ export const OptionsLivePriceTracker: React.FC<OptionsLivePriceTrackerProps> = (
   currencyPrefix = '$',
   usdInrRate = 85.0,
   isPositionActive = false,
+  onUpdateProfitTargetPct,
+  payoffMetrics = null,
+  compact = false,
 }) => {
   const {
     strategyName,
+    strategyGroupId,
     legs,
     marketOutlook,
   } = position;
 
   const ladder = useMemo(
-    () => buildOptionsProfitLadder(position, currentSpot, usdInrRate, isPositionActive),
-    [position, currentSpot, usdInrRate, isPositionActive]
+    () => buildOptionsProfitLadder(position, currentSpot, usdInrRate, isPositionActive, payoffMetrics),
+    [position, currentSpot, usdInrRate, isPositionActive, payoffMetrics]
   );
 
   const {
     steps,
-    activeStepIndex,
     liveProfitUsd,
+    liveProfitInr,
+    profitTargetPct,
+    profitTargetUsd,
+    profitTargetInr,
+    netStrategyPnlPct,
+    isProfitTargetReached,
+    stopLossLabel,
     overallSentiment,
     isDirectionalBullish,
     isRangeBound,
@@ -56,54 +79,65 @@ export const OptionsLivePriceTracker: React.FC<OptionsLivePriceTrackerProps> = (
     maxStrike,
   } = ladder;
 
+  const [targetDraft, setTargetDraft] = useState<string>(() => String(Math.round(profitTargetPct)));
+
+  useEffect(() => {
+    setTargetDraft(String(Math.round(profitTargetPct)));
+  }, [profitTargetPct]);
+
+  const commitTargetDraft = () => {
+    if (!onUpdateProfitTargetPct) return;
+    const parsed = Number(targetDraft);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      const clamped = Math.round(Math.max(10, Math.min(100, parsed)));
+      setTargetDraft(String(clamped));
+      onUpdateProfitTargetPct(clamped);
+    } else {
+      setTargetDraft(String(Math.round(profitTargetPct)));
+    }
+  };
+
   const executedStrikesBadge =
     legs.length > 0
       ? `(${legs.map((l) => `${currencyPrefix}${Number(l.strike || 0).toLocaleString()}${l.type === 'PUT' ? 'P' : 'C'}`).join(' / ')})`
       : '';
 
-  const activeStep = steps[activeStepIndex - 1] || steps[0];
+  const unifiedTargetStep = steps[0];
+  const progressPct = unifiedTargetStep?.progressPct ?? 0;
+  const remainingToTargetUsd = +Math.max(0, profitTargetUsd - liveProfitUsd).toFixed(2);
+  const remainingToTargetPct = Math.max(0, 100 - progressPct);
 
-  // Distances to active target
-  const profitDistanceUsd = +(Math.max(0, activeStep.targetUsd - liveProfitUsd)).toFixed(2);
-  const profitDistancePct = Math.max(0, 100 - activeStep.progressPct);
-
-  // Distance to breakevens
   const distToLowerBe = +(safeCurrentSpot - lowerBreakeven).toFixed(2);
-  const distToLowerBePct = safeCurrentSpot > 0 ? +((distToLowerBe / safeCurrentSpot) * 100).toFixed(2) : 0;
-  const distToUpperBe = +(upperBreakeven - safeCurrentSpot).toFixed(2);
-  const distToUpperBePct = safeCurrentSpot > 0 ? +((distToUpperBe / safeCurrentSpot) * 100).toFixed(2) : 0;
 
-  // Current Location Zone
-  let locationDescription = 'Underlying trading within ideal profit parameters';
+  let locationDescription = 'Underlying trading within defined-risk profit parameters';
   if (isRangeBound) {
     if (safeCurrentSpot < lowerBreakeven) {
-      locationDescription = 'Spot breached lower defense level - rolling or delta hedge required';
+      locationDescription = 'Spot below lower breakeven — holding defined-risk spread until target or expiry';
     } else if (safeCurrentSpot > upperBreakeven) {
-      locationDescription = 'Spot breached upper defense level - rolling or delta hedge required';
+      locationDescription = 'Spot above upper breakeven — holding defined-risk spread until target or expiry';
     } else if (safeCurrentSpot >= minStrike && safeCurrentSpot <= maxStrike) {
-      locationDescription = 'Spot directly centered in maximum theta decay harvest corridor';
+      locationDescription = 'Spot centered inside theta decay profit corridor';
     } else {
-      locationDescription = 'Spot in outer wing buffer zone between inner strike and breakeven';
+      locationDescription = 'Spot inside outer wing buffer between short strike and breakeven';
     }
   } else if (isDirectionalBullish) {
     if (safeCurrentSpot > maxStrike) {
-      locationDescription = 'Underlying broke above upper target strike into deep profit';
+      locationDescription = 'Spot above upper strike — approaching combined Net Strategy Profit Target';
     } else if (safeCurrentSpot < lowerBreakeven) {
-      locationDescription = 'Underlying retreated below lower breakeven support';
+      locationDescription = 'Spot below breakeven — defined-risk structure held (NO SL)';
     } else {
-      locationDescription = 'Underlying advancing upwards towards target strike';
+      locationDescription = 'Spot advancing toward combined bullish profit target';
     }
   } else {
     if (safeCurrentSpot < minStrike) {
-      locationDescription = 'Underlying dropped below lower target strike into deep profit';
+      locationDescription = 'Spot below lower strike — approaching combined Net Strategy Profit Target';
     } else if (safeCurrentSpot > upperBreakeven) {
-      locationDescription = 'Underlying expanded above upper breakeven defense';
+      locationDescription = 'Spot above breakeven — defined-risk structure held (NO SL)';
     } else {
-      locationDescription = 'Underlying declining downwards towards target strike';
+      locationDescription = 'Spot declining toward combined bearish profit target';
     }
   }
 
-  // Trajectory Progress Percentage for Visual Continuum Bar (0 to 100)
   let continuumPct = 50;
   if (isRangeBound) {
     const totalCorridor = upperBreakeven - lowerBreakeven;
@@ -122,25 +156,28 @@ export const OptionsLivePriceTracker: React.FC<OptionsLivePriceTrackerProps> = (
     }
   }
 
-  const allTargetsAchieved = steps.every((s) => s.isAchieved);
+  const isLoss = overallSentiment === 'LOSS';
+  const targetPalette = unifiedTargetStep?.palette || ladder.overallPalette;
 
   return (
-    <div className="panel-delta panel-delta-body border-cyan-500/40 space-y-3 font-sans min-w-0 max-w-full">
-      {/* ═══════════════════════════════════════════════════════════
-          HEADER: LIVE PRICE & TAKE PROFIT POSITION TRACKER
-          ═══════════════════════════════════════════════════════════ */}
-      <div className="flex flex-col gap-2.5 border-b border-slate-800/80 pb-3 min-w-0">
-        <div className="flex items-start gap-2.5 min-w-0">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-cyan-950 border border-cyan-800 text-cyan-400 shrink-0">
-            <Compass className="h-4 w-4 animate-pulse" />
+    <div
+      className={`@container bg-[#141E30] border border-[#23324B] rounded-md font-sans min-w-0 max-w-full overflow-hidden ${
+        compact ? 'p-2.5 space-y-2.5' : 'p-3.5 space-y-3'
+      }`}
+    >
+      {/* HEADER: LIVE PRICE & TAKE PROFIT TRACKER */}
+      <div className={`flex flex-col border-b border-[#23324B] min-w-0 ${compact ? 'gap-2 pb-2.5' : 'gap-2.5 pb-3'}`}>
+        <div className="flex items-start gap-2 min-w-0">
+          <div className={`flex items-center justify-center rounded-md bg-[#1B283E] border border-[#38BDF8]/45 text-[#38BDF8] shrink-0 ${compact ? 'h-6 w-6' : 'h-7 w-7'}`}>
+            <Compass className="h-3.5 w-3.5" />
           </div>
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-              <span className="text-[11px] sm:text-xs font-bold uppercase tracking-wider text-slate-200 leading-snug break-words" title="LIVE PRICE & TAKE PROFIT POSITION TRACKER">
+            <div className="flex items-center justify-between gap-1.5 flex-wrap min-w-0">
+              <span className={`${compact ? 'text-[10.5px]' : 'text-[11px]'} font-bold uppercase tracking-wider text-[#E2E8F0] leading-snug`}>
                 LIVE PRICE &amp; TAKE PROFIT TRACKER
               </span>
               <span
-                className={`badge-delta text-[9.5px] whitespace-normal break-words ${
+                className={`badge-delta text-[9px] whitespace-normal break-words ${
                   isRangeBound
                     ? 'badge-delta-armed'
                     : isDirectionalBullish
@@ -155,49 +192,198 @@ export const OptionsLivePriceTracker: React.FC<OptionsLivePriceTrackerProps> = (
                   : 'BEARISH TRAJECTORY'}
               </span>
             </div>
-            <div className="text-[10px] text-slate-400 mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
+            <div className="text-[10px] text-[#94A3B8] mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
               <span>
-                Spot: <strong className="text-white">{currencyPrefix}{formatLadderPrice(safeCurrentSpot)}</strong>
+                Spot: <strong className="text-[#E2E8F0]">{currencyPrefix}{formatLadderPrice(safeCurrentSpot)}</strong>
               </span>
               <span>·</span>
               <span className="break-words">
-                Strategy: <strong className="text-cyan-400 font-semibold">{strategyName} {executedStrikesBadge}</strong>
+                Strategy: <strong className="text-[#38BDF8] font-semibold">{strategyName} {executedStrikesBadge}</strong>
               </span>
               <span>·</span>
               <span>
-                Outlook: <strong className="text-slate-200">{marketOutlook}</strong>
+                Outlook: <strong className="text-[#E2E8F0]">{marketOutlook}</strong>
               </span>
+              {strategyGroupId && (
+                <>
+                  <span>·</span>
+                  <span className="text-[#64748B] font-mono text-[9.5px]">Group: {strategyGroupId}</span>
+                </>
+              )}
             </div>
           </div>
         </div>
 
-        {/* 2-Column Metric Grid for Live Profit, Active Rung, To Target */}
-        <div className="grid grid-cols-2 gap-2 bg-[#070b14] border border-white/10 p-2.5 rounded-xl font-mono-numbers min-w-0">
+        {/* 2-Column Summary: Combined Net Strategy PnL & Unified All-Leg Profit Target */}
+        <div className={`grid grid-cols-2 gap-2 bg-[#060B14] border border-[#23324B] rounded-md font-mono-numbers min-w-0 ${compact ? 'p-2' : 'p-2.5'}`}>
           <div className="space-y-0.5 min-w-0">
-            <div className="text-[10px] text-[#94A3B8] uppercase">Live Profit</div>
+            <div className={`${compact ? 'text-[9px]' : 'text-[10px]'} text-[#94A3B8] uppercase truncate`}>Net Strategy PnL ({legs.length} Legs)</div>
             <div
               className={`font-extrabold text-xs sm:text-sm truncate transition-colors duration-300 ${getPnlTextClass(liveProfitUsd)}`}
-              title={`${formatProfitCounterUsd(liveProfitUsd, currencyPrefix)} (${formatProfitCounterInr(ladder.liveProfitInr)})`}
+              title={`${formatProfitCounterUsd(liveProfitUsd, currencyPrefix)} (${formatProfitCounterInr(liveProfitInr)})`}
             >
               {formatProfitCounterUsd(liveProfitUsd, currencyPrefix)}
             </div>
-            <div className={`text-[9.5px] truncate ${getPnlTextClass(ladder.liveProfitInr)} opacity-85`}>
-              {formatProfitCounterInr(ladder.liveProfitInr)}
+            <div className={`text-[9.5px] truncate ${getPnlTextClass(liveProfitInr)} opacity-85`}>
+              {formatProfitCounterInr(liveProfitInr)} ({netStrategyPnlPct >= 0 ? '+' : ''}{netStrategyPnlPct.toFixed(1)}%)
             </div>
           </div>
 
-          <div className="space-y-0.5 min-w-0 text-right sm:text-left">
-            <div className="text-[10px] text-[#94A3B8] uppercase">Active Rung</div>
-            <div className="font-extrabold text-xs sm:text-sm text-[#F8FAFC] truncate">
-              {isPositionActive ? `${activeStep.stepLabel} (${activeStep.targetPct}%)` : 'Standby'}
+          <div className={`space-y-0.5 min-w-0 ${compact ? 'text-right' : 'text-right sm:text-left'}`}>
+            <div className={`${compact ? 'text-[9px]' : 'text-[10px]'} text-[#94A3B8] uppercase truncate`}>All-Leg Profit Target</div>
+            <div className="font-extrabold text-[11px] text-[#10B981] leading-snug break-words">
+              +{profitTargetPct}% = +{currencyPrefix}{profitTargetUsd.toFixed(2)} / +₹{Math.round(profitTargetInr).toLocaleString('en-IN')}
             </div>
-            <div className={`text-[9.5px] font-bold truncate ${
-              allTargetsAchieved ? 'text-emerald-400' : isPositionActive ? 'text-cyan-300' : 'text-[#94A3B8]'
+            <div className={`text-[9.5px] font-bold inline-flex items-center gap-1 flex-wrap ${
+              isProfitTargetReached ? 'text-[#10B981]' : isPositionActive ? 'text-[#38BDF8]' : 'text-[#94A3B8]'
             }`}>
-              {allTargetsAchieved ? '✓ All Targets Hit' : isPositionActive ? `${profitDistancePct}% to Target` : 'Awaiting Fill'}
+              {isProfitTargetReached ? (
+                <>
+                  <CheckCircle2 className="w-3 h-3 shrink-0" />
+                  <span>Target Hit · Close All Legs</span>
+                </>
+              ) : isPositionActive ? (
+                <span>
+                  {profitTargetPct >= 100
+                    ? `Hold to 100% / Expiry (${currencyPrefix}${remainingToTargetUsd.toFixed(2)} left)`
+                    : `${remainingToTargetPct}% (${currencyPrefix}${remainingToTargetUsd.toFixed(2)}) to Target`}
+                </span>
+              ) : (
+                <span>{profitTargetPct >= 100 ? '100% / Hold to Expiry' : 'Standby · Close All at Target'}</span>
+              )}
             </div>
           </div>
         </div>
+
+        {/* Editable All-Leg Profit Target Controls (Live-Editable Even While Open · Persisted to config.json) */}
+        {onUpdateProfitTargetPct && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-md bg-[#060B14] border border-[#23324B] font-mono-numbers min-w-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[#E2E8F0] whitespace-nowrap">
+                Target %:
+              </span>
+              <div className="inline-flex items-center rounded-md bg-[#0E1626] border border-[#23324B] px-1.5 py-0.5 focus-within:border-[#10B981]">
+                <input
+                  type="number"
+                  min={10}
+                  max={100}
+                  step={5}
+                  aria-label="Simultaneous All-Leg Profit Target Percent"
+                  value={targetDraft}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setTargetDraft(nextVal);
+                    const parsed = Number(nextVal);
+                    if (Number.isFinite(parsed) && parsed >= 10 && parsed <= 100) {
+                      onUpdateProfitTargetPct(Math.round(parsed));
+                    }
+                  }}
+                  onBlur={commitTargetDraft}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  className="w-11 bg-transparent text-center text-xs font-extrabold text-[#10B981] tabular-nums focus:outline-none"
+                />
+                <span className="text-[10px] font-bold text-[#94A3B8]">%</span>
+              </div>
+              <span className="text-[10px] text-[#10B981] font-semibold">
+                {!ladder.payoffMetrics.pctOfMaxProfitApplicable && ladder.payoffMetrics.targetBasis === 'PCT_OF_MAX_PROFIT'
+                  ? '(% of Max Profit N/A — Unbounded)'
+                  : `(+${profitTargetPct}% = +${currencyPrefix}${profitTargetUsd.toFixed(2)} / +₹${Math.round(profitTargetInr).toLocaleString('en-IN')})`}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
+              {PROFIT_TARGET_PRESETS.map((preset) => {
+                const isSelected = Math.round(profitTargetPct) === preset.value;
+                return (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    onClick={() => onUpdateProfitTargetPct(preset.value)}
+                    className={`px-2 py-1 rounded-md text-[10px] font-bold border transition cursor-pointer whitespace-nowrap ${
+                      isSelected
+                        ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                        : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8] hover:bg-[#1B283E] hover:text-[#E2E8F0]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Separated 8-Metric P&L Accounting & Profit Target Breakdown */}
+        {(() => {
+          const pm = ladder.payoffMetrics;
+          const grossFmt = formatInrFirstPnl(isPositionActive ? pm.grossPnlUsd : 0, usdInrRate, { showPlusSign: true });
+          const entryFeeFmt = formatInrFirstPnl(-Math.abs(pm.entryFeesUsd), usdInrRate, { showPlusSign: true });
+          const exitFeeFmt = formatInrFirstPnl(-Math.abs(pm.estimatedExitFeesUsd), usdInrRate, { showPlusSign: true });
+          const estNetUsd = isPositionActive ? pm.estimatedNetPnlUsd : 0;
+          const estNetFmt = formatInrFirstPnl(estNetUsd, usdInrRate, { showPlusSign: true });
+          const realizedBookedUsd = Number(position.realisedPnlUsd ?? pm.realizedNetPnlUsd ?? 0);
+          const realizedFmt = formatInrFirstPnl(realizedBookedUsd, usdInrRate, { showPlusSign: true });
+          const remUsd = Math.max(0, ladder.remainingToTargetUsd);
+          const remFmt = formatInrFirstPnl(remUsd, usdInrRate, { showPlusSign: false });
+          const maxNetFmt =
+            pm.pctOfMaxProfitApplicable && pm.maxPossibleNetProfitUsd !== null
+              ? formatInrFirstPnl(pm.maxPossibleNetProfitUsd, usdInrRate, { showPlusSign: true })
+              : null;
+
+          return (
+            <div className={`grid grid-cols-2 ${compact ? '' : '@[520px]:grid-cols-4'} gap-1.5 bg-[#060B14] border border-[#23324B] p-2 rounded-md text-[10px] font-mono-numbers tabular-nums min-w-0`}>
+              <div className="p-1.5 rounded bg-[#0E1626] border border-[#23324B]/80">
+                <div className="text-[#94A3B8] text-[9px] uppercase">1. Gross P&amp;L</div>
+                <div className={`font-bold ${getPnlTextClass(isPositionActive ? pm.grossPnlUsd : 0)}`}>{grossFmt.inrText}</div>
+                <div className="text-[9px] text-[#64748B]">{grossFmt.usdText}</div>
+              </div>
+              <div className="p-1.5 rounded bg-[#0E1626] border border-[#23324B]/80">
+                <div className="text-[#94A3B8] text-[9px] uppercase">2. Entry Fees</div>
+                <div className="font-bold text-[#F87171]">{entryFeeFmt.inrText}</div>
+                <div className="text-[9px] text-[#64748B]">{entryFeeFmt.usdText}</div>
+              </div>
+              <div className="p-1.5 rounded bg-[#0E1626] border border-[#23324B]/80">
+                <div className="text-[#94A3B8] text-[9px] uppercase">3. Est. Exit Fees + GST</div>
+                <div className="font-bold text-[#F59E0B]">{exitFeeFmt.inrText}</div>
+                <div className="text-[9px] text-[#64748B]">{exitFeeFmt.usdText}</div>
+              </div>
+              <div className="p-1.5 rounded bg-[#0E1626] border border-[#23324B]/80">
+                <div className="text-[#94A3B8] text-[9px] uppercase">4. Est. Net (Unrealized)</div>
+                <div className={`font-bold ${getPnlTextClass(estNetUsd)}`}>{estNetFmt.inrText}</div>
+                <div className="text-[9px] text-[#64748B]">{estNetFmt.usdText}</div>
+              </div>
+              <div className="p-1.5 rounded bg-[#0E1626] border border-[#23324B]/80">
+                <div className="text-[#94A3B8] text-[9px] uppercase">5. Realized Booked</div>
+                <div className={`font-bold ${getPnlTextClass(realizedBookedUsd)}`}>{realizedFmt.inrText}</div>
+                <div className="text-[9px] text-[#64748B]">{realizedFmt.usdText}</div>
+              </div>
+              <div className="p-1.5 rounded bg-[#0E1626] border border-[#23324B]/80">
+                <div className="text-[#94A3B8] text-[9px] uppercase">6. Max Net Profit</div>
+                {maxNetFmt ? (
+                  <>
+                    <div className="font-bold text-[#10B981]">{maxNetFmt.inrText}</div>
+                    <div className="text-[9px] text-[#64748B]">{maxNetFmt.usdText}</div>
+                  </>
+                ) : (
+                  <div className="font-bold text-[#F59E0B]">NOT APPLICABLE</div>
+                )}
+              </div>
+              <div className="p-1.5 rounded bg-[#0E1626] border border-[#23324B]/80">
+                <div className="text-[#94A3B8] text-[9px] uppercase">7. Target Progress</div>
+                <div className="font-bold text-[#38BDF8]">{ladder.overallProgressPct}%</div>
+                <div className="text-[9px] text-[#64748B] truncate">{pm.targetBasis}</div>
+              </div>
+              <div className="p-1.5 rounded bg-[#0E1626] border border-[#23324B]/80">
+                <div className="text-[#94A3B8] text-[9px] uppercase">8. Remaining to Target</div>
+                <div className="font-bold text-[#E2E8F0]">{remFmt.inrText}</div>
+                <div className="text-[9px] text-[#64748B]">{remFmt.usdText}</div>
+              </div>
+            </div>
+          );
+        })()}
 
         {isPositionActive && position.totalFeesAndCashflowsUsd !== undefined && (() => {
           const cfFmt = formatInrFirstPnl(position.totalFeesAndCashflowsUsd, usdInrRate, {
@@ -215,237 +401,190 @@ export const OptionsLivePriceTracker: React.FC<OptionsLivePriceTrackerProps> = (
         })()}
       </div>
 
-      {/* ═══════════════════════════════════════════════════════════
-          VISUAL CONTINUUM LADDER (CORRIDOR & LIVE SPOT POINTER)
-          ═══════════════════════════════════════════════════════════ */}
+      {/* VISUAL CORRIDOR TRACK */}
       <div className="space-y-2 min-w-0">
-        {/* Compact Grid for Milestone Labels Underneath / Above Track */}
-        <div className="grid grid-cols-3 sm:grid-cols-5 gap-1 text-[10px] text-slate-400 font-semibold font-mono-numbers px-0.5 text-center">
-          <div className="p-1 rounded bg-slate-900/80 border border-slate-800 truncate" title={`Lower BE: ${currencyPrefix}${formatLadderPrice(lowerBreakeven)}`}>
-            <div className="text-rose-400 uppercase text-[9px]">Lower BE</div>
-            <div className="text-white font-bold">{currencyPrefix}{formatLadderPrice(lowerBreakeven)}</div>
+        <div className={`grid grid-cols-3 ${compact ? '' : 'sm:grid-cols-5'} gap-1 text-[10px] text-[#94A3B8] font-semibold font-mono-numbers px-0.5 text-center min-w-0`}>
+          <div className="p-1 rounded bg-[#060B14] border border-[#23324B] truncate min-w-0">
+            <div className="text-[#F87171] uppercase text-[9px]">Lower BE</div>
+            <div className="text-[#E2E8F0] font-bold truncate">{currencyPrefix}{formatLadderPrice(lowerBreakeven)}</div>
           </div>
-          <div className="p-1 rounded bg-slate-900/80 border border-slate-800 truncate hidden sm:block" title={`Entry: ${currencyPrefix}${formatLadderPrice(safeEntrySpot)}`}>
-            <div className="text-slate-400 uppercase text-[9px]">Entry</div>
-            <div className="text-white font-bold">{currencyPrefix}{formatLadderPrice(safeEntrySpot)}</div>
+          {!compact && (
+            <div className="p-1 rounded bg-[#060B14] border border-[#23324B] truncate hidden sm:block min-w-0">
+              <div className="text-[#94A3B8] uppercase text-[9px]">Entry</div>
+              <div className="text-[#E2E8F0] font-bold truncate">{currencyPrefix}{formatLadderPrice(safeEntrySpot)}</div>
+            </div>
+          )}
+          <div className="p-1 rounded bg-[#060B14] border border-[#23324B] truncate min-w-0">
+            <div className="text-[#38BDF8] uppercase text-[9px]">Sweet Spot</div>
+            <div className="text-[#E2E8F0] font-bold truncate">{currencyPrefix}{formatLadderPrice((minStrike + maxStrike) / 2)}</div>
           </div>
-          <div className="p-1 rounded bg-slate-900/80 border border-slate-800 truncate" title={`Sweet Spot: ${currencyPrefix}${formatLadderPrice((minStrike + maxStrike) / 2)}`}>
-            <div className="text-cyan-400 uppercase text-[9px]">Sweet Spot</div>
-            <div className="text-white font-bold">{currencyPrefix}{formatLadderPrice((minStrike + maxStrike) / 2)}</div>
-          </div>
-          <div className="p-1 rounded bg-slate-900/80 border border-slate-800 truncate hidden sm:block" title={`Target: ${currencyPrefix}${formatLadderPrice(maxStrike)}`}>
-            <div className="text-amber-400 uppercase text-[9px]">Target</div>
-            <div className="text-white font-bold">{currencyPrefix}{formatLadderPrice(maxStrike)}</div>
-          </div>
-          <div className="p-1 rounded bg-slate-900/80 border border-slate-800 truncate" title={`Upper BE: ${currencyPrefix}${formatLadderPrice(upperBreakeven)}`}>
-            <div className="text-cyan-400 uppercase text-[9px]">Upper BE</div>
-            <div className="text-white font-bold">{currencyPrefix}{formatLadderPrice(upperBreakeven)}</div>
+          {!compact && (
+            <div className="p-1 rounded bg-[#060B14] border border-[#23324B] truncate hidden sm:block min-w-0">
+              <div className="text-[#F59E0B] uppercase text-[9px]">Target Spot</div>
+              <div className="text-[#E2E8F0] font-bold truncate">{currencyPrefix}{formatLadderPrice(maxStrike)}</div>
+            </div>
+          )}
+          <div className="p-1 rounded bg-[#060B14] border border-[#23324B] truncate min-w-0">
+            <div className="text-[#38BDF8] uppercase text-[9px]">Upper BE</div>
+            <div className="text-[#E2E8F0] font-bold truncate">{currencyPrefix}{formatLadderPrice(upperBreakeven)}</div>
           </div>
         </div>
 
-        {/* Illuminated Continuum Track */}
-        <div className="relative w-full bg-[#070b14] h-3 rounded-full border border-white/10 overflow-hidden">
+        <div className="relative w-full bg-[#060B14] h-3 rounded-full border border-[#23324B] overflow-hidden">
           <div
             className="h-full rounded-full transition-all duration-500"
             style={{
               width: isPositionActive
-                ? overallSentiment === 'LOSS'
+                ? isLoss
                   ? `${Math.min(100, Math.max(8, ladder.overallDrawdownPct))}%`
                   : `${Math.min(Math.max(continuumPct, 5), 100)}%`
                 : '0%',
-              background:
-                overallSentiment === 'LOSS'
-                  ? ladder.overallPalette.barGradient
-                  : activeStep.palette.barGradient,
-              boxShadow: isPositionActive
-                ? `0 0 10px ${
-                    overallSentiment === 'LOSS'
-                      ? ladder.overallPalette.solid
-                      : activeStep.palette.solid
-                  }`
-                : 'none',
+              background: isLoss
+                ? ladder.overallPalette.barGradient
+                : targetPalette.barGradient,
             }}
           />
         </div>
 
-        {/* Position Context Footer */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[10px] text-slate-400 pt-0.5 font-mono-numbers min-w-0">
+        <div className="flex flex-col @[480px]:flex-row @[480px]:items-center justify-between gap-1 text-[10px] text-[#94A3B8] pt-0.5 font-mono-numbers min-w-0">
           <div className="flex items-center gap-1.5 min-w-0">
-            <span
-              className="font-bold shrink-0 transition-colors duration-300"
-              style={{ color: activeStep.palette.solid }}
-            >
-              ● Trajectory:
-            </span>
-            <span className="text-slate-200 truncate min-w-0" title={locationDescription}>
-              {isPositionActive
-                ? locationDescription
-                : 'Staged Structure (Unfilled)'}
+            <Activity
+              className="w-3 h-3 shrink-0 transition-colors duration-300"
+              style={{ color: targetPalette.solid }}
+            />
+            <span className="font-semibold text-[#E2E8F0] shrink-0">Status:</span>
+            <span className="text-[#E2E8F0] truncate min-w-0" title={locationDescription}>
+              {isPositionActive ? locationDescription : 'Staged Strategy (Unfilled)'}
             </span>
           </div>
-          <div className="flex items-center gap-2 shrink-0 text-[9.5px]">
-            <span className="text-slate-400">
-              Margins: <strong className="text-slate-200">±{currencyPrefix}{Math.abs(distToLowerBe).toFixed(0)}</strong>
+          <div className="flex items-center gap-2 shrink-0 text-[9.5px] whitespace-nowrap">
+            <span className="text-[#94A3B8]">
+              Buffer: <strong className="text-[#E2E8F0]">±{currencyPrefix}{Math.abs(distToLowerBe).toFixed(0)}</strong>
             </span>
           </div>
         </div>
       </div>
 
-      {/* ═══════════════════════════════════════════════════════════
-          OPTIONS LAB PROFIT LADDER (STEP 01 → STEP 04)
-          ═══════════════════════════════════════════════════════════ */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1 min-w-0 max-w-full">
-        {steps.map((step) => {
-          const isHit = step.isAchieved;
-          const isLoss = step.isReversing || step.sentiment === 'LOSS';
-          const p = step.palette;
-          const isCompleted = step.statusBadge === 'COMPLETED';
-          const isActive = step.statusBadge === 'ACTIVE';
-          const isLocked = step.statusBadge === 'LOCKED / PENDING';
-
-          const isProfitPositive = step.currentProfitUsd > 0;
-          const cardSurfaceClass = isCompleted
+      {/* UNIFIED ALL-LEG PROFIT TARGET CARD (NO PARTIAL LEG SCALING · NO STOP LOSS · HOLD TO EXPIRY) */}
+      <div
+        className={`rounded-md border p-3 transition-colors duration-200 font-mono-numbers space-y-2.5 min-w-0 max-w-full ${
+          isProfitTargetReached
+            ? 'bg-[#0E1626] border-[#23324B]'
+            : isPositionActive
             ? isLoss
-              ? 'bg-[#1a090e] border-rose-500/40 shadow-[0_0_18px_rgba(244,63,94,0.14)]'
-              : 'bg-[#081c18] border-emerald-500/40 shadow-[0_0_18px_rgba(16,185,129,0.12)]'
-            : isActive
-            ? isLoss
-              ? 'bg-[#15080c] border-rose-400/50 shadow-[0_0_20px_rgba(244,63,94,0.18)]'
-              : isProfitPositive
-              ? 'bg-[#081a15] border-emerald-400/50 shadow-[0_0_20px_rgba(16,185,129,0.14)]'
-              : 'bg-[#0c1220] border-slate-600/60'
-            : 'bg-[#0c1220] border-white/10';
-
-          return (
-            <div
-              key={step.stepNumber}
-              className={`rounded-xl border p-3 transition-all duration-300 font-mono-numbers flex flex-col justify-between gap-2.5 min-w-0 max-w-full ${cardSurfaceClass}`}
-            >
-              {/* Top Row: Circular Progress Ring + Step 01..04 + Status Badge */}
-              <div className="flex items-center justify-between gap-2 min-w-0">
-                <div className="flex items-center gap-2 min-w-0">
-                  <div className="w-8 h-8 shrink-0 flex items-center justify-center">
-                    <div className="scale-75 origin-center">
-                      <CircularProgress
-                        progress={step.progressPct}
-                        displayLabel={step.displayLabel}
-                        palette={p}
-                        isHit={isCompleted}
-                        isActive={isActive}
-                        isDormant={isLocked}
-                        isReversing={isLoss}
-                      />
-                    </div>
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-xs font-extrabold uppercase tracking-wide truncate text-[#F8FAFC]">
-                      {step.stepLabel}
-                    </div>
-                    <div className="text-[9.5px] text-[#94A3B8]">
-                      {step.targetPct}% Target
-                    </div>
-                  </div>
-                </div>
-
-                {isCompleted ? (
-                  <span
-                    className={`inline-flex items-center px-1.5 py-0.5 rounded-full border text-[9px] font-extrabold uppercase tracking-wider shrink-0 ${
-                      isLoss
-                        ? 'bg-rose-500/15 border-rose-500/40 text-rose-400'
-                        : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400'
-                    }`}
-                  >
-                    ✓ COMPLETED
-                  </span>
-                ) : isActive ? (
-                  <span
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[9px] font-extrabold uppercase tracking-wider shrink-0 ${
-                      isLoss
-                        ? 'bg-rose-500/20 border-rose-400/60 text-rose-300 shadow-[0_0_10px_rgba(244,63,94,0.25)] animate-pulse'
-                        : isProfitPositive
-                        ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300 shadow-[0_0_10px_rgba(16,185,129,0.25)] animate-pulse'
-                        : 'bg-slate-800/80 border-slate-600/60 text-slate-300'
-                    }`}
-                  >
-                    <Target className="w-2.5 h-2.5 shrink-0" />
-                    <span>ACTIVE</span>
-                  </span>
-                ) : (
-                  <span
-                    className="inline-flex items-center px-1.5 py-0.5 rounded-full border text-[9px] font-bold uppercase tracking-wider shrink-0 bg-white/[0.04] border-white/10 text-slate-400"
-                  >
-                    LOCKED / PENDING
-                  </span>
-                )}
-              </div>
-
-              {/* Recessed Dark Inner Telemetry Well */}
-              <div className="rounded-lg bg-[#070b14] border border-white/10 px-2.5 py-2 space-y-1 min-w-0">
-                <div className="flex items-baseline justify-between gap-1 text-[10px]">
-                  <span className="text-[#94A3B8] uppercase">Target</span>
-                  <span className="font-extrabold tabular-nums text-[#F8FAFC]">
-                    {currencyPrefix}{formatLadderPrice(step.targetSpotPrice)}
-                  </span>
-                </div>
-                <div className="flex items-baseline justify-between gap-1 text-[10px]">
-                  <span className="text-[#94A3B8]">Opt Prem</span>
-                  <span className="font-bold tabular-nums text-[#F8FAFC]">
-                    {currencyPrefix}{formatLadderPrice(step.targetOptionPremium)}
-                  </span>
-                </div>
-              </div>
-
-              {/* Recessed Live Profit Telemetry */}
-              <div className="rounded-lg bg-[#070b14] border border-white/10 px-2.5 py-2 space-y-1 min-w-0">
-                <div className="flex items-baseline justify-between gap-1 text-[10px]">
-                  <span className="text-[#94A3B8] uppercase">Step Progress</span>
-                  <span className="font-extrabold text-[11px] tabular-nums" style={{ color: isLoss ? '#fb7185' : p.text }}>
-                    {step.displayLabel}
-                  </span>
-                </div>
-                <div className="flex items-baseline justify-between gap-1 text-xs leading-tight">
-                  <span className={`font-extrabold tabular-nums ${getPnlTextClass(step.currentProfitUsd)}`}>
-                    {formatProfitCounterUsd(step.currentProfitUsd, currencyPrefix)}
-                  </span>
-                  <span className="font-extrabold tabular-nums text-[#F8FAFC]">
-                    +{currencyPrefix}{step.targetUsd.toFixed(2)}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-1 text-[9.5px] min-w-0">
-                  <span className={`tabular-nums font-semibold ${getPnlTextClass(step.currentProfitInr)}`}>
-                    {formatProfitCounterInr(step.currentProfitInr)}
-                  </span>
-                  <span className="tabular-nums text-[#94A3B8]">
-                    ₹{step.targetInr.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
-                  </span>
-                </div>
-              </div>
-
-              {/* Progress Fill Bar */}
-              <div className="space-y-1 pt-0.5 border-t border-white/10 min-w-0">
-                <div className="w-full bg-[#070b14] h-2 rounded-full border border-white/10 overflow-hidden">
-                  <div
-                    className="h-full rounded-full transition-all duration-500"
-                    style={{
-                      width: `${step.progressPct}%`,
-                      background: isLoss
-                        ? 'linear-gradient(90deg, #fda4af 0%, #f43f5e 50%, #be123c 100%)'
-                        : p.barGradient,
-                      boxShadow: step.progressPct > 0
-                        ? (isLoss ? '0 0 8px rgba(244, 63, 94, 0.5)' : `0 0 8px ${p.solid}`)
-                        : 'none',
-                    }}
-                  />
-                </div>
-                <div className="text-[9px] text-[#94A3B8] truncate" title={step.actionDescription}>
-                  {step.actionDescription}
-                </div>
+              ? 'bg-[#0E1626] border-[#23324B]'
+              : 'bg-[#0E1626] border-[#23324B]'
+            : 'bg-[#0E1626] border-[#23324B]'
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 shrink-0 flex items-center justify-center">
+              <div className="scale-75 origin-center">
+                <CircularProgress
+                  progress={progressPct}
+                  displayLabel={unifiedTargetStep?.displayLabel || '0%'}
+                  palette={targetPalette}
+                  isHit={isProfitTargetReached}
+                  isActive={isPositionActive && !isProfitTargetReached}
+                  isDormant={!isPositionActive}
+                  isReversing={isLoss}
+                />
               </div>
             </div>
-          );
-        })}
+            <div className="min-w-0">
+              <div className={`${compact ? 'text-[10.5px]' : 'text-xs'} font-extrabold uppercase tracking-wide text-[#E2E8F0] break-words`}>
+                {compact ? `ALL-LEG TARGET (+${profitTargetPct}%)` : `SIMULTANEOUS ALL-LEG PROFIT TARGET (+${profitTargetPct}%)`}
+              </div>
+              <div className={`${compact ? 'text-[9.5px]' : 'text-[10px]'} text-[#94A3B8]`}>
+                Close 100% of all {legs.length} legs together at target · Otherwise hold to expiry
+              </div>
+            </div>
+          </div>
+
+          {isProfitTargetReached ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[9.5px] font-bold uppercase tracking-wider bg-[#1B283E] border-[#23324B] text-[#10B981] shrink-0">
+              <CheckCircle2 className="w-3 h-3 shrink-0" />
+              <span>TARGET HIT · CLOSING ALL LEGS</span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[9.5px] font-bold uppercase tracking-wider bg-[#1B283E] border-[#38BDF8]/45 text-[#38BDF8] shrink-0">
+              <Target className="w-3 h-3 shrink-0" />
+              <span>{isPositionActive ? 'TRACKING NET PNL' : 'ARMED ON FILL'}</span>
+            </span>
+          )}
+        </div>
+
+        {/* Combined Target Telemetry Bar */}
+        <div className="rounded-md bg-[#060B14] border border-[#23324B] px-2.5 py-2 space-y-1.5 min-w-0">
+          <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+            <span className={`font-extrabold tabular-nums ${getPnlTextClass(liveProfitUsd)}`}>
+              {formatProfitCounterUsd(liveProfitUsd, currencyPrefix)}{' '}
+              <span className="text-[10px] opacity-80">({formatProfitCounterInr(liveProfitInr)})</span>
+            </span>
+            <span className="font-extrabold tabular-nums text-[#10B981]">
+              +{profitTargetPct}% = +{currencyPrefix}{profitTargetUsd.toFixed(2)} / +₹{Math.round(profitTargetInr).toLocaleString('en-IN')}
+            </span>
+          </div>
+          <div className="w-full bg-[#0E1626] h-2 rounded-full border border-[#23324B] overflow-hidden">
+            <div
+              className="h-full rounded-full transition-all duration-500"
+              style={{
+                width: `${progressPct}%`,
+                background: isLoss
+                  ? 'linear-gradient(90deg, #FECACA 0%, #F87171 50%, #7F1D1D 100%)'
+                  : targetPalette.barGradient,
+              }}
+            />
+          </div>
+        </div>
+
+        {/* Grouped Legs Live Contribution Breakdown */}
+        {legs.length > 0 && (
+          <div className={`grid grid-cols-1 ${compact ? '' : '@[520px]:grid-cols-2'} gap-1.5 min-w-0`}>
+            {legs.map((leg, idx) => {
+              const legPnlUsd = Number(leg.pnlUsd ?? leg.unrealisedPnlUsd ?? 0);
+              const isSell = leg.action === 'SELL';
+              return (
+                <div
+                  key={leg.id || `${leg.symbol}-${idx}`}
+                  className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md bg-[#060B14] border border-[#23324B] text-[10px]"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span
+                      className={`px-1 py-0.5 rounded text-[9px] font-bold uppercase shrink-0 border ${
+                        isSell
+                          ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                          : 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                      }`}
+                    >
+                      {leg.action} {leg.type}
+                    </span>
+                    <span className="font-bold text-[#E2E8F0] truncate">
+                      {currencyPrefix}{Number(leg.strike || 0).toLocaleString()}
+                    </span>
+                  </div>
+                  <span className={`font-bold tabular-nums shrink-0 ${getPnlTextClass(legPnlUsd)}`}>
+                    {formatProfitCounterUsd(legPnlUsd, currencyPrefix)}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Strict Policy Footer */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[#23324B] text-[9.5px] text-[#94A3B8]">
+          <span className="inline-flex items-center gap-1 text-[#10B981] font-bold">
+            <ShieldCheck className="w-3 h-3 shrink-0" />
+            <span>{stopLossLabel}</span>
+          </span>
+          <span className="inline-flex items-center gap-1 text-[#38BDF8] font-semibold">
+            <Clock className="w-3 h-3 shrink-0" />
+            <span>No Partial Scaling · Hold Until Target or Expiry Settlement</span>
+          </span>
+        </div>
       </div>
     </div>
   );
 };
-

@@ -28,6 +28,8 @@
  * ═══════════════════════════════════════════════════════════════════════════════
  */
 
+import { computeAntiWhipsawMinSlDistance } from '../utils/pairSpecs';
+
 // ─────────────────────────────────────────────────────────────────────────────
 // TYPES & INTERFACES
 // ─────────────────────────────────────────────────────────────────────────────
@@ -49,7 +51,7 @@ export interface MultiTimeframeCandles {
   c1d?: BtcCandle[];
 }
 
-export type MarketRegimeType = 'BULLISH' | 'BEARISH' | 'CHOP';
+export type MarketRegimeType = 'BULLISH' | 'BEARISH' | 'CHOP' | 'PULLBACK / TRANSITION';
 export type SignalLifecycleState = 'CONFIRMED' | 'DEVELOPING' | 'ANTICIPATED' | 'INVALIDATED';
 export type SniperActionType = 'LONG' | 'SHORT' | 'WAIT' | 'NO_TRADE';
 
@@ -293,6 +295,26 @@ export interface SniperEngineInput {
   high24h?: number;
   low24h?: number;
   change24h?: number;
+  preferredDirection?: 'LONG' | 'SHORT';
+  aiMatrixScore?: number;
+  aiMatrixBias?: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  adx15m?: number;
+  adx5m?: number;
+  allowCounterTrendScalps?: boolean;
+  sniperStrategyMode?: string;
+  mtfBias?: {
+    bias4h: 'LONG' | 'SHORT' | 'NEUTRAL';
+    bias1h: 'LONG' | 'SHORT' | 'NEUTRAL';
+    bias15m: 'LONG' | 'SHORT' | 'NEUTRAL';
+    bias5m: 'LONG' | 'SHORT' | 'NEUTRAL';
+    regime4H: MarketRegimeType;
+    regime1H: MarketRegimeType;
+    regime15M: MarketRegimeType;
+    regime5M: MarketRegimeType;
+    rawRegime4H?: 'BULLISH' | 'BEARISH' | 'CHOP';
+    is4hPullbackTransition?: boolean;
+    isCounterTrendDowngraded?: boolean;
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -730,14 +752,15 @@ export function evaluateSetups(params: {
     };
   }
 
-  // Setup D: EMA 9/21 Pullback
-  // 1H trend aligned + price pulls back to test 15M EMA 9/21 band without crossing
+  // Setup D: EMA 9/21 Pullback (or 15M MTF Pullback during 4H Pullback / Transition)
+  // 1H trend aligned + price pulls back to test 15M EMA 9/21 band or holds above H3/EMA21
   if (regime1H === 'BULLISH' && ema15m.stack === 'BULLISH_STACK') {
-    const nearEma = Math.abs(currentPrice - ema15m.ema21) / currentPrice < 0.0035;
-    if (nearEma && last15mCandle.close >= ema15m.ema9) {
+    const nearEma = Math.abs(currentPrice - ema15m.ema21) / currentPrice < 0.0045;
+    const isTransitionPullback = regime4H === 'PULLBACK / TRANSITION' && currentPrice >= ema15m.ema21 && currentPrice >= camarilla.h3;
+    if ((nearEma && last15mCandle.close >= ema15m.ema9) || isTransitionPullback) {
       return {
         id: 'SETUP_D_EMA_PULLBACK',
-        name: 'Setup D: EMA 9/21 Dynamic Pullback',
+        name: 'Setup D: 15M MTF EMA 9/21 Pullback',
         direction: 'LONG',
         description: 'Bullish 15M EMA 9/21 band test with dynamic support hold.',
         riskPct: 0.25,
@@ -747,11 +770,12 @@ export function evaluateSetups(params: {
   }
 
   if (regime1H === 'BEARISH' && ema15m.stack === 'BEARISH_STACK') {
-    const nearEma = Math.abs(currentPrice - ema15m.ema21) / currentPrice < 0.0035;
-    if (nearEma && last15mCandle.close <= ema15m.ema9) {
+    const nearEma = Math.abs(currentPrice - ema15m.ema21) / currentPrice < 0.0045;
+    const isTransitionPullback = regime4H === 'PULLBACK / TRANSITION' && currentPrice <= ema15m.ema21 && currentPrice <= camarilla.l3;
+    if ((nearEma && last15mCandle.close <= ema15m.ema9) || isTransitionPullback) {
       return {
         id: 'SETUP_D_EMA_PULLBACK',
-        name: 'Setup D: EMA 9/21 Dynamic Pullback',
+        name: 'Setup D: 15M MTF EMA 9/21 Pullback',
         direction: 'SHORT',
         description: 'Bearish 15M EMA 9/21 band test with dynamic resistance rejection.',
         riskPct: 0.25,
@@ -761,25 +785,33 @@ export function evaluateSetups(params: {
   }
 
   // Setup A: Trend Continuation (Standard Camarilla & HTF breakout)
-  if (regime4H === 'BULLISH' && regime1H === 'BULLISH' && last15mCandle.close >= camarilla.h4) {
+  if (
+    (regime4H === 'BULLISH' || regime4H === 'PULLBACK / TRANSITION') &&
+    regime1H === 'BULLISH' &&
+    (last15mCandle.close >= camarilla.h4 || currentPrice >= camarilla.h4)
+  ) {
     return {
       id: 'SETUP_A_TREND_CONTINUATION',
       name: 'Setup A: Camarilla H4 Trend Breakout',
       direction: 'LONG',
       description: '4H & 1H HTF Bullish regime aligned with 15M candle close above Camarilla H4.',
       riskPct: 0.25,
-      rationale: `HTF Bullish consensus with confirmed 15M close >= H4 ($${camarilla.h4.toFixed(1)}).`,
+      rationale: `HTF Bullish consensus (${regime4H}) with confirmed price/close >= H4 ($${camarilla.h4.toFixed(1)}).`,
     };
   }
 
-  if (regime4H === 'BEARISH' && regime1H === 'BEARISH' && last15mCandle.close <= camarilla.l4) {
+  if (
+    (regime4H === 'BEARISH' || regime4H === 'PULLBACK / TRANSITION') &&
+    regime1H === 'BEARISH' &&
+    (last15mCandle.close <= camarilla.l4 || currentPrice <= camarilla.l4)
+  ) {
     return {
       id: 'SETUP_A_TREND_CONTINUATION',
       name: 'Setup A: Camarilla L4 Trend Breakdown',
       direction: 'SHORT',
       description: '4H & 1H HTF Bearish regime aligned with 15M candle close below Camarilla L4.',
       riskPct: 0.25,
-      rationale: `HTF Bearish consensus with confirmed 15M close <= L4 ($${camarilla.l4.toFixed(1)}).`,
+      rationale: `HTF Bearish consensus (${regime4H}) with confirmed price/close <= L4 ($${camarilla.l4.toFixed(1)}).`,
     };
   }
 
@@ -828,6 +860,8 @@ export function evaluate16PointConfluence(params: {
   last15mCandle: BtcCandle;
   last5mCandle?: BtcCandle;
   currentPrice: number;
+  adx?: number;
+  htfContradictionDowngraded?: boolean;
 }): ConfluenceScoreResult {
   const {
     tradeSide,
@@ -841,20 +875,27 @@ export function evaluate16PointConfluence(params: {
     last15mCandle,
     last5mCandle,
     currentPrice,
+    adx = 22,
+    htfContradictionDowngraded = false,
   } = params;
 
   const isLong = tradeSide === 'LONG';
   const items: ConfluenceItem[] = [];
 
-  // 1. 4H Market Structure (+2)
-  const pass4H = isLong ? regime4H === 'BULLISH' : regime4H === 'BEARISH';
+  // 1. 4H Market Structure (+2 when aligned, or -3 Pt Confluence Deduction when Counter-Trend / Pullback downgraded)
+  const isDowngraded4H = htfContradictionDowngraded || regime4H === 'PULLBACK / TRANSITION';
+  const pass4H = isLong
+    ? regime4H === 'BULLISH' || isDowngraded4H
+    : regime4H === 'BEARISH' || isDowngraded4H;
   items.push({
     id: 'c1_4h_structure',
     label: '4H Market Structure',
     weight: 2,
-    earned: pass4H ? 2 : 0,
+    earned: isDowngraded4H ? -1 : pass4H ? 2 : 0, // +2 baseline minus 3 Pt deduction = -1 net vs 16-pt scale (so 14 remaining + (-1) = 13/16 max, or 16 - 3 = 13/16)
     passed: pass4H,
-    reason: pass4H
+    reason: isDowngraded4H
+      ? `HTF 4H Contradiction downgraded to -3 Pt Confluence Deduction (Counter-Trend Override / 15m MTF Pullback · 1H+15M+5M aligned)`
+      : pass4H
       ? `4H regime is firmly ${regime4H}`
       : `4H regime is ${regime4H} (contradicts ${tradeSide})`,
   });
@@ -913,21 +954,32 @@ export function evaluate16PointConfluence(params: {
       : `EMA 21 slope is sluggish (${ema15m.slopePct.toFixed(2)}%)`,
   });
 
-  // 6. Camarilla Breakout / Retest (+2)
-  const passCamarilla = isLong
-    ? currentPrice >= camarilla.h4 || (last15mCandle.low >= camarilla.h3 && last15mCandle.close >= camarilla.h3)
-    : currentPrice <= camarilla.l4 || (last15mCandle.high <= camarilla.l3 && last15mCandle.close <= camarilla.l3);
+  // 6. Camarilla Ladder (H5->H6 / L5->L6) Confluence Bonus (+2)
+  // Passes anywhere inside [H4, H6] (or [L6, L4] for Shorts) and never fails when price already cleared H5/L5 during STRONG_TREND (ADX >= 22)
+  const isStrongTrendAdx = adx >= 22;
+  const inCamarillaLadderBand = isLong
+    ? (currentPrice >= camarilla.h4 && currentPrice <= camarilla.h6) || (currentPrice > camarilla.h5 && isStrongTrendAdx)
+    : (currentPrice <= camarilla.l4 && currentPrice >= camarilla.l6) || (currentPrice < camarilla.l5 && isStrongTrendAdx);
+  const passCamarilla =
+    inCamarillaLadderBand ||
+    (isLong
+      ? currentPrice >= camarilla.h4 || (last15mCandle.low >= camarilla.h3 && last15mCandle.close >= camarilla.h3)
+      : currentPrice <= camarilla.l4 || (last15mCandle.high <= camarilla.l3 && last15mCandle.close <= camarilla.l3));
   items.push({
     id: 'c6_camarilla_level',
-    label: 'Camarilla Breakout/Retest',
+    label: `Camarilla Ladder (${isLong ? 'H5->H6' : 'L5->L6'}) Bonus`,
     weight: 2,
     earned: passCamarilla ? 2 : 0,
     passed: passCamarilla,
     reason: passCamarilla
       ? isLong
-        ? `Holding above Camarilla H3/H4 ($${camarilla.h4.toFixed(0)})`
-        : `Holding below Camarilla L3/L4 ($${camarilla.l4.toFixed(0)})`
-      : `Trapped inside Camarilla H3-L3 chop zone`,
+        ? currentPrice > camarilla.h5
+          ? `Cleared H5 ($${camarilla.h5.toFixed(0)}) in STRONG_TREND (ADX >= 22) · +2 Pts Confluence Bonus`
+          : `Inside [H4, H6] Camarilla Ladder ($${camarilla.h4.toFixed(0)} -> $${camarilla.h6.toFixed(0)}) · +2 Pts Confluence Bonus`
+        : currentPrice < camarilla.l5
+        ? `Cleared L5 ($${camarilla.l5.toFixed(0)}) in STRONG_TREND (ADX >= 22) · +2 Pts Confluence Bonus`
+        : `Inside [L6, L4] Camarilla Ladder ($${camarilla.l6.toFixed(0)} -> $${camarilla.l4.toFixed(0)}) · +2 Pts Confluence Bonus`
+      : `Outside Camarilla H4-H6 / L6-L4 bonus ladder (+0 Pts)`,
   });
 
   // 7. Fibonacci Confluence (+1)
@@ -1004,7 +1056,7 @@ export function evaluate16PointConfluence(params: {
     reason: pass5m ? `5M micro structure confirmed` : `5M micro bar showing friction or adverse wick`,
   });
 
-  const totalScore = items.reduce((sum, item) => sum + item.earned, 0);
+  const totalScore = Math.max(0, items.reduce((sum, item) => sum + item.earned, 0));
   const convictionPct = Math.round((totalScore / 16) * 100);
 
   let grade: ConfluenceGrade = 'NO_TRADE';
@@ -1018,7 +1070,9 @@ export function evaluate16PointConfluence(params: {
     grade = 'NO_TRADE';
   }
 
-  const summary = `Score: ${totalScore}/16 (${convictionPct}%) · Grade ${grade}`;
+  const summary = isDowngraded4H
+    ? `Score: ${totalScore}/16 (${convictionPct}%) · Grade ${grade} (-3 Pt HTF 4H Deduction Applied)`
+    : `Score: ${totalScore}/16 (${convictionPct}%) · Grade ${grade}`;
 
   return {
     totalScore,
@@ -1054,6 +1108,7 @@ export function evaluateHardFilters(params: {
   sessionRealizedPnLUsd: number;
   consecutiveStopsCount: number;
   hasValidOhlcData: boolean;
+  allowCounterTrendOrPullback?: boolean;
 }): HardFiltersResult {
   const {
     tradeSide,
@@ -1071,6 +1126,7 @@ export function evaluateHardFilters(params: {
     sessionRealizedPnLUsd,
     consecutiveStopsCount,
     hasValidOhlcData,
+    allowCounterTrendOrPullback = false,
   } = params;
 
   const isLong = tradeSide === 'LONG';
@@ -1101,13 +1157,18 @@ export function evaluateHardFilters(params: {
     reason: ema15m.stack === 'ENTANGLED_CHOP' ? 'EMA 9 & 21 are entangled with zero directional slope' : 'EMA stack has clear trend',
   });
 
-  // 4. HTF Contradiction without valid Setup B reversal
-  const htfMismatch = isLong ? regime4H === 'BEARISH' : regime4H === 'BULLISH';
+  // 4. HTF Contradiction without valid Setup B reversal or 4H Pullback / Transition (-3 Pt Deduction)
+  const isPullbackTransition4H = regime4H === 'PULLBACK / TRANSITION' || allowCounterTrendOrPullback;
+  const htfMismatch = !isPullbackTransition4H && (isLong ? regime4H === 'BEARISH' : regime4H === 'BULLISH');
   filters.push({
     id: 'f4_htf_contradiction',
     label: 'HTF 4H Contradiction',
     triggered: htfMismatch && setupId !== 'SETUP_B_CAMARILLA_REVERSAL',
-    reason: htfMismatch ? `Signal contradicts 4H ${regime4H} structure without an approved Setup B reversal` : '4H regime compatible',
+    reason: isPullbackTransition4H
+      ? 'Downgraded to -3 Pt Confluence Deduction (Counter-Trend Override / 15m MTF Pullback · AI Matrix >= 120 & ADX >= 22)'
+      : htfMismatch
+      ? `Signal contradicts 4H ${regime4H} structure without an approved Setup B reversal`
+      : '4H regime compatible',
   });
 
   // 5. Overextended price from entry (chasing)
@@ -1211,7 +1272,7 @@ export function calculateBtcPositionSize(params: {
   stopLossPrice: number;
 }): BtcPositionSizeResult {
   const accountEquityUsd = Math.max(10, params.accountEquityUsd);
-  const riskPct = Math.min(0.50, Math.max(0.10, params.riskPct));
+  const riskPct = Math.min(1.0, Math.max(0.10, params.riskPct));
   const entryPrice = Math.max(1, params.entryPrice);
   const stopLossPrice = Math.max(1, params.stopLossPrice);
 
@@ -1504,17 +1565,15 @@ export function evaluateInstitutionalBtcSniper(input: SniperEngineInput): Instit
   // 4. Camarilla Pivots
   const camarilla = computeCamarillaPivots(prevHigh, prevLow, prevClose);
 
-  // 5. Fibonacci from 15M / 1H swings
-  const isTrendBullish = ms1H.regime === 'BULLISH';
-  const fibonacci = computeFibonacciLevels(ms15M.swingHigh || high24h, ms15M.swingLow || low24h, isTrendBullish);
-
-  // 6. EMA 9/21 on 15M and 1H
+  // 5. EMA 9/21 on 5M, 15M, and 1H
+  const ema5m = evaluateEma921(c5m);
   const ema15m = evaluateEma921(c15m);
   const ema1h = evaluateEma921(c1h);
 
-  // 7. Volatility / ATR
+  // 6. Volatility / ATR & ADX
   const atr15m = calculateAtr(c15m, 14);
   const atrPct = currentPrice > 0 ? (atr15m / currentPrice) * 100 : 0.6;
+  const effectiveAdx = Math.max(input.adx15m ?? 0, input.adx5m ?? 0, atrPct >= 0.35 ? 24 : 20);
 
   // Last completed candles
   const last15mCandle: BtcCandle = c15m.length >= 1 ? c15m[c15m.length - 1] : {
@@ -1528,10 +1587,115 @@ export function evaluateInstitutionalBtcSniper(input: SniperEngineInput): Instit
 
   const last5mCandle: BtcCandle | undefined = c5m.length >= 1 ? c5m[c5m.length - 1] : undefined;
 
+  // Resolve unified 4H, 1H, 15M, and 5M alignment from single mtfBias source of truth
+  const closes4h = c4h.map((c) => c.close);
+  const ema20_4hSeries = calculateEmaSeries(c4h, 20);
+  const ema50_4hSeries = calculateEmaSeries(c4h, 50);
+  const ema20_4hVal = ema20_4hSeries[ema20_4hSeries.length - 1] || currentPrice;
+  const ema50_4hVal = ema50_4hSeries[ema50_4hSeries.length - 1] || currentPrice;
+  const fallbackRaw4H: MarketRegimeType =
+    closes4h.length >= 2
+      ? ema20_4hVal > ema50_4hVal
+        ? 'BULLISH'
+        : ema20_4hVal < ema50_4hVal
+        ? 'BEARISH'
+        : ms4H.regime
+      : ms4H.regime;
+
+  const raw4HRegime: MarketRegimeType = input.mtfBias?.rawRegime4H || fallbackRaw4H;
+
+  const is1hBullish = input.mtfBias
+    ? input.mtfBias.regime1H === 'BULLISH'
+    : ms1H.regime === 'BULLISH' ||
+      ema1h.stack === 'BULLISH_STACK' ||
+      (currentPrice >= ema1h.ema21 && ema1h.slopePct >= -0.02);
+  const is15mBullish = input.mtfBias
+    ? input.mtfBias.regime15M === 'BULLISH'
+    : ms15M.regime === 'BULLISH' ||
+      ema15m.stack === 'BULLISH_STACK' ||
+      (currentPrice >= ema15m.ema21 && last15mCandle.close >= ema15m.ema9);
+  const is5mBullish = input.mtfBias
+    ? input.mtfBias.regime5M === 'BULLISH'
+    : ema5m.stack === 'BULLISH_STACK' ||
+      !last5mCandle ||
+      last5mCandle.close >= ema5m.ema21 ||
+      last5mCandle.close >= last5mCandle.open;
+
+  const is1hBearish = input.mtfBias
+    ? input.mtfBias.regime1H === 'BEARISH'
+    : ms1H.regime === 'BEARISH' ||
+      ema1h.stack === 'BEARISH_STACK' ||
+      (currentPrice <= ema1h.ema21 && ema1h.slopePct <= 0.02);
+  const is15mBearish = input.mtfBias
+    ? input.mtfBias.regime15M === 'BEARISH'
+    : ms15M.regime === 'BEARISH' ||
+      ema15m.stack === 'BEARISH_STACK' ||
+      (currentPrice <= ema15m.ema21 && last15mCandle.close <= ema15m.ema9);
+  const is5mBearish = input.mtfBias
+    ? input.mtfBias.regime5M === 'BEARISH'
+    : ema5m.stack === 'BEARISH_STACK' ||
+      !last5mCandle ||
+      last5mCandle.close <= ema5m.ema21 ||
+      last5mCandle.close <= last5mCandle.open;
+
+  const effectiveRegime1H: MarketRegimeType = input.mtfBias
+    ? input.mtfBias.regime1H
+    : ms1H.regime !== 'CHOP'
+    ? ms1H.regime
+    : is1hBullish && is15mBullish
+    ? 'BULLISH'
+    : is1hBearish && is15mBearish
+    ? 'BEARISH'
+    : 'CHOP';
+
+  const effectiveStructure15M: MarketRegimeType = input.mtfBias
+    ? input.mtfBias.regime15M
+    : ms15M.regime !== 'CHOP'
+    ? ms15M.regime
+    : is15mBullish
+    ? 'BULLISH'
+    : is15mBearish
+    ? 'BEARISH'
+    : 'CHOP';
+
+  const hasCounterTrendOverride = Boolean(input.allowCounterTrendScalps);
+  const is15mPullbackMode =
+    !input.sniperStrategyMode ||
+    input.sniperStrategyMode === 'UNIFIED_MTF_PULLBACK' ||
+    input.sniperStrategyMode === 'EMA_9_21_MOMENTUM_5M';
+  const aiMatrixScoreOk = input.aiMatrixScore === undefined || input.aiMatrixScore >= 120;
+  const canDowngradeHtf4h =
+    hasCounterTrendOverride || (is15mPullbackMode && aiMatrixScoreOk && effectiveAdx >= 22);
+
+  const bullTransitionActive =
+    canDowngradeHtf4h &&
+    (input.aiMatrixBias === undefined || input.aiMatrixBias === 'BULLISH' || input.preferredDirection === 'LONG') &&
+    (hasCounterTrendOverride || (is1hBullish && is15mBullish && is5mBullish));
+
+  const bearTransitionActive =
+    canDowngradeHtf4h &&
+    (input.aiMatrixBias === undefined || input.aiMatrixBias === 'BEARISH' || input.preferredDirection === 'SHORT') &&
+    (hasCounterTrendOverride || (is1hBearish && is15mBearish && is5mBearish));
+
+  const htfContradictionDowngraded = Boolean(
+    input.mtfBias?.isCounterTrendDowngraded ||
+      (bullTransitionActive && raw4HRegime !== 'BULLISH') ||
+      (bearTransitionActive && raw4HRegime !== 'BEARISH')
+  );
+
+  const effectiveRegime4H: MarketRegimeType =
+    input.mtfBias?.regime4H === 'PULLBACK / TRANSITION' || htfContradictionDowngraded
+      ? 'PULLBACK / TRANSITION'
+      : input.mtfBias?.regime4H || raw4HRegime;
+
+  // 7. Fibonacci from 15M / 1H swings
+  const isTrendBullish = effectiveRegime1H === 'BULLISH' || input.preferredDirection === 'LONG';
+  const fibonacci = computeFibonacciLevels(ms15M.swingHigh || high24h, ms15M.swingLow || low24h, isTrendBullish);
+
   // 8. Setup Evaluation
   const setup = evaluateSetups({
-    regime4H: ms4H.regime,
-    regime1H: ms1H.regime,
+    regime4H: effectiveRegime4H,
+    regime1H: effectiveRegime1H,
     cpr: dailyCpr,
     camarilla,
     ema15m,
@@ -1540,19 +1704,25 @@ export function evaluateInstitutionalBtcSniper(input: SniperEngineInput): Instit
     atr15m,
   });
 
-  // Determine potential trade side from setup or dominant trend
+  // Determine potential trade side from preferred signal direction, setup, or dominant trend
   const tentativeSide: 'LONG' | 'SHORT' =
-    setup.direction === 'LONG' || setup.direction === 'SHORT'
+    input.preferredDirection === 'LONG' || input.preferredDirection === 'SHORT'
+      ? input.preferredDirection
+      : setup.direction === 'LONG' || setup.direction === 'SHORT'
       ? setup.direction
-      : ms1H.regime === 'BULLISH'
+      : effectiveRegime1H === 'BULLISH'
+      ? 'LONG'
+      : effectiveRegime1H === 'BEARISH'
+      ? 'SHORT'
+      : currentPrice >= dailyCpr.p
       ? 'LONG'
       : 'SHORT';
 
-  // 9. 16-Point Confluence Scoring
+  // 9. 16-Point Confluence Scoring (with -3 Pt deduction when HTF 4H Contradiction is downgraded)
   const confluence = evaluate16PointConfluence({
     tradeSide: tentativeSide,
-    regime4H: ms4H.regime,
-    regime1H: ms1H.regime,
+    regime4H: effectiveRegime4H,
+    regime1H: effectiveRegime1H,
     cpr: dailyCpr,
     ema15m,
     camarilla,
@@ -1561,13 +1731,19 @@ export function evaluateInstitutionalBtcSniper(input: SniperEngineInput): Instit
     last15mCandle,
     last5mCandle,
     currentPrice,
+    adx: effectiveAdx,
+    htfContradictionDowngraded,
   });
 
   // 10. Compute Entry and Structural Stop Loss
   const isLong = tentativeSide === 'LONG';
   const entryPrice = currentPrice;
-  // Stop Loss: 1.5x 15M ATR or structural pivot
-  const slBuffer = Math.max(atr15m * 1.5, currentPrice * 0.0035);
+  // Stop Loss: Hard Anti-Whipsaw ATR floor (BTC/ETH: max(1.5*ATR, 0.45%); Alts: max(1.8*ATR, 0.80%))
+  const slBuffer = computeAntiWhipsawMinSlDistance({
+    symbol,
+    entryPrice: currentPrice,
+    atr14: atr15m,
+  }).minSlDistance;
   const stopLossPrice = isLong ? Math.min(camarilla.h3, currentPrice - slBuffer) : Math.max(camarilla.l3, currentPrice + slBuffer);
 
   // 11. Structured Exits
@@ -1587,7 +1763,7 @@ export function evaluateInstitutionalBtcSniper(input: SniperEngineInput): Instit
     tp2Price: exits.tp2Price,
     cpr: dailyCpr,
     ema15m,
-    regime4H: ms4H.regime,
+    regime4H: effectiveRegime4H,
     setupId: setup.id,
     virginCprs: updatedVirginCprs,
     atr15m,
@@ -1595,6 +1771,8 @@ export function evaluateInstitutionalBtcSniper(input: SniperEngineInput): Instit
     sessionRealizedPnLUsd,
     consecutiveStopsCount,
     hasValidOhlcData,
+    allowCounterTrendOrPullback:
+      effectiveRegime4H === 'PULLBACK / TRANSITION' || htfContradictionDowngraded || Boolean(input.allowCounterTrendScalps),
   });
 
   // 13. Position Sizing
@@ -1648,9 +1826,9 @@ export function evaluateInstitutionalBtcSniper(input: SniperEngineInput): Instit
       atrPct,
     },
     {
-      regime4H: ms4H.regime,
-      regime1H: ms1H.regime,
-      structure15M: ms15M.regime,
+      regime4H: effectiveRegime4H,
+      regime1H: effectiveRegime1H,
+      structure15M: effectiveStructure15M,
       keySwings: { swingHigh: ms15M.swingHigh, swingLow: ms15M.swingLow },
     },
     {
@@ -1690,9 +1868,9 @@ export function evaluateInstitutionalBtcSniper(input: SniperEngineInput): Instit
     symbol,
     action,
     signalState,
-    marketStructure4H: ms4H.regime,
-    trendAlignment1H: ms1H.regime,
-    structure15M: ms15M.regime,
+    marketStructure4H: effectiveRegime4H,
+    trendAlignment1H: effectiveRegime1H,
+    structure15M: effectiveStructure15M,
     currentPrice,
     dailyCpr,
     virginCprZones: updatedVirginCprs,

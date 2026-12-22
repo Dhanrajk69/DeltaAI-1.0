@@ -192,16 +192,16 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
 
   return (
     <div className="panel-delta p-3 sm:p-4 min-w-0 max-w-full">
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-800 min-w-0">
-        <div className="flex items-center gap-2 min-w-[260px] max-w-full flex-1">
-          <Database className="w-4 h-4 text-cyan-400 shrink-0" />
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-[#23324B] min-w-0">
+        <div className="flex items-center gap-2 min-w-0 sm:min-w-[260px] max-w-full flex-1">
+          <Database className="w-4 h-4 text-[#38BDF8] shrink-0" />
           <div className="min-w-0 flex-1">
             <h2 className="panel-delta-title" title="Cloud Signal & Trade Telemetry Warehouse">
               Cloud Signal &amp; Trade Telemetry Warehouse
             </h2>
-            <p className="text-[11px] text-slate-400 font-mono-numbers break-words">
+            <p className="text-[11px] text-[#94A3B8] font-mono-numbers break-words">
               Permanent Append-Only JSONL Archive ·{' '}
-              <span className="text-slate-300 break-all">
+              <span className="text-[#E2E8F0] break-all">
                 {summary?.analyticsDir || '~/.deltaai-data/analytics'}
               </span>
             </p>
@@ -213,9 +213,9 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
             type="button"
             onClick={() => void fetchSummary()}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-200 transition disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-[11px] font-semibold text-[#E2E8F0] transition disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 text-cyan-400 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 text-[#38BDF8] ${loading ? 'animate-spin' : ''}`} />
             Refresh
           </button>
 
@@ -223,7 +223,7 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
             type="button"
             onClick={() => void handleExport('signals', 'csv')}
             disabled={downloadingKey !== null}
-            className="inline-flex items-center gap-1 h-7 px-2.5 rounded bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-500/40 text-[11px] font-semibold text-cyan-200 transition disabled:opacity-50"
+            className="inline-flex items-center gap-1 h-7 px-2.5 rounded bg-[#1B283E] hover:bg-[#23324B] border border-[#38BDF8]/50 text-[11px] font-semibold text-[#38BDF8] transition disabled:opacity-50"
             title="Download full signals_archive.jsonl as CSV"
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />
@@ -234,7 +234,7 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
             type="button"
             onClick={() => void handleExport('trades', 'csv')}
             disabled={downloadingKey !== null}
-            className="inline-flex items-center gap-1 h-7 px-2.5 rounded bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-500/40 text-[11px] font-semibold text-emerald-200 transition disabled:opacity-50"
+            className="inline-flex items-center gap-1 h-7 px-2.5 rounded bg-[#1B283E] hover:bg-[#23324B] border border-[#23324B] text-[11px] font-semibold text-[#10B981] transition disabled:opacity-50"
             title="Download full trades_archive.jsonl as CSV"
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />
@@ -245,10 +245,10 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
             type="button"
             onClick={() => void handleExport('all', 'json')}
             disabled={downloadingKey !== null}
-            className="inline-flex items-center gap-1 h-7 px-2.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-white transition disabled:opacity-50"
+            className="inline-flex items-center gap-1 h-7 px-2.5 rounded bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-[11px] font-semibold text-[#E2E8F0] transition disabled:opacity-50"
             title="Download complete warehouse (signals + trades + audit events) as JSON"
           >
-            <FileJson className="w-3.5 h-3.5 text-amber-400" />
+            <FileJson className="w-3.5 h-3.5 text-[#F59E0B]" />
             Export All JSON
           </button>
 
@@ -256,10 +256,10 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
             type="button"
             onClick={() => void handleExport('all', 'csv')}
             disabled={downloadingKey !== null}
-            className="inline-flex items-center gap-1 h-7 px-2.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-200 transition disabled:opacity-50"
+            className="inline-flex items-center gap-1 h-7 px-2.5 rounded bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-[11px] font-semibold text-[#E2E8F0] transition disabled:opacity-50"
             title="Download unified timeline CSV of all warehouse records"
           >
-            <Download className="w-3.5 h-3.5 text-cyan-400" />
+            <Download className="w-3.5 h-3.5 text-[#38BDF8]" />
             All CSV
           </button>
         </div>
@@ -267,66 +267,66 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
 
       {/* Compact Storage Metric Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 mb-3">
-        <div className="p-2.5 rounded bg-slate-950 border border-slate-800">
-          <div className="flex items-center justify-between text-[10px] uppercase font-bold text-slate-400">
+        <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B]">
+          <div className="flex items-center justify-between text-[10px] uppercase font-bold text-[#94A3B8]">
             <span>signals_archive.jsonl</span>
-            <Radio className="w-3.5 h-3.5 text-cyan-400" />
+            <Radio className="w-3.5 h-3.5 text-[#38BDF8]" />
           </div>
-          <div className="text-base font-extrabold text-white font-mono-numbers mt-0.5">
+          <div className="text-base font-extrabold text-[#E2E8F0] font-mono-numbers mt-0.5">
             {totals.signals.toLocaleString()}{' '}
-            <span className="text-[11px] font-normal text-slate-400">
+            <span className="text-[11px] font-normal text-[#94A3B8]">
               ({totals.uniqueSignals} unique)
             </span>
           </div>
-          <div className="text-[10px] text-slate-500 font-mono-numbers">
+          <div className="text-[10px] text-[#64748B] font-mono-numbers">
             {formatBytes(summary?.files.signalsArchive.bytes || 0)}
           </div>
         </div>
 
-        <div className="p-2.5 rounded bg-slate-950 border border-slate-800">
-          <div className="flex items-center justify-between text-[10px] uppercase font-bold text-slate-400">
+        <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B]">
+          <div className="flex items-center justify-between text-[10px] uppercase font-bold text-[#94A3B8]">
             <span>trades_archive.jsonl</span>
-            <Activity className="w-3.5 h-3.5 text-emerald-400" />
+            <Activity className="w-3.5 h-3.5 text-[#10B981]" />
           </div>
-          <div className="text-base font-extrabold text-white font-mono-numbers mt-0.5">
+          <div className="text-base font-extrabold text-[#E2E8F0] font-mono-numbers mt-0.5">
             {totals.tradeEvents.toLocaleString()}{' '}
-            <span className="text-[11px] font-normal text-slate-400">events</span>
+            <span className="text-[11px] font-normal text-[#94A3B8]">events</span>
           </div>
-          <div className="text-[10px] text-slate-500 font-mono-numbers">
+          <div className="text-[10px] text-[#64748B] font-mono-numbers">
             {formatBytes(summary?.files.tradesArchive.bytes || 0)}
           </div>
         </div>
 
-        <div className="p-2.5 rounded bg-slate-950 border border-slate-800">
-          <div className="flex items-center justify-between text-[10px] uppercase font-bold text-slate-400">
+        <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B]">
+          <div className="flex items-center justify-between text-[10px] uppercase font-bold text-[#94A3B8]">
             <span>audit_events.jsonl</span>
-            <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
+            <ShieldCheck className="w-3.5 h-3.5 text-[#F59E0B]" />
           </div>
-          <div className="text-base font-extrabold text-white font-mono-numbers mt-0.5">
+          <div className="text-base font-extrabold text-[#E2E8F0] font-mono-numbers mt-0.5">
             {totals.auditEvents.toLocaleString()}{' '}
-            <span className="text-[11px] font-normal text-slate-400">logs</span>
+            <span className="text-[11px] font-normal text-[#94A3B8]">logs</span>
           </div>
-          <div className="text-[10px] text-slate-500 font-mono-numbers">
+          <div className="text-[10px] text-[#64748B] font-mono-numbers">
             {formatBytes(summary?.files.auditEvents.bytes || 0)}
           </div>
         </div>
 
-        <div className="p-2.5 rounded bg-slate-950 border border-slate-800">
-          <div className="flex items-center justify-between text-[10px] uppercase font-bold text-slate-400">
+        <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B]">
+          <div className="flex items-center justify-between text-[10px] uppercase font-bold text-[#94A3B8]">
             <span>Total Persistent Storage</span>
-            <Database className="w-3.5 h-3.5 text-indigo-400" />
+            <Database className="w-3.5 h-3.5 text-[#38BDF8]" />
           </div>
-          <div className="text-base font-extrabold text-cyan-300 font-mono-numbers mt-0.5">
+          <div className="text-base font-extrabold text-[#38BDF8] font-mono-numbers mt-0.5">
             {formatBytes(totals.totalBytes)}
           </div>
-          <div className="text-[10px] text-slate-500 font-mono-numbers">
+          <div className="text-[10px] text-[#64748B] font-mono-numbers">
             Deduplicated · Crash &amp; Redeploy Safe
           </div>
         </div>
       </div>
 
       {/* Preview Tabs */}
-      <div className="flex items-center gap-1.5 mb-2.5 border-b border-slate-800/80 pb-2">
+      <div className="flex flex-wrap items-center gap-1.5 mb-2.5 border-b border-[#23324B] pb-2">
         {(
           [
             { id: 'SIGNALS', label: `Signals Archive (${summary?.latestSignals.length || 0})` },
@@ -340,8 +340,8 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
             onClick={() => setActiveTab(tab.id)}
             className={`px-2.5 py-1 rounded text-[11px] font-bold transition ${
               activeTab === tab.id
-                ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                : 'bg-slate-900/70 text-slate-400 border border-slate-800 hover:text-slate-200'
+                ? 'bg-[#1B283E] text-[#38BDF8] border border-[#38BDF8]/50'
+                : 'bg-[#0E1626] text-[#94A3B8] border border-[#23324B] hover:text-[#E2E8F0]'
             }`}
           >
             {tab.label}
@@ -353,13 +353,13 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
       {activeTab === 'SIGNALS' && (
         <div className="overflow-x-auto">
           {!summary || summary.latestSignals.length === 0 ? (
-            <div className="py-6 text-center text-xs text-slate-500 font-mono-numbers">
-              No archived signals yet. New AI Command, Camarilla Sniper, and Options Lab signals append automatically.
+            <div className="py-6 text-center text-xs text-[#64748B] font-mono-numbers">
+              No archived signals yet. New AI Command, Sniper Engine, and Options Lab signals append automatically.
             </div>
           ) : (
             <table className="w-full text-left text-[11px] font-mono-numbers">
-              <thead>
-                <tr className="border-b border-slate-800 text-slate-400 text-[10px] uppercase">
+              <thead className="bg-[#0E1626]">
+                <tr className="border-b border-[#23324B] text-[#94A3B8] text-[10px] uppercase">
                   <th className="py-1.5 px-2">Time (IST)</th>
                   <th className="py-1.5 px-2">Engine</th>
                   <th className="py-1.5 px-2">Symbol / TF</th>
@@ -370,36 +370,36 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
                   <th className="py-1.5 px-2 text-right">Outcome PnL</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/40">
+              <tbody className="divide-y divide-[#23324B]">
                 {summary.latestSignals.slice(0, 12).map((sig) => (
-                  <tr key={sig.eventId} className="hover:bg-slate-900/40">
-                    <td className="py-1.5 px-2 text-slate-400 whitespace-nowrap">
+                  <tr key={sig.eventId}>
+                    <td className="py-1.5 px-2 text-[#94A3B8] whitespace-nowrap">
                       {formatCompactIst(sig.timestamp_ist)}
                     </td>
-                    <td className="py-1.5 px-2 text-slate-300 truncate max-w-[140px]" title={sig.sourceEngine}>
+                    <td className="py-1.5 px-2 text-[#E2E8F0] truncate max-w-[140px]" title={sig.sourceEngine}>
                       {sig.sourceEngine}
                     </td>
-                    <td className="py-1.5 px-2 font-bold text-white whitespace-nowrap">
+                    <td className="py-1.5 px-2 font-bold text-[#E2E8F0] whitespace-nowrap">
                       {sig.symbol}{' '}
-                      <span className="text-slate-400 font-normal">{sig.timeframe}</span>
+                      <span className="text-[#94A3B8] font-normal">{sig.timeframe}</span>
                     </td>
                     <td className="py-1.5 px-2">
                       <span
                         className={`font-bold ${
                           sig.direction === 'LONG'
-                            ? 'text-emerald-400'
+                            ? 'text-[#10B981]'
                             : sig.direction === 'SHORT'
-                            ? 'text-rose-400'
-                            : 'text-amber-300'
+                            ? 'text-[#F87171]'
+                            : 'text-[#F59E0B]'
                         }`}
                       >
                         {sig.direction}
                       </span>
                     </td>
-                    <td className="py-1.5 px-2 text-cyan-300">
+                    <td className="py-1.5 px-2 text-[#38BDF8]">
                       {sig.grade} · {Math.round(sig.convictionPct || sig.aiScore)}%
                     </td>
-                    <td className="py-1.5 px-2 text-slate-300 whitespace-nowrap">
+                    <td className="py-1.5 px-2 text-[#E2E8F0] whitespace-nowrap">
                       ${sig.entryPrice.toLocaleString()}
                       {sig.stopLoss ? ` / SL $${sig.stopLoss.toLocaleString()}` : ''}
                       {sig.tp1 ? ` / TP1 $${sig.tp1.toLocaleString()}` : ''}
@@ -408,12 +408,12 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
                       <span
                         className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
                           sig.status === 'EXECUTED'
-                            ? 'bg-emerald-500/20 text-emerald-300'
+                            ? 'bg-[#0E1626] text-[#10B981]'
                             : sig.status === 'REJECTED'
-                            ? 'bg-rose-500/20 text-rose-300'
+                            ? 'bg-[#0E1626] text-[#F87171]'
                             : sig.status === 'APPROVED'
-                            ? 'bg-cyan-500/20 text-cyan-300'
-                            : 'bg-slate-800 text-slate-300'
+                            ? 'bg-[#1B283E] text-[#38BDF8]'
+                            : 'bg-[#0E1626] text-[#94A3B8]'
                         }`}
                       >
                         {sig.status}
@@ -422,12 +422,12 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
                     <td
                       className={`py-1.5 px-2 text-right font-bold ${
                         sig.outcomePnl === null
-                          ? 'text-slate-500'
+                          ? 'text-[#64748B]'
                           : sig.outcomePnl > 0
-                          ? 'text-emerald-400'
+                          ? 'text-[#10B981]'
                           : sig.outcomePnl < 0
-                          ? 'text-rose-400'
-                          : 'text-slate-300'
+                          ? 'text-[#F87171]'
+                          : 'text-[#E2E8F0]'
                       }`}
                     >
                       {sig.outcomePnl === null
@@ -447,13 +447,13 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
       {activeTab === 'TRADES' && (
         <div className="overflow-x-auto">
           {!summary || summary.latestTradeEvents.length === 0 ? (
-            <div className="py-6 text-center text-xs text-slate-500 font-mono-numbers">
+            <div className="py-6 text-center text-xs text-[#64748B] font-mono-numbers">
               No trade lifecycle events archived yet. Orders, TP1–TP4 scale-outs, SL-to-BE moves, rescues, and Delta Exchange fills record here automatically.
             </div>
           ) : (
             <table className="w-full text-left text-[11px] font-mono-numbers">
-              <thead>
-                <tr className="border-b border-slate-800 text-slate-400 text-[10px] uppercase">
+              <thead className="bg-[#0E1626]">
+                <tr className="border-b border-[#23324B] text-[#94A3B8] text-[10px] uppercase">
                   <th className="py-1.5 px-2">Time (IST)</th>
                   <th className="py-1.5 px-2">Event</th>
                   <th className="py-1.5 px-2">Symbol</th>
@@ -463,44 +463,44 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
                   <th className="py-1.5 px-2 text-right">Net PnL</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/40">
+              <tbody className="divide-y divide-[#23324B]">
                 {summary.latestTradeEvents.slice(0, 12).map((evt) => {
                   const displayPnl = isInr ? evt.netRealizedPnlInr : evt.netRealizedPnlUsd;
                   return (
-                    <tr key={evt.eventId} className="hover:bg-slate-900/40">
-                      <td className="py-1.5 px-2 text-slate-400 whitespace-nowrap">
+                    <tr key={evt.eventId}>
+                      <td className="py-1.5 px-2 text-[#94A3B8] whitespace-nowrap">
                         {formatCompactIst(evt.timestamp_ist)}
                       </td>
-                      <td className="py-1.5 px-2 font-bold text-cyan-300 whitespace-nowrap">
+                      <td className="py-1.5 px-2 font-bold text-[#38BDF8] whitespace-nowrap">
                         {evt.eventType}
                       </td>
-                      <td className="py-1.5 px-2 font-bold text-white">{evt.symbol}</td>
+                      <td className="py-1.5 px-2 font-bold text-[#E2E8F0]">{evt.symbol}</td>
                       <td className="py-1.5 px-2">
                         <span
                           className={
-                            evt.side === 'LONG' ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'
+                            evt.side === 'LONG' ? 'text-[#10B981] font-bold' : 'text-[#F87171] font-bold'
                           }
                         >
                           {evt.side}
                         </span>{' '}
-                        <span className="text-slate-300">
+                        <span className="text-[#E2E8F0]">
                           {evt.size} ({evt.leverage}x)
                         </span>
                       </td>
-                      <td className="py-1.5 px-2 text-slate-300 whitespace-nowrap">
+                      <td className="py-1.5 px-2 text-[#E2E8F0] whitespace-nowrap">
                         ${evt.entryPrice.toLocaleString()}
                         {evt.exitPrice ? ` → $${evt.exitPrice.toLocaleString()}` : ''}
                       </td>
-                      <td className="py-1.5 px-2 text-slate-400 whitespace-nowrap">
+                      <td className="py-1.5 px-2 text-[#94A3B8] whitespace-nowrap">
                         ${evt.fees.toFixed(3)} + ${evt.gst.toFixed(3)}
                       </td>
                       <td
                         className={`py-1.5 px-2 text-right font-bold whitespace-nowrap ${
                           displayPnl > 0
-                            ? 'text-emerald-400'
+                            ? 'text-[#10B981]'
                             : displayPnl < 0
-                            ? 'text-rose-400'
-                            : 'text-slate-400'
+                            ? 'text-[#F87171]'
+                            : 'text-[#94A3B8]'
                         }`}
                       >
                         {displayPnl === 0
@@ -519,13 +519,13 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
       {activeTab === 'AUDIT' && (
         <div className="overflow-x-auto">
           {!summary || summary.latestAuditEvents.length === 0 ? (
-            <div className="py-6 text-center text-xs text-slate-500 font-mono-numbers">
+            <div className="py-6 text-center text-xs text-[#64748B] font-mono-numbers">
               No audit or drawdown rescue events archived yet.
             </div>
           ) : (
             <table className="w-full text-left text-[11px] font-mono-numbers">
-              <thead>
-                <tr className="border-b border-slate-800 text-slate-400 text-[10px] uppercase">
+              <thead className="bg-[#0E1626]">
+                <tr className="border-b border-[#23324B] text-[#94A3B8] text-[10px] uppercase">
                   <th className="py-1.5 px-2">Time (IST)</th>
                   <th className="py-1.5 px-2">Category</th>
                   <th className="py-1.5 px-2">Mode</th>
@@ -533,28 +533,28 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
                   <th className="py-1.5 px-2">Details</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/40">
+              <tbody className="divide-y divide-[#23324B]">
                 {summary.latestAuditEvents.slice(0, 12).map((aud) => (
-                  <tr key={aud.eventId} className="hover:bg-slate-900/40">
-                    <td className="py-1.5 px-2 text-slate-400 whitespace-nowrap">
+                  <tr key={aud.eventId}>
+                    <td className="py-1.5 px-2 text-[#94A3B8] whitespace-nowrap">
                       {formatCompactIst(aud.timestamp_ist)}
                     </td>
                     <td className="py-1.5 px-2">
                       <span
                         className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
                           aud.category === 'KILL_SWITCH' || aud.category === 'RESCUE'
-                            ? 'bg-rose-500/20 text-rose-300'
+                            ? 'bg-[#0E1626] text-[#F87171]'
                             : aud.category === 'HOURLY_GOAL'
-                            ? 'bg-emerald-500/20 text-emerald-300'
-                            : 'bg-slate-800 text-cyan-300'
+                            ? 'bg-[#0E1626] text-[#10B981]'
+                            : 'bg-[#1B283E] text-[#38BDF8]'
                         }`}
                       >
                         {aud.category}
                       </span>
                     </td>
-                    <td className="py-1.5 px-2 text-slate-400">{aud.mode}</td>
-                    <td className="py-1.5 px-2 font-semibold text-white">{aud.title}</td>
-                    <td className="py-1.5 px-2 text-slate-400 max-w-[360px] truncate" title={aud.description}>
+                    <td className="py-1.5 px-2 text-[#94A3B8]">{aud.mode}</td>
+                    <td className="py-1.5 px-2 font-semibold text-[#E2E8F0]">{aud.title}</td>
+                    <td className="py-1.5 px-2 text-[#94A3B8] max-w-[360px] truncate" title={aud.description}>
                       {aud.description}
                     </td>
                   </tr>

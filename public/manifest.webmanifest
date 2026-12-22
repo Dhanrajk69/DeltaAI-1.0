@@ -1,73 +1,60 @@
 {
   "id": "/",
-  "name": "DeltaAI - Institutional Crypto Trading Platform",
+  "name": "DeltaAI Trading Terminal",
   "short_name": "DeltaAI",
-  "description": "Personal AI Crypto Trading Platform for Delta Exchange India with Futures Scalping, Options, and Risk Engine.",
+  "description": "Institutional AI crypto trading terminal for Delta Exchange India featuring futures scalping, options strategies, automated risk controls, and real-time market intelligence.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
   "orientation": "any",
-  "theme_color": "#080b12",
-  "background_color": "#080b12",
+  "background_color": "#060b14",
+  "theme_color": "#0b1220",
   "categories": ["finance", "productivity", "business"],
   "lang": "en-US",
   "dir": "ltr",
   "prefer_related_applications": false,
   "shortcuts": [
     {
-      "name": "Trading Terminal",
-      "short_name": "Terminal",
+      "name": "Trading Desk",
+      "short_name": "Desk",
       "description": "Open Live Terminal and Charts",
       "url": "/?tab=dashboard",
-      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     },
     {
-      "name": "AI Command Centre",
-      "short_name": "AI Command",
-      "description": "Access Gemini Market Intelligence & Trade Setups",
-      "url": "/?tab=ai-centre",
-      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
-    },
-    {
-      "name": "Trading Intelligence",
+      "name": "Sniper Engine",
       "short_name": "Sniper",
-      "description": "Intraday Camarilla & CPR Sniper Signals",
+      "description": "Intraday Camarilla & CPR Sniper Execution",
       "url": "/?tab=strategies",
-      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     },
     {
-      "name": "Positions & Orders",
-      "short_name": "Positions",
-      "description": "Monitor Open Derivatives & Realized PnL",
-      "url": "/?tab=positions",
-      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+      "name": "Options Lab",
+      "short_name": "Options",
+      "description": "Automated Multi-Leg CPR Options Desk",
+      "url": "/?tab=options-lab",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "AI Command",
+      "short_name": "AI Command",
+      "description": "Market Intelligence & Consensus Signals",
+      "url": "/?tab=ai-centre",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     }
   ],
   "icons": [
     {
-      "src": "/pwa-192x192.png",
+      "src": "/icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any"
+      "purpose": "any maskable"
     },
     {
-      "src": "/pwa-512x512.png",
+      "src": "/icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any"
-    },
-    {
-      "src": "/pwa-maskable-512x512.png",
-      "sizes": "512x512",
-      "type": "image/png",
-      "purpose": "maskable"
-    },
-    {
-      "src": "/icon.svg",
-      "sizes": "512x512",
-      "type": "image/svg+xml",
-      "purpose": "any"
+      "purpose": "any maskable"
     }
   ]
 }

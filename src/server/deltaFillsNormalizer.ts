@@ -1,4 +1,6 @@
 import type { ClosedTrade } from '../types.ts';
+import { aggregateSplitPartialFills } from '../utils/tradeHistoryReconciler.ts';
+import { extractStrategyGroupFromClientOrderId } from '../utils/optionsStrategyGrouper.ts';
 
 export interface RawDeltaFill {
   id?: string | number;
@@ -201,10 +203,16 @@ export function normalizeDeltaExchangeFills(rawFills: RawDeltaFill[]): ClosedTra
         ? 'Delta Exchange Perpetual Close Fill'
         : `Delta Exchange ${String(fill.side || '').toUpperCase() || 'ORDER'} Entry Open Fill`;
 
+    const clientOrderId =
+      String((fill as any).client_order_id || fill.meta_data?.client_order_id || '').trim() || undefined;
+    const strategyGroupId = extractStrategyGroupFromClientOrderId(clientOrderId) || undefined;
+
     normalized.push({
       id,
       fillId,
       orderId,
+      clientOrderId,
+      strategyGroupId,
       symbol,
       side,
       size,
@@ -226,7 +234,7 @@ export function normalizeDeltaExchangeFills(rawFills: RawDeltaFill[]): ClosedTra
     });
   }
 
-  return normalized.sort((a, b) => b.closedAt - a.closedAt);
+  return aggregateSplitPartialFills(normalized).sort((a, b) => b.closedAt - a.closedAt);
 }
 
 /**
@@ -295,9 +303,14 @@ export function normalizeDeltaOrderHistory(rawOrders: any[]): ClosedTrade[] {
     const notionalUsd = Math.max(1, entryPrice * Math.max(1, filledSize) * contractValue);
     const pnlPercent = Number(((realisedPnl / notionalUsd) * 100).toFixed(2));
 
+    const orderClientId = String(ord.client_order_id || ord.meta_data?.client_order_id || '').trim() || undefined;
+    const orderStrategyGroupId = extractStrategyGroupFromClientOrderId(orderClientId) || undefined;
+
     normalized.push({
       id: orderId ? `delta-order-${orderId}` : `delta-order-${symbol}-${ts.ms}-${filledSize}`,
       orderId,
+      clientOrderId: orderClientId,
+      strategyGroupId: orderStrategyGroupId,
       symbol,
       side,
       size: filledSize,
@@ -409,6 +422,9 @@ export function mergeTradesDeduplicated(
             id: prev.id || rec.id,
             fillId: rec.fillId || prev.fillId,
             orderId: rec.orderId || prev.orderId,
+            clientOrderId: rec.clientOrderId || prev.clientOrderId,
+            strategyGroupId: rec.strategyGroupId || prev.strategyGroupId,
+            strategyGroupName: rec.strategyGroupName || prev.strategyGroupName,
             // Always preserve user journal fields from local record
             notes: prev.notes ?? rec.notes,
             sentimentTag: prev.sentimentTag ?? rec.sentimentTag,
@@ -423,6 +439,9 @@ export function mergeTradesDeduplicated(
             ...prev,
             fillId: prev.fillId || rec.fillId,
             orderId: prev.orderId || rec.orderId,
+            clientOrderId: prev.clientOrderId || rec.clientOrderId,
+            strategyGroupId: prev.strategyGroupId || rec.strategyGroupId,
+            strategyGroupName: prev.strategyGroupName || rec.strategyGroupName,
             created_at: prev.created_at || rec.created_at,
             closedAt: prev.closedAt || rec.closedAt,
           };
@@ -448,7 +467,7 @@ export function mergeTradesDeduplicated(
     registerRecord(fill, true);
   }
 
-  return Array.from(byCanonicalKey.values())
+  return aggregateSplitPartialFills(Array.from(byCanonicalKey.values()))
     .sort((a, b) => Number(b.closedAt || 0) - Number(a.closedAt || 0))
     .slice(0, maxRecords);
 }

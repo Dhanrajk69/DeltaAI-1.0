@@ -41,20 +41,17 @@ export const WebSocketRadarModal: React.FC<WebSocketRadarModalProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4">
-      <div className="w-full max-w-2xl panel-delta border-cyan-500/30 rounded-2xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden animate-in fade-in zoom-in-95 relative">
-        {/* Top subtle highlight */}
-        <div className="absolute top-0 left-0 right-0 h-[1px] bg-gradient-to-r from-transparent via-cyan-400/30 to-transparent pointer-events-none" />
-
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#060B14]/85 p-4">
+      <div className="w-full max-w-2xl bg-[#0E1626] border border-[#23324B] rounded-lg flex flex-col max-h-[90vh] overflow-hidden animate-in fade-in zoom-in-95 relative">
         {/* Header */}
-        <div className="p-4 bg-[#040a20]/90 border-b border-cyan-500/15 flex items-center justify-between gap-2">
+        <div className="p-4 bg-[#0E1626] border-b border-[#23324B] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-cyan-950/80 border border-cyan-600/60 flex items-center justify-center shrink-0">
-              <Radio className="w-4 h-4 text-cyan-400 animate-pulse" />
+            <div className="w-8 h-8 rounded-md bg-[#1B283E] border border-[#38BDF8]/50 flex items-center justify-center shrink-0">
+              <Radio className="w-4 h-4 text-[#38BDF8]" />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="panel-delta-title text-white normal-case tracking-wide">
+                <h3 className="panel-delta-title text-[#E2E8F0] normal-case tracking-wide">
                   Delta Exchange India Live WebSocket Radar
                 </h3>
                 <span className={`badge-delta font-mono-numbers ${
@@ -67,7 +64,7 @@ export const WebSocketRadarModal: React.FC<WebSocketRadarModalProps> = ({
                   {status}
                 </span>
               </div>
-              <p className="text-[11px] text-slate-400 font-mono-numbers">
+              <p className="text-[11px] text-[#94A3B8] font-mono-numbers">
                 Sub-millisecond institutional market data pipe
               </p>
             </div>
@@ -82,24 +79,24 @@ export const WebSocketRadarModal: React.FC<WebSocketRadarModalProps> = ({
         </div>
 
         {/* Status Metrics Bar */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 p-3 bg-[#0c1222] border-b border-slate-800/80 font-mono-numbers text-xs">
-          <div className="p-2.5 bg-slate-950/80 rounded border border-slate-800">
-            <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Roundtrip Latency</span>
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 p-3 bg-[#0A101D] border-b border-[#23324B] font-mono-numbers text-xs">
+          <div className="p-2.5 bg-[#141E30] rounded border border-[#23324B]">
+            <span className="text-[10px] text-[#94A3B8] uppercase tracking-wider block">Roundtrip Latency</span>
             <div className="flex items-baseline gap-1 mt-0.5">
               <span className={`text-base font-bold ${
-                latency < 30 ? 'text-emerald-400' : latency < 70 ? 'text-amber-400' : 'text-rose-400'
+                latency < 30 ? 'text-[#10B981]' : latency < 70 ? 'text-[#F59E0B]' : 'text-[#F87171]'
               }`}>
                 {latency}ms
               </span>
-              <span className="text-[10px] text-slate-500">RTT</span>
+              <span className="text-[10px] text-[#64748B]">RTT</span>
             </div>
           </div>
 
-          <div className="p-2.5 bg-slate-950/80 rounded border border-slate-800">
-            <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Price Packet Gap</span>
+          <div className="p-2.5 bg-[#141E30] rounded border border-[#23324B]">
+            <span className="text-[10px] text-[#94A3B8] uppercase tracking-wider block">Price Packet Gap</span>
             <div className="flex items-baseline gap-1.5 mt-0.5">
               <span className={`text-base font-bold ${
-                packetGap < 800 ? 'text-emerald-400' : packetGap < 2500 ? 'text-amber-400' : 'text-rose-400'
+                packetGap < 800 ? 'text-[#10B981]' : packetGap < 2500 ? 'text-[#F59E0B]' : 'text-[#F87171]'
               }`}>
                 {packetGap < 1000 ? `${Math.round(packetGap)}ms` : `${(packetGap / 1000).toFixed(1)}s`}
               </span>
@@ -115,29 +112,29 @@ export const WebSocketRadarModal: React.FC<WebSocketRadarModalProps> = ({
             </div>
           </div>
 
-          <div className="p-2.5 bg-slate-950/80 rounded border border-slate-800">
-            <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Messages Relayed</span>
+          <div className="p-2.5 bg-[#141E30] rounded border border-[#23324B]">
+            <span className="text-[10px] text-[#94A3B8] uppercase tracking-wider block">Messages Relayed</span>
             <div className="flex items-baseline gap-1 mt-0.5">
-              <span className="text-base font-bold text-cyan-400">
+              <span className="text-base font-bold text-[#38BDF8]">
                 {messageCount.toLocaleString()}
               </span>
-              <span className="text-[10px] text-slate-500">packets</span>
+              <span className="text-[10px] text-[#64748B]">packets</span>
             </div>
           </div>
 
-          <div className="p-2.5 bg-slate-950/80 rounded border border-slate-800">
-            <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Subscribed Feeds</span>
+          <div className="p-2.5 bg-[#141E30] rounded border border-[#23324B]">
+            <span className="text-[10px] text-[#94A3B8] uppercase tracking-wider block">Subscribed Feeds</span>
             <div className="flex items-baseline gap-1 mt-0.5">
-              <span className="text-base font-bold text-indigo-400">
+              <span className="text-base font-bold text-[#38BDF8]">
                 v2/ticker + L2
               </span>
             </div>
           </div>
 
-          <div className="p-2.5 bg-slate-950/80 rounded border border-slate-800">
-            <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Health Grade</span>
+          <div className="p-2.5 bg-[#141E30] rounded border border-[#23324B]">
+            <span className="text-[10px] text-[#94A3B8] uppercase tracking-wider block">Health Grade</span>
             <div className="flex items-baseline gap-1 mt-0.5">
-              <span className="text-base font-bold text-emerald-400 flex items-center gap-1">
+              <span className="text-base font-bold text-[#10B981] flex items-center gap-1">
                 <ShieldCheck className="w-3.5 h-3.5" /> 99.98%
               </span>
             </div>
@@ -145,17 +142,17 @@ export const WebSocketRadarModal: React.FC<WebSocketRadarModalProps> = ({
         </div>
 
         {/* Active Gateway Information */}
-        <div className="px-4 py-2 bg-slate-950/60 border-b border-slate-800/60 flex items-center justify-between text-[11px] font-mono-numbers">
-          <div className="flex items-center gap-1.5 text-slate-400 truncate">
-            <span className="text-slate-500">GATEWAY:</span>
-            <span className="text-cyan-300 font-semibold truncate">{gatewayUrl}</span>
+        <div className="px-4 py-2 bg-[#060B14] border-b border-[#23324B] flex items-center justify-between text-[11px] font-mono-numbers">
+          <div className="flex items-center gap-1.5 text-[#94A3B8] truncate">
+            <span className="text-[#64748B]">GATEWAY:</span>
+            <span className="text-[#38BDF8] font-semibold truncate">{gatewayUrl}</span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
               onClick={onSendPing}
               className="btn-delta-sm btn-secondary"
             >
-              <Send className="w-3 h-3 text-cyan-400" />
+              <Send className="w-3 h-3 text-[#38BDF8]" />
               <span>Ping (RTT)</span>
             </button>
             <button
@@ -169,29 +166,29 @@ export const WebSocketRadarModal: React.FC<WebSocketRadarModalProps> = ({
         </div>
 
         {/* Live Rolling Raw Messages Feed */}
-        <div className="flex-1 p-3 overflow-hidden flex flex-col">
+        <div className="flex-1 p-3 overflow-hidden flex flex-col bg-[#0A101D]">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-bold text-slate-300 tracking-wide font-mono-numbers flex items-center gap-1.5">
-              <Activity className="w-3.5 h-3.5 text-cyan-400" />
+            <span className="text-xs font-bold text-[#E2E8F0] tracking-wide font-mono-numbers flex items-center gap-1.5">
+              <Activity className="w-3.5 h-3.5 text-[#38BDF8]" />
               <span>REAL-TIME STREAM INSPECTOR (LAST 20 PACKETS)</span>
             </span>
-            <span className="text-[10px] text-slate-500 font-mono-numbers">
+            <span className="text-[10px] text-[#64748B] font-mono-numbers">
               Live updates every tick
             </span>
           </div>
 
-          <div className="flex-1 bg-black/70 border border-slate-800/80 rounded-lg p-2.5 overflow-y-auto space-y-1.5 font-mono-numbers text-[11px]">
+          <div className="flex-1 bg-[#060B14] border border-[#23324B] rounded-md p-2.5 overflow-y-auto space-y-1.5 font-mono-numbers text-[11px]">
             {messageLogs.length === 0 ? (
-              <div className="text-center py-8 text-slate-500 text-xs">
+              <div className="text-center py-8 text-[#64748B] text-xs">
                 Awaiting initial WebSocket packet from Delta Exchange India...
               </div>
             ) : (
               messageLogs.map((log) => (
                 <div
                   key={log.id}
-                  className="p-1.5 rounded bg-slate-900/60 border border-slate-800/60 hover:bg-slate-900 transition flex items-start gap-2"
+                  className="p-1.5 rounded bg-[#141E30] border border-[#23324B] flex items-start gap-2"
                 >
-                  <span className="text-slate-500 text-[10px] shrink-0 pt-0.5">{log.time}</span>
+                  <span className="text-[#64748B] text-[10px] shrink-0 pt-0.5">{log.time}</span>
                   <span className={`badge-delta shrink-0 ${
                     log.type === 'v2/ticker'
                       ? 'badge-delta-armed'
@@ -202,9 +199,9 @@ export const WebSocketRadarModal: React.FC<WebSocketRadarModalProps> = ({
                     {log.type}
                   </span>
                   {log.symbol && (
-                    <span className="text-amber-400 font-bold shrink-0">{log.symbol}</span>
+                    <span className="text-[#F59E0B] font-bold shrink-0">{log.symbol}</span>
                   )}
-                  <span className="text-slate-300 truncate text-[10px]">
+                  <span className="text-[#E2E8F0] truncate text-[10px]">
                     {JSON.stringify(log.payload)}
                   </span>
                 </div>
@@ -214,9 +211,9 @@ export const WebSocketRadarModal: React.FC<WebSocketRadarModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="p-3 bg-slate-950 border-t border-slate-800 flex items-center justify-between text-xs font-mono-numbers">
-          <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+        <div className="p-3 bg-[#0E1626] border-t border-[#23324B] flex items-center justify-between text-xs font-mono-numbers">
+          <div className="flex items-center gap-1.5 text-[#94A3B8] text-[11px]">
+            <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981]" />
             <span>Encrypted WSS Handshake with Delta Exchange India API</span>
           </div>
           <button

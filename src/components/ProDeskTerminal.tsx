@@ -8,12 +8,41 @@ import {
   AiAnalysisResult,
   BacktestTradeOverlay,
   NewsSentimentRadarData,
+  SniperStrategyMode,
 } from '../types';
 import { InteractiveChart } from './InteractiveChart';
 import { WsConnectionStatus } from '../hooks/useDeltaWebSocket';
 import { ProfitLadder } from './ProfitLadder';
-import { computeStrategyTargetLadderLevels } from '../utils/profitLadder';
+import { SniperModeBar } from './SniperInstitutionalPanels';
+import { TrendStrengthMeter } from './TrendStrengthMeter';
+import { ConvictionTrendSparkline } from './ConvictionTrendSparkline';
+import { PositionDurationCounter } from './PositionDurationCounter';
+import { GradeAAlertMenu } from './GradeAAlertMenu';
+import { useVoiceAlerts } from '../hooks/useVoiceAlerts';
+import { announceVoiceActivated } from '../utils/voiceAlert';
+import {
+  computeStrategyTargetLadderLevels,
+  resolveStrategyTargetUsd,
+} from '../utils/profitLadder';
+import { evaluateMarketRegime } from '../utils/regimeGates';
+import {
+  getStrategyContextProfile,
+  normalizeStrategyContextId,
+  MICRO_15_RISK_RULES,
+  evaluateStrictMicro15EmaCross,
+  resolveEffectiveDailyRiskCap,
+} from '../utils/strategyContext';
+import {
+  formatUnifiedRiskCapLabels,
+  evaluateUnifiedGates,
+  resolveUnifiedMicroGate01Direction,
+} from '../utils/unifiedConfluence';
+import { evaluateDailyRiskLockout } from '../utils/dailyRiskLockout';
+import { DailyLockoutGuardBar } from './DailyLockoutGuardBar';
+import { detectFairValueGaps } from '../utils/fvgDetector';
 import { OptionsStrategyEngine } from './OptionsStrategyEngine';
+import { ExecutionStatusDashboard } from './ExecutionStatusDashboard';
+import { useMarketDataReliability } from '../hooks/useMarketDataReliability';
 import { OrderForm } from './OrderForm';
 import { useAiMatrixCorrelation } from '../context/AiMatrixCorrelationContext';
 import { useControlState } from '../context/ControlStateContext';
@@ -27,7 +56,14 @@ import {
   computePairCoinQty,
   getSideColorClasses,
 } from '../context/GlobalTradingContext';
+import { buildLiveSetupState, resolveCprRouteTier } from '../utils/liveSetupState';
 import { getMarketTicker, resolveLiveUsdInrRate } from '../utils/marketUtils';
+import { resolvePerpSymbolFromPosition, toAppCanonicalSymbol } from '../utils/pairSpecs';
+import { resolvePositionCloseKey } from '../utils/positionMatcher';
+import {
+  reconcileTradeHistoryWithPositions,
+  normalizeSymbolForReconciliation,
+} from '../utils/tradeHistoryReconciler';
 import {
   formatIstDateTime,
   getValueSentimentClass,
@@ -36,8 +72,14 @@ import {
   deriveDualCurrencyPnl,
   resolveTradeOutcomeStatusBadge,
 } from '../utils/formatters.ts';
-import { fetchDeltaTradeHistory, getStoredDeltaCredentials } from '../services/deltaExchangeService';
+import { fetchDeltaTradeHistory, fetchModeTrades, getStoredDeltaCredentials, closeDeltaOptionsBasket } from '../services/deltaExchangeService';
+import { filterTradesByMode, filterAuditLogsByMode } from '../utils/modeIsolation';
 import { computeRangeThetaOptionsRecommendation } from '../utils/optionsExpiryUtils';
+import {
+  groupLiveOpenPositions,
+  DisplayPositionItem,
+  OpenOptionStrategyGroup,
+} from '../utils/optionsStrategyGrouper';
 import {
   Crosshair,
   Layers,
@@ -59,11 +101,31 @@ import {
   Trash2,
   RefreshCw,
   Compass,
+  Cpu,
+  Sparkles,
+  Gauge,
+  Clock,
+  TrendingUp,
+  TrendingDown,
+  Minus,
+  Plus,
+  Volume2,
+  VolumeX,
+  Filter,
+  X,
+  ChevronRight,
 } from 'lucide-react';
 
 export type RightExecutionRailTab = 'SNIPER_MICRO' | 'OPTIONS_LAB' | 'MANUAL_ORDER';
-export type BottomDrawerTab = 'LIVE_POSITIONS' | 'SNIPER_AUDIT_LOG' | 'TRADE_HISTORY';
-export type MobileWorkspaceTab = 'CHARTS' | 'SNIPER_MICRO' | 'OPTIONS_LAB' | 'MANUAL_ORDER' | 'POSITIONS_DRAWER';
+export type BottomDrawerTab = 'LIVE_POSITIONS' | 'EXECUTION_INTEGRITY' | 'SNIPER_AUDIT_LOG' | 'TRADE_HISTORY';
+export type MobileWorkspaceTab =
+  | 'CHARTS'
+  | 'SNIPER_MICRO'
+  | 'LADDER'
+  | 'GATES'
+  | 'OPTIONS_LAB'
+  | 'MANUAL_ORDER'
+  | 'POSITIONS_DRAWER';
 
 interface ProDeskTerminalProps {
   selectedSymbol: string;
@@ -105,6 +167,7 @@ interface ProDeskTerminalProps {
   onPlaySound?: () => void;
   globalLeverage: number;
   marginMode: 'ISOLATED' | 'CROSS';
+  onOpenBacktest?: () => void;
 }
 
 export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
@@ -147,13 +210,29 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
   onPlaySound,
   globalLeverage,
   marginMode,
+  onOpenBacktest,
 }) => {
-  const { correlatedSignal } = useAiMatrixCorrelation();
+  const {
+    correlatedSignal,
+    directionalBias,
+    directionalSide,
+    signedDirectionalScore,
+    maSlopeData,
+    syncLevelToExecutionPad,
+  } = useAiMatrixCorrelation();
+  const { voiceEnabled, setVoiceEnabled } = useVoiceAlerts();
   const {
     capitalAllocationMode,
     allocationMode: globalAllocationMode,
     lotSizeByPair,
+    maxRiskPerTradePct,
+    setCapitalAllocationMode,
+    setPairFixedContracts,
+    getPairFixedContracts,
+    setMaxRiskPerTradePct,
+    setGlobalLeverage,
     resolveEffectiveContractsForPair,
+    riskSettings,
   } = useCapitalAllocation();
   const isFixedLotsActive =
     capitalAllocationMode === 'fixed_lots' || globalAllocationMode === 'fixed_lots';
@@ -164,10 +243,18 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     ratchetStage: globalRatchetStage,
     autoPilotByPair,
     toggleAutoPilotForPair,
+    autoPilotArmBlockReason,
+    clearAutoPilotArmBlockReason,
+    engineRearmState,
     autoHedgeTriggerR,
     entryOrderType,
+    setEntryOrderType,
     postSlCooldownByPair,
     serverGateEvaluation,
+    serverAutoDiagnostic,
+    serverPairDiagnostics,
+    serverAutoAuditLogs,
+    serverTradingMode,
     routeToOptionsLab,
   } = useGlobalTrading();
   const [cooldownClockMs, setCooldownClockMs] = useState<number>(() => Date.now());
@@ -181,10 +268,15 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     toggleAuto,
     sniperStrategyMode: ctrlSniperStrategyMode,
     setSniperStrategyMode: setCtrlSniperStrategyMode,
+    strategyTargets,
+    setStrategyTargets,
     autoRegimeEnabled: ctrlAutoRegimeEnabled,
     setAutoRegimeEnabled: setCtrlAutoRegimeEnabled,
     autoRegimeLastRoutedReason,
     auditLog: serverControlAuditLog,
+    consecutiveSlCount,
+    threeSlLocked,
+    reconcileWithExchange,
   } = useControlState();
 
   // Chart split state: 'SINGLE' (1 full-width chart by default) or 'SPLIT' (2 side-by-side charts)
@@ -198,64 +290,213 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
   // Docked Bottom Drawer state (Live Positions & Legs expanded by default)
   const [bottomDrawerTab, setBottomDrawerTab] = useState<BottomDrawerTab>('LIVE_POSITIONS');
   const [isDrawerCollapsed, setIsDrawerCollapsed] = useState<boolean>(false);
+  const [auditLogFilter, setAuditLogFilter] = useState<'ALL' | 'EXECUTIONS_FILLS' | 'BLOCKS_ALERTS'>('ALL');
+  const [auditPairScope, setAuditPairScope] = useState<'ACTIVE_PAIR' | 'ALL'>('ACTIVE_PAIR');
+  const [riskGatesViewMode, setRiskGatesViewMode] = useState<'COMPACT' | 'DETAILED'>('COMPACT');
+  const [lockoutOverrideActive, setLockoutOverrideActive] = useState<boolean>(false);
+  const [isManualOrderSubmitting, setIsManualOrderSubmitting] = useState<'LONG' | 'SHORT' | null>(null);
+  const [stagedPreviewSide, setStagedPreviewSide] = useState<'LONG' | 'SHORT' | null>(null);
+  const [expandedStrategyGroups, setExpandedStrategyGroups] = useState<Record<string, boolean>>({});
+  const [closingStrategyGroupKey, setClosingStrategyGroupKey] = useState<string | null>(null);
 
-  // Direct Delta Exchange India Trade History sync (/api/delta/trade-history)
+  const toggleStrategyGroup = useCallback((groupKey: string) => {
+    setExpandedStrategyGroups((prev) => ({
+      ...prev,
+      [groupKey]: !prev[groupKey],
+    }));
+  }, []);
+
+  const displayPositionItems = useMemo(() => {
+    return groupLiveOpenPositions(positions);
+  }, [positions]);
+
+  const handleCloseEntireStrategy = useCallback(
+    async (groupKey: string, strategyName: string, legs: Position[]) => {
+      setClosingStrategyGroupKey(groupKey);
+      try {
+        if (tradingMode === 'LIVE') {
+          const creds = getStoredDeltaCredentials();
+          const res = await closeDeltaOptionsBasket(
+            {
+              strategyName,
+              strategyGroupId: groupKey,
+              reason: `Manual Close All Legs (${strategyName})`,
+              mode: 'LIVE',
+              forceManual: true,
+              legs: legs.map((l) => ({
+                symbol: l.rawSymbol || l.symbol,
+                action: l.side === 'LONG' ? 'SELL' : 'BUY',
+                contracts: Math.max(1, Math.round(Number(l.contracts || 1))),
+              })),
+            },
+            creds
+          );
+          if (!res.ok) {
+            await Promise.allSettled(legs.map((l) => onClosePosition(resolvePositionCloseKey(l))));
+          }
+        } else {
+          await Promise.allSettled(legs.map((l) => onClosePosition(resolvePositionCloseKey(l))));
+        }
+      } catch (err) {
+        console.warn('Failed to close option strategy legs:', err);
+        await Promise.allSettled(legs.map((l) => onClosePosition(resolvePositionCloseKey(l))));
+      } finally {
+        setClosingStrategyGroupKey(null);
+      }
+    },
+    [tradingMode, onClosePosition]
+  );
+
+  const [closingRowKeys, setClosingRowKeys] = useState<Record<string, boolean>>({});
+  const handleCloseSingleRow = useCallback(
+    async (posObj: any) => {
+      const closeKey = resolvePositionCloseKey(posObj);
+      if (!closeKey || closingRowKeys[closeKey]) return;
+      setClosingRowKeys((prev) => ({ ...prev, [closeKey]: true }));
+      try {
+        await onClosePosition(closeKey);
+      } catch (err: any) {
+        const msg = `[${tradingMode}] Failed to close ${posObj?.rawSymbol || posObj?.symbol || closeKey}: ${err?.message || 'Unexpected error'}`;
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('delta:audit-log', {
+              detail: {
+                type: 'ERROR',
+                category: 'CLOSE_FAILED',
+                title: 'CLOSE POSITION FAILED',
+                message: msg,
+              },
+            })
+          );
+        }
+      } finally {
+        setClosingRowKeys((prev) => {
+          const next = { ...prev };
+          delete next[closeKey];
+          return next;
+        });
+      }
+    },
+    [closingRowKeys, onClosePosition, tradingMode]
+  );
+
+  // Direct mode-partitioned Trade History sync (PAPER -> /api/trades?mode=PAPER, LIVE -> /api/delta/trade-history?mode=LIVE)
   const [syncedTradeHistory, setSyncedTradeHistory] = useState<ClosedTrade[]>([]);
   const [isLoadingTradeHistory, setIsLoadingTradeHistory] = useState<boolean>(false);
   const tradeHistoryInFlightRef = useRef<boolean>(false);
 
   const loadDeltaTradeHistory = useCallback(async () => {
-    if (tradingMode !== 'LIVE' || tradeHistoryInFlightRef.current) return;
+    if (tradeHistoryInFlightRef.current) return;
     tradeHistoryInFlightRef.current = true;
     setIsLoadingTradeHistory(true);
     try {
-      const creds = getStoredDeltaCredentials();
-      const res = await fetchDeltaTradeHistory(creds);
-      if (res.success && Array.isArray(res.tradeHistory)) {
-        setSyncedTradeHistory(res.tradeHistory as ClosedTrade[]);
+      if (tradingMode === 'PAPER') {
+        const res = await fetchModeTrades('PAPER');
+        if (res.success && Array.isArray(res.tradeHistory)) {
+          setSyncedTradeHistory(filterTradesByMode(res.tradeHistory as ClosedTrade[], 'PAPER'));
+        }
+      } else {
+        const creds = getStoredDeltaCredentials();
+        const res = await fetchDeltaTradeHistory(creds, 'LIVE');
+        if (res.success && Array.isArray(res.tradeHistory)) {
+          setSyncedTradeHistory(filterTradesByMode(res.tradeHistory as ClosedTrade[], 'LIVE'));
+        }
       }
     } catch {
-      // Preserve last fetched trade history on transient network hiccup
+      // Preserve last fetched trade history for same mode on transient network hiccup
     } finally {
       tradeHistoryInFlightRef.current = false;
       setIsLoadingTradeHistory(false);
     }
   }, [tradingMode]);
 
+  // Immediately clear previous mode's cached history whenever [Paper] <-> [Live] toggles
   useEffect(() => {
-    if (tradingMode === 'LIVE' && (isLiveApiAuthenticated || serverHasCredentials)) {
+    setSyncedTradeHistory([]);
+    tradeHistoryInFlightRef.current = false;
+    if (tradingMode === 'PAPER' || isLiveApiAuthenticated || serverHasCredentials) {
       void loadDeltaTradeHistory();
     }
   }, [tradingMode, isLiveApiAuthenticated, serverHasCredentials, loadDeltaTradeHistory]);
 
   useEffect(() => {
-    if (bottomDrawerTab === 'TRADE_HISTORY' && !isDrawerCollapsed && tradingMode === 'LIVE') {
+    if (bottomDrawerTab === 'TRADE_HISTORY' && !isDrawerCollapsed) {
       void loadDeltaTradeHistory();
     }
   }, [bottomDrawerTab, isDrawerCollapsed, tradingMode, loadDeltaTradeHistory]);
 
-  const mergedTradeHistory = useMemo<ClosedTrade[]>(() => {
-    const primary = tradingMode === 'LIVE' ? syncedTradeHistory : [];
-    const byKey = new Map<string, ClosedTrade>();
-    for (const item of [...primary, ...(Array.isArray(history) ? history : [])]) {
-      if (!item) continue;
-      const key = item.fillId
-        ? `fill:${item.fillId}`
-        : item.orderId
-        ? `order:${item.orderId}`
-        : item.id;
-      if (!key) continue;
-      if (!byKey.has(key)) {
-        byKey.set(key, item);
-      }
-    }
-    return Array.from(byKey.values()).sort(
-      (a, b) => Number(b.closedAt || b.openedAt || 0) - Number(a.closedAt || a.openedAt || 0)
-    );
-  }, [tradingMode, syncedTradeHistory, history]);
+  const [tradeHistorySymbolFilter, setTradeHistorySymbolFilter] = useState<string>('ALL');
 
-  // Mobile (< 1024px) stacked workspace tab
+  useEffect(() => {
+    setTradeHistorySymbolFilter('ALL');
+  }, [tradingMode]);
+
+  const mergedTradeHistory = useMemo<ClosedTrade[]>(() => {
+    const primary = filterTradesByMode(syncedTradeHistory, tradingMode);
+    const localModeHistory = filterTradesByMode(Array.isArray(history) ? history : [], tradingMode);
+    const combined = [...primary, ...localModeHistory];
+    const modePositions = Array.isArray(positions)
+      ? positions.filter((p) => (tradingMode === 'PAPER' ? p.mode !== 'LIVE' : p.mode === 'LIVE'))
+      : [];
+    return filterTradesByMode(
+      reconcileTradeHistoryWithPositions(combined, modePositions, {
+        positionsAuthoritative: true,
+      }),
+      tradingMode
+    );
+  }, [tradingMode, syncedTradeHistory, history, positions]);
+
+  const tradeHistorySymbolOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const row of mergedTradeHistory) {
+      const norm = normalizeSymbolForReconciliation(row.symbol);
+      if (!norm) continue;
+      counts.set(norm, (counts.get(norm) || 0) + 1);
+    }
+    const activeChartNorm = normalizeSymbolForReconciliation(selectedSymbol);
+    if (activeChartNorm && !counts.has(activeChartNorm)) {
+      counts.set(activeChartNorm, 0);
+    }
+    return Array.from(counts.entries())
+      .sort(([aSym, aCount], [bSym, bCount]) => {
+        if ((aCount > 0) !== (bCount > 0)) return aCount > 0 ? -1 : 1;
+        return aSym.localeCompare(bSym);
+      })
+      .map(([symbol, count]) => ({
+        symbol,
+        count,
+        isActiveChart: symbol === activeChartNorm,
+      }));
+  }, [mergedTradeHistory, selectedSymbol]);
+
+  const filteredTradeHistory = useMemo<ClosedTrade[]>(() => {
+    if (tradeHistorySymbolFilter === 'ALL') return mergedTradeHistory;
+    return mergedTradeHistory.filter(
+      (row) => normalizeSymbolForReconciliation(row.symbol) === tradeHistorySymbolFilter
+    );
+  }, [mergedTradeHistory, tradeHistorySymbolFilter]);
+
+  useEffect(() => {
+    setLockoutOverrideActive(false);
+  }, [tradingMode]);
+
+  const dailyRiskLockout = useMemo(
+    () =>
+      evaluateDailyRiskLockout({
+        trades: mergedTradeHistory,
+        maxDailyTrades: Number((riskSettings as any)?.maxDailyPerpTrades ?? (riskSettings as any)?.maxTradesPerDay ?? 3),
+        maxConsecutiveLosses: Number((riskSettings as any)?.maxConsecutiveLosses ?? 2),
+        serverConsecutiveSlCount: tradingMode === 'LIVE' ? Number(consecutiveSlCount || 0) : 0,
+        serverThreeSlLocked: tradingMode === 'LIVE' ? Boolean(threeSlLocked) : false,
+      }),
+    [mergedTradeHistory, riskSettings, consecutiveSlCount, threeSlLocked, tradingMode]
+  );
+
+  const isOrderEntryLocked = dailyRiskLockout.isLocked && !lockoutOverrideActive;
+
+  // Mobile (< 1024px) stacked workspace tab + mobile Trading Intelligence accordion
   const [mobileWorkspaceTab, setMobileWorkspaceTab] = useState<MobileWorkspaceTab>('CHARTS');
+  const [isMobileIntelExpanded, setIsMobileIntelExpanded] = useState<boolean>(false);
 
   const canonicalSelectedPair = normalizePairKey(selectedSymbol);
   const rawCurrentSignal = sniperEngine?.currentSignal;
@@ -276,7 +517,7 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
             const ev = String(entry?.event || '').toUpperCase();
             return (
               ev.includes('HEDGE') ||
-              ev.includes('AUTO_PILOT_PAIR') ||
+              ev.includes('AUTO_PILOT') ||
               ev.includes('KILL_SWITCH') ||
               ev.includes('PROFIT_LADDER')
             );
@@ -299,13 +540,168 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                 : 'INFO',
               symbol: entry?.details?.symbol || undefined,
               message: msg,
+              mode: entry?.details?.mode || entry?.mode,
             };
           })
       : [];
-    const merged = [...serverEntries, ...rawSniperLogs];
+
+    const autoEngineAuditEntries = Array.isArray(serverAutoAuditLogs)
+      ? serverAutoAuditLogs.map((entry: any, i: number) => {
+          const rawType = String(entry?.type || 'AUTO_PILOT').toUpperCase();
+          const status = String(entry?.status || '').toUpperCase();
+          const ts = Number(entry?.timestamp) || Date.parse(entry?.timestamp || '') || Date.now() - i * 1000;
+          const mappedType =
+            rawType.includes('TRADE_ENTRY') || status === 'PASSED'
+              ? 'EXECUTION'
+              : status === 'SKIPPED' ||
+                status === 'REJECTED' ||
+                rawType.includes('SKIPPED') ||
+                rawType.includes('REJECT') ||
+                rawType.includes('ROLLBACK') ||
+                rawType.includes('BLOCK')
+              ? 'RISK_BLOCK'
+              : rawType;
+          return {
+            id: `srv-auto-${ts}-${rawType}-${i}`,
+            timestamp: ts,
+            type: mappedType,
+            title: entry?.title || rawType.replace(/_/g, ' '),
+            symbol: entry?.symbol || undefined,
+            message: entry?.message || entry?.title || rawType,
+            mode: entry?.mode || 'LIVE',
+          };
+        })
+      : [];
+
+    const modeScopedSniper: any[] = filterAuditLogsByMode<any>(rawSniperLogs, tradingMode);
+    const modeScopedServer: any[] = filterAuditLogsByMode<any>(serverEntries, tradingMode);
+    const modeScopedAuto: any[] = filterAuditLogsByMode<any>(autoEngineAuditEntries, tradingMode);
+
+    const dedup = new Map<string, any>();
+    for (const item of [...modeScopedAuto, ...modeScopedServer, ...modeScopedSniper] as any[]) {
+      const k = `${item?.type || ''}:${item?.timestamp || 0}:${String(item?.message || '').slice(0, 48)}`;
+      if (!dedup.has(k)) dedup.set(k, item);
+    }
+    const merged = Array.from(dedup.values());
     merged.sort((a: any, b: any) => Number(b?.timestamp || 0) - Number(a?.timestamp || 0));
     return merged.slice(0, 60);
-  }, [rawSniperLogs, serverControlAuditLog]);
+  }, [rawSniperLogs, serverControlAuditLog, serverAutoAuditLogs, tradingMode]);
+
+  const { scopedTradeLogsCount, filteredTradeLogs, executionLogsCount, blockAlertLogsCount } = useMemo(() => {
+    const isRoutineHeartbeatOrGreeks = (log: any): boolean => {
+      const t = String(log?.type || '').toUpperCase();
+      const text = `${log?.title || ''} ${log?.message || ''} ${log?.description || ''}`.toUpperCase();
+      return (
+        t === 'SCANNER_HEARTBEAT' ||
+        t === 'GREEKS_ADAPT' ||
+        text.includes('SCANNER_HEARTBEAT') ||
+        text.includes('GREEKS_ADAPT') ||
+        text.includes('24/7 AUTO-PILOT SCANNER ACTIVE')
+      );
+    };
+
+    const isExecutionOrFill = (log: any): boolean => {
+      if (isRoutineHeartbeatOrGreeks(log)) return false;
+      const t = String(log?.type || '').toUpperCase();
+      const text = `${log?.title || ''} ${log?.message || ''} ${log?.description || ''}`.toUpperCase();
+      return (
+        t.includes('EXECUTION') ||
+        t.includes('ENTRY') ||
+        t.includes('FILL') ||
+        t.includes('EXIT') ||
+        t.includes('PROFIT') ||
+        t.includes('STOP_LOSS') ||
+        t.includes('SL_RATCHET') ||
+        t.includes('ROLL') ||
+        t.includes('HEDGE') ||
+        t.includes('IRON_CONDOR') ||
+        t.includes('REVERSAL') ||
+        t.includes('HOURLY_GOAL') ||
+        t.includes('ORDER_AUTO_CANCELLED') ||
+        text.includes('FILLED') ||
+        text.includes('EXECUTED') ||
+        text.includes('PASSED — FIRING') ||
+        text.includes('DEPLOYED') ||
+        text.includes('TAKE PROFIT') ||
+        text.includes('STOP LOSS') ||
+        text.includes('HEDGE FIRED')
+      );
+    };
+
+    const isBlockOrAlert = (log: any): boolean => {
+      if (isRoutineHeartbeatOrGreeks(log)) return false;
+      const t = String(log?.type || '').toUpperCase();
+      const text = `${log?.title || ''} ${log?.message || ''} ${log?.description || ''}`.toUpperCase();
+      return (
+        t.includes('BLOCK') ||
+        t.includes('RISK') ||
+        t.includes('ALERT') ||
+        t.includes('WARN') ||
+        t.includes('ERROR') ||
+        t.includes('REJECT') ||
+        t.includes('KILL') ||
+        t.includes('COOLDOWN') ||
+        t.includes('STOP_LOSS') ||
+        t.includes('CIRCUIT') ||
+        text.includes('SKIPPED') ||
+        text.includes('BLOCKED') ||
+        text.includes('REJECTED') ||
+        text.includes('LOCKED') ||
+        text.includes('KILL SWITCH') ||
+        text.includes('CIRCUIT BREAKER') ||
+        text.includes('COOLDOWN') ||
+        text.includes('INSUFFICIENT') ||
+        text.includes('VETO') ||
+        text.includes('SUPPRESSED')
+      );
+    };
+
+    const scopedLogs =
+      auditPairScope === 'ACTIVE_PAIR'
+        ? tradeLogs.filter((log: any) => {
+            const rawSym = String(log?.symbol || '').trim();
+            if (rawSym) return normalizePairKey(rawSym) === canonicalSelectedPair;
+            const fullText = `${log?.title || ''} ${log?.message || ''} ${log?.description || ''}`;
+            const bracketMatch = fullText.match(/\[([A-Z0-9_-]+)\]/);
+            if (bracketMatch && bracketMatch[1]) {
+              return normalizePairKey(bracketMatch[1]) === canonicalSelectedPair;
+            }
+            return true;
+          })
+        : tradeLogs;
+
+    let execCount = 0;
+    let blockCount = 0;
+    for (const log of scopedLogs) {
+      if (isExecutionOrFill(log)) execCount += 1;
+      if (isBlockOrAlert(log)) blockCount += 1;
+    }
+
+    const filtered =
+      auditLogFilter === 'EXECUTIONS_FILLS'
+        ? scopedLogs.filter(isExecutionOrFill)
+        : auditLogFilter === 'BLOCKS_ALERTS'
+        ? scopedLogs.filter(isBlockOrAlert)
+        : scopedLogs;
+
+    return {
+      scopedTradeLogsCount: scopedLogs.length,
+      filteredTradeLogs: filtered,
+      executionLogsCount: execCount,
+      blockAlertLogsCount: blockCount,
+    };
+  }, [tradeLogs, auditLogFilter, auditPairScope, canonicalSelectedPair]);
+  const activePairDiagnostic = useMemo(() => {
+    const byPair = serverPairDiagnostics?.[canonicalSelectedPair];
+    if (byPair) return byPair;
+    if (
+      serverAutoDiagnostic &&
+      (!serverAutoDiagnostic.symbol || normalizePairKey(serverAutoDiagnostic.symbol) === canonicalSelectedPair)
+    ) {
+      return serverAutoDiagnostic;
+    }
+    return null;
+  }, [serverPairDiagnostics, serverAutoDiagnostic, canonicalSelectedPair]);
   const isAutoPilotArmed = Boolean(autoPilotByPair[canonicalSelectedPair]);
   const activeStrategyMode =
     sniperEngine?.sniperStrategyMode ||
@@ -314,13 +710,18 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     'UNIFIED_MTF_PULLBACK';
   const isEma921Mode = activeStrategyMode === 'EMA_9_21_MOMENTUM_5M';
   const isCamarilla25Mode = activeStrategyMode === 'CAMARILLA_SNAPBACK_25';
-  const isMtf50Mode = !isEma921Mode && !isCamarilla25Mode;
+  const isSmcFvgMode = activeStrategyMode === 'SMC_FVG_SWEEP';
+  const isMtf50Mode = !isEma921Mode && !isCamarilla25Mode && !isSmcFvgMode;
+  const activeStrategyTargetUsd = useMemo(
+    () => resolveStrategyTargetUsd(activeStrategyMode, undefined, strategyTargets),
+    [activeStrategyMode, strategyTargets]
+  );
   const autoRegimeEnabled =
     sniperEngine?.autoRegimeEnabled !== undefined
       ? Boolean(sniperEngine.autoRegimeEnabled)
       : Boolean(ctrlAutoRegimeEnabled);
 
-  const handleSelectStrategyMode = (mode: 'UNIFIED_MTF_PULLBACK' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M') => {
+  const handleSelectStrategyMode = (mode: SniperStrategyMode) => {
     if (sniperEngine?.setSniperStrategyMode) {
       sniperEngine.setSniperStrategyMode(mode, { isAutoRouted: false });
     } else {
@@ -328,6 +729,14 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
         autoRegimeEnabled: false,
         autoRegimeReason: `MANUAL_OVERRIDE (${mode})`,
       });
+    }
+  };
+
+  const handleEnableAutoRegime = () => {
+    if (sniperEngine?.setAutoRegimeEnabled) {
+      void sniperEngine.setAutoRegimeEnabled(true);
+    } else {
+      void setCtrlAutoRegimeEnabled(true);
     }
   };
 
@@ -343,6 +752,16 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
   const liveMarkPrice = getMarketTicker(markets, selectedSymbol).markPrice || 0;
   const selectedPairSpec = getPairSpec(canonicalSelectedPair);
   const isBtcSelected = selectedPairSpec.baseAsset === 'BTC';
+
+  const marketDataReport = useMarketDataReliability({
+    wsStatus,
+    latency: Math.round(activeSymbolGap > 0 ? activeSymbolGap : 20),
+    packetGap: activeSymbolGap,
+    lastTickTimestamp: Date.now() - (activeSymbolGap || 250),
+    markPrice: liveMarkPrice,
+    candlesCount: Array.isArray(currentSignal?.candles5m) ? currentSignal.candles5m.length : 0,
+    symbol: selectedSymbol,
+  });
 
   const liveUsdInrRate = useMemo(
     () => resolveLiveUsdInrRate(markets, exchangeRate > 1 ? exchangeRate : 85.04).rate,
@@ -364,12 +783,38 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     return { total: normalizedScore, convictionPct };
   }, [correlatedSignal?.matrixScore, currentSignal?.aiConfidence]);
 
-  const cpr5mWidthPct = currentSignal?.cpr?.widthPct ?? 0.14;
-  const cpr5mRegime = cpr5mWidthPct < 0.25 ? 'NARROW CPR' : 'WIDE CPR';
+  const cpr5mRouteTier = useMemo(() => {
+    const adx14 = Number(
+      currentSignal?.adx14 ??
+        currentSignal?.riskChecks?.adx15m ??
+        sniperEngine?.regimeRouter?.adx ??
+        0
+    );
+    const is15mMtfAligned = Boolean(
+      currentSignal?.riskChecks?.mtf15mUptrend ||
+        currentSignal?.riskChecks?.mtf15mDowntrend ||
+        currentSignal?.riskChecks?.ema15mAligned
+    );
+    return resolveCprRouteTier(
+      currentSignal?.cpr5mWidthPct ?? currentSignal?.cpr?.widthPct,
+      { adx14: adx14 > 0 ? adx14 : undefined, is15mMtfAligned }
+    );
+  }, [
+    currentSignal?.cpr5mWidthPct,
+    currentSignal?.cpr?.widthPct,
+    currentSignal?.adx14,
+    currentSignal?.riskChecks?.adx15m,
+    currentSignal?.riskChecks?.mtf15mUptrend,
+    currentSignal?.riskChecks?.mtf15mDowntrend,
+    currentSignal?.riskChecks?.ema15mAligned,
+    sniperEngine?.regimeRouter?.adx,
+  ]);
+  const cpr5mWidthPct = cpr5mRouteTier.cpr5mWidthPct;
+  const cpr5mRegime = `${cpr5mRouteTier.cprRegime.toUpperCase()} CPR`;
   const cpr4hWidthPct = Number(((cpr5mWidthPct || 0.14) * 2.15).toFixed(2));
   const cpr4hRegime = cpr4hWidthPct >= 0.25 ? 'WIDE CPR' : 'TREND CPR';
 
-  // Monotonic Locked SL synchronized from 4-Stage Profit Ladder & GlobalTradingContext
+  // Monotonic Locked SL synchronized from Profit Ladder & GlobalTradingContext
   const matchedOpenPerpForSelected = useMemo(() => {
     return positions.find((p) => {
       const pSym = String(p.product_symbol || p.rawSymbol || p.symbol || '').toUpperCase();
@@ -396,8 +841,25 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
       ? 'LONG'
       : null;
 
+  const microGate01TerminalEval = useMemo(() => {
+    if (!isEma921Mode) return null;
+    return resolveUnifiedMicroGate01Direction(sniperEngine?.candles5m);
+  }, [isEma921Mode, sniperEngine?.candles5m]);
+
   const signalDirection: 'LONG' | 'SHORT' =
-    activeTradeSide === 'SHORT' || (!activeTradeSide && currentSignal?.signal === 'SHORT')
+    activeTradeSide === 'SHORT'
+      ? 'SHORT'
+      : activeTradeSide === 'LONG'
+      ? 'LONG'
+      : isEma921Mode &&
+        microGate01TerminalEval?.gate01Passed &&
+        microGate01TerminalEval.direction !== 'NEUTRAL'
+      ? microGate01TerminalEval.direction
+      : directionalSide === 'SHORT'
+      ? 'SHORT'
+      : directionalSide === 'LONG'
+      ? 'LONG'
+      : currentSignal?.signal === 'SHORT'
       ? 'SHORT'
       : 'LONG';
 
@@ -408,59 +870,146 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     return ratio >= 0.4 && ratio <= 2.5;
   };
 
-  const rawEntryCandidate =
+  const hasActiveExecutedPosition = Boolean(
+    (activeTrade?.entryPrice && activeTrade.entryPrice > 0) ||
+    (matchedOpenPerpForSelected?.entryPrice && matchedOpenPerpForSelected.entryPrice > 0)
+  );
+  const executedPositionEntry =
     (activeTrade?.entryPrice && activeTrade.entryPrice > 0 ? activeTrade.entryPrice : 0) ||
     (matchedOpenPerpForSelected?.entryPrice && matchedOpenPerpForSelected.entryPrice > 0
       ? matchedOpenPerpForSelected.entryPrice
-      : 0) ||
-    (currentSignal?.entryPrice && isPriceInPairScale(currentSignal.entryPrice)
-      ? currentSignal.entryPrice
-      : 0) ||
-    liveMarkPrice;
-  const effectiveEntry =
-    rawEntryCandidate > 0 ? roundPriceToPairTick(rawEntryCandidate, canonicalSelectedPair) : 0;
-
-  const btcWickBufferUsd = isBtcSelected ? 50 : 0;
-  const rawAtr5m = Number(currentSignal?.camarilla?.atr5m || 0);
-  const atr5mVal =
-    rawAtr5m > 0 && (effectiveEntry <= 0 || rawAtr5m < effectiveEntry * 0.25) ? rawAtr5m : 0;
-  const minSlBufferDist =
-    effectiveEntry > 0
-      ? isCamarilla25Mode
-        ? Math.max(
-            isBtcSelected ? 35 : effectiveEntry * 0.0025,
-            atr5mVal > 0 ? atr5mVal * 0.5 : effectiveEntry * 0.0025
-          )
-        : Math.max(
-            atr5mVal > 0 ? atr5mVal * 2.2 : 0,
-            effectiveEntry * 0.0085 + btcWickBufferUsd
-          )
-      : 0;
-  const rawStopLossCandidate =
-    (activeTrade?.currentStopLoss && isPriceInPairScale(activeTrade.currentStopLoss) ? activeTrade.currentStopLoss : 0) ||
-    (activeTrade?.initialStopLoss && isPriceInPairScale(activeTrade.initialStopLoss) ? activeTrade.initialStopLoss : 0) ||
-    (activeTrade?.stopLoss && isPriceInPairScale(activeTrade.stopLoss) ? activeTrade.stopLoss : 0) ||
-    (currentSignal?.initialStopLoss && isPriceInPairScale(currentSignal.initialStopLoss) ? currentSignal.initialStopLoss : 0) ||
-    (currentSignal?.stopLoss && isPriceInPairScale(currentSignal.stopLoss) ? currentSignal.stopLoss : 0) ||
-    (effectiveEntry > 0
-      ? signalDirection === 'SHORT'
-        ? effectiveEntry + minSlBufferDist
-        : effectiveEntry - minSlBufferDist
       : 0);
-  const effectiveStopLoss =
-    effectiveEntry > 0
-      ? Math.abs(rawStopLossCandidate - effectiveEntry) < minSlBufferDist
-        ? roundPriceToPairTick(
-            signalDirection === 'SHORT' ? effectiveEntry + minSlBufferDist : effectiveEntry - minSlBufferDist,
-            canonicalSelectedPair
-          )
-        : roundPriceToPairTick(rawStopLossCandidate, canonicalSelectedPair)
-      : 0;
+
+  // Active unmitigated 5M FVG 50% CE
+  const activeMatchingFvg = useMemo(() => {
+    const rawCandles = sniperEngine?.candles5m || [];
+    if (!Array.isArray(rawCandles) || rawCandles.length === 0) return null;
+    const fvgs = detectFairValueGaps(rawCandles);
+    const targetType = signalDirection === 'SHORT' ? 'BEARISH' : 'BULLISH';
+    return fvgs.find((f) => f.type === targetType && f.status !== 'FULLY_MITIGATED') || null;
+  }, [sniperEngine?.candles5m, signalDirection]);
+
+  const fvgCe = Number(activeMatchingFvg?.ceMidpoint || 0);
+
+  const terminalAvailMarginUsd =
+    Number((portfolio as any)?.availableMargin || portfolio?.availableBalance || 0) ||
+    (tradingMode === 'LIVE' ? 135.95 : 1000);
+  const terminalTotalEquityUsd = Math.max(
+    terminalAvailMarginUsd,
+    Number(portfolio?.totalEquity || portfolio?.availableBalance || terminalAvailMarginUsd)
+  );
+
+  const liveSetupSideParam: 'LONG' | 'SHORT' | 'NEUTRAL' =
+    activeTradeSide === 'SHORT'
+      ? 'SHORT'
+      : activeTradeSide === 'LONG'
+      ? 'LONG'
+      : isEma921Mode && microGate01TerminalEval?.gate01Passed
+      ? microGate01TerminalEval.direction
+      : directionalSide === 'SHORT'
+      ? 'SHORT'
+      : directionalSide === 'LONG'
+      ? 'LONG'
+      : currentSignal?.signal === 'SHORT'
+      ? 'SHORT'
+      : currentSignal?.signal === 'LONG'
+      ? 'LONG'
+      : 'NEUTRAL';
+
+  const terminalDailyNetPnlUsd = Number(
+    (portfolio as any)?.totalPortfolioRealizedPnlUsd ?? (portfolio as any)?.dailyPnl ?? 0
+  );
+  const dailyRiskCap = useMemo(
+    () =>
+      resolveEffectiveDailyRiskCap({
+        dailyNetPnlUsd: terminalDailyNetPnlUsd,
+        walletEquityUsd: terminalTotalEquityUsd,
+        configuredMaxRiskPct: maxRiskPerTradePct,
+      }),
+    [terminalDailyNetPnlUsd, terminalTotalEquityUsd, maxRiskPerTradePct]
+  );
+  const effectiveMaxRiskPct = dailyRiskCap.effectiveMaxRiskPct;
+  const riskCapLabels = useMemo(
+    () => formatUnifiedRiskCapLabels(dailyRiskCap, maxRiskPerTradePct),
+    [dailyRiskCap, maxRiskPerTradePct]
+  );
+
+  const terminalLiveSetup = useMemo(() => {
+    return buildLiveSetupState({
+      symbol: canonicalSelectedPair,
+      side: liveSetupSideParam,
+      directionalBias,
+      markPrice: liveMarkPrice,
+      activeTrade,
+      currentSignal,
+      candles5m: sniperEngine?.candles5m,
+      fvgCe,
+      atr5m: Number(currentSignal?.camarilla?.atr5m || 0),
+      walletEquityUsd: terminalTotalEquityUsd,
+      dailyNetPnlUsd: terminalDailyNetPnlUsd,
+      configuredMaxRiskPct: maxRiskPerTradePct,
+      strategyMode: activeStrategyMode,
+      autoHedgeTriggerR,
+      allGatesPassed: currentSignal?.allGatesPassed,
+    });
+  }, [
+    canonicalSelectedPair,
+    liveSetupSideParam,
+    directionalBias,
+    liveMarkPrice,
+    activeTrade,
+    currentSignal,
+    sniperEngine?.candles5m,
+    fvgCe,
+    terminalTotalEquityUsd,
+    terminalDailyNetPnlUsd,
+    maxRiskPerTradePct,
+    activeStrategyMode,
+    autoHedgeTriggerR,
+  ]);
+
+  const effectiveEntry = hasActiveExecutedPosition
+    ? executedPositionEntry
+    : terminalLiveSetup.entryPrice;
+
+  const effectiveStopLoss = terminalLiveSetup.stopLossPrice;
 
   const hasOpenSelectedLeg = Boolean(
     (activeTrade && !['STOPPED_OUT', 'COMPLETED', 'REVERSED', 'TIME_EXIT'].includes(activeTrade.tradeStatus)) ||
       matchedOpenPerpForSelected
   );
+
+  // Auto-Regime synchronization fallback: when sniperEngine is mounted,
+  // useSniperScalpingEngine is the single authoritative Auto-Regime router.
+  // Only synchronize from ProDeskTerminal if sniperEngine is not attached to prevent competing effect loops.
+  const lastFallbackAutoRegimeRef = useRef<string>('');
+  useEffect(() => {
+    if (!autoRegimeEnabled || hasOpenSelectedLeg || sniperEngine?.setSniperStrategyMode) {
+      if (!autoRegimeEnabled) lastFallbackAutoRegimeRef.current = '';
+      return;
+    }
+    const targetMode = terminalLiveSetup.recommendedStrategyMode;
+    const routeSig = `${canonicalSelectedPair}:${targetMode}`;
+    if (activeStrategyMode !== targetMode && lastFallbackAutoRegimeRef.current !== routeSig) {
+      lastFallbackAutoRegimeRef.current = routeSig;
+      const autoReason = `AUTO-REGIME: 5M ${terminalLiveSetup.cprRegime.toUpperCase()} CPR (${terminalLiveSetup.cpr5mWidthPct.toFixed(2)}%) → ${terminalLiveSetup.cprTargetRoute}`;
+      void setCtrlSniperStrategyMode(targetMode, {
+        autoRegimeEnabled: true,
+        autoRegimeReason: autoReason,
+      });
+    }
+  }, [
+    autoRegimeEnabled,
+    hasOpenSelectedLeg,
+    canonicalSelectedPair,
+    terminalLiveSetup.recommendedStrategyMode,
+    terminalLiveSetup.cprRegime,
+    terminalLiveSetup.cpr5mWidthPct,
+    terminalLiveSetup.cprTargetRoute,
+    activeStrategyMode,
+    sniperEngine?.setSniperStrategyMode,
+    setCtrlSniperStrategyMode,
+  ]);
 
   const confirmedSlForSelected = useMemo(() => {
     if (!hasOpenSelectedLeg) return null;
@@ -501,38 +1050,46 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     ? 'PERP_MICRO_15'
     : isCamarilla25Mode
     ? 'PERP_CAMARILLA_25'
+    : activeStrategyMode === 'SMC_FVG_SWEEP'
+    ? 'PERP_SMC_FVG_SWEEP'
     : 'PERP_STANDARD_50';
-  const terminalAvailMarginUsd =
-    Number((portfolio as any)?.availableMargin || portfolio?.availableBalance || 0) ||
-    (tradingMode === 'LIVE' ? 135.95 : 1000);
-  const terminalTotalEquityUsd = Math.max(
-    terminalAvailMarginUsd,
-    Number(portfolio?.totalEquity || portfolio?.availableBalance || terminalAvailMarginUsd)
-  );
   const terminalSlDist =
     effectiveEntry > 0 && effectiveStopLoss > 0 && Math.abs(effectiveEntry - effectiveStopLoss) > 0
-      ? Math.abs(effectiveEntry - effectiveStopLoss)
+      ? Math.max(
+          Math.abs(effectiveEntry - effectiveStopLoss),
+          isEma921Mode ? MICRO_15_RISK_RULES.minSlAtrMult * Number(currentSignal?.camarilla?.atr5m || 0) : 0
+        )
       : liveMarkPrice * 0.005;
-  const terminalSizedPlan = useMemo(
-    () =>
-      resolveEffectiveContractsForPair({
-        pair: canonicalSelectedPair,
-        availableMarginUsd: terminalAvailMarginUsd,
-        availableEquityUsd: terminalTotalEquityUsd,
-        markPrice: liveMarkPrice,
-        slDistanceUsd: terminalSlDist,
-        leverage: globalLeverage,
-      }),
-    [
-      resolveEffectiveContractsForPair,
-      canonicalSelectedPair,
-      terminalAvailMarginUsd,
-      terminalTotalEquityUsd,
-      liveMarkPrice,
-      terminalSlDist,
-      globalLeverage,
-    ]
-  );
+  const terminalSizedPlan = useMemo(() => {
+    const basePlan = resolveEffectiveContractsForPair({
+      pair: canonicalSelectedPair,
+      availableMarginUsd: terminalAvailMarginUsd,
+      availableEquityUsd: terminalTotalEquityUsd,
+      markPrice: liveMarkPrice,
+      slDistanceUsd: terminalSlDist,
+      leverage: globalLeverage,
+    });
+    if (capitalAllocationMode === 'fixed_lots') return basePlan;
+    const recoveryRiskBudgetUsd = (terminalTotalEquityUsd * effectiveMaxRiskPct) / 100;
+    const riskPerContract = terminalSlDist * selectedPairSpec.contractSize;
+    const recoveryContracts =
+      riskPerContract > 0 ? Math.max(1, Math.floor(recoveryRiskBudgetUsd / riskPerContract)) : basePlan.effectiveContracts;
+    return {
+      ...basePlan,
+      effectiveContracts: Math.max(1, Math.min(basePlan.effectiveContracts, recoveryContracts)),
+    };
+  }, [
+    resolveEffectiveContractsForPair,
+    canonicalSelectedPair,
+    terminalAvailMarginUsd,
+    terminalTotalEquityUsd,
+    liveMarkPrice,
+    terminalSlDist,
+    globalLeverage,
+    capitalAllocationMode,
+    effectiveMaxRiskPct,
+    selectedPairSpec.contractSize,
+  ]);
   const syncedFixedContracts = terminalSizedPlan.effectiveContracts;
   const activeLadderContracts = Math.max(
     1,
@@ -546,27 +1103,50 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
       )
     )
   );
+  const cockpitLimitEntryPrice = effectiveEntry;
+  const cockpitStopLossPrice = syncedDisplayStopLoss;
+  const cockpitInitialStopLossPrice =
+    hasOpenSelectedLeg &&
+    activeTrade?.initialStopLoss &&
+    activeTrade.initialStopLoss > 0 &&
+    cockpitLimitEntryPrice > 0 &&
+    (activeTrade.signal === 'SHORT'
+      ? activeTrade.initialStopLoss > cockpitLimitEntryPrice
+      : activeTrade.initialStopLoss < cockpitLimitEntryPrice)
+      ? roundPriceToPairTick(activeTrade.initialStopLoss, canonicalSelectedPair)
+      : cockpitStopLossPrice;
+  const rawExactCockpitOneR =
+    cockpitLimitEntryPrice > 0 && cockpitInitialStopLossPrice > 0
+      ? Math.abs(cockpitLimitEntryPrice - cockpitInitialStopLossPrice)
+      : 0;
+  const exactCockpitOneR = roundPriceToPairTick(
+    rawExactCockpitOneR >= selectedPairSpec.tickSize
+      ? rawExactCockpitOneR
+      : Math.max(
+          1.5 * Number(currentSignal?.camarilla?.atr5m || 0),
+          cockpitLimitEntryPrice * 0.0045,
+          selectedPairSpec.tickSize
+        ),
+    canonicalSelectedPair
+  );
   const strategyLadderLevels = useMemo(
     () =>
       computeStrategyTargetLadderLevels({
         side: signalDirection,
-        entryPrice: effectiveEntry,
+        entryPrice: cockpitLimitEntryPrice,
         contracts: activeLadderContracts,
         symbol: canonicalSelectedPair,
-        stopLoss: effectiveStopLoss,
-        slDistance: Math.max(
-          Math.abs(effectiveEntry - effectiveStopLoss),
-          1.5 * Number(currentSignal?.camarilla?.atr5m || 0),
-          effectiveEntry * 0.0045
-        ),
+        stopLoss: cockpitInitialStopLossPrice,
+        slDistance: exactCockpitOneR,
         atr5m: currentSignal?.camarilla?.atr5m,
         strategyType: activeLadderStrategyType,
         usdInrRate: liveUsdInrRate,
       }),
     [
       signalDirection,
-      effectiveEntry,
-      effectiveStopLoss,
+      cockpitLimitEntryPrice,
+      cockpitInitialStopLossPrice,
+      exactCockpitOneR,
       activeLadderContracts,
       canonicalSelectedPair,
       currentSignal?.camarilla?.atr5m,
@@ -574,10 +1154,10 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
       liveUsdInrRate,
     ]
   );
-  const effectiveTp1 = strategyLadderLevels.tp1;
-  const effectiveTp2 = strategyLadderLevels.tp2;
-  const effectiveTp3 = strategyLadderLevels.tp3;
-  const effectiveTp4 = strategyLadderLevels.tp4;
+  const effectiveTp1 = isEma921Mode ? strategyLadderLevels.tp1 : terminalLiveSetup.tp1Price;
+  const effectiveTp2 = isEma921Mode ? strategyLadderLevels.tp2 : terminalLiveSetup.tp2Price;
+  const effectiveTp3 = isEma921Mode ? strategyLadderLevels.tp3 : terminalLiveSetup.tp3Price;
+  const effectiveTp4 = isEma921Mode ? strategyLadderLevels.tp4 : terminalLiveSetup.tp4Price;
 
   const activeSniperUpnl = useMemo(() => {
     if (!activeTrade) return 0;
@@ -610,9 +1190,13 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     [totalUpnlUsd, liveUsdInrRate]
   );
 
-  // Institutional Risk Checklist for RISK GATES & ANTI-CHASE GUARD
-  const riskGates = useMemo(() => {
+  const activeStrategyContextId = normalizeStrategyContextId(activeStrategyMode);
+  const isMicro15Mode = activeStrategyContextId === 'EMA_9_21_MOMENTUM_5M';
+  const activeStrategyContext = getStrategyContextProfile(activeStrategyContextId);
+
+  const unifiedGatesRes = useMemo(() => {
     const rc = currentSignal?.riskChecks;
+    const camSnap = currentSignal?.camarillaSnapback;
     const srvGate =
       serverGateEvaluation &&
       (!serverGateEvaluation.symbol ||
@@ -620,134 +1204,299 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
         ? serverGateEvaluation
         : null;
 
-    const atr5mVal = Number(currentSignal?.camarilla?.atr5m || 0);
-    const minNoiseSlDist = Math.max(1.5 * atr5mVal, effectiveEntry * 0.0045);
-    const actualSlDist = Math.max(Math.abs(effectiveEntry - effectiveStopLoss), minNoiseSlDist);
-    const slPct = effectiveEntry > 0 ? (actualSlDist / effectiveEntry) * 100 : 0.45;
-    const isSlBufferValid = slPct >= 0.44;
+    const atr5mLive = Number(currentSignal?.camarilla?.atr5m || 0);
+    const live5mCprWidthPct = Number(
+      currentSignal?.dualCpr?.cpr5mWidthPct ??
+        currentSignal?.cpr5mWidthPct ??
+        (currentSignal?.camarilla?.cprWidthRatio ? currentSignal.camarilla.cprWidthRatio * 100 : 0)
+    );
+    const unifiedAdx = Number(
+      (currentSignal as any)?.adx14 ??
+        (sniperEngine?.currentSignal as any)?.adx14 ??
+        sniperEngine?.regimeRouter?.adx ??
+        (rc?.adx15m && rc.adx15m > 0 ? rc.adx15m : currentSignal?.regimeRouter?.adx14_15m ?? 0)
+    );
 
-    const isAntiExhaustionClear =
-      !rc?.vwapStretchBlocked &&
-      !rc?.barExhaustionBlocked &&
-      !currentSignal?.antiChaseBlocked &&
-      !currentSignal?.l3h3ChopBlocked;
+    const htfClose1h = Number(
+      srvGate?.close1h ?? rc?.close1h ?? currentSignal?.regimeRouter?.mtfBias?.close1h ?? 0
+    );
+    const htfEma50_1h = Number(
+      srvGate?.ema50_1h ?? rc?.ema50_1h ?? currentSignal?.regimeRouter?.mtfBias?.ema50_1h ?? 0
+    );
+    const isBelow1hEma50 = Boolean(
+      srvGate?.isBelow1hEma50 ??
+        rc?.htfBelow1hEma50 ??
+        (htfClose1h > 0 && htfEma50_1h > 0 && htfClose1h < htfEma50_1h)
+    );
+    const hasBearish1hCrt = Boolean(
+      srvGate?.hasBearish1hCrt ??
+        rc?.hasBearish1hCrt ??
+        String(srvGate?.crt1hBias || rc?.crt1hBias || '').toUpperCase() === 'BEARISH'
+    );
 
-    // 1H EMA-20 slope + 5m Volume >= 1.2x SMA20 confluence
-    const ema1hDir = String(srvGate?.ema1hDirection || signalDirection || 'NEUTRAL').toUpperCase();
-    const ema1hAligned =
-      !srvGate?.ema1hValid || ema1hDir === signalDirection || ema1hDir === 'NEUTRAL';
-    const vol5mRatio = typeof srvGate?.vol5mRatio === 'number' ? srvGate.vol5mRatio : null;
-    const vol5mPassed = srvGate?.vol5mPassed !== false;
-    const isConfluenceValid = ema1hAligned && vol5mPassed && (rc?.ema15mAligned ?? true);
-
-    // ADX(14) >= 22 Trend vs < 20 Camarilla H3/L3 Mean-Reversion filter
-    const adxVal = Number(srvGate?.adx15m ?? rc?.adx15m ?? 0);
-    const isAdxMeanRev = adxVal > 0 && adxVal < 20;
-    const isAdxTrendReady = adxVal >= 22;
-    const isAdxValid = (isAdxTrendReady || isAdxMeanRev || adxVal === 0) && !rc?.cprWideChopBlocked;
-
-    // 30-minute per-pair Post-SL Cooldown (persisted in ~/.deltaai-data/config.json)
     const pairSlTs = Number(postSlCooldownByPair?.[canonicalSelectedPair] || 0);
-    const pairSlRemSec =
-      pairSlTs > 0 ? Math.max(0, Math.ceil((30 * 60 * 1000 - (cooldownClockMs - pairSlTs)) / 1000)) : 0;
     const srvSlRemSec =
       srvGate?.postSlCooldownPair === canonicalSelectedPair
         ? Number(srvGate?.postSlCooldownRemainingSec || 0)
         : 0;
-    const postSlRem = Math.max(pairSlRemSec, srvSlRemSec, rc?.postSlCooldownRemainingSec ?? 0);
-    const postSlRemMins = Math.max(1, Math.ceil(postSlRem / 60));
-    const postTpRem = rc?.postTpCooldownRemainingSec ?? 0;
-    const sl24h = Number(srvGate?.sl24hCount ?? rc?.sl24hCount ?? 0);
-    const isCooldownClear = !rc?.daily3SlHalted && postSlRem <= 0 && postTpRem <= 0;
 
-    const isFeedHealthy = activeSymbolGap <= 2500;
-    const isAuthReady = tradingMode === 'PAPER' || !isLiveUnverified;
-
-    return [
-      {
-        id: 'sl-buffer',
-        label: 'ATR SL Floor & R-Targets (1.5R/2.5R/3.5R)',
-        detail: `${slPct.toFixed(2)}% SL · 1.5R/2.5R/3.5R`,
-        passed: isSlBufferValid,
+    return evaluateUnifiedGates(activeStrategyContextId, {
+      symbol: canonicalSelectedPair,
+      strategyMode: activeStrategyContextId,
+      candles5m: sniperEngine?.candles5m,
+      candles15m: sniperEngine?.candles15m,
+      candles1h: sniperEngine?.candles1h,
+      cpr5mWidthPct: live5mCprWidthPct > 0 ? live5mCprWidthPct : null,
+      adx14: unifiedAdx > 0 ? unifiedAdx : null,
+      atr5m: atr5mLive > 0 ? atr5mLive : null,
+      markPrice: liveMarkPrice,
+      side: signalDirection,
+      entryPrice: effectiveEntry,
+      stopLossPrice: effectiveStopLoss,
+      walletBalance: terminalAvailMarginUsd,
+      contracts: activeLadderContracts,
+      lotSize: computePairCoinQty(activeLadderContracts, canonicalSelectedPair),
+      leverage: globalLeverage,
+      dailyRiskCap: {
+        ...dailyRiskCap,
+        breakerReason: dailyRiskCap.breakerReason ?? undefined,
       },
-      {
-        id: '1h-vol-confluence',
-        label: '1H EMA-20 Slope & 5m Vol >= 1.2x SMA',
-        detail: `1H ${ema1hDir} · Vol ${vol5mRatio !== null ? `${vol5mRatio.toFixed(2)}x` : '>=1.2x'}`,
-        passed: isConfluenceValid,
+      configuredMaxRiskPct: maxRiskPerTradePct,
+      isAuthReady: tradingMode === 'PAPER' || !isLiveUnverified,
+      isFeedHealthy: marketDataReport.allowNewEntries && activeSymbolGap <= 2500,
+      marketDataHealth: marketDataReport.status,
+      marketDataRestrictionReason: marketDataReport.restrictionReason,
+      activeSymbolGap,
+      camarilla: currentSignal?.camarilla
+        ? {
+            l3: Number(currentSignal.camarilla.l3 || 0),
+            l4: Number(currentSignal.camarilla.l4 || 0),
+            h3: Number(currentSignal.camarilla.h3 || 0),
+            h4: Number(currentSignal.camarilla.h4 || 0),
+            pdl: Number(currentSignal.camarilla.pdl || 0),
+            pdh: Number(currentSignal.camarilla.pdh || 0),
+            pivot: Number(currentSignal.camarilla.pivot || 0),
+            isWideCpr: Boolean(currentSignal.camarilla.isWideCpr),
+            cprWidthPct: Number(currentSignal.camarilla.cprWidthPct || 0),
+          }
+        : null,
+      camSnapbackEval: camSnap,
+      htfBelow1hEma50: isBelow1hEma50,
+      hasBearish1hCrt,
+      crt1hBias: (srvGate?.crt1hBias || rc?.crt1hBias || null) as any,
+      cooldown: {
+        pairCooldownUntilMs: Number(
+          sniperEngine?.pairCooldowns?.[canonicalSelectedPair] ||
+            sniperEngine?.pairCooldowns?.[selectedSymbol] ||
+            0
+        ),
+        postSlHitAtMs: pairSlTs,
+        postSlCooldownRemainingSec: Math.max(srvSlRemSec, Number(rc?.postSlCooldownRemainingSec ?? 0)),
+        postTpCooldownRemainingSec: Number(rc?.postTpCooldownRemainingSec ?? 0),
+        daily3SlHalted: Boolean(rc?.daily3SlHalted),
+        sl24hCount: Number(srvGate?.sl24hCount ?? rc?.sl24hCount ?? 0),
+        nowMs: cooldownClockMs,
       },
-      {
-        id: 'adx-cpr',
-        label: 'ADX(14) Regime (>=22 Trend / <20 Range Theta)',
-        detail: rc?.cprWideChopBlocked
-          ? `Wide CPR Chop (${cpr5mWidthPct.toFixed(2)}%)`
-          : isAdxMeanRev && autoRegimeEnabled
-          ? `ADX ${adxVal.toFixed(1)} < 20 → RANGE_THETA (Options Lab)`
-          : isAdxMeanRev
-          ? `ADX ${adxVal.toFixed(1)} < 20 → Camarilla H3/L3`
-          : `ADX ${adxVal > 0 ? adxVal.toFixed(1) : '--'} · ${isAdxTrendReady ? 'Trend Active' : cpr5mRegime}`,
-        passed: isAdxValid,
-      },
-      {
-        id: 'cooldown-guard',
-        label: `30m Per-Pair Post-SL Cooldown (${canonicalSelectedPair})`,
-        detail: rc?.daily3SlHalted
-          ? `Halted (${sl24h}/3 SLs in 24h)`
-          : postSlRem > 0
-          ? `Cooldown: ${postSlRemMins}m remaining`
-          : postTpRem > 0
-          ? `Post-TP (${Math.ceil(postTpRem / 60)}m)`
-          : `Ready (0m · ${sl24h}/3 SLs)`,
-        passed: isCooldownClear,
-      },
-      {
-        id: 'anti-exhaustion',
-        label: 'Anti-Exhaustion & VWAP Stretch Guard',
-        detail: isAntiExhaustionClear
-          ? `Clear (${rc?.consecutiveSameDirBars ?? 0}/8 bars)`
-          : rc?.vwapStretchBlocked
-          ? 'Blocked: >1.5x ATR VWAP Stretch'
-          : rc?.barExhaustionBlocked
-          ? `Blocked: ${rc?.consecutiveSameDirBars ?? 8}+ Same-Dir Bars`
-          : currentSignal?.l3h3ChopBlocked
-          ? 'Blocked: L3–H3 Chop Zone'
-          : 'Blocked: Candle Chase',
-        passed: isAntiExhaustionClear,
-      },
-      {
-        id: 'entry-order-mode',
-        label: 'Entry Execution Mode (Fee Drag)',
-        detail:
-          entryOrderType === 'maker_limit'
-            ? 'Maker Limit (post_only · 15m TTL)'
-            : 'Market Immediate (Taker)',
-        passed: true,
-      },
-      {
-        id: 'exchange-gate',
-        label: tradingMode === 'LIVE' ? 'Delta India Feed & Live API Gate' : 'Paper Simulation Engine',
-        detail: isAuthReady ? `${activeSymbolGap}ms · Verified` : 'API Key Required',
-        passed: isAuthReady && isFeedHealthy,
-      },
-    ];
+      serverGateEvaluation: srvGate,
+      deadChopAdxThreshold: srvGate?.deadChopAdxThreshold ?? 15.0,
+      marketRegime: srvGate?.marketRegime ?? null,
+    });
   }, [
+    activeStrategyContextId,
+    canonicalSelectedPair,
+    selectedSymbol,
+    sniperEngine?.candles5m,
+    sniperEngine?.candles15m,
+    sniperEngine?.candles1h,
+    sniperEngine?.currentSignal,
+    sniperEngine?.regimeRouter?.adx,
+    sniperEngine?.pairCooldowns,
+    currentSignal,
+    liveMarkPrice,
+    signalDirection,
     effectiveEntry,
     effectiveStopLoss,
-    currentSignal,
-    activeSymbolGap,
+    terminalAvailMarginUsd,
+    activeLadderContracts,
+    globalLeverage,
+    dailyRiskCap,
+    maxRiskPerTradePct,
     tradingMode,
     isLiveUnverified,
-    cpr5mRegime,
-    cpr5mWidthPct,
-    signalDirection,
-    canonicalSelectedPair,
+    activeSymbolGap,
     postSlCooldownByPair,
     cooldownClockMs,
     serverGateEvaluation,
-    entryOrderType,
   ]);
 
-  const handleQuickChartTrade = (side: 'LONG' | 'SHORT') => {
+  const riskGates = useMemo(
+    () =>
+      unifiedGatesRes.gates.map((g) => ({
+        ...g,
+        bypassed: false,
+      })),
+    [unifiedGatesRes.gates]
+  );
+
+  const activeRiskGates = riskGates;
+  const riskGatesPassedCount = unifiedGatesRes.passedCount;
+  const requiredRiskGatesCount = unifiedGatesRes.totalCount;
+
+  const handleManualDirectionalOrder = async (side: 'LONG' | 'SHORT') => {
+    if (isLiveUnverified) {
+      onSendNotification(
+        'API Keys Required · Balances Inactive',
+        'Connect Delta Exchange API Keys in Settings to trade live',
+        'RISK'
+      );
+      return;
+    }
+    if (isOrderEntryLocked) {
+      onSendNotification(
+        'Daily Risk Lockout Active',
+        `${dailyRiskLockout.lockReason || 'Daily limit reached'}. Resets in ${dailyRiskLockout.resetsInLabel}.`,
+        'RISK'
+      );
+      return;
+    }
+    setIsManualOrderSubmitting(side);
+    try {
+      const coinQty = computePairCoinQty(activeLadderContracts, canonicalSelectedPair);
+      const refEntry = effectiveEntry > 0 ? effectiveEntry : liveMarkPrice;
+      const slDist = Math.max(
+        Math.abs(effectiveEntry - effectiveStopLoss),
+        1.5 * Number(currentSignal?.camarilla?.atr5m || 0),
+        refEntry * 0.0045
+      );
+      const computedSl = roundPriceToPairTick(
+        side === 'LONG' ? Math.max(selectedPairSpec.tickSize, refEntry - slDist) : refEntry + slDist,
+        canonicalSelectedPair
+      );
+      const computedTp = roundPriceToPairTick(
+        side === 'LONG' ? refEntry + slDist * 1.5 : Math.max(selectedPairSpec.tickSize, refEntry - slDist * 1.5),
+        canonicalSelectedPair
+      );
+      await onExecuteOrder({
+        symbol: selectedSymbol,
+        side,
+        size: coinQty,
+        orderType: entryOrderType === 'maker_limit' ? 'LIMIT' : 'MARKET',
+        price: entryOrderType === 'maker_limit' ? refEntry : undefined,
+        stopLoss: computedSl,
+        takeProfit: computedTp,
+        leverage: globalLeverage,
+        marginMode,
+        strategy: `Manual ${isEma921Mode ? '$15 Micro' : isCamarilla25Mode ? '$25 Camarilla' : '$50 MTF'} Override`,
+        mode: tradingMode,
+      });
+    } finally {
+      setIsManualOrderSubmitting(null);
+    }
+  };
+
+  // Dynamically stage Risk-Reward ratio outcome zones on InteractiveChart before order placement
+  const stagedChartTradePreview = useMemo(() => {
+    if (activeTrade || !(effectiveEntry > 0)) return null;
+    const side: 'LONG' | 'SHORT' = stagedPreviewSide || signalDirection;
+    const baseSlDist = Math.max(
+      Math.abs(effectiveEntry - syncedDisplayStopLoss),
+      1.5 * Number(currentSignal?.camarilla?.atr5m || 0),
+      effectiveEntry * 0.0045,
+      selectedPairSpec.tickSize
+    );
+    const previewSl =
+      side === signalDirection && syncedDisplayStopLoss > 0
+        ? syncedDisplayStopLoss
+        : roundPriceToPairTick(
+            side === 'LONG' ? Math.max(selectedPairSpec.tickSize, effectiveEntry - baseSlDist) : effectiveEntry + baseSlDist,
+            canonicalSelectedPair
+          );
+    const slDist = Math.max(Math.abs(effectiveEntry - previewSl), selectedPairSpec.tickSize);
+    const previewTp1 =
+      side === signalDirection && effectiveTp1 > 0
+        ? effectiveTp1
+        : roundPriceToPairTick(
+            side === 'LONG' ? effectiveEntry + slDist * 1.5 : Math.max(selectedPairSpec.tickSize, effectiveEntry - slDist * 1.5),
+            canonicalSelectedPair
+          );
+    const previewTp2 =
+      side === signalDirection && effectiveTp2 > 0
+        ? effectiveTp2
+        : roundPriceToPairTick(
+            side === 'LONG' ? effectiveEntry + slDist * 2.5 : Math.max(selectedPairSpec.tickSize, effectiveEntry - slDist * 2.5),
+            canonicalSelectedPair
+          );
+    const previewTp3 =
+      side === signalDirection && effectiveTp3 > 0
+        ? effectiveTp3
+        : roundPriceToPairTick(
+            side === 'LONG' ? effectiveEntry + slDist * 3.5 : Math.max(selectedPairSpec.tickSize, effectiveEntry - slDist * 3.5),
+            canonicalSelectedPair
+          );
+    const coinQty = computePairCoinQty(activeLadderContracts, canonicalSelectedPair);
+    const riskUsd = +(slDist * coinQty).toFixed(2);
+    const rewardTp1Usd = +(Math.abs(previewTp1 - effectiveEntry) * coinQty).toFixed(2);
+    const rewardTp3Usd = +(Math.abs(previewTp3 - effectiveEntry) * coinQty).toFixed(2);
+    return {
+      active: true,
+      symbol: canonicalSelectedPair,
+      side,
+      entryPrice: effectiveEntry,
+      stopLoss: previewSl,
+      tp1: previewTp1,
+      tp2: previewTp2,
+      tp3: previewTp3,
+      contracts: activeLadderContracts,
+      coinQty,
+      riskUsd,
+      rewardTp1Usd,
+      rewardTp3Usd,
+      label: stagedPreviewSide
+        ? `MANUAL ${side} PREVIEW`
+        : unifiedGatesRes.sharedMetrics?.isRangeThetaAdxPause
+        ? 'BLOCKED · RANGE_THETA'
+        : unifiedGatesRes.overallStatus === 'BLOCKED'
+        ? `BLOCKED · ${unifiedGatesRes.blockCode || 'GATE'}`
+        : unifiedGatesRes.allPassed
+        ? isAutoPilotArmed
+          ? 'READY · ARMED'
+          : 'READY · DISARMED'
+        : 'STAGED · WAITING GATES',
+      status: stagedPreviewSide ? 'WAITING' : unifiedGatesRes.overallStatus,
+    };
+  }, [
+    activeTrade,
+    effectiveEntry,
+    stagedPreviewSide,
+    signalDirection,
+    syncedDisplayStopLoss,
+    currentSignal?.camarilla?.atr5m,
+    selectedPairSpec.tickSize,
+    canonicalSelectedPair,
+    effectiveTp1,
+    effectiveTp2,
+    effectiveTp3,
+    activeLadderContracts,
+    unifiedGatesRes.sharedMetrics?.isRangeThetaAdxPause,
+    unifiedGatesRes.overallStatus,
+    unifiedGatesRes.blockCode,
+    unifiedGatesRes.allPassed,
+    isAutoPilotArmed,
+  ]);
+
+  const handleQuickChartTrade = (
+    side: 'LONG' | 'SHORT',
+    opts?: {
+      orderType?: 'MARKET' | 'LIMIT';
+      limitPrice?: number;
+      stopLoss?: number;
+      tp1?: number;
+      tp2?: number;
+      tp3?: number;
+      size?: number;
+      strategy?: string;
+    }
+  ) => {
     if (isLiveUnverified) {
       onSendNotification(
         'API Keys Required · Balances Inactive',
@@ -759,26 +1508,67 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     onExecuteOrder({
       symbol: selectedSymbol,
       side,
-      size: selectedSymbol.startsWith('BTC') ? 0.015 : 0.2,
-      orderType: 'MARKET',
+      size: opts?.size ?? (selectedSymbol.startsWith('BTC') ? 0.015 : 0.2),
+      orderType: opts?.orderType ?? 'MARKET',
+      price: opts?.limitPrice,
+      stopLoss: opts?.stopLoss,
+      takeProfit: opts?.tp1,
       leverage: globalLeverage,
       marginMode,
-      strategy: 'Pro-Desk Quick Chart Click',
+      strategy: opts?.strategy || 'Pro-Desk Quick Chart Click',
       mode: tradingMode,
     }).catch(() => {});
   };
 
   return (
-    <div className="flex flex-col w-full min-w-0 max-w-full lg:h-full lg:min-h-0 lg:overflow-hidden gap-2 select-none">
+    <div className="flex flex-col w-full min-w-0 max-w-full lg:h-full lg:min-h-0 lg:overflow-y-auto gap-2 select-none">
       {/* =====================================================================
-          MOBILE WORKSPACE SWITCHER (< 1024px) — Clean Stacked Tabs on Mobile
+          MOBILE WORKSPACE SEGMENTED CONTROL (< 1024px)
+          Full-width 4-segment control on < 768px (Chart | Trade | Ladder | Gates);
+          Clean snap-x scrollable pills with edge fade on tablet (md..lg)
           ===================================================================== */}
-      <div className="flex lg:hidden items-center gap-1 p-1 rounded-xl bg-[#060B14]/95 border border-cyan-500/25 overflow-x-auto no-scrollbar shrink-0 max-w-full">
+      <div className="grid grid-cols-4 md:hidden gap-1 p-1 rounded-xl bg-[#0E1626] border border-[#23324B] shrink-0 w-full max-w-full">
         {[
-          { id: 'CHARTS' as const, label: 'Dual Charts (5m|4h)', icon: Columns },
-          { id: 'SNIPER_MICRO' as const, label: 'Sniper $15 Micro', icon: Crosshair },
+          { id: 'CHARTS' as const, label: 'Chart', icon: Columns },
+          { id: 'SNIPER_MICRO' as const, label: 'Trade', icon: Crosshair },
+          { id: 'LADDER' as const, label: 'Ladder', icon: TrendingUp },
+          { id: 'GATES' as const, label: 'Gates', icon: ShieldCheck },
+        ].map((tab) => {
+          const Icon = tab.icon;
+          const active =
+            mobileWorkspaceTab === tab.id ||
+            (tab.id === 'SNIPER_MICRO' &&
+              (mobileWorkspaceTab === 'OPTIONS_LAB' || mobileWorkspaceTab === 'MANUAL_ORDER'));
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setMobileWorkspaceTab(tab.id);
+                if (tab.id === 'SNIPER_MICRO' || tab.id === 'LADDER' || tab.id === 'GATES') {
+                  setRightRailTab('SNIPER_MICRO');
+                }
+              }}
+              className={`min-h-[44px] px-1.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+                active
+                  ? 'bg-[#38BDF8] text-[#082F49] font-semibold border border-[#38BDF8] shadow-none'
+                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5 shrink-0" />
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="hidden md:flex lg:hidden items-center gap-1 p-1 rounded-xl bg-[#0E1626] border border-[#23324B] overflow-x-auto no-scrollbar snap-x snap-mandatory scroll-fade-x shrink-0 max-w-full">
+        {[
+          { id: 'CHARTS' as const, label: 'Chart', icon: Columns },
+          { id: 'SNIPER_MICRO' as const, label: 'Trade', icon: Crosshair },
+          { id: 'LADDER' as const, label: 'Ladder', icon: TrendingUp },
+          { id: 'GATES' as const, label: 'Gates', icon: ShieldCheck },
           { id: 'OPTIONS_LAB' as const, label: 'Options Lab', icon: Layers },
-          { id: 'MANUAL_ORDER' as const, label: 'Manual Order', icon: Sliders },
           {
             id: 'POSITIONS_DRAWER' as const,
             label: `Positions (${positions.length})`,
@@ -791,14 +1581,20 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
             <button
               key={tab.id}
               type="button"
-              onClick={() => setMobileWorkspaceTab(tab.id)}
-              className={`shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition cursor-pointer ${
+              onClick={() => {
+                setMobileWorkspaceTab(tab.id);
+                if (tab.id === 'OPTIONS_LAB') setRightRailTab('OPTIONS_LAB');
+                if (tab.id === 'SNIPER_MICRO' || tab.id === 'LADDER' || tab.id === 'GATES') {
+                  setRightRailTab('SNIPER_MICRO');
+                }
+              }}
+              className={`snap-start shrink-0 min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
                 active
-                  ? 'bg-cyan-500/20 border border-cyan-400/60 text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.25)]'
+                  ? 'bg-[#38BDF8] text-[#082F49] font-semibold border border-[#38BDF8] shadow-none'
                   : 'text-slate-400 hover:text-slate-200 border border-transparent'
               }`}
             >
-              <Icon className="w-3.5 h-3.5" />
+              <Icon className="w-3.5 h-3.5 shrink-0" />
               <span>{tab.label}</span>
             </button>
           );
@@ -808,7 +1604,7 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
       {/* =====================================================================
           UPPER PRO-DESK WORKSPACE: LEFT/CENTER MAIN STAGE (~68%) + RIGHT RAIL (~32%)
           ===================================================================== */}
-      <div className="flex-1 min-h-0 min-w-0 max-w-full grid grid-cols-12 gap-2 lg:overflow-hidden">
+      <div className="flex-1 min-h-0 min-w-0 max-w-full grid grid-cols-12 items-stretch gap-2 lg:overflow-hidden">
         {/* -------------------------------------------------------------------
             ZONE 1: LEFT / CENTER MAIN STAGE (~68% width -> col-span-12 lg:col-span-8)
             ------------------------------------------------------------------- */}
@@ -817,151 +1613,340 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
             mobileWorkspaceTab === 'CHARTS' ? 'flex' : 'hidden lg:flex'
           }`}
         >
-          {/* Compact AI Matrix & Dual-CPR Regime Strip */}
-          <div className="prodesk-strip rounded-xl px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-1.5 shrink-0 min-w-0 max-w-full">
-            <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full text-[11px] font-mono-numbers">
-              {/* AI Matrix Score Pill */}
-              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-400/50 text-cyan-200 font-bold tracking-tight shrink-0 max-w-full">
-                <span className="w-1.5 h-1.5 rounded-full bg-[#22D3EE] animate-pulse shrink-0" />
-                <span className="truncate">
-                  AI MATRIX {matrixScore.total}/180 ({matrixScore.convictionPct}%)
-                </span>
-              </span>
+          {/* MOBILE (< 768px) CLEAN 3-ZONE STATUS BAR */}
+          <div className="md:hidden bg-[#141E30] border border-[#23324B] rounded-xl p-2.5 shadow-none shrink-0 min-w-0 max-w-full">
+            {(() => {
+              const activeStrategyLabel = isEma921Mode
+                ? '$15 Micro'
+                : isCamarilla25Mode
+                ? '$25 Snapback'
+                : '$50 Swing';
+              const isBlockedRangeTheta = Boolean(
+                !hasOpenSelectedLeg && unifiedGatesRes.sharedMetrics?.isRangeThetaAdxPause
+              );
+              const isGateBlocked = Boolean(
+                !hasOpenSelectedLeg && unifiedGatesRes.overallStatus === 'BLOCKED'
+              );
+              const signalStateText = hasOpenSelectedLeg
+                ? `OPEN ${activeTradeSide || signalDirection} @ $${formatPairPrice(effectiveEntry, canonicalSelectedPair)}`
+                : isBlockedRangeTheta
+                ? 'BLOCKED · RANGE_THETA (ADX < 15)'
+                : isGateBlocked
+                ? `BLOCKED · ${unifiedGatesRes.blockCode || 'GATE'}`
+                : unifiedGatesRes.allPassed ||
+                  terminalLiveSetup.direction === 'LONG' ||
+                  terminalLiveSetup.direction === 'SHORT'
+                ? `${unifiedGatesRes.allPassed ? signalDirection : terminalLiveSetup.direction} @ $${formatPairPrice(effectiveEntry, canonicalSelectedPair)}${
+                    unifiedGatesRes.allPassed
+                      ? ` · ${unifiedGatesRes.passedCount}/${unifiedGatesRes.totalCount} READY`
+                      : ''
+                  }`
+                : isEma921Mode
+                ? unifiedGatesRes.gates[0]?.passed
+                  ? `WAIT — ${unifiedGatesRes.gates[1]?.passed ? 'Margin/Risk' : '5M CPR'}`
+                  : 'STANDBY — Waiting 5M Cross'
+                : 'STANDBY — Awaiting Setup';
+              const waitingFor1HRearm = Boolean(
+                !isAutoPilotArmed &&
+                  engineRearmState?.isWaitingFor1HClose &&
+                  engineRearmState?.badgeLabel
+              );
 
-              <span className="text-slate-600 hidden sm:inline shrink-0">·</span>
+              return (
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => setIsMobileIntelExpanded((prev) => !prev)}
+                      className="flex-1 min-w-0 min-h-[44px] text-left flex flex-col justify-center gap-0.5 cursor-pointer"
+                      aria-expanded={isMobileIntelExpanded}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0 font-mono tabular-nums text-[11px] text-slate-300 leading-tight">
+                        <span className="font-bold text-slate-100 shrink-0">{activeStrategyLabel}</span>
+                        <span className="text-slate-600 shrink-0">·</span>
+                        <span className="truncate">5M CPR {terminalLiveSetup.cpr5mWidthPct.toFixed(2)}%</span>
+                      </div>
+                      <div
+                        className={`font-mono tabular-nums text-[11px] font-bold truncate leading-tight ${
+                          hasOpenSelectedLeg
+                            ? 'text-[#38BDF8]'
+                            : isBlockedRangeTheta || isGateBlocked
+                            ? 'text-[#F87171]'
+                            : (unifiedGatesRes.allPassed ? signalDirection : terminalLiveSetup.direction) === 'LONG'
+                            ? 'text-[#10B981]'
+                            : (unifiedGatesRes.allPassed ? signalDirection : terminalLiveSetup.direction) === 'SHORT'
+                            ? 'text-[#F87171]'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        {signalStateText}
+                      </div>
+                    </button>
 
-              {/* 5M Narrow CPR -> $15 Micro */}
-              <button
-                type="button"
-                onClick={() => setRightRailTab('SNIPER_MICRO')}
-                title="Click to focus Sniper $15 Micro Cockpit"
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/12 hover:bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-bold transition cursor-pointer shrink-0"
-              >
-                <span>5M {cpr5mRegime}</span>
-                <span className="text-emerald-400/80">({cpr5mWidthPct.toFixed(2)}%)</span>
-                <span className="text-cyan-300">-&gt; $15 MICRO</span>
-              </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={!isHydrated}
+                        onClick={() => {
+                          if (isHydrated) void toggleAutoPilotForPair(selectedSymbol, !isAutoPilotArmed);
+                        }}
+                        className={`min-h-[44px] px-2.5 rounded-lg text-[10px] font-bold font-mono uppercase inline-flex items-center gap-1 border transition-colors cursor-pointer whitespace-nowrap shadow-none ${
+                          !isHydrated
+                            ? 'bg-[#0E1626] border-[#23324B] text-slate-400'
+                            : isAutoPilotArmed
+                            ? isBlockedRangeTheta || isGateBlocked
+                              ? 'bg-[#0E1626] border-[#F87171]/50 text-[#F87171]'
+                              : 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                            : 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                        }`}
+                      >
+                        <Zap
+                          className={`w-3 h-3 shrink-0 ${
+                            isAutoPilotArmed
+                              ? isBlockedRangeTheta || isGateBlocked
+                                ? 'text-[#F87171]'
+                                : 'text-[#10B981]'
+                              : 'text-[#F59E0B]'
+                          }`}
+                        />
+                        <span>
+                          {!isHydrated
+                            ? 'SYNC'
+                            : isAutoPilotArmed
+                            ? isBlockedRangeTheta || isGateBlocked
+                              ? 'BLOCKED'
+                              : unifiedGatesRes.allPassed
+                              ? 'AUTO READY'
+                              : 'AUTO ON'
+                            : 'STANDBY'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsMobileIntelExpanded((prev) => !prev)}
+                        aria-label="Switch strategy tier"
+                        className="min-h-[44px] min-w-[44px] rounded-lg bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-slate-300 inline-flex items-center justify-center cursor-pointer shrink-0"
+                      >
+                        {isMobileIntelExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
 
-              <span className="text-slate-600 hidden md:inline shrink-0">·</span>
+                  {waitingFor1HRearm && (
+                    <div className="px-2 py-1 rounded-lg border border-[#23324B] bg-[#1B283E] text-[10px] font-mono tabular-nums text-[#F59E0B] truncate">
+                      {String(engineRearmState?.badgeLabel)}
+                    </div>
+                  )}
 
-              {/* 4H Wide CPR -> Options */}
-              <button
-                type="button"
-                onClick={() => setRightRailTab('OPTIONS_LAB')}
-                title="Click to focus Options Strategy Lab"
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/40 text-violet-200 font-bold transition cursor-pointer shrink-0"
-              >
-                <span>4H {cpr4hRegime}</span>
-                <span className="text-violet-300/80">({cpr4hWidthPct.toFixed(2)}%)</span>
-                <span className="text-[#A78BFA]">-&gt; OPTIONS</span>
-              </button>
-            </div>
+                  {autoPilotArmBlockReason && (
+                    <div className="px-2 py-1 rounded-lg border border-[#23324B] bg-[#1B283E] text-[10px] font-mono text-[#F87171] flex items-center justify-between gap-2">
+                      <span className="truncate font-semibold">{autoPilotArmBlockReason}</span>
+                      <button
+                        type="button"
+                        onClick={clearAutoPilotArmBlockReason}
+                        className="text-[#F87171] hover:text-white text-xs font-bold px-1 shrink-0 cursor-pointer"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  )}
 
-            {/* Right Strip Controls: 3 Strategy Pills + Auto-Regime + Auto-Pilot Toggle + Split View Toggle */}
-            <div className="flex flex-wrap items-center gap-1.5 shrink-0 max-w-full">
-              {/* 3 Strategy Pills ($50 Target | $25 Target | $15 Target) + [Auto-Regime: ON / OFF] */}
-              <div className="inline-flex flex-wrap items-center gap-1 bg-[#060B14] border border-slate-800 rounded-lg p-0.5 text-[10px] font-mono-numbers">
-                <span className="text-slate-400 px-1.5 font-bold uppercase">Mode:</span>
-                <button
-                  type="button"
-                  onClick={() => handleSelectStrategyMode('UNIFIED_MTF_PULLBACK')}
-                  className={`px-2 py-0.5 rounded-md font-bold transition cursor-pointer whitespace-nowrap ${
-                    isMtf50Mode
-                      ? 'bg-cyan-500/25 text-cyan-200 border border-cyan-400/60 shadow-[0_0_8px_rgba(34,211,238,0.25)]'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                  title="$50 Target — 15m MTF Pullback (+$50.00 / +₹4,250 session goal, 15m EMA50 + VWAP Maker pullback, 10x Isolated)"
-                >
-                  $50 Target
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSelectStrategyMode('CAMARILLA_SNAPBACK_25')}
-                  className={`px-2 py-0.5 rounded-md font-bold transition cursor-pointer whitespace-nowrap ${
-                    isCamarilla25Mode
-                      ? 'bg-violet-500/25 text-violet-200 border border-violet-400/60 shadow-[0_0_8px_rgba(167,139,250,0.25)]'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                  title="$25 Target — Camarilla Snapback (+$25.00 / +₹2,125 session goal, L3/L4/PDL & H3/H4/PDH/Virgin CPR mean-reversion with 5m RSI <= 32 / >= 68, 0.5x ATR SL, TP1 VWAP/EMA21, TP2 Pivot P, 15x Isolated)"
-                >
-                  $25 Target
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSelectStrategyMode('EMA_9_21_MOMENTUM_5M')}
-                  className={`px-2 py-0.5 rounded-md font-bold transition cursor-pointer whitespace-nowrap ${
-                    isEma921Mode
-                      ? 'bg-amber-500/25 text-amber-200 border border-amber-400/60 shadow-[0_0_8px_rgba(245,158,11,0.25)]'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                  title="$15 Target — 5m EMA 9/21 Cross (+$15.00 / +₹1,275 session goal, closed 5m EMA 9/21 cross + ADX >= 20 + 1.3x volume, 25x Isolated)"
-                >
-                  $15 Target
-                </button>
-                <button
-                  type="button"
-                  onClick={handleToggleAutoRegime}
-                  className={`px-2 py-0.5 rounded-md font-bold inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap border ${
-                    autoRegimeEnabled
-                      ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/60 shadow-[0_0_8px_rgba(16,185,129,0.25)]'
-                      : 'bg-slate-900/80 text-slate-400 border-slate-700 hover:text-white'
-                  }`}
-                  title="Automatic Market-Direction Router: Evaluates 15m ADX, 5m ADX, and 1D CPR width on every 5m candle close when no position is open"
-                >
-                  <Compass className={`w-3 h-3 ${autoRegimeEnabled ? 'text-emerald-400' : 'text-slate-400'}`} />
-                  <span>Auto-Regime: {autoRegimeEnabled ? 'ON' : 'OFF'}</span>
-                </button>
-              </div>
-
-              {!isHydrated ? (
-                <div className="px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 border border-slate-800 bg-slate-900/60 text-slate-400 animate-pulse whitespace-nowrap select-none">
-                  <RefreshCw className="w-3 h-3 animate-spin text-cyan-400" />
-                  <span>AUTO-PILOT: SYNCING...</span>
+                  {isMobileIntelExpanded && (
+                    <div className="pt-2 border-t border-[#23324B]">
+                      <SniperModeBar
+                        activeStrategyMode={activeStrategyMode as SniperStrategyMode}
+                        autoRegimeEnabled={autoRegimeEnabled}
+                        onSelectAutoRegime={handleEnableAutoRegime}
+                        onSelectStrategy={handleSelectStrategyMode}
+                      />
+                    </div>
+                  )}
                 </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    void toggleAutoPilotForPair(selectedSymbol, !isAutoPilotArmed);
-                  }}
-                  className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 border transition cursor-pointer whitespace-nowrap ${
-                    isAutoPilotArmed
-                      ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.3)]'
-                      : 'bg-slate-900/90 border-slate-700 text-slate-300 hover:border-cyan-400/50'
-                  }`}
-                  title={`Independent per-pair Auto-Pilot for ${canonicalSelectedPair} (does not affect other pairs)`}
-                >
-                  <Radio className={`w-3 h-3 ${isAutoPilotArmed ? 'text-emerald-400 animate-ping' : 'text-slate-400'}`} />
-                  <span>AUTO-PILOT ({canonicalSelectedPair}): {isAutoPilotArmed ? 'ARMED' : 'STANDBY'}</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => toggleAuto('autoHedgeShieldArmed', !autoHedgeShieldArmed)}
-                className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 border transition cursor-pointer whitespace-nowrap ${
-                  autoHedgeShieldArmed
-                    ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200 shadow-[0_0_12px_rgba(6,182,212,0.3)]'
-                    : 'bg-slate-900/90 border-slate-700 text-slate-400 hover:border-slate-600'
-                }`}
-                title={`Auto-Hedge Shield (Triggers at ${autoHedgeTriggerR.toFixed(2)}R adverse move; bypasses entry gates with reduce-only fallback)`}
-              >
-                <Shield className={`w-3 h-3 ${autoHedgeShieldArmed ? 'text-cyan-400' : 'text-slate-500'}`} />
-                <span>AUTO-HEDGE ({autoHedgeTriggerR.toFixed(2)}R): {autoHedgeShieldArmed ? 'ARMED' : 'OFF'}</span>
-              </button>
-            </div>
+              );
+            })()}
           </div>
 
-          {/* Side-by-Side Dual-Timeframe Chart Split (Single vs. 2-Split) */}
+          {/* DESKTOP (>= 768px) CLEAN SINGLE-ROW INSTITUTIONAL STATUS BAR */}
+          <div className="hidden md:flex bg-[#0E1626] border border-[#23324B] rounded-lg px-3 py-1.5 shadow-none items-center justify-between gap-3 shrink-0 min-w-0 max-w-full trading-card">
+            {(() => {
+              const activeStrategyLabel = isSmcFvgMode
+                ? 'SMC FVG Sweep'
+                : isEma921Mode
+                ? '$15 Micro'
+                : isCamarilla25Mode
+                ? '$25 Snapback'
+                : '$50 Swing';
+              const isBlockedRangeTheta = Boolean(
+                !hasOpenSelectedLeg && unifiedGatesRes.sharedMetrics?.isRangeThetaAdxPause
+              );
+              const isGateBlocked = Boolean(
+                !hasOpenSelectedLeg && unifiedGatesRes.overallStatus === 'BLOCKED'
+              );
+              const signalStateText = hasOpenSelectedLeg
+                ? `OPEN ${activeTradeSide || signalDirection} @ $${formatPairPrice(effectiveEntry, canonicalSelectedPair)}`
+                : isBlockedRangeTheta
+                ? 'BLOCKED · RANGE_THETA (ADX < 15)'
+                : isGateBlocked
+                ? `BLOCKED · ${unifiedGatesRes.blockCode || 'GATE'}`
+                : unifiedGatesRes.allPassed ||
+                  terminalLiveSetup.direction === 'LONG' ||
+                  terminalLiveSetup.direction === 'SHORT'
+                ? `${unifiedGatesRes.allPassed ? signalDirection : terminalLiveSetup.direction} @ $${formatPairPrice(effectiveEntry, canonicalSelectedPair)}${
+                    unifiedGatesRes.allPassed
+                      ? ` · ${unifiedGatesRes.passedCount}/${unifiedGatesRes.totalCount} READY`
+                      : ''
+                  }`
+                : isEma921Mode
+                ? unifiedGatesRes.gates[0]?.passed
+                  ? `WAIT — ${unifiedGatesRes.gates[1]?.passed ? 'Margin/Risk' : '5M CPR'}`
+                  : 'STANDBY — Waiting 5M Cross'
+                : 'STANDBY — Awaiting Setup';
+              const waitingFor1HRearm = Boolean(
+                !isAutoPilotArmed &&
+                  engineRearmState?.isWaitingFor1HClose &&
+                  engineRearmState?.badgeLabel
+              );
+
+              return (
+                <>
+                  {/* Zone 1: Unified Mode Bar + 5M CPR */}
+                  <div className="flex flex-wrap items-center gap-2 min-w-0 font-mono tabular-nums text-[11px]">
+                    <SniperModeBar
+                      compact
+                      activeStrategyMode={activeStrategyMode as SniperStrategyMode}
+                      autoRegimeEnabled={autoRegimeEnabled}
+                      onSelectAutoRegime={handleEnableAutoRegime}
+                      onSelectStrategy={handleSelectStrategyMode}
+                    />
+
+                    <div className="flex items-center gap-1.5 text-[#94A3B8] whitespace-nowrap font-sans">
+                      <span className="font-medium text-[#E2E8F0]">{activeStrategyLabel}</span>
+                      <span className="text-[#64748B]" aria-hidden="true">·</span>
+                      <span className="text-[#94A3B8]">
+                        5M CPR <strong className="text-[#E2E8F0] font-mono">{terminalLiveSetup.cpr5mWidthPct.toFixed(2)}%</strong>
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Zone 2 & 3 Right Cluster: Signal State + AUTO-PILOT: ARMED */}
+                  <div className="flex items-center justify-end gap-2.5 min-w-0 flex-1 font-mono tabular-nums text-[11px]">
+                    <span
+                      className={`font-semibold truncate ${
+                        hasOpenSelectedLeg
+                          ? 'text-[#38BDF8]'
+                          : isBlockedRangeTheta || isGateBlocked
+                          ? 'text-[#F87171]'
+                          : (unifiedGatesRes.allPassed ? signalDirection : terminalLiveSetup.direction) === 'LONG'
+                          ? 'text-[#10B981]'
+                          : (unifiedGatesRes.allPassed ? signalDirection : terminalLiveSetup.direction) === 'SHORT'
+                          ? 'text-[#F87171]'
+                          : 'text-[#94A3B8]'
+                      }`}
+                      title={unifiedGatesRes.blockReason || signalStateText}
+                    >
+                      {signalStateText}
+                    </span>
+                    {waitingFor1HRearm && (
+                      <span
+                        className="px-2 py-0.5 rounded-md border border-[#23324B] bg-[#1B283E] text-[10px] font-semibold text-[#F59E0B] whitespace-nowrap shrink-0"
+                        title="Will automatically re-arm on next 1H candle close with 0.5% recovery risk cap"
+                      >
+                        {String(engineRearmState?.badgeLabel)}
+                      </span>
+                    )}
+                    {autoPilotArmBlockReason && (
+                      <span
+                        className="px-2 py-0.5 rounded-md border border-[#23324B] bg-[#1B283E] text-[10px] font-semibold text-[#F87171] inline-flex items-center gap-1.5 max-w-[260px]"
+                        title={autoPilotArmBlockReason}
+                      >
+                        <span className="truncate">{autoPilotArmBlockReason}</span>
+                        <button
+                          type="button"
+                          onClick={clearAutoPilotArmBlockReason}
+                          className="text-[#F87171] hover:text-white font-bold leading-none cursor-pointer shrink-0"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    )}
+                    {!isHydrated ? (
+                      <div className="px-2.5 py-1 rounded-lg text-[10.5px] font-semibold font-mono inline-flex items-center gap-1.5 border border-[#23324B] bg-[#0E1626] text-slate-400 whitespace-nowrap select-none">
+                        <RefreshCw className="w-3 h-3 animate-spin text-[#38BDF8] shrink-0" />
+                        <span>AUTO-PILOT: SYNC</span>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void toggleAutoPilotForPair(selectedSymbol, !isAutoPilotArmed);
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[10.5px] font-semibold font-mono uppercase tracking-wide inline-flex items-center gap-1.5 border transition cursor-pointer whitespace-nowrap shadow-none ${
+                          isAutoPilotArmed
+                            ? isBlockedRangeTheta || isGateBlocked
+                              ? 'bg-[#0E1626] border-[#F87171]/50 text-[#F87171] hover:bg-[#1B283E]'
+                              : 'bg-[#0E1626] border-[#23324B] text-[#10B981] hover:bg-[#1B283E]'
+                            : 'bg-[#0E1626] border-[#23324B] text-[#F59E0B] hover:bg-[#1B283E]'
+                        }`}
+                        title={`Toggle Auto-Pilot for ${canonicalSelectedPair}`}
+                      >
+                        <Zap
+                          className={`w-3 h-3 shrink-0 ${
+                            isAutoPilotArmed
+                              ? isBlockedRangeTheta || isGateBlocked
+                                ? 'text-[#F87171]'
+                                : 'text-[#10B981]'
+                              : 'text-[#F59E0B]'
+                          }`}
+                        />
+                        <span>
+                          AUTO-PILOT:{' '}
+                          {isAutoPilotArmed
+                            ? isBlockedRangeTheta
+                              ? 'ARMED · BLOCKED (RANGE_THETA)'
+                              : isGateBlocked
+                              ? `ARMED · BLOCKED (${unifiedGatesRes.blockCode || 'GATE'})`
+                              : unifiedGatesRes.allPassed
+                              ? `ARMED · ${unifiedGatesRes.passedCount}/${unifiedGatesRes.totalCount} READY`
+                              : 'ARMED · WAITING'
+                            : 'STANDBY'}
+                        </span>
+                      </button>
+                    )}
+
+                    {/* Compact Market Data Health Indicator Pill */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBottomDrawerTab('EXECUTION_INTEGRITY');
+                        setIsDrawerCollapsed(false);
+                      }}
+                      className={`px-2 py-1 rounded-lg text-[10px] font-semibold font-mono uppercase tracking-wide inline-flex items-center gap-1.5 border transition cursor-pointer whitespace-nowrap shadow-none ${marketDataReport.badgeClass}`}
+                      title={`Market Data Health: ${marketDataReport.status} · Tick Age: ${marketDataReport.tickAgeFormatted} · Click to open Execution Integrity Dashboard`}
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-current animate-pulse shrink-0" />
+                      <span>{marketDataReport.status}</span>
+                      <span className="opacity-75 font-mono-numbers">({marketDataReport.latencyMs}ms)</span>
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+
+          {/* Side-by-Side Dual-Timeframe Chart Split (min-h-[300px] Above-the-Fold Mobile + Spacious Desktop Canvas) */}
           <div
-            className={`flex-1 min-h-[380px] lg:min-h-0 min-w-0 max-w-full grid gap-2 ${
+            className={`flex-1 min-h-0 min-h-[420px] sm:min-h-[460px] lg:min-h-[540px] xl:min-h-[580px] min-w-0 max-w-full grid gap-2 pb-1 ${
               chartSplitMode === 'SPLIT' ? 'grid-cols-1 xl:grid-cols-2' : 'grid-cols-1'
             }`}
           >
             {/* Primary Chart Pane (2-Row Institutional Header + Camarilla H3/H4/L3/L4 + Virgin CPR + Anti-Collision Labels) */}
-            <div className="min-h-[320px] lg:min-h-0 h-full flex flex-col min-w-0">
+            <div className="min-h-[420px] sm:min-h-[460px] lg:min-h-[540px] xl:min-h-[580px] flex-1 h-full flex flex-col min-w-0">
               <InteractiveChart
                 symbol={selectedSymbol}
+                onSelectSymbol={setSelectedSymbol}
+                markets={markets}
+                tradingMode={tradingMode}
+                sniperAdx={currentSignal?.adx14}
                 markPrice={liveMarkPrice}
                 timeframe={execTimeframe}
                 setTimeframe={setExecTimeframe}
@@ -994,6 +1979,7 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                   tp2: effectiveTp2,
                   tp3: effectiveTp3,
                 }}
+                stagedTradePreview={stagedChartTradePreview}
                 positions={positions}
                 onClosePosition={onClosePosition}
                 isExpandedPane={chartSplitMode === 'SINGLE'}
@@ -1001,14 +1987,19 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                   setChartSplitMode((prev) => (prev === 'SINGLE' ? 'SPLIT' : 'SINGLE'))
                 }
                 compactProDesk={true}
+                onOpenBacktest={onOpenBacktest}
               />
             </div>
 
             {/* Secondary Chart Pane (Shown in 2-Split Mode, independent timeframe switcher) */}
             {chartSplitMode === 'SPLIT' && (
-              <div className="min-h-[320px] lg:min-h-0 h-full flex flex-col min-w-0">
+              <div className="min-h-[420px] sm:min-h-[460px] lg:min-h-[540px] xl:min-h-[580px] flex-1 h-full flex flex-col min-w-0">
                 <InteractiveChart
                   symbol={selectedSymbol}
+                  onSelectSymbol={setSelectedSymbol}
+                  markets={markets}
+                  tradingMode={tradingMode}
+                  sniperAdx={currentSignal?.adx14}
                   markPrice={liveMarkPrice}
                   timeframe={macroTimeframe}
                   setTimeframe={setMacroTimeframe}
@@ -1035,6 +2026,7 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                     tp2: effectiveTp2,
                     tp3: effectiveTp3,
                   }}
+                  stagedTradePreview={stagedChartTradePreview}
                   positions={positions}
                   onClosePosition={onClosePosition}
                   isExpandedPane={false}
@@ -1053,356 +2045,405 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
             ZONE 2: RIGHT TABBED EXECUTION RAIL (~32% width -> col-span-12 lg:col-span-4)
             ------------------------------------------------------------------- */}
         <div
-          className={`col-span-12 lg:col-span-4 prodesk-rail rounded-xl flex flex-col min-h-0 min-w-0 max-w-full overflow-hidden ${
+          className={`col-span-12 lg:col-span-4 prodesk-rail bg-[#0E1626] border border-[#23324B] rounded-xl flex flex-col min-h-0 min-w-0 max-w-full overflow-hidden shadow-none ${
             mobileWorkspaceTab === 'SNIPER_MICRO' ||
+            mobileWorkspaceTab === 'LADDER' ||
+            mobileWorkspaceTab === 'GATES' ||
             mobileWorkspaceTab === 'OPTIONS_LAB' ||
             mobileWorkspaceTab === 'MANUAL_ORDER'
               ? 'flex'
               : 'hidden lg:flex'
           }`}
         >
-          {/* Top Segmented Switcher: [Sniper Cockpit] | [Options Lab] | [Manual Order] */}
-          <div className="p-1.5 bg-[#060B14]/95 border-b border-cyan-500/20 grid grid-cols-3 gap-1 shrink-0 min-w-0">
-            <button
-              type="button"
-              onClick={() => {
-                setRightRailTab('SNIPER_MICRO');
-                setMobileWorkspaceTab('SNIPER_MICRO');
-              }}
-              className={`py-1.5 px-2 rounded-lg text-[11px] font-extrabold tracking-wide inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
-                rightRailTab === 'SNIPER_MICRO'
-                  ? 'bg-gradient-to-r from-cyan-500/25 to-emerald-500/25 border border-cyan-400/60 text-cyan-200 shadow-[0_0_14px_rgba(34,211,238,0.25)]'
-                  : 'text-slate-400 hover:text-white hover:bg-slate-800/50 border border-transparent'
-              }`}
-            >
-              <Crosshair className="w-3.5 h-3.5 text-[#22D3EE] shrink-0" />
-              <span className="truncate">
-                {isEma921Mode ? 'Sniper $15 Target' : isCamarilla25Mode ? 'Sniper $25 Target' : 'Sniper $50 Target'}
-              </span>
-            </button>
+          {/* Top Segmented Switcher: [Sniper] | [Options] | [Manual] */}
+          <div
+            className={`p-2 bg-[#0E1626] shrink-0 min-w-0 ${
+              mobileWorkspaceTab === 'LADDER' || mobileWorkspaceTab === 'GATES' ? 'hidden lg:block' : 'block'
+            }`}
+          >
+            <div className="bg-[#0A101D] border border-[#23324B] rounded-lg p-1 grid grid-cols-3 gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setRightRailTab('SNIPER_MICRO');
+                  setMobileWorkspaceTab('SNIPER_MICRO');
+                }}
+                className={`min-h-[44px] lg:min-h-[34px] py-1.5 px-2 rounded-md text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shadow-none ${
+                  rightRailTab === 'SNIPER_MICRO'
+                    ? 'bg-[#1B283E] text-[#38BDF8] font-semibold border border-[#23324B]'
+                    : 'text-[#94A3B8] hover:text-[#E2E8F0] border border-transparent font-medium'
+                }`}
+                title={isEma921Mode ? 'Sniper ($15 Micro)' : isCamarilla25Mode ? 'Sniper ($25 Snapback)' : 'Sniper ($50 Swing)'}
+              >
+                <span className="whitespace-nowrap">Sniper</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setRightRailTab('OPTIONS_LAB');
-                setMobileWorkspaceTab('OPTIONS_LAB');
-              }}
-              className={`py-1.5 px-2 rounded-lg text-[11px] font-extrabold tracking-wide inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
-                rightRailTab === 'OPTIONS_LAB'
-                  ? 'bg-violet-500/25 border border-violet-400/60 text-violet-200 shadow-[0_0_14px_rgba(167,139,250,0.25)]'
-                  : 'text-slate-400 hover:text-white hover:bg-slate-800/50 border border-transparent'
-              }`}
-            >
-              <Layers className="w-3.5 h-3.5 text-[#A78BFA] shrink-0" />
-              <span className="truncate">Options Lab</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRightRailTab('OPTIONS_LAB');
+                  setMobileWorkspaceTab('OPTIONS_LAB');
+                }}
+                className={`min-h-[44px] lg:min-h-[34px] py-1.5 px-2 rounded-md text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shadow-none ${
+                  rightRailTab === 'OPTIONS_LAB'
+                    ? 'bg-[#1B283E] text-[#38BDF8] font-semibold border border-[#23324B]'
+                    : 'text-[#94A3B8] hover:text-[#E2E8F0] border border-transparent font-medium'
+                }`}
+              >
+                <span className="whitespace-nowrap">Options</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setRightRailTab('MANUAL_ORDER');
-                setMobileWorkspaceTab('MANUAL_ORDER');
-              }}
-              className={`py-1.5 px-2 rounded-lg text-[11px] font-extrabold tracking-wide inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
-                rightRailTab === 'MANUAL_ORDER'
-                  ? 'bg-emerald-500/25 border border-emerald-400/60 text-emerald-200 shadow-[0_0_14px_rgba(16,185,129,0.25)]'
-                  : 'text-slate-400 hover:text-white hover:bg-slate-800/50 border border-transparent'
-              }`}
-            >
-              <Sliders className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
-              <span className="truncate">Manual Order</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRightRailTab('MANUAL_ORDER');
+                  setMobileWorkspaceTab('MANUAL_ORDER');
+                }}
+                className={`min-h-[44px] lg:min-h-[34px] py-1.5 px-2 rounded-md text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shadow-none ${
+                  rightRailTab === 'MANUAL_ORDER'
+                    ? 'bg-[#1B283E] text-[#38BDF8] font-semibold border border-[#23324B]'
+                    : 'text-[#94A3B8] hover:text-[#E2E8F0] border border-transparent font-medium'
+                }`}
+              >
+                <span className="whitespace-nowrap">Manual</span>
+              </button>
+            </div>
           </div>
 
-          {/* Scrollable Right Rail Cockpit Container */}
-          <div className="flex-1 min-h-0 min-w-0 max-w-full overflow-y-auto overflow-x-hidden p-2.5 space-y-2.5">
-            {/* TAB 1: SNIPER COCKPIT (Execution Cockpit + 4-Stage Profit Ladder + Risk Gates) */}
-            {(rightRailTab === 'SNIPER_MICRO' || mobileWorkspaceTab === 'SNIPER_MICRO') &&
+          {/* Scrollable Right Rail Cockpit Container (Aligned to Chart Bottom Height) */}
+          <div className="flex-1 min-h-0 min-w-0 max-w-full overflow-y-auto overflow-x-hidden px-3 pb-3 space-y-2.5">
+            {/* TAB 1: SNIPER COCKPIT */}
+            {(rightRailTab === 'SNIPER_MICRO' ||
+              mobileWorkspaceTab === 'SNIPER_MICRO' ||
+              mobileWorkspaceTab === 'LADDER' ||
+              mobileWorkspaceTab === 'GATES') &&
               rightRailTab === 'SNIPER_MICRO' && (
                 <div className="space-y-2.5 min-w-0 max-w-full">
-                  {/* Execution Cockpit Card */}
-                  <div className="rounded-xl bg-[#060B14]/90 border border-cyan-500/25 p-3 space-y-2.5 min-w-0 max-w-full">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="w-2 h-2 rounded-full bg-[#22D3EE] animate-pulse shrink-0" />
-                        <span
-                          className="text-xs font-extrabold uppercase tracking-wider text-white truncate"
-                          title="Perpetuals Execution Control"
-                        >
-                          Perpetuals Execution Control
-                        </span>
-                      </div>
-                      <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-bold font-mono-numbers max-w-full truncate ${
-                          activeTrade
-                            ? getSideColorClasses(activeTradeSide || signalDirection).badge
-                            : currentSignal?.signal === 'LONG' || currentSignal?.signal === 'SHORT'
-                            ? getSideColorClasses(currentSignal.signal).badge
-                            : getSideColorClasses('NEUTRAL').badge
-                        }`}
-                      >
-                        {activeTrade
-                          ? `${tradingMode === 'LIVE' ? 'LIVE' : 'PAPER'} · ${
-                              activeTradeSide || signalDirection
-                            } ACTIVE`
-                          : tradingMode === 'LIVE'
-                          ? `${signalDirection} · ARMED`
-                          : currentSignal?.signal && currentSignal.signal !== 'WAIT'
-                          ? `${currentSignal.signal} READY`
-                          : 'STANDBY SCAN'}
-                      </span>
-                    </div>
+                  <div className={mobileWorkspaceTab === 'LADDER' || mobileWorkspaceTab === 'GATES' ? 'hidden lg:block' : 'block'}>
+                  {(() => {
+                    const pairFixedCts = getPairFixedContracts(canonicalSelectedPair);
+                    const displayedContracts = isFixedLotsActive ? pairFixedCts : activeLadderContracts;
+                    const coinQty = computePairCoinQty(displayedContracts, canonicalSelectedPair);
+                    const refPx = cockpitLimitEntryPrice > 0 ? cockpitLimitEntryPrice : liveMarkPrice;
+                    const notionalUsd = refPx * coinQty;
+                    const estMarginUsd = globalLeverage > 0 ? notionalUsd / globalLeverage : notionalUsd;
+                    const slDistUsd = exactCockpitOneR;
+                    const oneRRiskUsd = slDistUsd * coinQty;
+                    const feeRate = entryOrderType === 'maker_limit' ? 0.0002 : 0.0005;
+                    const estFeeUsd = notionalUsd * feeRate * 2 * 1.18;
+                    const targetDistance =
+                      effectiveEntry > 0 && effectiveTp3 > 0
+                        ? Math.abs(effectiveTp3 - effectiveEntry)
+                        : slDistUsd * 1.6;
+                    const rewardRiskRatio = slDistUsd > 0 ? Math.max(1.0, +(targetDistance / slDistUsd).toFixed(2)) : 1.6;
 
-                    {/* 3 Strategy Pills ($50 Target | $25 Target | $15 Target) + [Auto-Regime: ON / OFF] */}
-                    <div className="rounded-lg bg-slate-950/90 border border-slate-800/90 p-2 space-y-1.5">
-                      <div className="flex flex-wrap items-center justify-between gap-1">
-                        <div className="flex items-center gap-1 flex-wrap">
-                          <button
-                            type="button"
-                            onClick={() => handleSelectStrategyMode('UNIFIED_MTF_PULLBACK')}
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold border transition cursor-pointer ${
-                              isMtf50Mode
-                                ? 'bg-cyan-600 text-white border-cyan-400 shadow-[0_0_8px_rgba(6,182,212,0.35)]'
-                                : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
-                            }`}
-                            title="15m MTF Pullback — +$50.00 / +₹4,250 session goal, 15m EMA50 + VWAP Maker pullback, 10x Isolated"
-                          >
-                            $50 Target
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleSelectStrategyMode('CAMARILLA_SNAPBACK_25')}
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold border transition cursor-pointer ${
-                              isCamarilla25Mode
-                                ? 'bg-violet-600 text-white border-violet-400 shadow-[0_0_8px_rgba(139,92,246,0.35)]'
-                                : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
-                            }`}
-                            title="Camarilla Snapback — +$25.00 / +₹2,125 session goal, L3/L4/PDL & H3/H4/PDH/Virgin CPR fade with 5m RSI <= 32 / >= 68, 0.5x ATR SL, TP1 VWAP/EMA21, TP2 Pivot P, 15x Isolated"
-                          >
-                            $25 Target
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleSelectStrategyMode('EMA_9_21_MOMENTUM_5M')}
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold border transition cursor-pointer ${
-                              isEma921Mode
-                                ? 'bg-amber-600 text-white border-amber-400 shadow-[0_0_8px_rgba(245,158,11,0.35)]'
-                                : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
-                            }`}
-                            title="5m EMA 9/21 Cross — +$15.00 / +₹1,275 session goal, closed 5m EMA 9/21 cross + ADX >= 20 + 1.3x volume, 25x Isolated"
-                          >
-                            $15 Target
-                          </button>
+                    const quickPairs = [
+                      { code: 'BTC', symbol: 'BTCUSDT' },
+                      { code: 'ETH', symbol: 'ETHUSDT' },
+                      { code: 'SOL', symbol: 'SOLUSDT' },
+                      { code: 'XRP', symbol: 'XRPUSDT' },
+                    ];
+                    const isRiskOneActive = !isFixedLotsActive && Math.abs(effectiveMaxRiskPct - 1) < 0.05;
+                    const isRiskOneHalfActive = !isFixedLotsActive && Math.abs(effectiveMaxRiskPct - 1.5) < 0.05;
+                    const levPresets = [5, 10, 15, 20];
+
+                    return (
+                      <div className="space-y-2.5 min-w-0 max-w-full">
+                        {/* 1. Quick Pair Selector + MKT / LMT Toggle */}
+                        <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 min-w-0">
+                          <div className="inline-flex items-center gap-1 font-mono text-[11px]">
+                            {quickPairs.map((pair) => {
+                              const active = selectedPairSpec.baseAsset === pair.code;
+                              return (
+                                <button
+                                  key={pair.code}
+                                  type="button"
+                                  onClick={() => setSelectedSymbol(pair.symbol)}
+                                  className={`min-h-[42px] sm:min-h-0 px-2.5 sm:px-2 py-1 rounded border transition cursor-pointer ${
+                                    active
+                                      ? 'bg-[#1B283E] border-[#38BDF8]/40 text-[#38BDF8] font-semibold'
+                                      : 'bg-[#141E30] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0]'
+                                  }`}
+                                >
+                                  {pair.code}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div className="inline-flex items-center bg-[#0A101D] border border-[#23324B] rounded-md p-0.5 font-mono text-[10.5px] shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void setEntryOrderType('market_immediate')}
+                              className={`min-h-[40px] sm:min-h-0 px-2.5 sm:px-2 py-1 rounded transition cursor-pointer ${
+                                entryOrderType !== 'maker_limit'
+                                  ? 'bg-[#1B283E] text-[#E2E8F0] font-semibold'
+                                  : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+                              }`}
+                              title="Immediate Market Order"
+                            >
+                              MKT
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void setEntryOrderType('maker_limit')}
+                              className={`min-h-[40px] sm:min-h-0 px-2.5 sm:px-2 py-1 rounded transition cursor-pointer ${
+                                entryOrderType === 'maker_limit'
+                                  ? 'bg-[#1B283E] text-[#E2E8F0] font-semibold'
+                                  : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+                              }`}
+                              title="Maker Post-Only Limit Order"
+                            >
+                              LMT
+                            </button>
+                          </div>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={handleToggleAutoRegime}
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold border inline-flex items-center gap-1 transition cursor-pointer ${
-                            autoRegimeEnabled
-                              ? 'bg-emerald-950/90 border-emerald-500/80 text-emerald-300 shadow-[0_0_8px_rgba(16,185,129,0.25)]'
-                              : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
-                          }`}
-                          title="Automatic Market-Direction Router (Auto-selects $50 Target, $25 Target, or $15 Target on 5m close when no position is open)"
-                        >
-                          <Compass className={`w-2.5 h-2.5 ${autoRegimeEnabled ? 'text-emerald-400' : 'text-slate-400'}`} />
-                          <span>Auto-Regime: {autoRegimeEnabled ? 'ON' : 'OFF'}</span>
-                        </button>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-1.5 text-[9.5px] font-mono-numbers pt-0.5">
-                        <span
-                          className={`font-bold truncate ${
-                            autoRegimeEnabled
-                              ? isCamarilla25Mode
-                                ? 'text-violet-300'
-                                : isEma921Mode
-                                ? 'text-amber-300'
-                                : 'text-cyan-300'
-                              : 'text-slate-300'
-                          }`}
-                        >
-                          {autoRegimeEnabled
-                            ? (currentSignal?.autoRoutedBadge ||
-                                (isCamarilla25Mode
-                                  ? 'AUTO-ROUTED: $25 TARGET · RANGE/WIDE CPR'
-                                  : isEma921Mode
-                                  ? 'AUTO-ROUTED: $15 TARGET · NARROW CPR BREAKOUT'
-                                  : 'AUTO-ROUTED: $50 TARGET · STRONG TREND'))
-                            : `MANUAL: ${
-                                isCamarilla25Mode
-                                  ? '$25 Target · Camarilla Snapback'
-                                  : isEma921Mode
-                                  ? '$15 Target · 5m EMA 9/21 Cross'
-                                  : '$50 Target · 15m MTF Pullback'
-                              }`}
-                        </span>
-                        <span className={`shrink-0 tabular-nums ${isFixedLotsActive && !hasOpenSelectedLeg ? 'text-amber-300 font-bold' : 'text-emerald-300 font-semibold'}`}>
-                          {hasOpenSelectedLeg
-                            ? 'LOCKED MID-TRADE'
-                            : isFixedLotsActive
-                            ? `FIXED: ${syncedFixedContracts} cts (${computePairCoinQty(syncedFixedContracts, canonicalSelectedPair).toFixed(4).replace(/\.?0+$/, '')} ${selectedPairSpec.baseAsset})`
-                            : `AUTO RISK-MARGIN: ${terminalSizedPlan.effectiveContracts} cts (${terminalSizedPlan.coinQty} ${selectedPairSpec.baseAsset} · ${terminalSizedPlan.marginUtilPct.toFixed(0)}% Margin)`}
-                        </span>
-                      </div>
-
-                      {/* Compact 3-Bar AI Strategy Suitability Strip */}
-                      {(() => {
-                        const s50 = currentSignal?.strategySuitabilityScores?.mtf50Score ?? (!isEma921Mode && !isCamarilla25Mode ? 84 : 46);
-                        const s25 = currentSignal?.strategySuitabilityScores?.camarilla25Score ?? (isCamarilla25Mode ? 81 : 42);
-                        const s15 = currentSignal?.strategySuitabilityScores?.ema15Score ?? (isEma921Mode ? 82 : 61);
-                        return (
-                          <div className="pt-1 border-t border-slate-800/70 space-y-1 font-mono-numbers">
-                            <div className="flex items-center justify-between text-[9px]">
-                              <span className="text-slate-400 font-bold uppercase">AI Suitability:</span>
-                              <span className="text-slate-200 font-bold tabular-nums">
-                                $50 MTF: <strong className="text-cyan-300">{s50}%</strong> · $25 Cam: <strong className="text-violet-300">{s25}%</strong> · $15 EMA: <strong className="text-amber-300">{s15}%</strong>
+                        {/* 2. Smart Size + Quick Risk (1%R / 1.5%R) & Leverage Bar */}
+                        <div className="bg-[#141E30] border border-[#23324B] rounded-lg px-3 py-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 min-w-0">
+                          <div className="flex items-center gap-2 min-w-0 truncate">
+                            <span className="text-[11px] font-medium text-[#94A3B8] whitespace-nowrap">
+                              Smart Size
+                            </span>
+                            <span
+                              className="font-mono text-[11px] font-semibold text-[#38BDF8] tabular-nums truncate"
+                              title={`${displayedContracts} Contracts (${coinQty} ${selectedPairSpec.baseAsset}) · ${isFixedLotsActive ? 'Fixed Lots' : riskCapLabels.titlePrefix}`}
+                            >
+                              {coinQty} {selectedPairSpec.baseAsset}
+                            </span>
+                            {!isFixedLotsActive && (
+                              <span
+                                className={`text-[10px] font-mono tabular-nums whitespace-nowrap ${
+                                  riskCapLabels.isRecoveryRiskLocked
+                                    ? 'text-[#F59E0B]'
+                                    : 'text-[#94A3B8]'
+                                }`}
+                                title={dailyRiskCap.statusLabel}
+                              >
+                                ({riskCapLabels.shortBadge})
                               </span>
+                            )}
+                          </div>
+
+                          <div className="inline-flex items-center gap-1 font-mono text-[10.5px] shrink-0">
+                            <button
+                              type="button"
+                              disabled={dailyRiskCap.isRecoveryRiskLocked}
+                              onClick={() => {
+                                setCapitalAllocationMode('risk_margin');
+                                setMaxRiskPerTradePct(1);
+                              }}
+                              className={`min-h-[40px] sm:min-h-0 px-2.5 sm:px-2 py-1 sm:py-0.5 rounded border transition cursor-pointer disabled:opacity-50 ${
+                                isRiskOneActive
+                                  ? 'bg-[#1B283E] border-[#38BDF8]/50 text-[#38BDF8] font-semibold'
+                                  : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0]'
+                              }`}
+                              title="Risk 1.0% of Account Equity per Trade"
+                            >
+                              1%R
+                            </button>
+                            <button
+                              type="button"
+                              disabled={dailyRiskCap.isRecoveryRiskLocked}
+                              onClick={() => {
+                                setCapitalAllocationMode('risk_margin');
+                                setMaxRiskPerTradePct(1.5);
+                              }}
+                              className={`min-h-[40px] sm:min-h-0 px-2.5 sm:px-2 py-1 sm:py-0.5 rounded border transition cursor-pointer disabled:opacity-50 ${
+                                isRiskOneHalfActive
+                                  ? 'bg-[#1B283E] border-[#38BDF8]/50 text-[#38BDF8] font-semibold'
+                                  : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0]'
+                              }`}
+                              title="Risk 1.5% of Account Equity per Trade"
+                            >
+                              1.5%R
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const idx = levPresets.indexOf(globalLeverage);
+                                const next = levPresets[(idx + 1) % levPresets.length];
+                                setGlobalLeverage(next);
+                              }}
+                              className="min-h-[40px] sm:min-h-0 px-2.5 sm:px-2 py-1 sm:py-0.5 rounded border border-[#23324B] bg-[#0E1626] hover:bg-[#1B283E] text-[#E2E8F0] font-semibold transition cursor-pointer"
+                              title="Cycle Global Leverage (5x / 10x / 15x / 20x)"
+                            >
+                              {globalLeverage}x
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* 3. Est. Margin / 1R SL Risk / Fee Est. Summary Card */}
+                        <div className="bg-[#141E30] border border-[#23324B] rounded-lg px-3 py-2 grid grid-cols-3 gap-2 font-mono tabular-nums">
+                          <div className="min-w-0">
+                            <div className="text-[10px] font-sans text-[#94A3B8] whitespace-nowrap">
+                              Est. Margin
                             </div>
-                            <div className="grid grid-cols-3 gap-1">
-                              <div className="h-1 w-full rounded-full bg-slate-800 overflow-hidden">
-                                <div className="h-full bg-cyan-400" style={{ width: `${Math.min(100, Math.max(8, s50))}%` }} />
-                              </div>
-                              <div className="h-1 w-full rounded-full bg-slate-800 overflow-hidden">
-                                <div className="h-full bg-violet-400" style={{ width: `${Math.min(100, Math.max(8, s25))}%` }} />
-                              </div>
-                              <div className="h-1 w-full rounded-full bg-slate-800 overflow-hidden">
-                                <div className="h-full bg-amber-400" style={{ width: `${Math.min(100, Math.max(8, s15))}%` }} />
-                              </div>
+                            <div className="text-[12px] font-semibold text-[#E2E8F0] mt-0.5 truncate">
+                              ${estMarginUsd.toFixed(2)}
                             </div>
                           </div>
-                        );
-                      })()}
-                    </div>
+                          <div className="min-w-0">
+                            <div className="text-[10px] font-sans text-[#94A3B8] whitespace-nowrap">
+                              1R SL Risk
+                            </div>
+                            <div className="text-[12px] font-semibold text-[#F87171] mt-0.5 truncate">
+                              -${oneRRiskUsd.toFixed(2)}
+                            </div>
+                          </div>
+                          <div className="min-w-0 text-right">
+                            <div className="text-[10px] font-sans text-[#94A3B8] whitespace-nowrap">
+                              Fee Est.
+                            </div>
+                            <div className="text-[12px] font-semibold text-[#E2E8F0] mt-0.5 truncate">
+                              ${estFeeUsd.toFixed(2)}
+                            </div>
+                          </div>
+                        </div>
 
-                    {/* Asset & Direction Controls */}
-                    <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono-numbers">
-                      <div className="bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 py-1.5 flex items-center justify-between">
-                        <span className="text-slate-400">Pair</span>
-                        <select
-                          aria-label="Select Sniper Pair"
-                          value={selectedSymbol}
-                          onChange={(e) => setSelectedSymbol(e.target.value)}
-                          className="bg-transparent text-cyan-300 font-bold focus:outline-none cursor-pointer"
-                        >
-                          {['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT', 'AVAXUSDT', 'PAXGUSDT'].map((sym) => {
-                            const pairKey = normalizePairKey(sym);
-                            const armed = Boolean(autoPilotByPair[pairKey]);
-                            return (
-                              <option key={sym} value={sym} className="bg-[#060B14] text-white">
-                                {armed ? `● ${pairKey} [AUTO]` : pairKey}
-                              </option>
-                            );
-                          })}
-                        </select>
-                      </div>
+                        {/* 4. Entry & Initial Stop-Loss Cards */}
+                        <div className="grid grid-cols-2 gap-2 font-mono tabular-nums min-w-0">
+                          <div className="bg-[#141E30] border border-[#23324B] rounded-lg px-3 py-2.5 min-w-0">
+                            <div
+                              className="text-[10.5px] font-sans text-[#94A3B8] leading-tight whitespace-nowrap"
+                              title={`Entry (${entryOrderType === 'maker_limit' ? 'post_only' : 'market'})`}
+                            >
+                              Entry · {entryOrderType === 'maker_limit' ? 'Lmt' : 'Mkt'}
+                            </div>
+                            <div className="text-[15px] font-bold text-[#E2E8F0] mt-1 truncate">
+                              {effectiveEntry > 0 ? `$${formatPairPrice(effectiveEntry, canonicalSelectedPair)}` : '---'}
+                            </div>
+                          </div>
 
-                      <div className="bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 py-1.5 flex items-center justify-between">
-                        <span className="text-slate-400">Goal / Lev</span>
-                        <span className="text-emerald-300 font-bold">
-                          {isEma921Mode ? '+$15 · 25x' : isCamarilla25Mode ? '+$25 · 15x' : '+$50 · 10x'}
-                        </span>
-                      </div>
-                    </div>
+                          <div className="bg-[#141E30] border border-[#23324B] rounded-lg px-3 py-2.5 min-w-0">
+                            <div className="flex items-center justify-between gap-1 text-[10.5px] leading-tight">
+                              <span className="font-sans text-[#94A3B8] whitespace-nowrap">SL · 1.5x ATR</span>
+                              <span className="shrink-0 font-semibold text-[#F87171]">
+                                {rewardRiskRatio.toFixed(2)}R+
+                              </span>
+                            </div>
+                            <div className="text-[15px] font-bold text-[#E2E8F0] mt-1 truncate">
+                              {syncedDisplayStopLoss > 0
+                                ? `$${formatPairPrice(syncedDisplayStopLoss, canonicalSelectedPair)}`
+                                : '---'}
+                            </div>
+                          </div>
+                        </div>
 
-                    {/* Entry / Stop-Loss / TP1 Strip */}
-                    <div className="grid grid-cols-3 gap-1.5 text-[11px] font-mono-numbers">
-                      <div className="bg-slate-950/90 border border-slate-800/90 rounded-lg p-2">
-                        <div className="text-[9px] uppercase text-slate-400">Entry Price</div>
-                        <div className="text-xs font-bold text-white mt-0.5">
-                          {effectiveEntry > 0 ? `$${formatPairPrice(effectiveEntry, canonicalSelectedPair)}` : '---'}
-                        </div>
-                      </div>
-                      <div className="bg-rose-950/30 border border-rose-500/40 rounded-lg p-2">
-                        <div className="text-[9px] uppercase text-rose-300 truncate">
-                          {lockedLadderSlForSelected
-                            ? `LOCKED SL · ${globalRatchetStage}`
-                            : isCamarilla25Mode
-                            ? 'SL (0.5x ATR5m)'
-                            : isBtcSelected
-                            ? 'SL (>=0.85% + $50)'
-                            : 'SL (>=0.85%)'}
-                        </div>
-                        <div className="text-xs font-bold text-rose-300 mt-0.5">
-                          {syncedDisplayStopLoss > 0 ? `$${formatPairPrice(syncedDisplayStopLoss, canonicalSelectedPair)}` : '---'}
-                        </div>
-                      </div>
-                      <div className="bg-emerald-950/30 border border-emerald-500/40 rounded-lg p-2">
-                        <div className="text-[9px] uppercase text-emerald-300">
-                          TP1 (50% Target)
-                        </div>
-                        <div className="text-xs font-bold text-emerald-300 mt-0.5">
-                          {effectiveTp1 > 0 ? `$${formatPairPrice(effectiveTp1, canonicalSelectedPair)}` : '---'}
-                        </div>
-                      </div>
-                    </div>
+                        {/* 4b. Net Profit Objective ($15/$25/$50) + Independent FVG Target + Extended Runner */}
+                        <div className="bg-[#141E30] border border-[#23324B] rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-[#94A3B8] whitespace-nowrap">
+                              {isSmcFvgMode ? 'FVG Net Target' : 'Net Profit Target'}
+                            </span>
+                            <span className="font-mono font-bold text-[#10B981]">
+                              ${activeStrategyTargetUsd}
+                            </span>
+                          </div>
 
-                    {/* Primary Execution & Auto-Pilot Buttons */}
-                    <div className="grid grid-cols-2 gap-2 pt-0.5">
-                      {!isHydrated ? (
-                        <div className="h-9 px-3 rounded-lg text-[11px] font-extrabold uppercase tracking-wider inline-flex items-center justify-center gap-1.5 border border-slate-800 bg-slate-900/60 text-slate-400 animate-pulse select-none">
-                          <RefreshCw className="w-3.5 h-3.5 animate-spin text-cyan-400" />
-                          <span>SYNCING...</span>
+                          <div className="flex items-center gap-1.5">
+                            {isSmcFvgMode &&
+                              ([15, 25, 50] as const).map((preset) => (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  onClick={() => void setStrategyTargets({ fvgSweepUsd: preset })}
+                                  className={`px-2 py-0.5 rounded font-mono text-[10.5px] border transition cursor-pointer ${
+                                    Math.round(strategyTargets.fvgSweepUsd) === preset
+                                      ? 'bg-[#10B981]/15 border-[#10B981]/60 text-[#10B981] font-semibold'
+                                      : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0]'
+                                  }`}
+                                >
+                                  ${preset}
+                                </button>
+                              ))}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void setStrategyTargets({
+                                  extendedRunnerEnabled: !strategyTargets.extendedRunnerEnabled,
+                                })
+                              }
+                              title="When OFF (default), STEP 04 exits 100% at your exact Net Profit Target. When ON, holds 100% past target with locked floor."
+                              className={`px-2 py-0.5 rounded font-mono text-[10px] border transition cursor-pointer ${
+                                strategyTargets.extendedRunnerEnabled
+                                  ? 'bg-[#38BDF8]/15 border-[#38BDF8]/60 text-[#38BDF8] font-semibold'
+                                  : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0]'
+                              }`}
+                            >
+                              RUNNER: {strategyTargets.extendedRunnerEnabled ? 'ON' : 'OFF'}
+                            </button>
+                          </div>
                         </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void toggleAutoPilotForPair(selectedSymbol, !isAutoPilotArmed);
-                          }}
-                          className={`h-9 px-3 rounded-lg text-[11px] font-extrabold uppercase tracking-wider inline-flex items-center justify-center gap-1.5 border transition cursor-pointer ${
-                            isAutoPilotArmed
-                              ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200 shadow-[0_0_14px_rgba(16,185,129,0.3)]'
-                              : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
-                          }`}
-                          title={`Toggle independent 24/7 Auto-Pilot for ${canonicalSelectedPair} only`}
-                        >
-                          <Zap className="w-3.5 h-3.5 text-[#22D3EE]" />
-                          <span>{isAutoPilotArmed ? `ARMED · ${canonicalSelectedPair}` : `ARM AUTO (${canonicalSelectedPair})`}</span>
-                        </button>
-                      )}
 
-                      {activeTrade ? (
-                        <button
-                          type="button"
-                          onClick={() => sniperEngine?.closeActiveTrade?.('Manual Pro-Desk Close')}
-                          className="h-9 px-3 rounded-lg text-[11px] font-extrabold uppercase tracking-wider inline-flex items-center justify-center gap-1.5 bg-rose-500/25 hover:bg-rose-500/35 border border-rose-400 text-rose-200 transition cursor-pointer"
-                        >
-                          <XCircle className="w-3.5 h-3.5" />
-                          <span>Close Sniper</span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={Boolean(sniperEngine?.isExecuting)}
-                          onClick={() => sniperEngine?.executeSniperTrade?.()}
-                          className={`h-9 px-3 rounded-lg text-[11px] font-extrabold uppercase tracking-wider inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${getSideColorClasses(signalDirection).solidButton}`}
-                        >
-                          <Crosshair className="w-3.5 h-3.5" />
-                          <span>
-                            {sniperEngine?.isExecuting
-                              ? 'Routing...'
-                              : `Fire ${isEma921Mode ? '$15' : isCamarilla25Mode ? '$25' : '$50'} ${signalDirection}`}
-                          </span>
-                        </button>
-                      )}
-                    </div>
-                    {isAutoPilotArmed && sniperEngine?.autoPilotSubStatus && (
-                      <div
-                        className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold border text-center tracking-wide ${
-                          sniperEngine.autoPilotSubStatus === 'ARMED · MANAGING OPEN LEG'
-                            ? 'bg-cyan-950/70 border-cyan-500/50 text-cyan-300'
-                            : sniperEngine.autoPilotSubStatus === 'ARMED · WAITING FOR GATE 7/7'
-                            ? 'bg-amber-950/60 border-amber-500/50 text-amber-300'
-                            : 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
-                        }`}
-                      >
-                        {sniperEngine.autoPilotSubStatus}
+                        {/* 5. Daily Risk Lockout Guard + High-Contrast Buy / Long & Sell / Short Action Buttons */}
+                        <div className="space-y-2 pt-0.5">
+                          <DailyLockoutGuardBar
+                            lockout={dailyRiskLockout}
+                            overrideActive={lockoutOverrideActive}
+                            onToggleOverride={() => setLockoutOverrideActive((prev) => !prev)}
+                          />
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              disabled={Boolean(isManualOrderSubmitting || sniperEngine?.isExecuting || isOrderEntryLocked)}
+                              onMouseEnter={() => setStagedPreviewSide('LONG')}
+                              onMouseLeave={() => setStagedPreviewSide(null)}
+                              onFocus={() => setStagedPreviewSide('LONG')}
+                              onBlur={() => setStagedPreviewSide(null)}
+                              onClick={() => void handleManualDirectionalOrder('LONG')}
+                              className="h-11 md:h-10 px-3 rounded-lg bg-[#10B981] hover:bg-[#34D399] disabled:opacity-50 disabled:cursor-not-allowed text-[#022C22] font-semibold border-0 shadow-none text-xs inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-[0.99]"
+                            >
+                              <TrendingUp className="w-4 h-4 shrink-0" />
+                              <span className="whitespace-nowrap">
+                                {isOrderEntryLocked
+                                  ? 'Locked'
+                                  : isManualOrderSubmitting === 'LONG'
+                                  ? 'Routing...'
+                                  : 'Buy / Long'}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={Boolean(isManualOrderSubmitting || sniperEngine?.isExecuting || isOrderEntryLocked)}
+                              onMouseEnter={() => setStagedPreviewSide('SHORT')}
+                              onMouseLeave={() => setStagedPreviewSide(null)}
+                              onFocus={() => setStagedPreviewSide('SHORT')}
+                              onBlur={() => setStagedPreviewSide(null)}
+                              onClick={() => void handleManualDirectionalOrder('SHORT')}
+                              className="h-11 md:h-10 px-3 rounded-lg bg-[#F87171] hover:bg-[#FCA5A5] disabled:opacity-50 disabled:cursor-not-allowed text-[#1C1C1C] font-semibold border-0 shadow-none text-xs inline-flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-[0.99]"
+                            >
+                              <TrendingDown className="w-4 h-4 shrink-0" />
+                              <span className="whitespace-nowrap">
+                                {isOrderEntryLocked
+                                  ? 'Locked'
+                                  : isManualOrderSubmitting === 'SHORT'
+                                  ? 'Routing...'
+                                  : 'Sell / Short'}
+                              </span>
+                            </button>
+                          </div>
+
+                          {activeTrade && (
+                            <button
+                              type="button"
+                              onClick={() => sniperEngine?.closeActiveTrade?.('Manual Pro-Desk Close')}
+                              className="w-full h-11 md:h-8 px-3 rounded-lg text-[11px] font-semibold uppercase tracking-wider inline-flex items-center justify-center gap-1.5 bg-[#141E30] hover:bg-[#1B283E] border border-[#F87171]/50 text-[#F87171] shadow-none transition cursor-pointer"
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                              <span>Close Active Position ({canonicalSelectedPair})</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    )}
+                    );
+                  })()}
                   </div>
 
-                  {/* 4-Stage Profit Ladder */}
+                  {/* Profit Ladder */}
+                  <div className={mobileWorkspaceTab === 'GATES' ? 'hidden lg:block' : 'block'}>
                   <ProfitLadder
                     side={
                       activeTrade
@@ -1415,22 +2456,21 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                         ? 'SHORT'
                         : 'LONG'
                     }
-                    entryPrice={effectiveEntry}
+                    limitEntryPrice={cockpitLimitEntryPrice}
+                    initialStopLoss={cockpitInitialStopLossPrice}
+                    stopLossPrice={cockpitStopLossPrice}
+                    entryPrice={cockpitLimitEntryPrice}
                     markPrice={liveMarkPrice}
-                    stopLoss={activeTrade?.initialStopLoss || effectiveStopLoss}
-                    activeStopLoss={syncedDisplayStopLoss}
+                    stopLoss={cockpitInitialStopLossPrice}
+                    activeStopLoss={activeTrade?.currentStopLoss || cockpitStopLossPrice}
                     size={
                       activeTrade?.lotSize ||
                       computePairCoinQty(activeLadderContracts, canonicalSelectedPair)
                     }
                     contracts={activeLadderContracts}
-                    strategyType={
-                      isEma921Mode
-                        ? 'PERP_MICRO_15'
-                        : isCamarilla25Mode
-                        ? 'PERP_CAMARILLA_25'
-                        : 'PERP_STANDARD_50'
-                    }
+                    strategyType={activeLadderStrategyType}
+                    strategyTargetUsd={activeStrategyTargetUsd}
+                    extendedRunnerEnabled={Boolean(strategyTargets?.extendedRunnerEnabled)}
                     symbol={canonicalSelectedPair}
                     activePositionSymbol={activeTrade?.symbol || matchedOpenPerpForSelected?.symbol}
                     isTradeActive={hasOpenSelectedLeg}
@@ -1448,110 +2488,217 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                     atr5m={currentSignal?.camarilla?.atr5m}
                     earlyBeArmed={Boolean(activeTrade?.earlyBeArmed || activeTrade?.beArmed)}
                     compact
+                    collapsibleSteps={mobileWorkspaceTab !== 'LADDER'}
+                    defaultStepsExpanded={false}
                   />
+                  </div>
 
-                  {/* Institutional 7-Gate Risk & Anti-Chase Verification Matrix */}
-                  <div className="rounded-xl bg-[#060B14]/90 border border-slate-800/90 p-3 space-y-2 min-w-0 max-w-full">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
-                      <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-200 inline-flex items-center gap-1.5 min-w-0 truncate">
-                        <ShieldCheck className="w-3.5 h-3.5 text-[#22D3EE] shrink-0" />
-                        <span className="truncate" title="Risk Gates & Anti-Chase Guard">
+                  {/* RISK GATES & ANTI-CHASE GUARD (Dark-Glass Institutional Panel) */}
+                  <div className={`bg-[#141E30] border border-[#23324B] rounded-xl shadow-none p-3 space-y-2 min-w-0 max-w-full trading-card ${mobileWorkspaceTab === 'LADDER' ? 'hidden lg:block' : 'block'}`}>
+                    {/* 1. Header & Active Strategy Badge + Live Status Pill + Compact/Detailed Toggle */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <ShieldCheck className="w-4 h-4 text-[#38BDF8] shrink-0" />
+                        <span
+                          className="text-[11px] font-bold uppercase tracking-wider text-slate-100 truncate"
+                          title="Risk Gates & Anti-Chase Guard"
+                        >
                           Risk Gates &amp; Anti-Chase Guard
                         </span>
-                      </span>
-                      <span className="text-[10px] font-mono-numbers text-cyan-300 font-bold shrink-0">
-                        {riskGates.filter((g) => g.passed).length}/{riskGates.length} PASSED
-                      </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <span
+                          className="px-2 py-0.5 rounded-md border border-[#23324B] bg-[#0E1626] text-[10px] font-mono font-bold text-[#38BDF8] whitespace-nowrap"
+                          title={activeStrategyContext.contextTitle}
+                        >
+                          {unifiedGatesRes.strategyBadge}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-md border text-[10px] font-mono font-semibold tabular-nums whitespace-nowrap ${
+                            unifiedGatesRes.overallStatus === 'PASSED'
+                              ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                              : unifiedGatesRes.overallStatus === 'BLOCKED'
+                              ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                              : 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                          }`}
+                          title={unifiedGatesRes.statusBannerLabel}
+                        >
+                          {riskGatesPassedCount}/{requiredRiskGatesCount} {signalDirection}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRiskGatesViewMode((prev) => (prev === 'COMPACT' ? 'DETAILED' : 'COMPACT'))
+                          }
+                          className="px-2 py-0.5 rounded-md bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-[10px] font-mono text-slate-300 transition cursor-pointer whitespace-nowrap"
+                          title="Switch between single-row Compact view and Detailed gate breakdown"
+                        >
+                          {riskGatesViewMode === 'COMPACT' ? 'Compact' : 'Detailed'}
+                        </button>
+                      </div>
                     </div>
 
+                    {/* Horizontal Gate Progress Bar */}
                     {(() => {
-                      if (!autoRegimeEnabled) return null;
-                      const liveAdxVal = Number(
-                        serverGateEvaluation?.adx15m ?? currentSignal?.riskChecks?.adx15m ?? 0
-                      );
-                      if (!Number.isFinite(liveAdxVal) || liveAdxVal <= 0 || liveAdxVal >= 20) return null;
-                      const spotRef = liveMarkPrice > 0 ? liveMarkPrice : effectiveEntry;
-                      if (!Number.isFinite(spotRef) || spotRef <= 0) return null;
-                      const rec = computeRangeThetaOptionsRecommendation({
-                        activePair: canonicalSelectedPair,
-                        adx14: liveAdxVal,
-                        walletEquityUsd: terminalTotalEquityUsd,
-                        spotPrice: spotRef,
-                        vwap: Number(currentSignal?.vwap || 0) || undefined,
-                        centralPivot: Number(currentSignal?.camarilla?.pivot || 0) || undefined,
-                        camarillaH3: Number(currentSignal?.camarilla?.h3 || 0) || undefined,
-                        camarillaL3: Number(currentSignal?.camarilla?.l3 || 0) || undefined,
-                      });
-                      if (!rec) return null;
+                      const visibleRiskGates = riskGates;
                       return (
-                        <div className="rounded-lg bg-amber-950/35 border border-amber-500/45 px-2.5 py-2 space-y-1.5">
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="text-[10.5px] font-mono text-amber-100 leading-snug">
-                              <span className="inline-block mr-1.5 px-1.5 py-0.2 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 font-bold text-[9.5px] uppercase">
-                                Low ADX Chop · Theta Harvest
-                              </span>
-                              {rec.bannerText}
-                            </div>
+                        <>
+                          <div
+                            className={`grid gap-1 h-1.5 ${
+                              visibleRiskGates.length === 3
+                                ? 'grid-cols-3'
+                                : visibleRiskGates.length === 4
+                                ? 'grid-cols-4'
+                                : 'grid-cols-7'
+                            }`}
+                            aria-label={`${visibleRiskGates.length}-gate readiness progress`}
+                          >
+                            {visibleRiskGates.map((gate) => (
+                              <div
+                                key={`seg-${gate.id}`}
+                                title={`${gate.index} ${gate.label}: ${gate.readout}`}
+                                className={`h-full rounded-full transition-colors duration-300 ${
+                                  gate.status === 'PASSED'
+                                    ? 'bg-[#10B981]'
+                                    : gate.status === 'BLOCKED'
+                                    ? 'bg-[#F87171]'
+                                    : 'bg-[#F59E0B]/60'
+                                }`}
+                              />
+                            ))}
                           </div>
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <span className="text-[9.5px] font-mono text-slate-300">
-                              {rec.dteLabel} ({rec.expiryDdMmYy}) · {rec.recommendedLots} lot{rec.recommendedLots > 1 ? 's' : ''} · {rec.strategyName === 'Short Straddle' ? '0.50 Δ Roll Armed' : 'Defined-Risk Wings'}
+
+                          {/* Structured Active Gate Checklist Rows */}
+                          <div className="divide-y divide-[#23324B] min-w-0">
+                            {visibleRiskGates.map((gate) => (
+                              <div key={gate.id} className="py-1.5 first:pt-0.5 last:pb-0.5 min-w-0">
+                                <div className="flex items-center justify-between gap-2 min-w-0">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="font-mono text-[10px] text-slate-500 tabular-nums shrink-0">
+                                      {gate.index} ·
+                                    </span>
+                                    {gate.status === 'PASSED' ? (
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+                                    ) : gate.status === 'BLOCKED' ? (
+                                      <XCircle className="w-3.5 h-3.5 text-[#F87171] shrink-0" />
+                                    ) : (
+                                      <Clock className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+                                    )}
+                                    <span
+                                      className="text-[11px] font-medium text-slate-200 truncate"
+                                      title={`${gate.index} · ${gate.label}`}
+                                    >
+                                      {gate.label}
+                                    </span>
+                                  </div>
+
+                                  <span
+                                    className={`font-mono text-[10px] tabular-nums px-1.5 py-0.5 rounded border shrink-0 max-w-[58%] sm:max-w-[64%] truncate ${
+                                      gate.status === 'PASSED'
+                                        ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                                        : gate.status === 'BLOCKED'
+                                        ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                                        : 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                                    }`}
+                                    title={gate.detail}
+                                  >
+                                    {gate.readout}
+                                  </span>
+                                </div>
+
+                                {(gate as any).pullbackTargetText && (
+                                  <div className="pl-7 pt-0.5 pb-0.5 text-[10px] font-mono tabular-nums">
+                                    <span className={gate.status === 'PASSED' ? 'text-[#10B981] font-semibold' : 'text-[#F59E0B] font-semibold'}>
+                                      {(gate as any).pullbackTargetText}
+                                    </span>
+                                  </div>
+                                )}
+
+                                {riskGatesViewMode === 'DETAILED' && (
+                                  <div className="pl-7 pt-1 text-[10px] font-mono text-slate-400 leading-snug">
+                                    {gate.detail}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+
+                          <div
+                            className={`pt-1.5 border-t border-[#23324B] flex items-center justify-between gap-2 text-[10px] font-mono ${
+                              unifiedGatesRes.overallStatus === 'PASSED'
+                                ? 'text-[#10B981]'
+                                : unifiedGatesRes.overallStatus === 'BLOCKED'
+                                ? 'text-[#F87171]'
+                                : 'text-[#F59E0B]'
+                            }`}
+                          >
+                            <span
+                              className="truncate min-w-0"
+                              title={unifiedGatesRes.blockReason || unifiedGatesRes.statusBannerLabel}
+                            >
+                              {unifiedGatesRes.statusBannerLabel}
                             </span>
                             <button
                               type="button"
                               onClick={() => {
-                                setRightRailTab('OPTIONS_LAB');
-                                routeToOptionsLab(rec);
+                                setBottomDrawerTab('SNIPER_AUDIT_LOG');
+                                setAuditLogFilter('BLOCKS_ALERTS');
+                                setAuditPairScope('ACTIVE_PAIR');
+                                setIsDrawerCollapsed(false);
                               }}
-                              className="px-2 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-[10px] inline-flex items-center gap-1 transition cursor-pointer shrink-0"
+                              className="shrink-0 text-[10px] font-sans font-medium text-[#38BDF8] hover:text-[#7DD3FC] transition cursor-pointer whitespace-nowrap"
+                              title={`Inspect ${canonicalSelectedPair} blocks & execution events in Audit Log`}
                             >
-                              <Zap className="w-3 h-3" />
-                              <span>Route to Options Lab</span>
+                              Audit Log →
                             </button>
                           </div>
-                        </div>
+
+                          {activePairDiagnostic && (
+                            <div className="pt-1.5 border-t border-[#23324B]/70 text-[10px] font-mono leading-snug space-y-0.5">
+                              <div className="flex items-center justify-between gap-2 text-slate-400">
+                                <span className="truncate">
+                                  <strong className="text-slate-200">{canonicalSelectedPair} Engine:</strong>{' '}
+                                  <span
+                                    className={
+                                      activePairDiagnostic.state === 'EXECUTING' || activePairDiagnostic.state === 'READY'
+                                        ? 'text-[#10B981]'
+                                        : activePairDiagnostic.state === 'MANAGING'
+                                        ? 'text-[#38BDF8]'
+                                        : activePairDiagnostic.state === 'SKIPPED'
+                                        ? 'text-[#F87171]'
+                                        : 'text-[#F59E0B]'
+                                    }
+                                  >
+                                    {activePairDiagnostic.primaryBlocker || activePairDiagnostic.label}
+                                  </span>
+                                </span>
+                                {activePairDiagnostic.nextCandleCloseUtc && (
+                                  <span className="shrink-0 tabular-nums text-slate-500">
+                                    5M Close {activePairDiagnostic.nextCandleCloseUtc}
+                                  </span>
+                                )}
+                              </div>
+                              {activePairDiagnostic.reason && (
+                                <div
+                                  className="text-slate-400 truncate"
+                                  title={activePairDiagnostic.reason}
+                                >
+                                  {activePairDiagnostic.reason}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </>
                       );
                     })()}
-
-                    <div className="space-y-1.5 min-w-0">
-                      {riskGates.map((gate) => (
-                        <div
-                          key={gate.id}
-                          className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2 text-[11px] font-mono-numbers min-w-0 ${
-                            gate.passed
-                              ? 'bg-emerald-950/25 border-emerald-500/30 text-emerald-200'
-                              : 'bg-rose-950/30 border-rose-500/40 text-rose-200'
-                          }`}
-                        >
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            {gate.passed ? (
-                              <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
-                            ) : (
-                              <AlertTriangle className="w-3.5 h-3.5 text-[#F43F5E] shrink-0" />
-                            )}
-                            <span
-                              className="truncate font-sans font-semibold text-slate-200"
-                              title={gate.label}
-                            >
-                              {gate.label}
-                            </span>
-                          </div>
-                          <span
-                            className="text-[10px] shrink-0 max-w-[46%] truncate font-bold"
-                            title={gate.detail}
-                          >
-                            {gate.detail}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
                   </div>
                 </div>
               )}
 
-            {/* TAB 2: OPTIONS LAB (Multi-Leg Matrix + Payoff) */}
+            {/* TAB 2: OPTIONS (Compact 3-panel right rail view) */}
             {rightRailTab === 'OPTIONS_LAB' && (
-              <div className="min-w-0">
+              <div className="min-w-0 max-w-full overflow-x-hidden">
                 <OptionsStrategyEngine
                   markets={markets}
                   tradingMode={tradingMode}
@@ -1568,6 +2715,7 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                   sniperSignal={currentSignal}
                   correlatedSignal={correlatedSignal}
                   onPlaySound={onPlaySound}
+                  sidebarCompact
                 />
               </div>
             )}
@@ -1604,12 +2752,14 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
           (h-[240px] collapsible on Desktop, accessible on Mobile)
           ===================================================================== */}
       <div
-        className={`prodesk-drawer rounded-xl flex flex-col shrink-0 transition-all duration-200 overflow-hidden min-w-0 max-w-full ${
-          isDrawerCollapsed ? 'h-auto min-h-10' : 'h-[260px] lg:h-[240px]'
-        } ${mobileWorkspaceTab === 'POSITIONS_DRAWER' ? 'flex h-[420px]' : 'flex'}`}
+        className={`prodesk-drawer bg-[#060B14] border border-[#23324B] rounded-xl flex flex-col shrink-0 transition-all duration-200 overflow-hidden min-w-0 max-w-full trading-card shadow-none ${
+          isDrawerCollapsed
+            ? 'h-auto min-h-10'
+            : 'h-auto max-h-[540px] md:h-[225px] md:max-h-none lg:h-[196px]'
+        } ${mobileWorkspaceTab === 'POSITIONS_DRAWER' ? 'flex max-h-[600px]' : 'flex'}`}
       >
         {/* Docked Bottom Drawer Header Bar */}
-        <div className="min-h-10 h-auto py-1.5 px-3 border-b border-cyan-500/20 flex flex-wrap items-center justify-between gap-1.5 shrink-0 min-w-0 max-w-full bg-[#060B14]/95">
+        <div className="min-h-10 h-auto py-1.5 px-3 border-b border-[#23324B] flex flex-wrap items-center justify-between gap-1.5 shrink-0 min-w-0 max-w-full bg-[#0E1626]">
           {/* Left: 4 Telemetry Drawer Tabs */}
           <div className="flex flex-wrap items-center gap-1 min-w-0">
             <button
@@ -1618,16 +2768,35 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                 setBottomDrawerTab('LIVE_POSITIONS');
                 setIsDrawerCollapsed(false);
               }}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shadow-none ${
                 bottomDrawerTab === 'LIVE_POSITIONS' && !isDrawerCollapsed
-                  ? 'bg-cyan-500/20 border border-cyan-400/60 text-cyan-200'
+                  ? 'bg-[#1B283E] text-[#38BDF8] border border-[#23324B]'
                   : 'text-slate-400 hover:text-white border border-transparent'
               }`}
             >
-              <Activity className="w-3.5 h-3.5 text-[#22D3EE]" />
+              <Activity className="w-3.5 h-3.5 text-[#38BDF8]" />
               <span>Live Positions &amp; Legs</span>
-              <span className="px-1.5 py-0.2 rounded-full bg-slate-900 border border-slate-700 text-[10px] font-mono-numbers text-cyan-300">
+              <span className="px-1.5 py-0.2 rounded-full bg-[#141E30] border border-[#23324B] text-[10px] font-mono-numbers text-[#38BDF8]">
                 {positions.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setBottomDrawerTab('EXECUTION_INTEGRITY');
+                setIsDrawerCollapsed(false);
+              }}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shadow-none ${
+                bottomDrawerTab === 'EXECUTION_INTEGRITY' && !isDrawerCollapsed
+                  ? 'bg-[#1B283E] text-[#38BDF8] border border-[#23324B]'
+                  : 'text-slate-400 hover:text-white border border-transparent'
+              }`}
+            >
+              <Cpu className="w-3.5 h-3.5 text-[#38BDF8]" />
+              <span>Execution Integrity</span>
+              <span className={`px-1.5 py-0.2 rounded-full text-[9.5px] font-mono-numbers font-bold uppercase ${marketDataReport.badgeClass}`}>
+                {marketDataReport.status}
               </span>
             </button>
 
@@ -1637,15 +2806,15 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                 setBottomDrawerTab('SNIPER_AUDIT_LOG');
                 setIsDrawerCollapsed(false);
               }}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shadow-none ${
                 bottomDrawerTab === 'SNIPER_AUDIT_LOG' && !isDrawerCollapsed
-                  ? 'bg-cyan-500/20 border border-cyan-400/60 text-cyan-200'
+                  ? 'bg-[#1B283E] text-[#38BDF8] border border-[#23324B]'
                   : 'text-slate-400 hover:text-white border border-transparent'
               }`}
             >
               <Terminal className="w-3.5 h-3.5 text-[#10B981]" />
               <span>Sniper Audit Log</span>
-              <span className="px-1.5 py-0.2 rounded-full bg-slate-900 border border-slate-700 text-[10px] font-mono-numbers text-slate-300">
+              <span className="px-1.5 py-0.2 rounded-full bg-[#141E30] border border-[#23324B] text-[10px] font-mono-numbers text-slate-300">
                 {tradeLogs.length}
               </span>
             </button>
@@ -1657,15 +2826,15 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                 setIsDrawerCollapsed(false);
                 void loadDeltaTradeHistory();
               }}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shadow-none ${
                 bottomDrawerTab === 'TRADE_HISTORY' && !isDrawerCollapsed
-                  ? 'bg-cyan-500/20 border border-cyan-400/60 text-cyan-200'
+                  ? 'bg-[#1B283E] text-[#38BDF8] border border-[#23324B]'
                   : 'text-slate-400 hover:text-white border border-transparent'
               }`}
             >
-              <History className="w-3.5 h-3.5 text-cyan-400" />
+              <History className="w-3.5 h-3.5 text-[#38BDF8]" />
               <span>Trade History</span>
-              <span className="px-1.5 py-0.2 rounded-full bg-slate-900 border border-slate-700 text-[10px] font-mono-numbers text-slate-300">
+              <span className="px-1.5 py-0.2 rounded-full bg-[#141E30] border border-[#23324B] text-[10px] font-mono-numbers text-slate-300">
                 {mergedTradeHistory.length}
               </span>
             </button>
@@ -1687,7 +2856,7 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
               type="button"
               disabled={positions.length === 0}
               onClick={onCloseAllPositions}
-              className="btn-delta-sm btn-danger uppercase tracking-wider font-extrabold"
+              className="px-2.5 py-1 rounded-lg bg-[#141E30] hover:bg-[#1B283E] disabled:opacity-50 border border-[#F87171]/50 text-[#F87171] text-[10.5px] inline-flex items-center gap-1.5 uppercase tracking-wider font-extrabold cursor-pointer shadow-none transition"
               title="Market Close All Open Positions on Delta Exchange India"
             >
               <ShieldAlert className="w-3 h-3" />
@@ -1697,7 +2866,7 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
             <button
               type="button"
               onClick={() => setIsDrawerCollapsed((prev) => !prev)}
-              className="p-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 cursor-pointer"
+              className="p-1 rounded-lg bg-[#141E30] hover:bg-[#1B283E] border border-[#23324B] text-slate-300 cursor-pointer shadow-none"
               title={isDrawerCollapsed ? 'Expand Telemetry Drawer' : 'Collapse Telemetry Drawer'}
             >
               {isDrawerCollapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
@@ -1707,7 +2876,7 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
 
         {/* Docked Bottom Drawer Body */}
         {!isDrawerCollapsed && (
-          <div className="flex-1 min-h-0 overflow-y-auto p-2.5">
+          <div className="flex-1 min-h-0 overflow-y-auto p-2.5 bg-[#060B14]">
             {/* 1. LIVE POSITIONS & LEGS TAB */}
             {bottomDrawerTab === 'LIVE_POSITIONS' && (
               <div className="h-full">
@@ -1721,183 +2890,688 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                     </div>
                   </div>
                 ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-[11px] font-mono-numbers">
-                      <thead>
-                        <tr className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
-                          <th className="py-1.5 px-2">Contract</th>
-                          <th className="py-1.5 px-2">Side / Lev</th>
-                          <th className="py-1.5 px-2">Size</th>
-                          <th className="py-1.5 px-2">Entry</th>
-                          <th className="py-1.5 px-2">Live Mark</th>
-                          <th className="py-1.5 px-2">SL / TP</th>
-                          <th className="py-1.5 px-2">Synced UPNL (INR / USD)</th>
-                          <th className="py-1.5 px-2 text-right">Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/60">
-                        {positions.map((pos) => {
-                          const pnlUsd = Number(pos.unrealisedPnl ?? pos.unrealized_pnl ?? 0) || 0;
-                          const rowPnlDual = deriveDualCurrencyPnl(pnlUsd, liveUsdInrRate || 85);
-                          const confirmedRowSl = getConfirmedStopLossForSymbol(pos.rawSymbol || pos.symbol);
-                          const exchangeRowSl = Number(pos.exchangeStopLoss || 0);
-                          const displayRowSl =
-                            confirmedRowSl && confirmedRowSl > 0
-                              ? confirmedRowSl
-                              : Number.isFinite(exchangeRowSl) && exchangeRowSl > 0
-                              ? exchangeRowSl
-                              : Number(pos.stopLoss || 0) > 0
-                              ? Number(pos.stopLoss)
-                              : null;
-                          const rowSymUp = String(pos.rawSymbol || pos.symbol || '').toUpperCase();
-                          const isRowOption = rowSymUp.startsWith('C-') || rowSymUp.startsWith('P-');
-                          const rowContracts =
-                            Number(pos.contracts) > 0
-                              ? Math.round(Number(pos.contracts))
-                              : Math.max(1, Math.round(Math.abs(Number(pos.size || 0)) / 0.001));
-                          const rowStrategyLevels = !isRowOption
-                            ? computeStrategyTargetLadderLevels({
-                                side: pos.side === 'SHORT' ? 'SHORT' : 'LONG',
-                                entryPrice: Number(pos.entryPrice || 0),
-                                contracts: rowContracts,
-                                symbol: normalizePairKey(rowSymUp),
-                                stopLoss: displayRowSl ?? undefined,
-                                strategyType: activeLadderStrategyType,
-                                usdInrRate: liveUsdInrRate,
-                              })
-                            : null;
-                          const displayRowTp = !isRowOption && rowStrategyLevels
-                            ? rowStrategyLevels.tp3
-                            : Number(pos.takeProfit || 0) > 0
-                            ? Number(pos.takeProfit)
-                            : null;
+                  <>
+                    {/* MOBILE (< 768px) STACKED POSITION CARDS — Grouped Options Strategies + Perpetuals */}
+                    <div className="md:hidden space-y-2 min-w-0 max-w-full">
+                      {displayPositionItems.map((item) => {
+                        if (item.kind === 'OPTION_GROUP') {
+                          const isExpanded = Boolean(expandedStrategyGroups[`mob-open-${item.groupKey}`]);
+                          const groupPnlDual = deriveDualCurrencyPnl(item.totalUpnlUsd, liveUsdInrRate || 85);
                           return (
-                            <tr key={pos.id} className="hover:bg-slate-900/50 transition">
-                              <td
-                                className="py-1.5 px-2 font-bold text-white max-w-[180px] truncate"
-                                title={pos.rawSymbol || pos.symbol}
-                              >
-                                {pos.rawSymbol || pos.symbol}
-                              </td>
-                              <td className="py-1.5 px-2">
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${getSideColorClasses(pos.side).badge}`}
-                                >
-                                  {pos.side} · {pos.leverage}x
+                            <div
+                              key={`mob-opt-grp-${item.groupKey}`}
+                              className="rounded-xl border border-[#23324B] bg-[#141E30] p-3 space-y-2.5 min-w-0 max-w-full cursor-pointer shadow-none"
+                              onClick={(e) => {
+                                if ((e.target as HTMLElement).closest('button')) return;
+                                toggleStrategyGroup(`mob-open-${item.groupKey}`);
+                              }}
+                            >
+                              <div className="flex items-start justify-between gap-2 min-w-0">
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-xs font-extrabold text-white">
+                                      {item.strategyName.toUpperCase()} · {item.underlying} {item.expiryFormatted} ({item.legs.length} LEGS)
+                                    </span>
+                                  </div>
+                                  <div className="text-[10px] text-slate-400 mt-0.5 break-all">
+                                    {item.netEntryLabel} · <PositionDurationCounter openedAt={item.earliestOpenedAt} compact />
+                                  </div>
+                                </div>
+                                <div className={`text-right font-mono tabular-nums shrink-0 ${getPnlColorClass(item.totalUpnlUsd)}`}>
+                                  <div className="text-xs font-extrabold leading-tight">{groupPnlDual.inrText}</div>
+                                  <div className="text-[10px] opacity-85 leading-tight">{groupPnlDual.usdText}</div>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1.5 border-t border-[#23324B] text-[10px]">
+                                <span className="px-1.5 py-0.5 rounded bg-[#1B283E] border border-[#23324B] text-[#10B981] font-bold">
+                                  SL: NONE (DEFINED RISK)
                                 </span>
-                              </td>
-                              <td className="py-1.5 px-2 text-slate-200">
-                                {pos.contracts ? `${pos.contracts} cts` : pos.size}
-                              </td>
-                              <td className="py-1.5 px-2 text-slate-300">
-                                ${Number(pos.entryPrice).toLocaleString(undefined, { maximumFractionDigits: 2 })}
-                              </td>
-                              <td className="py-1.5 px-2 text-cyan-300 font-semibold">
-                                ${Number(pos.markPrice).toLocaleString(undefined, { maximumFractionDigits: 2 })}
-                              </td>
-                              <td className="py-1.5 px-2 text-[10px]">
-                                <span className="text-rose-300">
-                                  {displayRowSl ? `$${Number(displayRowSl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '—'}
-                                </span>
-                                <span className="text-slate-600 mx-1">/</span>
-                                <span className="text-emerald-300">
-                                  {displayRowTp ? `$${Number(displayRowTp).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '—'}
-                                </span>
-                              </td>
-                              <td
-                                className={`py-1.5 px-2 font-extrabold tabular-nums whitespace-nowrap ${getPnlColorClass(pnlUsd)}`}
-                              >
-                                {rowPnlDual.inrText}{' '}
-                                <span className="text-[10px] opacity-80">
-                                  ({rowPnlDual.usdText})
-                                </span>
-                              </td>
-                              <td className="py-1.5 px-2 text-right space-x-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => onAutoHedge(pos.symbol)}
-                                  className="px-2 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 text-[10px] font-bold cursor-pointer"
+                                  onClick={() => toggleStrategyGroup(`mob-open-${item.groupKey}`)}
+                                  className="inline-flex items-center gap-1 text-[#38BDF8] font-bold cursor-pointer"
+                                >
+                                  {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                                  <span>{isExpanded ? 'Hide Legs' : `Show Legs (${item.legs.length}) ▼`}</span>
+                                </button>
+                              </div>
+
+                              {isExpanded && (
+                                <div className="space-y-1.5 pt-1 border-t border-[#23324B]">
+                                  {item.legs.map((leg) => {
+                                    const legPnl = Number(leg.unrealisedPnl ?? leg.unrealized_pnl ?? 0);
+                                    const legDual = deriveDualCurrencyPnl(legPnl, liveUsdInrRate || 85);
+                                    return (
+                                      <div
+                                        key={`mob-opt-leg-${leg.id}`}
+                                        className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-[#0E1626] border border-[#23324B] text-[10px]"
+                                      >
+                                        <div className="min-w-0">
+                                          <div className="font-bold text-white truncate">└─ {leg.symbol}</div>
+                                          <div className="text-slate-400">
+                                            {leg.side} {leg.leverage}x · {leg.contracts ?? leg.size} cts · ${Number(leg.entryPrice).toFixed(2)} → ${Number(leg.markPrice).toFixed(2)}
+                                          </div>
+                                        </div>
+                                        <div className={`font-bold tabular-nums shrink-0 ${getPnlColorClass(legPnl)}`}>
+                                          {legDual.inrText}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#23324B]">
+                                <span className="text-[10px] text-slate-400">
+                                  Margin: ${item.totalMargin.toFixed(2)}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCloseEntireStrategy(item.strategyGroupId, item.strategyName, item.legs)}
+                                  disabled={closingStrategyGroupKey === item.strategyGroupId}
+                                  className="rounded-lg bg-[#141E30] hover:bg-[#1B283E] border border-[#F87171]/50 text-[#F87171] text-[11px] font-semibold min-h-[44px] px-4 w-full sm:w-auto cursor-pointer shadow-none"
+                                >
+                                  {closingStrategyGroupKey === item.strategyGroupId ? 'Closing All Legs...' : 'Close All Legs'}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        }
+
+                        const pos = item.pos;
+                        const pnlUsd = Number(pos.unrealisedPnl ?? pos.unrealized_pnl ?? 0) || 0;
+                        const rowPnlDual = deriveDualCurrencyPnl(pnlUsd, liveUsdInrRate || 85);
+                        const confirmedRowSl = getConfirmedStopLossForSymbol(pos.rawSymbol || pos.symbol);
+                        const exchangeRowSl = Number(pos.exchangeStopLoss || 0);
+                        const displayRowSl =
+                          confirmedRowSl && confirmedRowSl > 0
+                            ? confirmedRowSl
+                            : Number.isFinite(exchangeRowSl) && exchangeRowSl > 0
+                            ? exchangeRowSl
+                            : Number(pos.stopLoss || 0) > 0
+                            ? Number(pos.stopLoss)
+                            : null;
+                        const rowSymUp = String(pos.rawSymbol || pos.symbol || '').toUpperCase();
+                        const isRowOption = rowSymUp.startsWith('C-') || rowSymUp.startsWith('P-');
+                        const rowContracts =
+                          Number(pos.contracts) > 0
+                            ? Math.round(Number(pos.contracts))
+                            : Math.max(1, Math.round(Math.abs(Number(pos.size || 0)) / 0.001));
+                        const rowStrategyLevels = !isRowOption
+                          ? computeStrategyTargetLadderLevels({
+                              side: pos.side === 'SHORT' ? 'SHORT' : 'LONG',
+                              entryPrice: Number(pos.entryPrice || 0),
+                              contracts: rowContracts,
+                              symbol: normalizePairKey(rowSymUp),
+                              stopLoss: displayRowSl ?? undefined,
+                              strategyType: activeLadderStrategyType,
+                              usdInrRate: liveUsdInrRate,
+                            })
+                          : null;
+                        const displayRowTp = !isRowOption && rowStrategyLevels
+                          ? rowStrategyLevels.tp3
+                          : Number(pos.takeProfit || 0) > 0
+                          ? Number(pos.takeProfit)
+                          : null;
+                        const targetPerpSym = resolvePerpSymbolFromPosition(pos);
+                        const isRowActiveOnChart =
+                          toAppCanonicalSymbol(selectedSymbol) === targetPerpSym;
+
+                        return (
+                          <div
+                            key={`mob-pos-${pos.id}`}
+                            onClick={() => setSelectedSymbol(targetPerpSym)}
+                            className={`rounded-xl border p-3 space-y-2 min-w-0 max-w-full cursor-pointer transition shadow-none ${
+                              isRowActiveOnChart
+                                ? 'bg-[#1B283E] border-[#38BDF8]/50'
+                                : 'bg-[#141E30] border-[#23324B]'
+                            }`}
+                          >
+                            {/* Top Row: Symbol + Side/Lev + Synced UPNL */}
+                            <div className="flex items-start justify-between gap-2 min-w-0">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                {isRowActiveOnChart && (
+                                  <span className="w-1.5 h-1.5 rounded-full bg-[#38BDF8] shrink-0" />
+                                )}
+                                <span className="text-xs font-extrabold text-white truncate">
+                                  {pos.rawSymbol || pos.symbol}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold shrink-0 ${getSideColorClasses(pos.side).badge}`}
+                                >
+                                  {pos.side} {pos.leverage}x
+                                </span>
+                              </div>
+                              <div className={`text-right font-mono tabular-nums shrink-0 ${getPnlColorClass(pnlUsd)}`}>
+                                <div className="text-xs font-extrabold leading-tight">{rowPnlDual.inrText}</div>
+                                <div className="text-[10px] opacity-85 leading-tight">{rowPnlDual.usdText}</div>
+                              </div>
+                            </div>
+
+                            {/* Middle 2-Col Grid: Entry -> Mark + Size / SL-TP + Duration */}
+                            <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-[#23324B] text-[11px] font-mono tabular-nums">
+                              <div className="min-w-0">
+                                <div className="text-[9.5px] uppercase text-slate-500 font-sans">Entry → Mark</div>
+                                <div className="text-slate-200 font-semibold truncate">
+                                  ${Number(pos.entryPrice).toLocaleString(undefined, { maximumFractionDigits: 4 })}{' '}
+                                  <span className="text-slate-500">→</span>{' '}
+                                  <span className="text-[#38BDF8]">
+                                    ${Number(pos.markPrice).toLocaleString(undefined, { maximumFractionDigits: 4 })}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="min-w-0 text-right">
+                                <div className="text-[9.5px] uppercase text-slate-500 font-sans">Size · Age</div>
+                                <div className="text-slate-200 font-semibold inline-flex items-center justify-end gap-1.5">
+                                  <span>{pos.contracts ? `${pos.contracts} cts` : pos.size}</span>
+                                  <span className="text-slate-600">·</span>
+                                  <PositionDurationCounter openedAt={pos.openedAt} compact />
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Bottom Row: SL/TP + Action Buttons */}
+                            <div
+                              className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#23324B]"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="text-[10px] font-mono tabular-nums truncate min-w-0">
+                                {isRowOption ? (
+                                  <span className="text-[#10B981] font-bold">
+                                    SL: NONE (DEFINED RISK / EXPIRY)
+                                  </span>
+                                ) : (
+                                  <>
+                                    <span className="text-slate-500 mr-1">SL/TP:</span>
+                                    <span className="text-[#F87171]">
+                                      {displayRowSl ? `$${Number(displayRowSl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}` : '—'}
+                                    </span>
+                                    <span className="text-slate-600 mx-1">/</span>
+                                    <span className="text-[#10B981]">
+                                      {displayRowTp ? `$${Number(displayRowTp).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}` : '—'}
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onAutoHedge(pos.symbol);
+                                  }}
+                                  className="min-h-[44px] px-3.5 rounded-lg bg-[#1B283E] hover:bg-[#23324B] border border-[#23324B] text-[#38BDF8] text-[11px] font-bold cursor-pointer shadow-none"
                                 >
                                   Hedge
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => onClosePosition(pos.id || pos.symbol)}
-                                  className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 text-[10px] font-bold cursor-pointer"
+                                  disabled={Boolean(closingRowKeys[resolvePositionCloseKey(pos)])}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleCloseSingleRow(pos);
+                                  }}
+                                  className="min-h-[44px] px-3.5 rounded-lg bg-[#141E30] hover:bg-[#1B283E] border border-[#F87171]/50 text-[#F87171] text-[11px] font-bold cursor-pointer shadow-none disabled:opacity-60 disabled:cursor-wait"
                                 >
-                                  Close
+                                  {closingRowKeys[resolvePositionCloseKey(pos)] ? 'Closing…' : 'Close'}
                                 </button>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* DESKTOP (>= 768px) FULL ALIGNED POSITIONS TABLE */}
+                    <div className="hidden md:block overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-[11px] font-mono-numbers">
+                        <thead>
+                          <tr className="border-b border-[#23324B] text-[10px] uppercase text-slate-400">
+                            <th className="py-1.5 px-2">Contract</th>
+                            <th className="py-1.5 px-2">Side / Lev</th>
+                            <th className="py-1.5 px-2">Size</th>
+                            <th className="py-1.5 px-2">Entry</th>
+                            <th className="py-1.5 px-2">Live Mark</th>
+                            <th className="py-1.5 px-2">SL / TP</th>
+                            <th className="py-1.5 px-2">Duration</th>
+                            <th className="py-1.5 px-2">Synced UPNL (INR / USD)</th>
+                            <th className="py-1.5 px-2 text-right">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#23324B]">
+                          {displayPositionItems.map((item) => {
+                            if (item.kind === 'OPTION_GROUP') {
+                              const isExpanded = Boolean(expandedStrategyGroups[`desk-open-${item.groupKey}`]);
+                              const groupDual = deriveDualCurrencyPnl(item.totalUpnlUsd, liveUsdInrRate || 85);
+                              return (
+                                <React.Fragment key={`desk-opt-grp-${item.groupKey}`}>
+                                  <tr
+                                    onClick={(e) => {
+                                      if ((e.target as HTMLElement).closest('button')) return;
+                                      toggleStrategyGroup(`desk-open-${item.groupKey}`);
+                                    }}
+                                    className="bg-[#141E30] cursor-pointer"
+                                  >
+                                    <td className="py-2 px-2 font-extrabold text-white max-w-[220px] truncate">
+                                      <div className="inline-flex items-center gap-1.5">
+                                        <span className="w-4 h-4 rounded-full bg-[#1B283E] border border-[#23324B] text-[#38BDF8] inline-flex items-center justify-center text-[10px] shrink-0">
+                                          {isExpanded ? '▼' : '▶'}
+                                        </span>
+                                        <span className="truncate">{item.strategyName.toUpperCase()} · {item.underlying} {item.expiryFormatted} ({item.legs.length} LEGS)</span>
+                                      </div>
+                                    </td>
+                                    <td className="py-2 px-2">
+                                      <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-[#1B283E] border border-[#23324B] text-[#10B981] whitespace-nowrap">
+                                        {item.netEntryLabel}
+                                      </span>
+                                    </td>
+                                    <td className="py-2 px-2 text-slate-200">{item.totalContracts} cts</td>
+                                    <td className="py-2 px-2 text-slate-300">—</td>
+                                    <td className="py-2 px-2 text-[#38BDF8] font-semibold">—</td>
+                                    <td className="py-2 px-2 text-[#10B981] text-[10px] font-bold whitespace-nowrap">SL: NONE (DEFINED RISK)</td>
+                                    <td className="py-2 px-2 text-slate-400 whitespace-nowrap">
+                                      <PositionDurationCounter openedAt={item.earliestOpenedAt} compact />
+                                    </td>
+                                    <td className={`py-2 px-2 font-extrabold tabular-nums whitespace-nowrap ${getPnlColorClass(item.totalUpnlUsd)}`}>
+                                      {groupDual.inrText} <span className="text-[10px] opacity-80">({groupDual.usdText})</span>
+                                    </td>
+                                    <td className="py-2 px-2 text-right" onClick={(e) => e.stopPropagation()}>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleCloseEntireStrategy(item.strategyGroupId, item.strategyName, item.legs)}
+                                        disabled={closingStrategyGroupKey === item.strategyGroupId}
+                                        className="rounded-md bg-[#141E30] hover:bg-[#1B283E] border border-[#F87171]/50 text-[#F87171] text-[10.5px] font-semibold px-2.5 py-1 cursor-pointer shadow-none"
+                                      >
+                                        {closingStrategyGroupKey === item.strategyGroupId ? 'Closing...' : 'Close All Legs'}
+                                      </button>
+                                    </td>
+                                  </tr>
+                                  {isExpanded && item.legs.map((leg) => {
+                                    const legPnl = Number(leg.unrealisedPnl ?? leg.unrealized_pnl ?? 0);
+                                    const legDual = deriveDualCurrencyPnl(legPnl, liveUsdInrRate || 85);
+                                    return (
+                                      <tr key={`desk-opt-leg-${leg.id}`} className="bg-[#0E1626] text-[10.5px]">
+                                        <td className="py-1.5 px-3 pl-8 text-slate-300 font-mono">
+                                          └─ {leg.rawSymbol || leg.symbol}
+                                        </td>
+                                        <td className="py-1.5 px-2">
+                                          <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold ${getSideColorClasses(leg.side).badge}`}>
+                                            {leg.side} {leg.leverage}x
+                                          </span>
+                                        </td>
+                                        <td className="py-1.5 px-2 text-slate-200">{leg.contracts ?? leg.size} cts</td>
+                                        <td className="py-1.5 px-2 text-slate-300">${Number(leg.entryPrice).toFixed(2)}</td>
+                                        <td className="py-1.5 px-2 text-[#38BDF8] font-semibold">${Number(leg.markPrice).toFixed(2)}</td>
+                                        <td className="py-1.5 px-2 text-[#10B981] text-[10px]">SL: NONE</td>
+                                        <td className="py-1.5 px-2 text-slate-400"><PositionDurationCounter openedAt={leg.openedAt} compact /></td>
+                                        <td className={`py-1.5 px-2 font-bold tabular-nums ${getPnlColorClass(legPnl)}`}>
+                                          {legDual.inrText} ({legDual.usdText})
+                                        </td>
+                                        <td className="py-1.5 px-2 text-right space-x-1" onClick={(e) => e.stopPropagation()}>
+                                          <button
+                                            type="button"
+                                            onClick={() => onAutoHedge(leg.symbol)}
+                                            className="px-2 py-0.5 rounded bg-[#1B283E] border border-[#23324B] text-[#38BDF8] text-[10px] font-bold cursor-pointer shadow-none"
+                                          >
+                                            Hedge
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={Boolean(closingRowKeys[resolvePositionCloseKey(leg)])}
+                                            onClick={() => void handleCloseSingleRow(leg)}
+                                            className="px-2 py-0.5 rounded bg-[#141E30] hover:bg-[#1B283E] border border-[#F87171]/50 text-[#F87171] text-[10px] font-bold cursor-pointer shadow-none disabled:opacity-60 disabled:cursor-wait"
+                                          >
+                                            {closingRowKeys[resolvePositionCloseKey(leg)] ? 'Closing…' : 'Close'}
+                                          </button>
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </React.Fragment>
+                              );
+                            }
+
+                            const pos = item.pos;
+                            const pnlUsd = Number(pos.unrealisedPnl ?? pos.unrealized_pnl ?? 0) || 0;
+                            const rowPnlDual = deriveDualCurrencyPnl(pnlUsd, liveUsdInrRate || 85);
+                            const confirmedRowSl = getConfirmedStopLossForSymbol(pos.rawSymbol || pos.symbol);
+                            const exchangeRowSl = Number(pos.exchangeStopLoss || 0);
+                            const displayRowSl =
+                              confirmedRowSl && confirmedRowSl > 0
+                                ? confirmedRowSl
+                                : Number.isFinite(exchangeRowSl) && exchangeRowSl > 0
+                                ? exchangeRowSl
+                                : Number(pos.stopLoss || 0) > 0
+                                ? Number(pos.stopLoss)
+                                : null;
+                            const rowSymUp = String(pos.rawSymbol || pos.symbol || '').toUpperCase();
+                            const isRowOption = rowSymUp.startsWith('C-') || rowSymUp.startsWith('P-');
+                            const rowContracts =
+                              Number(pos.contracts) > 0
+                                ? Math.round(Number(pos.contracts))
+                                : Math.max(1, Math.round(Math.abs(Number(pos.size || 0)) / 0.001));
+                            const rowStrategyLevels = !isRowOption
+                              ? computeStrategyTargetLadderLevels({
+                                  side: pos.side === 'SHORT' ? 'SHORT' : 'LONG',
+                                  entryPrice: Number(pos.entryPrice || 0),
+                                  contracts: rowContracts,
+                                  symbol: normalizePairKey(rowSymUp),
+                                  stopLoss: displayRowSl ?? undefined,
+                                  strategyType: activeLadderStrategyType,
+                                  usdInrRate: liveUsdInrRate,
+                                })
+                              : null;
+                            const displayRowTp = !isRowOption && rowStrategyLevels
+                              ? rowStrategyLevels.tp3
+                              : Number(pos.takeProfit || 0) > 0
+                              ? Number(pos.takeProfit)
+                              : null;
+                            const targetPerpSym = resolvePerpSymbolFromPosition(pos);
+                            const isRowActiveOnChart =
+                              toAppCanonicalSymbol(selectedSymbol) === targetPerpSym;
+                            return (
+                              <tr
+                                key={pos.id}
+                                onClick={() => setSelectedSymbol(targetPerpSym)}
+                                title={`Click to switch chart & execution cockpit to ${targetPerpSym}`}
+                                className={`cursor-pointer ${
+                                  isRowActiveOnChart
+                                    ? 'bg-[#141E30]'
+                                    : ''
+                                }`}
+                              >
+                                <td
+                                  className="py-1.5 px-2 font-bold text-white max-w-[200px] truncate"
+                                  title={`${pos.rawSymbol || pos.symbol} · Click to view ${targetPerpSym} on chart`}
+                                >
+                                  <div className="inline-flex items-center gap-1.5">
+                                    {isRowActiveOnChart && (
+                                      <span className="w-1.5 h-1.5 rounded-full bg-[#38BDF8] shrink-0" />
+                                    )}
+                                    <span className="truncate">{pos.rawSymbol || pos.symbol}</span>
+                                  </div>
+                                </td>
+                                <td className="py-1.5 px-2">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${getSideColorClasses(pos.side).badge}`}
+                                  >
+                                    {pos.side} · {pos.leverage}x
+                                  </span>
+                                </td>
+                                <td className="py-1.5 px-2 text-slate-200">
+                                  {pos.contracts ? `${pos.contracts} cts` : pos.size}
+                                </td>
+                                <td className="py-1.5 px-2 text-slate-300">
+                                  ${Number(pos.entryPrice).toLocaleString(undefined, { maximumFractionDigits: 4 })}
+                                </td>
+                                <td className="py-1.5 px-2 text-[#38BDF8] font-semibold">
+                                  ${Number(pos.markPrice).toLocaleString(undefined, { maximumFractionDigits: 4 })}
+                                </td>
+                                <td className="py-1.5 px-2 text-[10px]">
+                                  {isRowOption ? (
+                                    <span className="text-[#10B981] font-bold whitespace-nowrap">
+                                      SL: NONE (DEFINED RISK / EXPIRY)
+                                    </span>
+                                  ) : (
+                                    <>
+                                      <span className="text-[#F87171]">
+                                        {displayRowSl ? `$${Number(displayRowSl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}` : '—'}
+                                      </span>
+                                      <span className="text-slate-600 mx-1">/</span>
+                                      <span className="text-[#10B981]">
+                                        {displayRowTp ? `$${Number(displayRowTp).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}` : '—'}
+                                      </span>
+                                    </>
+                                  )}
+                                </td>
+                                <td className="py-1.5 px-2 whitespace-nowrap">
+                                  <PositionDurationCounter openedAt={pos.openedAt} compact />
+                                </td>
+                                <td
+                                  className={`py-1.5 px-2 font-extrabold tabular-nums whitespace-nowrap ${getPnlColorClass(pnlUsd)}`}
+                                >
+                                  {rowPnlDual.inrText}{' '}
+                                  <span className="text-[10px] opacity-80">
+                                    ({rowPnlDual.usdText})
+                                  </span>
+                                </td>
+                                <td
+                                  className="py-1.5 px-2 text-right space-x-1.5"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onAutoHedge(pos.symbol);
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-[#1B283E] hover:bg-[#23324B] border border-[#23324B] text-[#38BDF8] text-[10px] font-bold cursor-pointer shadow-none"
+                                  >
+                                    Hedge
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(closingRowKeys[resolvePositionCloseKey(pos)])}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleCloseSingleRow(pos);
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-[#141E30] hover:bg-[#1B283E] border border-[#F87171]/50 text-[#F87171] text-[10px] font-bold cursor-pointer shadow-none disabled:opacity-60 disabled:cursor-wait"
+                                  >
+                                    {closingRowKeys[resolvePositionCloseKey(pos)] ? 'Closing…' : 'Close'}
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
                 )}
               </div>
             )}
 
-            {/* 2. SNIPER AUDIT LOG TAB */}
+            {/* 2. EXECUTION INTEGRITY & DATA RELIABILITY TAB */}
+            {bottomDrawerTab === 'EXECUTION_INTEGRITY' && (
+              <ExecutionStatusDashboard
+                tradingMode={tradingMode}
+                selectedSymbol={selectedSymbol}
+                wsStatus={wsStatus}
+                marketDataReport={marketDataReport}
+                positions={positions}
+                isLiveApiAuthenticated={isLiveApiAuthenticated}
+                onReconcileNow={async () => {
+                  if (reconcileWithExchange) await reconcileWithExchange();
+                }}
+              />
+            )}
+
+            {/* 3. SNIPER AUDIT LOG TAB */}
             {bottomDrawerTab === 'SNIPER_AUDIT_LOG' && (
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between pb-1 border-b border-slate-800/80">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-[#23324B]">
                   <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
-                    Real-Time Camarilla Sniper &amp; Auto-Pilot Execution Stream
+                    Real-Time Sniper Engine &amp; Auto-Pilot Execution Stream
                   </span>
-                  {sniperEngine?.clearTradeLogs && tradeLogs.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => sniperEngine.clearTradeLogs()}
-                      className="text-[10px] text-slate-400 hover:text-rose-300 inline-flex items-center gap-1 cursor-pointer"
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div
+                      className="inline-flex items-center gap-1 p-0.5 rounded-md bg-[#141E30] border border-[#23324B]"
+                      role="group"
+                      aria-label="Pair audit scope"
                     >
-                      <Trash2 className="w-3 h-3" />
-                      <span>Clear Logs</span>
-                    </button>
-                  )}
+                      <button
+                        type="button"
+                        onClick={() => setAuditPairScope('ACTIVE_PAIR')}
+                        className={`px-2 py-0.5 rounded text-[9.5px] font-bold uppercase tracking-wide transition cursor-pointer shadow-none ${
+                          auditPairScope === 'ACTIVE_PAIR'
+                            ? 'bg-[#1B283E] text-[#38BDF8] border border-[#23324B]'
+                            : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                        }`}
+                      >
+                        {canonicalSelectedPair}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAuditPairScope('ALL')}
+                        className={`px-2 py-0.5 rounded text-[9.5px] font-bold uppercase tracking-wide transition cursor-pointer shadow-none ${
+                          auditPairScope === 'ALL'
+                            ? 'bg-[#1B283E] text-[#38BDF8] border border-[#23324B]'
+                            : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                        }`}
+                      >
+                        All Pairs
+                      </button>
+                    </div>
+
+                    <div
+                      className="inline-flex items-center gap-1 p-0.5 rounded-md bg-[#141E30] border border-[#23324B]"
+                      role="group"
+                      aria-label="Filter execution stream logs"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setAuditLogFilter('ALL')}
+                        className={`px-2 py-0.5 rounded text-[9.5px] font-bold uppercase tracking-wide transition cursor-pointer shadow-none ${
+                          auditLogFilter === 'ALL'
+                            ? 'bg-[#38BDF8] text-[#082F49] border border-[#38BDF8]'
+                            : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                        }`}
+                      >
+                        ALL ({scopedTradeLogsCount})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAuditLogFilter('EXECUTIONS_FILLS')}
+                        title="Show actual entries, fills, exits, profit ladder steps & rolls (hides SCANNER_HEARTBEAT and GREEKS_ADAPT)"
+                        className={`px-2 py-0.5 rounded text-[9.5px] font-bold uppercase tracking-wide transition cursor-pointer shadow-none ${
+                          auditLogFilter === 'EXECUTIONS_FILLS'
+                            ? 'bg-[#0E1626] text-[#10B981] border border-[#23324B]'
+                            : 'text-slate-400 hover:text-[#10B981] border border-transparent'
+                        }`}
+                      >
+                        EXECUTIONS &amp; FILLS ({executionLogsCount})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAuditLogFilter('BLOCKS_ALERTS')}
+                        title="Show risk blocks, circuit breakers, stop-losses & alerts (hides SCANNER_HEARTBEAT and GREEKS_ADAPT)"
+                        className={`px-2 py-0.5 rounded text-[9.5px] font-bold uppercase tracking-wide transition cursor-pointer shadow-none ${
+                          auditLogFilter === 'BLOCKS_ALERTS'
+                            ? 'bg-[#0E1626] text-[#F87171] border border-[#23324B]'
+                            : 'text-slate-400 hover:text-[#F87171] border border-transparent'
+                        }`}
+                      >
+                        BLOCKS &amp; ALERTS ({blockAlertLogsCount})
+                      </button>
+                    </div>
+
+                    {sniperEngine?.clearTradeLogs && tradeLogs.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => sniperEngine.clearTradeLogs()}
+                        className="px-2 py-0.5 rounded text-[10px] text-slate-400 hover:text-[#F87171] hover:bg-[#141E30] inline-flex items-center gap-1 transition cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Clear Logs</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {tradeLogs.length === 0 ? (
                   <div className="py-6 text-center text-xs text-slate-500 font-mono-numbers">
                     No Sniper telemetry logs recorded in this session yet.
                   </div>
+                ) : filteredTradeLogs.length === 0 ? (
+                  <div className="py-5 text-center text-xs text-slate-400 font-mono-numbers flex items-center justify-center gap-2">
+                    <span>
+                      No {auditLogFilter === 'EXECUTIONS_FILLS' ? 'executions or fills' : auditLogFilter === 'BLOCKS_ALERTS' ? 'risk blocks or alerts' : 'events'} recorded for {auditPairScope === 'ACTIVE_PAIR' ? canonicalSelectedPair : 'all pairs'} yet.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuditLogFilter('ALL');
+                        setAuditPairScope('ALL');
+                      }}
+                      className="text-[#38BDF8] hover:text-[#7DD3FC] underline cursor-pointer"
+                    >
+                      Show All
+                    </button>
+                  </div>
                 ) : (
                   <div className="space-y-1 font-mono-numbers text-[11px]">
-                    {tradeLogs.slice(0, 40).map((log: any, idx: number) => (
-                      <div
-                        key={log.id || `${log.timestamp}-${idx}`}
-                        className="px-2.5 py-1 rounded-lg bg-slate-900/70 border border-slate-800/80 flex items-center justify-between gap-2"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-[10px] text-slate-500 shrink-0">
-                            {new Date(log.timestamp || Date.now()).toLocaleTimeString()}
-                          </span>
-                          <span
-                            className={`px-1.5 py-0.2 rounded text-[9.5px] font-bold uppercase shrink-0 ${
-                              log.type === 'EXECUTION' || log.type === 'PROFIT'
-                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                                : log.type === 'STOP_LOSS' || log.type === 'RISK_BLOCK'
-                                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-                                : 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
-                            }`}
-                          >
-                            {log.type || 'INFO'}
-                          </span>
-                          <span
-                            className="text-slate-200 truncate"
-                            title={
-                              log.message ||
-                              (log.title ? `${log.title}${log.description ? ` — ${log.description}` : ''}` : log.description)
-                            }
-                          >
-                            {log.message || (log.title ? `${log.title}${log.description ? ` — ${log.description}` : ''}` : log.description)}
-                          </span>
+                    {filteredTradeLogs.slice(0, 40).map((log: any, idx: number) => {
+                      const upperType = String(log.type || 'INFO').toUpperCase();
+                      const isExecBadge =
+                        upperType === 'EXECUTION' ||
+                        upperType === 'PROFIT' ||
+                        upperType === 'ENTRY' ||
+                        upperType === 'TRADE_ENTRY' ||
+                        upperType === 'PROFIT_LOCK' ||
+                        upperType === 'SL_RATCHET' ||
+                        upperType === 'OPTIONS_DELTA_ROLL' ||
+                        upperType === 'AUTO_THETA_IRON_CONDOR_DEPLOYED' ||
+                        upperType === 'EXIT_DEFENDED';
+                      const isBlockBadge =
+                        upperType === 'STOP_LOSS' ||
+                        upperType === 'RISK_BLOCK' ||
+                        upperType === 'BLOCKED' ||
+                        upperType === 'RISK_TRIGGER';
+                      const isRoutineBadge =
+                        upperType === 'SCANNER_HEARTBEAT' || upperType === 'GREEKS_ADAPT';
+                      const rawSym =
+                        log.symbol ||
+                        (log.title && log.title.match(/\[([A-Z0-9_-]+)\]/)?.[1]) ||
+                        (log.message && log.message.match(/\[([A-Z0-9_-]+)\]/)?.[1]) ||
+                        null;
+                      const logSymbol = rawSym ? normalizePairKey(rawSym) : null;
+                      const rawText =
+                        log.message ||
+                        (log.title ? `${log.title}${log.description ? ` — ${log.description}` : ''}` : log.description) ||
+                        '';
+
+                      return (
+                        <div
+                          key={log.id || `${log.timestamp}-${idx}`}
+                          className="px-2.5 py-1 rounded-lg bg-[#141E30] border border-[#23324B] flex items-center justify-between gap-2"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-[10px] text-slate-500 shrink-0 font-mono-numbers">
+                              {new Date(log.timestamp || Date.now()).toLocaleTimeString()}
+                            </span>
+                            {logSymbol && (
+                              <span className="px-1.5 py-0.2 rounded text-[9.5px] font-mono font-bold uppercase shrink-0 bg-[#1E293B] text-[#38BDF8] border border-[#38BDF8]/40 shadow-none">
+                                [{logSymbol}]
+                              </span>
+                            )}
+                            <span
+                              className={`px-1.5 py-0.2 rounded text-[9.5px] font-bold uppercase shrink-0 ${
+                                isExecBadge
+                                  ? 'bg-[#0E1626] text-[#10B981] border border-[#23324B]'
+                                  : isBlockBadge
+                                  ? 'bg-[#0E1626] text-[#F87171] border border-[#23324B]'
+                                  : isRoutineBadge
+                                  ? 'bg-[#0E1626] text-slate-400 border border-[#23324B]'
+                                  : 'bg-[#1B283E] text-[#38BDF8] border border-[#23324B]'
+                              }`}
+                            >
+                              {log.type || 'INFO'}
+                            </span>
+                            <span
+                              className="text-slate-200 truncate"
+                              title={rawText}
+                            >
+                              {rawText}
+                            </span>
+                          </div>
+                          {log.symbol && (
+                            <span className="text-[10px] text-[#38BDF8] font-bold shrink-0">{log.symbol}</span>
+                          )}
                         </div>
-                        {log.symbol && (
-                          <span className="text-[10px] text-cyan-300 font-bold shrink-0">{log.symbol}</span>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1906,136 +3580,367 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
             {/* 3. TRADE HISTORY TAB */}
             {bottomDrawerTab === 'TRADE_HISTORY' && (
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between pb-1 border-b border-slate-800/80">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-[#23324B]">
                   <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
                     {tradingMode === 'LIVE'
-                      ? 'Delta Exchange India Executed Fills & Closed Orders (/v2/fills + /v2/orders/history)'
-                      : 'Paper Simulation Closed Trades'}
+                      ? 'Executed Fills & Closed Orders'
+                      : 'Closed Trades History'}
                   </span>
-                  {tradingMode === 'LIVE' && (
-                    <button
-                      type="button"
-                      onClick={() => void loadDeltaTradeHistory()}
-                      disabled={isLoadingTradeHistory}
-                      className="text-[10px] text-cyan-300 hover:text-cyan-200 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                    >
-                      <RefreshCw className={`w-3 h-3 ${isLoadingTradeHistory ? 'animate-spin' : ''}`} />
-                      <span>{isLoadingTradeHistory ? 'Syncing...' : 'Refresh Fills'}</span>
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#141E30] border border-[#23324B] text-[10px] text-slate-300">
+                      <Filter className="w-3 h-3 text-[#38BDF8] shrink-0" />
+                      <select
+                        aria-label="Filter closed orders and fills by contract"
+                        value={tradeHistorySymbolFilter}
+                        onChange={(e) => setTradeHistorySymbolFilter(e.target.value)}
+                        className="bg-transparent text-[10px] font-semibold text-slate-100 focus:outline-none cursor-pointer pr-1 font-mono-numbers"
+                      >
+                        <option value="ALL" className="bg-[#0E1626] text-slate-100">
+                          All Contracts ({mergedTradeHistory.length})
+                        </option>
+                        {tradeHistorySymbolOptions.map((opt) => (
+                          <option
+                            key={opt.symbol}
+                            value={opt.symbol}
+                            className="bg-[#0E1626] text-slate-100"
+                          >
+                            {opt.symbol} ({opt.count}
+                            {opt.isActiveChart && opt.count === 0 ? ' · Chart' : ''})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {tradeHistorySymbolFilter !== 'ALL' && (
+                      <button
+                        type="button"
+                        onClick={() => setTradeHistorySymbolFilter('ALL')}
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#141E30] hover:bg-[#1B283E] border border-[#23324B] text-[10px] text-slate-300 hover:text-white cursor-pointer"
+                        title="Clear symbol filter"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                        <span>Clear</span>
+                      </button>
+                    )}
+                    {tradingMode === 'LIVE' && (
+                      <button
+                        type="button"
+                        onClick={() => void loadDeltaTradeHistory()}
+                        disabled={isLoadingTradeHistory}
+                        className="text-[10px] text-[#38BDF8] hover:text-[#7DD3FC] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isLoadingTradeHistory ? 'animate-spin' : ''}`} />
+                        <span>{isLoadingTradeHistory ? 'Syncing...' : 'Refresh Fills'}</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                {mergedTradeHistory.length === 0 ? (
-                  <div className="py-6 text-center text-xs text-slate-500 font-mono-numbers">
-                    {isLoadingTradeHistory
-                      ? 'Syncing executed fills from Delta Exchange India...'
-                      : 'No closed trades or executed fills found.'}
+                {filteredTradeHistory.length === 0 ? (
+                  <div className="py-6 text-center text-xs text-slate-500 font-mono-numbers space-y-2">
+                    <div>
+                      {isLoadingTradeHistory
+                        ? 'Syncing executed fills from Delta Exchange India...'
+                        : tradeHistorySymbolFilter !== 'ALL'
+                        ? `No closed trades or executed fills found for ${tradeHistorySymbolFilter}.`
+                        : 'No closed trades or executed fills found.'}
+                    </div>
+                    {tradeHistorySymbolFilter !== 'ALL' && !isLoadingTradeHistory && (
+                      <button
+                        type="button"
+                        onClick={() => setTradeHistorySymbolFilter('ALL')}
+                        className="px-2.5 py-1 rounded bg-[#141E30] hover:bg-[#1B283E] border border-[#23324B] text-[10px] text-[#38BDF8] font-semibold cursor-pointer"
+                      >
+                        Show All Contracts ({mergedTradeHistory.length})
+                      </button>
+                    )}
                   </div>
                 ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-[11px] font-mono-numbers">
-                      <thead>
-                        <tr className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
-                          <th className="py-1.5 px-2">Time (IST)</th>
-                          <th className="py-1.5 px-2">Contract</th>
-                          <th className="py-1.5 px-2">Side</th>
-                          <th className="py-1.5 px-2">Size</th>
-                          <th className="py-1.5 px-2">Fill / Exit Price</th>
-                          <th className="py-1.5 px-2">Fees</th>
-                          <th className="py-1.5 px-2">Realized PnL</th>
-                          <th className="py-1.5 px-2">Status</th>
-                          <th className="py-1.5 px-2">Order ID / Reason</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/60">
-                        {mergedTradeHistory.slice(0, 50).map((t) => {
-                          const pnlUsd = Number(t.realisedPnl) || 0;
-                          const feeUsd = Math.abs(Number(t.commission) || 0);
-                          const fillPx = Number(t.exitPrice || t.entryPrice || 0);
-                          const entryPx = Number(t.entryPrice || fillPx);
-                          const hasExitTransition = entryPx > 0 && fillPx > 0 && Math.abs(entryPx - fillPx) > 1e-8;
-                          const statusBadge = resolveTradeOutcomeStatusBadge({
-                            ...t,
-                            isClosingFill: t.isClosingFill ?? (hasExitTransition || Math.abs(pnlUsd) > 1e-8),
-                          });
-                          const displayPnlUsd =
-                            statusBadge.isOpeningFill
-                              ? 0
-                              : t.source === 'DELTA_FILL' && feeUsd > 0
-                              ? pnlUsd - feeUsd
-                              : pnlUsd;
-                          const inrPnl = displayPnlUsd * liveUsdInrRate;
-                          return (
-                            <tr key={t.id} className="hover:bg-slate-900/50">
-                              <td className="py-1.5 px-2 text-slate-400 whitespace-nowrap tabular-nums">
-                                {formatIstDateTime(t.closedAt || t.openedAt)}
-                              </td>
-                              <td className="py-1.5 px-2 font-bold text-white whitespace-nowrap">{t.symbol}</td>
-                              <td className="py-1.5 px-2">
+                  <>
+                    {/* MOBILE (< 768px) STACKED TRADE HISTORY CARDS — Zero Horizontal Overflow */}
+                    <div className="md:hidden space-y-2 min-w-0 max-w-full">
+                      {filteredTradeHistory.slice(0, 50).map((t) => {
+                        const pnlUsd = Number(t.realisedPnl) || 0;
+                        const feeUsd = Math.abs(Number(t.commission) || 0);
+                        const fillPx = Number(t.exitPrice || t.entryPrice || 0);
+                        const entryPx = Number(t.entryPrice || fillPx);
+                        const hasExitTransition = entryPx > 0 && fillPx > 0 && Math.abs(entryPx - fillPx) > 1e-8;
+                        const statusBadge = resolveTradeOutcomeStatusBadge({
+                          ...t,
+                          isClosingFill: t.isClosingFill ?? (hasExitTransition || Math.abs(pnlUsd) > 1e-8),
+                        });
+                        const isReconciledClosedEntry = statusBadge.tone === 'CLOSED_ENTRY';
+                        const hasLinkedExitPx =
+                          isReconciledClosedEntry &&
+                          typeof t.linkedExitPrice === 'number' &&
+                          Number.isFinite(t.linkedExitPrice) &&
+                          t.linkedExitPrice > 0;
+                        const hasLinkedPnl =
+                          isReconciledClosedEntry &&
+                          typeof t.linkedRealizedPnl === 'number' &&
+                          Number.isFinite(t.linkedRealizedPnl);
+                        const displayPnlUsd =
+                          statusBadge.isOpeningFill
+                            ? 0
+                            : t.source === 'DELTA_FILL' && feeUsd > 0
+                            ? pnlUsd - feeUsd
+                            : pnlUsd;
+                        const inrPnl = displayPnlUsd * liveUsdInrRate;
+                        const linkedPnlUsd = hasLinkedPnl ? Number(t.linkedRealizedPnl) : 0;
+                        const linkedInrPnl = linkedPnlUsd * liveUsdInrRate;
+                        const partialCount = Number(t.partialFillCount || 1);
+
+                        return (
+                          <div
+                            key={`mob-hist-${t.id}`}
+                            className="rounded-xl bg-[#141E30] border border-[#23324B] p-3 space-y-2 min-w-0 max-w-full shadow-none"
+                          >
+                            {/* Top Row: Symbol + Side + Status Badge */}
+                            <div className="flex items-start justify-between gap-2 min-w-0">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-xs font-extrabold text-white truncate">{t.symbol}</span>
                                 <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${getSideColorClasses(t.side).badge}`}
+                                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold shrink-0 ${getSideColorClasses(t.side).badge}`}
                                 >
                                   {t.side}
                                 </span>
-                              </td>
-                              <td className="py-1.5 px-2 text-slate-200 tabular-nums">
-                                {Number(t.size || 0)}
-                              </td>
-                              <td className="py-1.5 px-2 text-slate-300 tabular-nums whitespace-nowrap">
-                                {hasExitTransition
-                                  ? `$${entryPx.toFixed(2)} -> $${fillPx.toFixed(2)}`
-                                  : `$${fillPx.toFixed(2)}`}
-                              </td>
-                              <td className="py-1.5 px-2 text-amber-300/90 tabular-nums whitespace-nowrap">
-                                ${feeUsd.toFixed(4)}
-                              </td>
-                              <td
-                                className={`py-1.5 px-2 font-extrabold whitespace-nowrap tabular-nums ${
-                                  statusBadge.isOpeningFill
-                                    ? 'text-slate-500'
-                                    : getValueSentimentClass(displayPnlUsd)
-                                }`}
-                              >
-                                {statusBadge.isOpeningFill ? (
-                                  '—'
-                                ) : (
-                                  <>
-                                    {inrPnl > 0 ? '+₹' : inrPnl < 0 ? '-₹' : '₹'}
-                                    {Math.abs(inrPnl).toFixed(2)} ({displayPnlUsd > 0 ? '+$' : displayPnlUsd < 0 ? '-$' : '$'}
-                                    {Math.abs(displayPnlUsd).toFixed(2)})
-                                  </>
-                                )}
-                              </td>
-                              <td className="py-1.5 px-2 whitespace-nowrap">
-                                <div className="inline-flex items-center gap-1">
-                                  <span
-                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${statusBadge.badgeClass}`}
-                                  >
-                                    <span className={`w-1.5 h-1.5 rounded-full ${statusBadge.dotClass}`} />
-                                    <span>{statusBadge.label}</span>
+                                {partialCount > 1 && (
+                                  <span className="px-1 py-0.5 rounded bg-[#0E1626] border border-[#23324B] text-[9px] font-mono text-slate-400 shrink-0">
+                                    ×{partialCount}
                                   </span>
-                                  {statusBadge.secondaryLabel && (
-                                    <span
-                                      className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[9.5px] font-semibold ${statusBadge.secondaryBadgeClass}`}
-                                    >
-                                      {statusBadge.secondaryLabel}
-                                    </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
+                                <span
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[9.5px] font-bold ${statusBadge.badgeClass}`}
+                                >
+                                  <span className={`w-1.5 h-1.5 rounded-full ${statusBadge.dotClass}`} />
+                                  <span>{statusBadge.label}</span>
+                                </span>
+                                {statusBadge.secondaryLabel && (
+                                  <span
+                                    className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[9px] font-semibold ${statusBadge.secondaryBadgeClass}`}
+                                  >
+                                    {statusBadge.secondaryLabel}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Middle Row: Entry -> Exit & Realized PnL */}
+                            <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-[#23324B] text-[11px] font-mono tabular-nums">
+                              <div className="min-w-0">
+                                <div className="text-[9.5px] uppercase text-slate-500 font-sans">Entry → Exit</div>
+                                <div className="text-slate-200 font-semibold truncate">
+                                  {hasExitTransition
+                                    ? `$${entryPx.toFixed(2)} → $${fillPx.toFixed(2)}`
+                                    : hasLinkedExitPx
+                                    ? `$${entryPx.toFixed(2)} → $${Number(t.linkedExitPrice).toFixed(2)}`
+                                    : `$${fillPx.toFixed(2)}`}
+                                </div>
+                              </div>
+                              <div className="min-w-0 text-right">
+                                <div className="text-[9.5px] uppercase text-slate-500 font-sans">Realized PnL</div>
+                                <div
+                                  className={`font-extrabold truncate ${
+                                    statusBadge.isOpeningFill
+                                      ? 'text-slate-400'
+                                      : getValueSentimentClass(displayPnlUsd)
+                                  }`}
+                                >
+                                  {statusBadge.isOpeningFill ? (
+                                    hasLinkedPnl ? (
+                                      <span className={linkedPnlUsd > 0.05 ? 'text-[#10B981]' : linkedPnlUsd < -0.05 ? 'text-[#F87171]' : 'text-slate-300'}>
+                                        {linkedInrPnl > 0 ? '+₹' : linkedInrPnl < 0 ? '-₹' : '₹'}
+                                        {Math.abs(linkedInrPnl).toFixed(2)} ({linkedPnlUsd > 0 ? '+$' : linkedPnlUsd < 0 ? '-$' : '$'}
+                                        {Math.abs(linkedPnlUsd).toFixed(2)})
+                                      </span>
+                                    ) : (
+                                      '—'
+                                    )
+                                  ) : (
+                                    <>
+                                      {inrPnl > 0 ? '+₹' : inrPnl < 0 ? '-₹' : '₹'}
+                                      {Math.abs(inrPnl).toFixed(2)} ({displayPnlUsd > 0 ? '+$' : displayPnlUsd < 0 ? '-$' : '$'}
+                                      {Math.abs(displayPnlUsd).toFixed(2)})
+                                    </>
                                   )}
                                 </div>
-                              </td>
-                              <td
-                                className="py-1.5 px-2 text-slate-400 truncate max-w-[220px]"
-                                title={t.orderId ? `Order #${t.orderId} · ${t.reason}` : t.reason}
-                              >
-                                {t.orderId ? `#${t.orderId} · ` : ''}
-                                {t.reason}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
+                              </div>
+                            </div>
+
+                            {/* Footer Row: Time IST + Size/Fees + Order ID */}
+                            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pt-1.5 border-t border-[#23324B] text-[10px] font-mono tabular-nums text-slate-400">
+                              <span>{formatIstDateTime(t.closedAt || t.openedAt)}</span>
+                              <span className="truncate">
+                                Qty {Number(t.size || 0)} · Fee <span className="text-[#F59E0B]">${feeUsd.toFixed(4)}</span>
+                                {t.orderId ? ` · #${t.orderId}` : ''}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* DESKTOP (>= 768px) FULL ALIGNED TRADE HISTORY TABLE */}
+                    <div className="hidden md:block overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-[11px] font-mono-numbers">
+                        <thead>
+                          <tr className="border-b border-[#23324B] text-[10px] uppercase text-slate-400">
+                            <th className="py-1.5 px-2">Time (IST)</th>
+                            <th className="py-1.5 px-2">Contract</th>
+                            <th className="py-1.5 px-2">Side</th>
+                            <th className="py-1.5 px-2">Size</th>
+                            <th className="py-1.5 px-2">Fill / Exit Price</th>
+                            <th className="py-1.5 px-2">Fees</th>
+                            <th className="py-1.5 px-2">Realized PnL</th>
+                            <th className="py-1.5 px-2">Status</th>
+                            <th className="py-1.5 px-2">Order ID / Reason</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#23324B]">
+                          {filteredTradeHistory.slice(0, 50).map((t) => {
+                            const pnlUsd = Number(t.realisedPnl) || 0;
+                            const feeUsd = Math.abs(Number(t.commission) || 0);
+                            const fillPx = Number(t.exitPrice || t.entryPrice || 0);
+                            const entryPx = Number(t.entryPrice || fillPx);
+                            const hasExitTransition = entryPx > 0 && fillPx > 0 && Math.abs(entryPx - fillPx) > 1e-8;
+                            const statusBadge = resolveTradeOutcomeStatusBadge({
+                              ...t,
+                              isClosingFill: t.isClosingFill ?? (hasExitTransition || Math.abs(pnlUsd) > 1e-8),
+                            });
+                            const isReconciledClosedEntry = statusBadge.tone === 'CLOSED_ENTRY';
+                            const hasLinkedExitPx =
+                              isReconciledClosedEntry &&
+                              typeof t.linkedExitPrice === 'number' &&
+                              Number.isFinite(t.linkedExitPrice) &&
+                              t.linkedExitPrice > 0;
+                            const hasLinkedPnl =
+                              isReconciledClosedEntry &&
+                              typeof t.linkedRealizedPnl === 'number' &&
+                              Number.isFinite(t.linkedRealizedPnl);
+                            const displayPnlUsd =
+                              statusBadge.isOpeningFill
+                                ? 0
+                                : t.source === 'DELTA_FILL' && feeUsd > 0
+                                ? pnlUsd - feeUsd
+                                : pnlUsd;
+                            const inrPnl = displayPnlUsd * liveUsdInrRate;
+                            const linkedPnlUsd = hasLinkedPnl ? Number(t.linkedRealizedPnl) : 0;
+                            const linkedInrPnl = linkedPnlUsd * liveUsdInrRate;
+                            const partialCount = Number(t.partialFillCount || 1);
+                            return (
+                              <tr key={t.id}>
+                                <td className="py-1.5 px-2 text-slate-400 whitespace-nowrap tabular-nums">
+                                  {formatIstDateTime(t.closedAt || t.openedAt)}
+                                </td>
+                                <td className="py-1.5 px-2 font-bold text-white whitespace-nowrap">{t.symbol}</td>
+                                <td className="py-1.5 px-2">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${getSideColorClasses(t.side).badge}`}
+                                  >
+                                    {t.side}
+                                  </span>
+                                </td>
+                                <td className="py-1.5 px-2 text-slate-200 tabular-nums whitespace-nowrap">
+                                  <span>{Number(t.size || 0)}</span>
+                                  {partialCount > 1 && (
+                                    <span
+                                      className="ml-1 px-1 py-0.5 rounded bg-[#141E30] border border-[#23324B] text-[9px] text-slate-400 font-semibold"
+                                      title={`Aggregated ${partialCount} split partial fills for order #${t.orderId || ''}`}
+                                    >
+                                      ×{partialCount}
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-1.5 px-2 text-slate-300 tabular-nums whitespace-nowrap">
+                                  {hasExitTransition
+                                    ? `$${entryPx.toFixed(2)} -> $${fillPx.toFixed(2)}`
+                                    : hasLinkedExitPx
+                                    ? (
+                                      <span title={`Entry $${entryPx.toFixed(2)} · Linked Close Exit $${Number(t.linkedExitPrice).toFixed(2)}`}>
+                                        ${entryPx.toFixed(2)}{' '}
+                                        <span className="text-slate-500">-&gt;</span>{' '}
+                                        <span className="text-slate-400">${Number(t.linkedExitPrice).toFixed(2)}</span>
+                                      </span>
+                                    )
+                                    : `$${fillPx.toFixed(2)}`}
+                                </td>
+                                <td className="py-1.5 px-2 text-[#F59E0B] tabular-nums whitespace-nowrap">
+                                  ${feeUsd.toFixed(4)}
+                                </td>
+                                <td
+                                  className={`py-1.5 px-2 font-extrabold whitespace-nowrap tabular-nums ${
+                                    statusBadge.isOpeningFill
+                                      ? 'text-slate-500'
+                                      : getValueSentimentClass(displayPnlUsd)
+                                  }`}
+                                >
+                                  {statusBadge.isOpeningFill ? (
+                                    hasLinkedPnl ? (
+                                      <span
+                                        className="text-[10px] font-semibold text-slate-400"
+                                        title={`Linked exit realized PnL (${t.linkedCloseLabel || 'Closed'}${t.linkedCloseOrderId ? ` · Order #${t.linkedCloseOrderId}` : ''})`}
+                                      >
+                                        Exit:{' '}
+                                        <span className={linkedPnlUsd > 0.05 ? 'text-[#10B981]' : linkedPnlUsd < -0.05 ? 'text-[#F87171]' : 'text-slate-300'}>
+                                          {linkedInrPnl > 0 ? '+₹' : linkedInrPnl < 0 ? '-₹' : '₹'}
+                                          {Math.abs(linkedInrPnl).toFixed(2)} ({linkedPnlUsd > 0 ? '+$' : linkedPnlUsd < 0 ? '-$' : '$'}
+                                          {Math.abs(linkedPnlUsd).toFixed(2)})
+                                        </span>
+                                      </span>
+                                    ) : (
+                                      '—'
+                                    )
+                                  ) : (
+                                    <>
+                                      {inrPnl > 0 ? '+₹' : inrPnl < 0 ? '-₹' : '₹'}
+                                      {Math.abs(inrPnl).toFixed(2)} ({displayPnlUsd > 0 ? '+$' : displayPnlUsd < 0 ? '-$' : '$'}
+                                      {Math.abs(displayPnlUsd).toFixed(2)})
+                                    </>
+                                  )}
+                                </td>
+                                <td className="py-1.5 px-2 whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-1">
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${statusBadge.badgeClass}`}
+                                      title={
+                                        isReconciledClosedEntry && t.linkedCloseLabel
+                                          ? `Entry reconciled as Closed (${t.linkedCloseLabel}${t.linkedCloseOrderId ? ` · #${t.linkedCloseOrderId}` : ''})`
+                                          : statusBadge.label
+                                      }
+                                    >
+                                      <span className={`w-1.5 h-1.5 rounded-full ${statusBadge.dotClass}`} />
+                                      <span>{statusBadge.label}</span>
+                                    </span>
+                                    {statusBadge.secondaryLabel && (
+                                      <span
+                                        className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[9.5px] font-semibold ${statusBadge.secondaryBadgeClass}`}
+                                      >
+                                        {statusBadge.secondaryLabel}
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td
+                                  className="py-1.5 px-2 text-slate-400 truncate max-w-[240px]"
+                                  title={
+                                    t.orderId
+                                      ? `Order #${t.orderId}${partialCount > 1 ? ` (${partialCount} merged fills)` : ''} · ${t.reason}${t.linkedCloseOrderId ? ` · Closed by #${t.linkedCloseOrderId}` : ''}`
+                                      : t.reason
+                                  }
+                                >
+                                  {t.orderId ? `#${t.orderId} · ` : ''}
+                                  {isReconciledClosedEntry && t.linkedCloseOrderId
+                                    ? `${t.reason} (Closed #${t.linkedCloseOrderId})`
+                                    : t.reason}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
                 )}
               </div>
             )}

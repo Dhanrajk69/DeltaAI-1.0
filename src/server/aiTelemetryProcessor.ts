@@ -15,8 +15,8 @@ import type {
   TelemetrySourceProvider,
 } from '../types.ts';
 
-export const AI_DATA_PROCESSOR_PRIMARY_MODEL = 'gemini-4-hydrogen';
-export const AI_DATA_PROCESSOR_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+export const AI_DATA_PROCESSOR_PRIMARY_MODEL = 'gemini-2.5-flash';
+export const AI_DATA_PROCESSOR_FALLBACK_MODEL = 'gemini-2.5-flash';
 
 /**
  * Canonical System Instruction defining the AI's role as an institutional

@@ -5,9 +5,22 @@
  * local resistance ($74,450-$74,500), upper supply barrier ($74,800-$75,000), and authentic portfolio positions.
  */
 
-import { OptionLeg, OptionStrategyName, Position, MarketTicker } from '../types';
+import {
+  OptionLeg,
+  OptionStrategyName,
+  Position,
+  MarketTicker,
+  OptionProfitTargetBasis,
+  OptionStrategyLifecycleState,
+  OptionsPayoffMetrics,
+  OptionsPerformanceAnalytics,
+  OptionsTradeDnaRecord,
+  OptionsAiAnalystReport,
+  OptionsEmergencyRiskPolicy,
+} from '../types';
 import { authFetch } from './firebaseClient';
 import { parseOptionSymbolExpiryUtcMs } from '../utils/optionsExpiryUtils';
+import { resolveOptionContractValue } from '../utils/optionPnlSanitizer';
 
 export function isExpiredOptionPosition(p: any): boolean {
   if (!p) return false;
@@ -648,7 +661,7 @@ export function formatDiagnosticBadgeAndMessage(
   ) {
     return {
       label: 'PREVIEW SANDBOX IP',
-      message: 'Preview Sandbox IP — Deploy to 34.47.205.98 for Live Sync. Running in simulated fallback mode.',
+      message: 'Preview Sandbox IP — Deploy to 35.207.255.56 for Live Sync. Running in simulated fallback mode.',
     };
   }
 
@@ -708,7 +721,8 @@ export function buildDeltaCredentialHeaders(
 }
 
 export async function fetchDeltaLiveWallet(
-  creds?: { apiKey?: string; apiSecret?: string; environment?: 'PROD' | 'TESTNET' } | null
+  creds?: { apiKey?: string; apiSecret?: string; environment?: 'PROD' | 'TESTNET' } | null,
+  options?: { forceRefresh?: boolean }
 ): Promise<DeltaLiveWalletResponse> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -719,7 +733,8 @@ export async function fetchDeltaLiveWallet(
   };
 
   try {
-    const res = await authFetch('/api/delta/wallet', {
+    const endpoint = options?.forceRefresh ? '/api/delta/wallet?force=1' : '/api/delta/wallet';
+    const res = await authFetch(endpoint, {
       method: 'GET',
       headers,
       cache: 'no-store',
@@ -744,7 +759,7 @@ export async function fetchDeltaLiveWallet(
               data?.message ||
               `Delta Exchange communication error (HTTP ${res.status})`,
             clientIp: data?.clientIp,
-            serverIpv4: data?.serverIpv4 || '34.47.205.98',
+            serverIpv4: data?.serverIpv4 || '35.207.255.56',
             serverIpv6: data?.serverIpv6,
             httpStatus: res.status,
             timestamp: Date.now(),
@@ -791,7 +806,7 @@ export async function fetchDeltaLiveWallet(
       diagnosticError: {
         code: 'NETWORK_ERROR',
         message: err?.message || 'Network error reaching /api/delta/wallet',
-        serverIpv4: '34.47.205.98',
+        serverIpv4: '35.207.255.56',
         timestamp: Date.now(),
       },
       wallet: {
@@ -809,7 +824,8 @@ export async function fetchDeltaLiveWallet(
 }
 
 export async function fetchDeltaLivePositions(
-  creds?: { apiKey?: string; apiSecret?: string; environment?: 'PROD' | 'TESTNET' } | null
+  creds?: { apiKey?: string; apiSecret?: string; environment?: 'PROD' | 'TESTNET' } | null,
+  options?: { forceRefresh?: boolean }
 ): Promise<DeltaLivePositionsResponse> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -819,7 +835,8 @@ export async function fetchDeltaLivePositions(
     ...buildDeltaCredentialHeaders(creds),
   };
 
-  const res = await authFetch('/api/delta/positions', {
+  const endpoint = options?.forceRefresh ? '/api/delta/positions?force=1' : '/api/delta/positions';
+  const res = await authFetch(endpoint, {
     method: 'GET',
     headers,
     cache: 'no-store',
@@ -1025,7 +1042,8 @@ export interface DeltaTradeHistoryResponse {
  * via GET /api/delta/trade-history without any re-render-cancellable AbortController.
  */
 export async function fetchDeltaTradeHistory(
-  creds?: DeltaCredentialsInput | null
+  creds?: DeltaCredentialsInput | null,
+  mode: 'PAPER' | 'LIVE' = 'LIVE'
 ): Promise<DeltaTradeHistoryResponse> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -1036,7 +1054,7 @@ export async function fetchDeltaTradeHistory(
   };
 
   try {
-    const res = await authFetch(`/api/delta/trade-history?_t=${Date.now()}`, {
+    const res = await authFetch(`/api/delta/trade-history?mode=${mode}&_t=${Date.now()}`, {
       method: 'GET',
       headers,
       cache: 'no-store',
@@ -1067,15 +1085,72 @@ export async function fetchDeltaTradeHistory(
   }
 }
 
+export async function fetchModeTrades(mode: 'PAPER' | 'LIVE'): Promise<DeltaTradeHistoryResponse> {
+  try {
+    const res = await authFetch(`/api/trades?mode=${mode}&_t=${Date.now()}`, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+      },
+      cache: 'no-store',
+    });
+    const data = await res.json().catch(() => null);
+    const list = Array.isArray(data?.trades)
+      ? data.trades
+      : Array.isArray(data?.tradeHistory)
+      ? data.tradeHistory
+      : [];
+    return {
+      success: Boolean(res.ok && data?.success !== false),
+      count: typeof data?.count === 'number' ? data.count : list.length,
+      tradeHistory: list,
+      upstreamOk: Boolean(res.ok),
+      lastSyncedAt: Number(data?.lastSyncedAt || Date.now()),
+      error: data?.error || null,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      count: 0,
+      tradeHistory: [],
+      upstreamOk: false,
+      lastSyncedAt: Date.now(),
+      error: err?.message || `Failed to fetch ${mode} trades`,
+    };
+  }
+}
+
+export async function persistModeTrade(trade: any, mode: 'PAPER' | 'LIVE'): Promise<boolean> {
+  if (!trade || typeof trade !== 'object') return false;
+  try {
+    const res = await authFetch('/api/trades', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        mode,
+        trade: { ...trade, mode },
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function fetchDeltaLiveWalletAndPositions(
-  creds?: { apiKey?: string; apiSecret?: string; environment?: 'PROD' | 'TESTNET' } | null
+  creds?: { apiKey?: string; apiSecret?: string; environment?: 'PROD' | 'TESTNET' } | null,
+  options?: { forceRefresh?: boolean }
 ): Promise<{
   walletResponse: DeltaLiveWalletResponse;
   positionsResponse: DeltaLivePositionsResponse;
 }> {
   const [walletResponse, positionsResponse] = await Promise.all([
-    fetchDeltaLiveWallet(creds),
-    fetchDeltaLivePositions(creds),
+    fetchDeltaLiveWallet(creds, options),
+    fetchDeltaLivePositions(creds, options),
   ]);
 
   if (walletResponse.status === 'success' && walletResponse.wallet) {
@@ -1131,8 +1206,8 @@ export async function fetchDeltaLiveWalletAndPositions(
         const ctype = String(p?.contract_type || '').toLowerCase();
         const isOpt = ctype === 'call_options' || ctype === 'put_options' || sym.startsWith('C-') || sym.startsWith('P-');
         if (!isOpt) return sum;
-        const signedLots = Number(p?.signedSize ?? (p?.side === 'SHORT' ? -Math.abs(p?.size || 0) : Math.abs(p?.size || 0)));
-        const cVal = Number(p?.contractValue || (sym.includes('BTC') ? 0.001 : sym.includes('ETH') ? 0.01 : 1));
+        const signedLots = Number(p?.signedSize ?? (p?.side === 'SHORT' ? -Math.abs(p?.contracts || p?.size || 0) : Math.abs(p?.contracts || p?.size || 0)));
+        const cVal = resolveOptionContractValue(sym, p?.product?.contract_value ?? p?.contractValue, ctype);
         const markPx = Number(p?.mark_price ?? p?.markPrice ?? p?.entry_price ?? p?.entryPrice ?? 0);
         return sum + signedLots * cVal * markPx;
       }, 0)
@@ -1511,7 +1586,17 @@ export interface ExecuteDeltaOptionsStrategyResponse {
   ok: boolean;
   success: boolean;
   strategyName: string;
+  strategyGroupId?: string;
   exitMode?: 'UNIFIED_BASKET' | 'SINGLE_LEG_TP_SL';
+  stopLossPolicy?: string;
+  expiryPolicy?: {
+    mode: '0-DTE' | '2-DTE';
+    rolledForward: boolean;
+    hoursRemainingToZeroDte: number;
+    targetDateStr: string;
+    targetDdMmYy: string;
+    badgeText: string;
+  };
   orderIds: Array<number | string>;
   legs: ExecutedOptionLegResult[];
   leverage?: number;
@@ -1520,20 +1605,33 @@ export interface ExecuteDeltaOptionsStrategyResponse {
   message?: string;
   error?: string;
   code?: string;
+  executionProtocol?: string;
+  lifecycleState?: OptionStrategyLifecycleState;
+  payoffMetrics?: OptionsPayoffMetrics;
+  rollbackExecuted?: boolean;
+  rollbackDurationMs?: number;
+  wave1DurationMs?: number;
+  wave2DurationMs?: number;
+  totalExecutionMs?: number;
   rollbackResults?: any[];
 }
 
 export async function executeDeltaOptionsStrategy(
   payload: {
     strategyName: string;
+    strategyGroupId?: string;
     underlying: string;
-    mode: 'LIVE' | 'PAPER';
+    mode?: 'LIVE' | 'PAPER';
     leverage?: number;
     marginMode?: 'ISOLATED' | 'CROSS';
     availableBalanceUsd?: number;
     autoPilot?: boolean;
     source?: 'MANUAL' | 'AUTO_PILOT';
     allowLimitOnWideSpread?: boolean;
+    targetBasis?: OptionProfitTargetBasis;
+    targetPct?: number;
+    alternativeTargetValue?: number | null;
+    targetBasisValue?: number | null;
     legs: Array<{
       id: string;
       optionType: 'CALL' | 'PUT';
@@ -1548,9 +1646,9 @@ export async function executeDeltaOptionsStrategy(
   creds?: DeltaCredentialsInput | null,
   sessionToken?: string | null
 ): Promise<ExecuteDeltaOptionsStrategyResponse> {
-  const mode = String(payload.mode || 'LIVE').toUpperCase();
+  const mode = String(payload.mode || 'PAPER').toUpperCase() === 'LIVE' ? 'LIVE' : 'PAPER';
   try {
-    const res = await fetch('/api/delta/options/execute-strategy', {
+    const res = await authFetch('/api/delta/options/execute-strategy', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1558,7 +1656,7 @@ export async function executeDeltaOptionsStrategy(
         ...(mode === 'LIVE' ? buildDeltaCredentialHeaders(creds) : {}),
         ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, mode }),
     });
 
     const data = await res.json().catch(() => ({}));
@@ -1578,7 +1676,13 @@ export async function executeDeltaOptionsStrategy(
       ok: verifiedOk,
       success: verifiedOk,
       strategyName: data?.strategyName || payload.strategyName,
+      strategyGroupId: data?.strategyGroupId || payload.strategyGroupId,
       exitMode: data?.exitMode,
+      stopLossPolicy: data?.stopLossPolicy,
+      expiryPolicy: data?.expiryPolicy,
+      executionProtocol: data?.executionProtocol,
+      lifecycleState: data?.lifecycleState,
+      payoffMetrics: data?.payoffMetrics,
       orderIds,
       legs: rawLegs,
       leverage: data?.leverage,
@@ -1589,6 +1693,11 @@ export async function executeDeltaOptionsStrategy(
         ? undefined
         : data?.error || data?.message || `HTTP ${res.status}: Live options strategy rejected by Delta Exchange India.`,
       code: data?.code,
+      rollbackExecuted: Boolean(data?.rollbackExecuted),
+      rollbackDurationMs: typeof data?.rollbackDurationMs === 'number' ? data.rollbackDurationMs : undefined,
+      wave1DurationMs: typeof data?.wave1DurationMs === 'number' ? data.wave1DurationMs : undefined,
+      wave2DurationMs: typeof data?.wave2DurationMs === 'number' ? data.wave2DurationMs : undefined,
+      totalExecutionMs: typeof data?.totalExecutionMs === 'number' ? data.totalExecutionMs : undefined,
       rollbackResults: Array.isArray(data?.rollbackResults) ? data.rollbackResults : undefined,
     };
   } catch (err: any) {
@@ -1700,6 +1809,11 @@ export interface CloseDeltaOptionsBasketResponse {
   success: boolean;
   closedShortsCount: number;
   closedLongsCount: number;
+  lifecycleState?: OptionStrategyLifecycleState;
+  lockStatus?: 'UNLOCKED' | 'LOCKED';
+  residualLegsCount?: number;
+  realizedNetPnlUsd?: number;
+  totalFeesUsd?: number;
   results: Array<{
     phase: 'SHORT_FIRST' | 'LONG_WING';
     symbol: string;
@@ -1718,11 +1832,17 @@ export interface CloseDeltaOptionsBasketResponse {
 export async function closeDeltaOptionsBasket(
   payload: {
     strategyName?: string;
+    strategyGroupId?: string;
     reason?: string;
     mode?: 'LIVE' | 'PAPER';
     underlying?: string;
     openedAt?: number;
     forceManual?: boolean;
+    spotPrice?: number;
+    maxPossibleNetProfitUsd?: number | null;
+    configuredTargetPct?: number;
+    configuredTargetUsd?: number | null;
+    targetBasis?: OptionProfitTargetBasis;
     legs?: Array<{
       productId?: number;
       symbol?: string;
@@ -1753,6 +1873,11 @@ export async function closeDeltaOptionsBasket(
       success: ok,
       closedShortsCount: Number(data?.closedShortsCount ?? 0),
       closedLongsCount: Number(data?.closedLongsCount ?? 0),
+      lifecycleState: data?.lifecycleState,
+      lockStatus: data?.lockStatus,
+      residualLegsCount: typeof data?.residualLegsCount === 'number' ? data.residualLegsCount : undefined,
+      realizedNetPnlUsd: typeof data?.realizedNetPnlUsd === 'number' ? data.realizedNetPnlUsd : undefined,
+      totalFeesUsd: typeof data?.totalFeesUsd === 'number' ? data.totalFeesUsd : undefined,
       results: Array.isArray(data?.results) ? data.results : [],
       message: data?.message,
       error: ok ? undefined : data?.error || `HTTP ${res.status}: Failed to close unified options basket.`,
@@ -1765,6 +1890,290 @@ export async function closeDeltaOptionsBasket(
       closedLongsCount: 0,
       results: [],
       error: err?.message || 'Network error calling /api/delta/options/close-basket',
+    };
+  }
+}
+
+export interface PersistedOptionsLockSnapshot {
+  status: 'UNLOCKED' | 'LOCKED';
+  lifecycleState: OptionStrategyLifecycleState;
+  mode: 'PAPER' | 'LIVE' | null;
+  activeStrategyName: string | null;
+  strategyGroupId: string | null;
+  underlying: string | null;
+  expiry: string | null;
+  targetBasis: OptionProfitTargetBasis;
+  targetPct: number;
+  targetUsd: number | null;
+  maxPossibleNetProfitUsd: number | null;
+  recoveryAttempts: number;
+  lastError: string | null;
+  acquiredAt: number | null;
+  releasedAt: number | null;
+  legs: Array<{
+    symbol: string;
+    productId?: number;
+    side: 'buy' | 'sell';
+    orderedQty: number;
+    filledQty: number;
+    status: string;
+    orderId?: string | number | null;
+    avgFillPrice?: number;
+    feeUsd?: number;
+  }>;
+}
+
+export interface FetchOptionsLabStateResponse {
+  success: boolean;
+  timestamp?: number;
+  lock?: PersistedOptionsLockSnapshot;
+  isLocked?: boolean;
+  recoveryRequired?: boolean;
+  resolvedExpiry?: {
+    mode: '0-DTE' | '2-DTE';
+    rolledTo2Dte: boolean;
+    hoursUntilTodayExpiry: number;
+    targetDateStr: string;
+    targetDdMmYy: string;
+    dteLabel: string;
+    badgeText: string;
+  };
+  error?: string;
+}
+
+export async function fetchOptionsLabState(): Promise<FetchOptionsLabStateResponse> {
+  try {
+    const res = await authFetch(`/api/delta/options/state?_t=${Date.now()}`, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      success: Boolean(res.ok && data?.success),
+      timestamp: data?.timestamp,
+      lock: data?.lock,
+      isLocked: Boolean(data?.isLocked),
+      recoveryRequired: Boolean(data?.recoveryRequired),
+      resolvedExpiry: data?.resolvedExpiry,
+      error: data?.error,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Failed to fetch /api/delta/options/state',
+    };
+  }
+}
+
+export async function recoverOptionsBasketExit(
+  payload: { mode?: 'LIVE' | 'PAPER'; strategyName?: string; reason?: string } = {},
+  creds?: DeltaCredentialsInput | null
+): Promise<CloseDeltaOptionsBasketResponse> {
+  try {
+    const res = await authFetch('/api/delta/options/recover-exit', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-delta-live-unlocked': 'true',
+        ...(payload.mode !== 'PAPER' ? buildDeltaCredentialHeaders(creds) : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    const ok = Boolean(res.ok && data?.success);
+    return {
+      ok,
+      success: ok,
+      closedShortsCount: Number(data?.closedShortsCount ?? 0),
+      closedLongsCount: Number(data?.closedLongsCount ?? 0),
+      lifecycleState: data?.lifecycleState,
+      lockStatus: data?.lockStatus,
+      residualLegsCount: typeof data?.residualLegsCount === 'number' ? data.residualLegsCount : undefined,
+      realizedNetPnlUsd: typeof data?.realizedNetPnlUsd === 'number' ? data.realizedNetPnlUsd : undefined,
+      totalFeesUsd: typeof data?.totalFeesUsd === 'number' ? data.totalFeesUsd : undefined,
+      results: Array.isArray(data?.results) ? data.results : [],
+      message: data?.message,
+      error: ok ? undefined : data?.error || `HTTP ${res.status}: Recovery exit incomplete.`,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      success: false,
+      closedShortsCount: 0,
+      closedLongsCount: 0,
+      results: [],
+      error: err?.message || 'Network error calling /api/delta/options/recover-exit',
+    };
+  }
+}
+
+export async function checkOptionsEmergencyRisk(payload: {
+  legs: OptionLeg[];
+  currentSpot: number;
+  targetPct?: number;
+  targetBasis?: OptionProfitTargetBasis;
+  alternativeTargetValue?: number | null;
+  marginRequiredUsd?: number;
+  availableMarginUsd?: number;
+  accountTotalMarginUsedUsd?: number;
+  accountTotalWalletEquityUsd?: number;
+  policy?: Partial<OptionsEmergencyRiskPolicy>;
+}): Promise<{
+  success: boolean;
+  payoffMetrics?: OptionsPayoffMetrics;
+  evaluation?: {
+    triggered: boolean;
+    severity: 'OK' | 'WARNING' | 'CRITICAL';
+    reasons: string[];
+    recommendedAction: 'NONE' | 'COORDINATED_EXIT' | 'ALERT_ONLY';
+    hasUnhedgedShort: boolean;
+    noPerLegStopLoss: boolean;
+  };
+  error?: string;
+}> {
+  try {
+    const res = await authFetch('/api/delta/options/emergency-check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      success: Boolean(res.ok && data?.success),
+      payoffMetrics: data?.payoffMetrics,
+      evaluation: data?.evaluation,
+      error: data?.error,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed emergency risk evaluation' };
+  }
+}
+
+export async function fetchOptionsAnalytics(limit = 200): Promise<{
+  success: boolean;
+  count: number;
+  history: OptionsTradeDnaRecord[];
+  analytics?: OptionsPerformanceAnalytics;
+  error?: string;
+}> {
+  try {
+    const res = await authFetch(`/api/delta/options/analytics?limit=${limit}&_t=${Date.now()}`, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      success: Boolean(res.ok && data?.success),
+      count: Number(data?.count ?? 0),
+      history: Array.isArray(data?.history) ? data.history : [],
+      analytics: data?.analytics,
+      error: data?.error,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      count: 0,
+      history: [],
+      error: err?.message || 'Failed to load Options analytics',
+    };
+  }
+}
+
+export async function fetchOptionsAiAnalysis(payload: {
+  strategyName: string;
+  underlying: string;
+  spotPrice: number;
+  targetPct?: number;
+  targetBasis?: OptionProfitTargetBasis;
+  alternativeTargetValue?: number | null;
+  marginRequiredUsd?: number;
+  availableMarginUsd?: number;
+  legs: OptionLeg[];
+  payoffMetrics?: OptionsPayoffMetrics | null;
+  greeksReport?: any;
+  liquidityReport?: any;
+}): Promise<{
+  success: boolean;
+  advisoryOnly: boolean;
+  report?: OptionsAiAnalystReport;
+  error?: string;
+}> {
+  try {
+    const res = await authFetch('/api/delta/options/ai-analysis', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      success: Boolean(res.ok && data?.success),
+      advisoryOnly: true,
+      report: data?.report,
+      error: data?.error,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      advisoryOnly: true,
+      error: err?.message || 'Failed to generate advisory Options AI report',
+    };
+  }
+}
+
+export interface CancelLegacyOptionSlResponse {
+  ok: boolean;
+  success: boolean;
+  cancelledCount: number;
+  foundCount?: number;
+  cancelledOrders: Array<{
+    id: number | string;
+    symbol: string;
+    product_id: number;
+    ok: boolean;
+    error?: string;
+  }>;
+  message?: string;
+  error?: string;
+}
+
+export async function cancelLegacyDeltaOptionStopLosses(
+  payload: {
+    mode?: 'LIVE' | 'PAPER';
+    symbols?: string[];
+  } = {},
+  creds?: DeltaCredentialsInput | null,
+  sessionToken?: string | null
+): Promise<CancelLegacyOptionSlResponse> {
+  const mode = String(payload.mode || 'LIVE').toUpperCase();
+  try {
+    const res = await authFetch('/api/delta/options/cancel-option-sl', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-delta-live-unlocked': 'true',
+        ...(mode === 'LIVE' ? buildDeltaCredentialHeaders(creds) : {}),
+        ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    const ok = Boolean(res.ok && data?.success);
+    return {
+      ok,
+      success: ok,
+      cancelledCount: Number(data?.cancelledCount ?? 0),
+      foundCount: Number(data?.foundCount ?? 0),
+      cancelledOrders: Array.isArray(data?.cancelledOrders) ? data.cancelledOrders : [],
+      message: data?.message,
+      error: ok ? undefined : data?.error || `HTTP ${res.status}: Failed to cancel legacy option SL orders.`,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      success: false,
+      cancelledCount: 0,
+      cancelledOrders: [],
+      error: err?.message || 'Network error calling /api/delta/options/cancel-option-sl',
     };
   }
 }

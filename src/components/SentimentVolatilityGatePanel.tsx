@@ -257,12 +257,12 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
 
   const renderTrendIcon = (dir: string) => {
     if (dir === 'IMPROVING' || dir === 'REVERSING_UP') {
-      return <ArrowUpRight className="w-3.5 h-3.5 text-emerald-400" />;
+      return <ArrowUpRight className="w-3.5 h-3.5 text-[#10B981]" />;
     }
     if (dir === 'DETERIORATING' || dir === 'REVERSING_DOWN') {
-      return <ArrowDownRight className="w-3.5 h-3.5 text-rose-400" />;
+      return <ArrowDownRight className="w-3.5 h-3.5 text-[#F87171]" />;
     }
-    return <MoveRight className="w-3.5 h-3.5 text-slate-400" />;
+    return <MoveRight className="w-3.5 h-3.5 text-[#94A3B8]" />;
   };
 
   return (
@@ -270,15 +270,15 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
       {/* Header Summary Bar */}
       <div className="panel-delta p-4 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-bold text-white tracking-tight">
+          <h2 className="text-sm font-bold text-[#E2E8F0] tracking-tight">
             Sentiment Trend Analyzer &amp; Pre-Alert Volatility Gate
           </h2>
-          <p className="text-xs text-slate-400 mt-0.5">
+          <p className="text-xs text-[#94A3B8] mt-0.5">
             Tracks rolling multi-factor market sentiment and validates incoming trading signals against historical ATR percentiles before alerting.
           </p>
         </div>
         <div className="flex items-center gap-3 flex-wrap">
-          <div className="text-xs text-slate-400 font-mono-numbers">
+          <div className="text-xs text-[#94A3B8] font-mono-numbers">
             Evaluated {metrics.totalEvaluated} <span aria-hidden="true">·</span> Allowed {metrics.allowedCount}{' '}
             <span aria-hidden="true">·</span> Blocked {metrics.blockedCount} ({metrics.blockRatePct}%){' '}
             <span aria-hidden="true">·</span> Avg Sentiment {metrics.avgSentimentScore >= 0 ? '+' : ''}
@@ -302,18 +302,18 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
           {trackedSnapshots.map((snap) => {
             const score = snap.sentiment.compositeScore;
             const scoreColor =
-              score >= 15 ? 'text-emerald-400' : score <= -15 ? 'text-rose-400' : 'text-slate-200';
+              score >= 15 ? 'text-[#10B981]' : score <= -15 ? 'text-[#F87171]' : 'text-[#E2E8F0]';
             return (
               <div
                 key={snap.symbol}
                 onClick={() => setActiveEval(snap)}
-                className="panel-delta p-3.5 cursor-pointer hover:border-cyan-500/40 transition-colors"
+                className="panel-delta p-3.5 cursor-pointer"
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-white font-mono-numbers">
+                  <span className="text-xs font-bold text-[#E2E8F0] font-mono-numbers">
                     {snap.symbol} · {snap.timeframe}
                   </span>
-                  <span className="text-xs text-slate-400 font-mono-numbers">
+                  <span className="text-xs text-[#94A3B8] font-mono-numbers">
                     ${snap.price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </span>
                 </div>
@@ -321,16 +321,16 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
                   <div className={`text-lg font-bold ${scoreColor}`}>
                     {score >= 0 ? '+' : ''}
                     {score}
-                    <span className="text-[11px] font-normal text-slate-400 ml-1.5">
+                    <span className="text-[11px] font-normal text-[#94A3B8] ml-1.5">
                       {snap.sentiment.polarity.replace('_', ' ')}
                     </span>
                   </div>
-                  <div className="inline-flex items-center gap-1 text-[11px] text-slate-300">
+                  <div className="inline-flex items-center gap-1 text-[11px] text-[#E2E8F0]">
                     {renderTrendIcon(snap.sentiment.trendDirection)}
                     <span>{snap.sentiment.trendDirection.replace('_', ' ')}</span>
                   </div>
                 </div>
-                <div className="mt-2 pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400 font-mono-numbers">
+                <div className="mt-2 pt-2 border-t border-[#23324B] flex items-center justify-between text-[11px] text-[#94A3B8] font-mono-numbers">
                   <span>
                     Vol {snap.volatility.regime} · P{snap.volatility.historicalVolPercentile}
                   </span>
@@ -348,21 +348,21 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
         <div className="xl:col-span-5 panel-delta p-4 flex flex-col gap-3">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-white">Incoming Signal &amp; Market Data</span>
-            <div className="flex items-center gap-2 text-[11px] text-slate-400">
+            <span className="text-xs font-semibold text-[#E2E8F0]">Incoming Signal &amp; Market Data</span>
+            <div className="flex items-center gap-2 text-[11px] text-[#94A3B8]">
               <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={dispatchAlert}
                   onChange={(e) => setDispatchAlert(e.target.checked)}
-                  className="accent-cyan-400"
+                  className="accent-[#38BDF8]"
                 />
                 <span>Route to Alert Relay</span>
               </label>
               <select
                 value={timeframe}
                 onChange={(e) => setTimeframe(e.target.value as TelemetryTimeframe)}
-                className="bg-slate-900 border border-slate-800 rounded px-2 py-1 text-xs text-slate-200 font-mono-numbers focus:outline-none focus:border-cyan-500"
+                className="bg-[#060B14] border border-[#23324B] rounded px-2 py-1 text-xs text-[#E2E8F0] font-mono-numbers focus:outline-none focus:border-[#38BDF8]"
               >
                 {(['1m', '3m', '5m', '15m', '30m', '1h', '4h', '1D'] as TelemetryTimeframe[]).map((tf) => (
                   <option key={tf} value={tf}>
@@ -399,17 +399,17 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
             rows={12}
             spellCheck={false}
             placeholder="Paste TradingView alert JSON/text or market data payload..."
-            className="w-full bg-slate-950 border border-slate-800 rounded-lg p-3 text-xs text-cyan-100 font-mono-numbers focus:outline-none focus:border-cyan-500 resize-y"
+            className="w-full bg-[#060B14] border border-[#23324B] rounded-md p-3 text-xs text-[#E2E8F0] font-mono-numbers focus:outline-none focus:border-[#38BDF8] resize-y"
           />
 
           {errorMsg && (
-            <div className="text-xs text-rose-400 bg-rose-950/30 border border-rose-500/30 rounded-lg px-3 py-2">
+            <div className="text-xs text-[#F87171] bg-[#0E1626] border border-[#23324B] rounded-md px-3 py-2">
               {errorMsg}
             </div>
           )}
 
           <div className="flex items-center justify-between gap-2 pt-1">
-            <span className="text-[11px] text-slate-500 font-mono-numbers">
+            <span className="text-[11px] text-[#64748B] font-mono-numbers">
               POST /api/signals/analyze-and-alert
             </span>
             <button
@@ -426,23 +426,23 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
 
         <div className="xl:col-span-7 panel-delta p-4 flex flex-col gap-3.5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <span className="text-xs font-semibold text-white">
+            <span className="text-xs font-semibold text-[#E2E8F0]">
               Pre-Alert Sentiment &amp; Historical Volatility Verdict
             </span>
             {activeEval && (
               <div className="inline-flex items-center gap-1.5 text-xs font-mono-numbers font-semibold">
                 {activeEval.decision === 'ALLOW_HIGH_PRIORITY' ? (
-                  <span className="inline-flex items-center gap-1 text-emerald-400">
+                  <span className="inline-flex items-center gap-1 text-[#10B981]">
                     <Bell className="w-3.5 h-3.5" />
                     ALLOW HIGH PRIORITY · Score {activeEval.confidenceScore}/100
                   </span>
                 ) : activeEval.decision === 'ALLOW_SILENT_CAUTION' ? (
-                  <span className="inline-flex items-center gap-1 text-amber-400">
+                  <span className="inline-flex items-center gap-1 text-[#F59E0B]">
                     <AlertTriangle className="w-3.5 h-3.5" />
                     ALLOW SILENT (LOW PRIORITY) · Score {activeEval.confidenceScore}/100
                   </span>
                 ) : (
-                  <span className="inline-flex items-center gap-1 text-rose-400">
+                  <span className="inline-flex items-center gap-1 text-[#F87171]">
                     <BellOff className="w-3.5 h-3.5" />
                     ALERT BLOCKED · Suppressed Before Dispatch
                   </span>
@@ -452,22 +452,22 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
           </div>
 
           {!activeEval ? (
-            <div className="flex-1 flex items-center justify-center text-xs text-slate-500 py-12">
+            <div className="flex-1 flex items-center justify-center text-xs text-[#64748B] py-12">
               Click &quot;Analyze &amp; Gate Alert&quot; or &quot;Scan Live Sentiment&quot; to inspect sentiment trends and volatility validation.
             </div>
           ) : (
             <>
               {/* Sentiment Components Breakdown */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 py-3 border-y border-slate-800/80 font-mono-numbers text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 py-3 border-y border-[#23324B] font-mono-numbers text-xs">
                 <div>
-                  <div className="text-[10px] text-slate-400">Composite Sentiment</div>
+                  <div className="text-[10px] text-[#94A3B8]">Composite Sentiment</div>
                   <div
                     className={`font-bold mt-0.5 ${
                       activeEval.sentiment.compositeScore >= 15
-                        ? 'text-emerald-400'
+                        ? 'text-[#10B981]'
                         : activeEval.sentiment.compositeScore <= -15
-                        ? 'text-rose-400'
-                        : 'text-slate-200'
+                        ? 'text-[#F87171]'
+                        : 'text-[#E2E8F0]'
                     }`}
                   >
                     {activeEval.sentiment.compositeScore >= 0 ? '+' : ''}
@@ -475,32 +475,32 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
                   </div>
                 </div>
                 <div>
-                  <div className="text-[10px] text-slate-400">Signal Alignment</div>
+                  <div className="text-[10px] text-[#94A3B8]">Signal Alignment</div>
                   <div
                     className={`font-bold mt-0.5 ${
                       activeEval.sentiment.signalAlignment === 'ALIGNED'
-                        ? 'text-emerald-400'
+                        ? 'text-[#10B981]'
                         : activeEval.sentiment.signalAlignment === 'DIVERGENT'
-                        ? 'text-rose-400'
-                        : 'text-slate-300'
+                        ? 'text-[#F87171]'
+                        : 'text-[#94A3B8]'
                     }`}
                   >
                     {activeEval.signalAction} · {activeEval.sentiment.signalAlignment}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[10px] text-slate-400">ATR Expansion / Pct</div>
+                  <div className="text-[10px] text-[#94A3B8]">ATR Expansion / Pct</div>
                   <div
                     className={`font-bold mt-0.5 ${
-                      activeEval.volatility.passed ? 'text-cyan-300' : 'text-rose-400'
+                      activeEval.volatility.passed ? 'text-[#38BDF8]' : 'text-[#F87171]'
                     }`}
                   >
                     {activeEval.volatility.atrExpansionRatio}x Baseline · P{activeEval.volatility.historicalVolPercentile}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[10px] text-slate-400">Stop / ATR · R:R</div>
-                  <div className="font-bold text-slate-200 mt-0.5">
+                  <div className="text-[10px] text-[#94A3B8]">Stop / ATR · R:R</div>
+                  <div className="font-bold text-[#E2E8F0] mt-0.5">
                     {activeEval.volatility.stopDistanceAtrRatio !== undefined
                       ? `${activeEval.volatility.stopDistanceAtrRatio}x ATR`
                       : 'N/A'}{' '}
@@ -514,30 +514,30 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
 
               {/* 4 Sentiment Factor Scores */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono-numbers">
-                <div className="bg-slate-950/70 border border-slate-800/80 rounded-lg p-2.5">
-                  <div className="text-[10px] text-slate-400">Momentum</div>
-                  <div className="font-bold text-white mt-0.5">
+                <div className="bg-[#060B14] border border-[#23324B] rounded-md p-2.5">
+                  <div className="text-[10px] text-[#94A3B8]">Momentum</div>
+                  <div className="font-bold text-[#E2E8F0] mt-0.5">
                     {activeEval.sentiment.components.momentumScore >= 0 ? '+' : ''}
                     {activeEval.sentiment.components.momentumScore}
                   </div>
                 </div>
-                <div className="bg-slate-950/70 border border-slate-800/80 rounded-lg p-2.5">
-                  <div className="text-[10px] text-slate-400">MA Structure</div>
-                  <div className="font-bold text-white mt-0.5">
+                <div className="bg-[#060B14] border border-[#23324B] rounded-md p-2.5">
+                  <div className="text-[10px] text-[#94A3B8]">MA Structure</div>
+                  <div className="font-bold text-[#E2E8F0] mt-0.5">
                     {activeEval.sentiment.components.maStructureScore >= 0 ? '+' : ''}
                     {activeEval.sentiment.components.maStructureScore}
                   </div>
                 </div>
-                <div className="bg-slate-950/70 border border-slate-800/80 rounded-lg p-2.5">
-                  <div className="text-[10px] text-slate-400">Funding &amp; Liq</div>
-                  <div className="font-bold text-white mt-0.5">
+                <div className="bg-[#060B14] border border-[#23324B] rounded-md p-2.5">
+                  <div className="text-[10px] text-[#94A3B8]">Funding &amp; Liq</div>
+                  <div className="font-bold text-[#E2E8F0] mt-0.5">
                     {activeEval.sentiment.components.derivativesScore >= 0 ? '+' : ''}
                     {activeEval.sentiment.components.derivativesScore}
                   </div>
                 </div>
-                <div className="bg-slate-950/70 border border-slate-800/80 rounded-lg p-2.5">
-                  <div className="text-[10px] text-slate-400">News Overlay</div>
-                  <div className="font-bold text-white mt-0.5">
+                <div className="bg-[#060B14] border border-[#23324B] rounded-md p-2.5">
+                  <div className="text-[10px] text-[#94A3B8]">News Overlay</div>
+                  <div className="font-bold text-[#E2E8F0] mt-0.5">
                     {activeEval.sentiment.components.newsScore >= 0 ? '+' : ''}
                     {activeEval.sentiment.components.newsScore}
                   </div>
@@ -545,13 +545,13 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
               </div>
 
               {/* Gate Reasons */}
-              <div className="space-y-1.5 text-xs text-slate-300">
+              <div className="space-y-1.5 text-xs text-[#E2E8F0]">
                 {activeEval.reasons.map((reason, idx) => (
                   <div key={idx} className="flex items-start gap-2">
                     {activeEval.shouldAlert ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981] shrink-0 mt-0.5" />
                     ) : (
-                      <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                      <ShieldAlert className="w-3.5 h-3.5 text-[#F87171] shrink-0 mt-0.5" />
                     )}
                     <span>{reason}</span>
                   </div>
@@ -560,13 +560,13 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
 
               {/* Alert Dispatch Outcome */}
               {activeEval.alertDispatchResult && (
-                <div className="pt-2.5 border-t border-slate-800/80 text-xs text-slate-400 font-mono-numbers flex flex-wrap items-center justify-between gap-2">
+                <div className="pt-2.5 border-t border-[#23324B] text-xs text-[#94A3B8] font-mono-numbers flex flex-wrap items-center justify-between gap-2">
                   <span>
-                    Alert Routing: Priority <strong className="text-white">{activeEval.alertPriority.toUpperCase()}</strong>
+                    Alert Routing: Priority <strong className="text-[#E2E8F0]">{activeEval.alertPriority.toUpperCase()}</strong>
                     {' · '}
                     disable_notification={String(activeEval.disableNotification)}
                   </span>
-                  <span className="text-slate-300">{activeEval.alertDispatchResult.reason}</span>
+                  <span className="text-[#E2E8F0]">{activeEval.alertDispatchResult.reason}</span>
                 </div>
               )}
             </>
@@ -576,8 +576,8 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
 
       {/* Audit Table */}
       <div className="panel-delta overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-lg">
+        <div className="px-4 py-2.5 border-b border-[#23324B] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1 p-1 bg-[#060B14] border border-[#23324B] rounded-md">
             {(
               [
                 { id: 'ALL', label: `All Evaluations (${evaluations.length})` },
@@ -589,22 +589,22 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
                 key={tab.id}
                 type="button"
                 onClick={() => setFilterMode(tab.id)}
-                className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
-                  filterMode === tab.id ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-white'
+                className={`px-3 py-1 text-xs font-medium rounded transition-colors ${
+                  filterMode === tab.id ? 'bg-[#1B283E] text-[#38BDF8]' : 'text-[#94A3B8] hover:text-[#E2E8F0]'
                 }`}
               >
                 {tab.label}
               </button>
             ))}
           </div>
-          <span className="text-[11px] text-slate-500 font-mono-numbers">
+          <span className="text-[11px] text-[#64748B] font-mono-numbers">
             Persisted to ~/.deltaai-data/sentiment-alerts.json
           </span>
         </div>
 
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left">
-            <thead className="bg-slate-900/80 text-slate-400 border-b border-slate-800/80">
+            <thead className="bg-[#0E1626] text-[#94A3B8] border-b border-[#23324B]">
               <tr>
                 <th className="py-2 px-4 font-medium">Time</th>
                 <th className="py-2 px-4 font-medium">Instrument</th>
@@ -614,10 +614,10 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
                 <th className="py-2 px-4 font-medium text-right">Pre-Alert Gate</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800/60 font-mono-numbers">
+            <tbody className="divide-y divide-[#23324B] font-mono-numbers">
               {filteredEvaluations.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-6 text-center text-slate-500 font-sans">
+                  <td colSpan={6} className="py-6 text-center text-[#64748B] font-sans">
                     No evaluations recorded in this view yet.
                   </td>
                 </tr>
@@ -626,47 +626,47 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
                   <tr
                     key={item.evaluationId}
                     onClick={() => setActiveEval(item)}
-                    className="hover:bg-slate-900/60 cursor-pointer transition-colors"
+                    className="cursor-pointer"
                   >
-                    <td className="py-2.5 px-4 text-slate-400 whitespace-nowrap">
+                    <td className="py-2.5 px-4 text-[#94A3B8] whitespace-nowrap">
                       {new Date(item.evaluatedAtMs).toLocaleTimeString()}
                     </td>
-                    <td className="py-2.5 px-4 font-bold text-white">
+                    <td className="py-2.5 px-4 font-bold text-[#E2E8F0]">
                       {item.symbol} · {item.timeframe}
                     </td>
                     <td className="py-2.5 px-4 text-center font-semibold">
                       <span
                         className={
                           item.signalAction === 'LONG'
-                            ? 'text-emerald-400'
+                            ? 'text-[#10B981]'
                             : item.signalAction === 'SHORT'
-                            ? 'text-rose-400'
-                            : 'text-slate-400'
+                            ? 'text-[#F87171]'
+                            : 'text-[#94A3B8]'
                         }
                       >
                         {item.signalAction}
                       </span>
                     </td>
-                    <td className="py-2.5 px-4 text-right text-slate-200">
+                    <td className="py-2.5 px-4 text-right text-[#E2E8F0]">
                       {item.sentiment.compositeScore >= 0 ? '+' : ''}
                       {item.sentiment.compositeScore} · {item.sentiment.trendDirection.replace('_', ' ')}
                     </td>
-                    <td className="py-2.5 px-4 text-right text-cyan-300">
+                    <td className="py-2.5 px-4 text-right text-[#38BDF8]">
                       {item.volatility.regime} · {item.volatility.atrExpansionRatio}x · P{item.volatility.historicalVolPercentile}
                     </td>
                     <td className="py-2.5 px-4 text-right font-semibold">
                       {item.decision === 'ALLOW_HIGH_PRIORITY' ? (
-                        <span className="inline-flex items-center gap-1 text-emerald-400">
+                        <span className="inline-flex items-center gap-1 text-[#10B981]">
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           HIGH ALERT
                         </span>
                       ) : item.decision === 'ALLOW_SILENT_CAUTION' ? (
-                        <span className="inline-flex items-center gap-1 text-amber-400">
+                        <span className="inline-flex items-center gap-1 text-[#F59E0B]">
                           <AlertTriangle className="w-3.5 h-3.5" />
                           SILENT LOW
                         </span>
                       ) : (
-                        <span className="inline-flex items-center gap-1 text-rose-400">
+                        <span className="inline-flex items-center gap-1 text-[#F87171]">
                           <XCircle className="w-3.5 h-3.5" />
                           BLOCKED
                         </span>

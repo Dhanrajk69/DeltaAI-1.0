@@ -333,33 +333,33 @@ export const SignalGradeWinRateSparkline: React.FC<SignalGradeWinRateSparklinePr
     const palette = useMemo(() => {
       if (trend.overallWinRatePct === null) {
         return {
-          stroke: '#64748b',
-          fillTop: 'rgba(100, 116, 139, 0.22)',
+          stroke: '#64748B',
+          fillTop: 'rgba(100, 116, 139, 0.20)',
           fillBottom: 'rgba(100, 116, 139, 0.0)',
-          textClass: 'text-slate-400',
+          textClass: 'text-[#94A3B8]',
         };
       }
       if (trend.overallWinRatePct >= 60) {
         return {
-          stroke: '#34d399',
-          fillTop: 'rgba(52, 211, 153, 0.28)',
-          fillBottom: 'rgba(52, 211, 153, 0.0)',
-          textClass: 'text-emerald-300',
+          stroke: '#10B981',
+          fillTop: 'rgba(16, 185, 129, 0.24)',
+          fillBottom: 'rgba(16, 185, 129, 0.0)',
+          textClass: 'text-[#10B981]',
         };
       }
       if (trend.overallWinRatePct >= 45) {
         return {
-          stroke: '#fbbf24',
-          fillTop: 'rgba(251, 191, 36, 0.24)',
-          fillBottom: 'rgba(251, 191, 36, 0.0)',
-          textClass: 'text-amber-300',
+          stroke: '#F59E0B',
+          fillTop: 'rgba(245, 158, 11, 0.22)',
+          fillBottom: 'rgba(245, 158, 11, 0.0)',
+          textClass: 'text-[#F59E0B]',
         };
       }
       return {
-        stroke: '#fb7185',
-        fillTop: 'rgba(251, 113, 133, 0.24)',
-        fillBottom: 'rgba(251, 113, 133, 0.0)',
-        textClass: 'text-rose-300',
+        stroke: '#F87171',
+        fillTop: 'rgba(248, 113, 113, 0.22)',
+        fillBottom: 'rgba(248, 113, 113, 0.0)',
+        textClass: 'text-[#F87171]',
       };
     }, [trend.overallWinRatePct]);
 
@@ -415,16 +415,16 @@ export const SignalGradeWinRateSparkline: React.FC<SignalGradeWinRateSparklinePr
 
     return (
       <div
-        className="px-2 py-1.5 mb-1.5 rounded-lg bg-slate-900/85 border border-slate-800/90"
+        className="px-2 py-1.5 mb-1.5 rounded-md bg-[#0E1626] border border-[#23324B]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Metric Summary */}
         <div className="flex items-center justify-between gap-2 text-[10px] mb-1">
           <div className="flex items-center gap-1.5 min-w-0">
-            <span className="font-bold text-slate-300 truncate">
+            <span className="font-bold text-[#E2E8F0] truncate">
               {filterLabel} · {trend.hasRealizedOutcomes ? '7D Win Rate' : '7D Signal Trend'}
             </span>
-            <span className="text-[9px] font-mono-numbers text-slate-500 shrink-0">
+            <span className="text-[9px] font-mono-numbers text-[#64748B] shrink-0">
               {trend.totalResolved > 0
                 ? `${trend.totalWins}W/${trend.totalLosses}L`
                 : trend.totalSignals > 0
@@ -441,10 +441,10 @@ export const SignalGradeWinRateSparkline: React.FC<SignalGradeWinRateSparklinePr
               <span
                 className={`text-[9px] font-bold px-1 py-0.2 rounded ${
                   trend.deltaPct > 0
-                    ? 'bg-emerald-500/15 text-emerald-300'
+                    ? 'bg-[#0E1626] text-[#10B981]'
                     : trend.deltaPct < 0
-                    ? 'bg-rose-500/15 text-rose-300'
-                    : 'bg-slate-800 text-slate-400'
+                    ? 'bg-[#0E1626] text-[#F87171]'
+                    : 'bg-[#1B283E] text-[#94A3B8]'
                 }`}
               >
                 {trend.deltaPct > 0 ? `▲+${trend.deltaPct}%` : trend.deltaPct < 0 ? `▼${trend.deltaPct}%` : '0%'}
@@ -474,7 +474,7 @@ export const SignalGradeWinRateSparkline: React.FC<SignalGradeWinRateSparklinePr
               y1={midY}
               x2={svgWidth - padX}
               y2={midY}
-              stroke="rgba(148, 163, 184, 0.22)"
+              stroke="rgba(148, 163, 184, 0.20)"
               strokeWidth="0.9"
               strokeDasharray="2.5 2.5"
             />
@@ -515,7 +515,7 @@ export const SignalGradeWinRateSparkline: React.FC<SignalGradeWinRateSparklinePr
                           cx={pt.x}
                           cy={pt.y}
                           r={isHovered ? 3.2 : isLatest ? 2.5 : 1.75}
-                          fill={pt.source === 'REALIZED' ? palette.stroke : '#0b1224'}
+                          fill={pt.source === 'REALIZED' ? palette.stroke : '#060B14'}
                           stroke={palette.stroke}
                           strokeWidth={isHovered ? 1.5 : 1.25}
                         >
@@ -546,7 +546,7 @@ export const SignalGradeWinRateSparkline: React.FC<SignalGradeWinRateSparklinePr
                 x={svgWidth / 2}
                 y={svgHeight / 2 + 3}
                 textAnchor="middle"
-                fill="#64748b"
+                fill="#64748B"
                 fontSize="8.5"
                 fontFamily="JetBrains Mono, monospace"
               >
@@ -557,11 +557,11 @@ export const SignalGradeWinRateSparkline: React.FC<SignalGradeWinRateSparklinePr
         </div>
 
         {/* Bottom Axis / Hover Inspection Readout */}
-        <div className="flex items-center justify-between text-[8.5px] font-mono-numbers text-slate-500 mt-0.5">
+        <div className="flex items-center justify-between text-[8.5px] font-mono-numbers text-[#64748B] mt-0.5">
           {hoveredBucket ? (
             <>
-              <span className="text-cyan-300 font-semibold">{hoveredBucket.shortLabel}</span>
-              <span className="text-slate-300 tabular-nums">
+              <span className="text-[#38BDF8] font-semibold">{hoveredBucket.shortLabel}</span>
+              <span className="text-[#E2E8F0] tabular-nums">
                 {hoveredBucket.winRatePct !== null
                   ? hoveredBucket.resolvedCount > 0
                     ? `${hoveredBucket.winRatePct}% (${hoveredBucket.wins}W / ${hoveredBucket.losses}L)`
@@ -572,7 +572,7 @@ export const SignalGradeWinRateSparkline: React.FC<SignalGradeWinRateSparklinePr
           ) : (
             <>
               <span>{trend.buckets[0]?.shortLabel || '7d ago'}</span>
-              <span className="text-slate-600">50% ref</span>
+              <span className="text-[#64748B]">50% ref</span>
               <span>Today</span>
             </>
           )}

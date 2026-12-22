@@ -363,15 +363,15 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
       {/* Top Pipeline Overview Strip */}
       <div className="panel-delta p-4 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-bold text-white tracking-tight">
+          <h2 className="text-sm font-display font-bold text-[#E2E8F0] tracking-tight">
             Telemetry Stream Normalizer &amp; Quantitative Gate
           </h2>
-          <p className="text-xs text-slate-400 mt-0.5">
+          <p className="text-xs text-[#94A3B8] mt-0.5">
             Standardizes TradingView webhooks and exchange feeds into Schema v1.0 JSON after historical EMA/SMA and ATR/Bollinger validation.
           </p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
-          <div className="text-xs text-slate-400 font-mono-numbers mr-2">
+          <div className="text-xs text-[#94A3B8] font-mono-numbers mr-2">
             Processed {metrics.totalProcessed} <span aria-hidden="true">·</span> Approved {metrics.validatedCount}{' '}
             <span aria-hidden="true">·</span> Quarantined {metrics.rejectedCount}{' '}
             <span aria-hidden="true">·</span> Avg ATR {metrics.avgAtrPct.toFixed(2)}%
@@ -397,13 +397,13 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
 
       {showAiSpec && aiSpec && (
         <div className="panel-delta p-4 space-y-2.5 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
-            <span className="font-semibold text-white">AI Structured Data Processor Contract</span>
-            <span className="text-slate-400 font-mono-numbers">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#23324B] pb-2">
+            <span className="font-semibold text-[#E2E8F0]">AI Structured Data Processor Contract</span>
+            <span className="text-[#94A3B8] font-mono-numbers">
               Model: {aiSpec.model} · MIME: {aiSpec.responseMimeType}
             </span>
           </div>
-          <pre className="w-full max-h-48 overflow-auto bg-slate-950 border border-slate-800 rounded-lg p-3 text-[11px] leading-relaxed text-slate-300 font-mono-numbers whitespace-pre-wrap">
+          <pre className="w-full max-h-48 overflow-auto bg-[#060B14] border border-[#23324B] rounded-md p-3 text-[11px] leading-relaxed text-[#E2E8F0] font-mono-numbers whitespace-pre-wrap">
             {aiSpec.systemInstruction}
           </pre>
         </div>
@@ -414,21 +414,21 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
         {/* Left: Raw Stream Ingestion */}
         <div className="xl:col-span-5 panel-delta p-4 flex flex-col gap-3">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-white">Incoming Stream Payload</span>
-            <div className="flex items-center gap-2 text-[11px] text-slate-400">
+            <span className="text-xs font-semibold text-[#E2E8F0]">Incoming Stream Payload</span>
+            <div className="flex items-center gap-2 text-[11px] text-[#94A3B8]">
               <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={strictMode}
                   onChange={(e) => setStrictMode(e.target.checked)}
-                  className="accent-cyan-400"
+                  className="accent-[#38BDF8]"
                 />
                 <span>Strict Chase Gate</span>
               </label>
               <select
                 value={timeframeOverride}
                 onChange={(e) => setTimeframeOverride(e.target.value as TelemetryTimeframe)}
-                className="bg-slate-900 border border-slate-800 rounded px-2 py-1 text-xs text-slate-200 font-mono-numbers focus:outline-none focus:border-cyan-500"
+                className="bg-[#060B14] border border-[#23324B] rounded px-2 py-1 text-xs text-[#E2E8F0] font-mono-numbers focus:outline-none focus:border-[#38BDF8]"
               >
                 {(['1m', '3m', '5m', '15m', '30m', '1h', '4h', '1D'] as TelemetryTimeframe[]).map((tf) => (
                   <option key={tf} value={tf}>
@@ -467,27 +467,27 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
             rows={13}
             spellCheck={false}
             placeholder="Paste TradingView webhook JSON, alert string, or exchange ticker JSON..."
-            className="w-full bg-slate-950 border border-slate-800 rounded-lg p-3 text-xs text-cyan-100 font-mono-numbers focus:outline-none focus:border-cyan-500 resize-y"
+            className="w-full bg-[#060B14] border border-[#23324B] rounded-md p-3 text-xs text-[#38BDF8] font-mono-numbers focus:outline-none focus:border-[#38BDF8] resize-y"
           />
 
           {errorMsg && (
-            <div className="text-xs text-rose-400 bg-rose-950/30 border border-rose-500/30 rounded-lg px-3 py-2">
+            <div className="text-xs text-[#F87171] bg-[#0E1626] border border-[#23324B] rounded-md px-3 py-2">
               {errorMsg}
             </div>
           )}
 
           <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
             <div className="flex items-center gap-3">
-              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-[#E2E8F0] cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={useAiStructuredMode}
                   onChange={(e) => setUseAiStructuredMode(e.target.checked)}
-                  className="accent-cyan-400"
+                  className="accent-[#38BDF8]"
                 />
                 <span>AI Structured JSON Mode</span>
               </label>
-              <span className="text-[11px] text-slate-500 font-mono-numbers">
+              <span className="text-[11px] text-[#64748B] font-mono-numbers">
                 {useAiStructuredMode ? 'POST /api/ai/telemetry-processor' : 'POST /api/telemetry/normalize'}
               </span>
             </div>
@@ -507,25 +507,25 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
         <div className="xl:col-span-7 panel-delta p-4 flex flex-col gap-3">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2">
-              <SlidersHorizontal className="w-4 h-4 text-cyan-400" />
-              <span className="text-xs font-semibold text-white">
+              <SlidersHorizontal className="w-4 h-4 text-[#38BDF8]" />
+              <span className="text-xs font-semibold text-[#E2E8F0]">
                 Validation Gate &amp; Standardized Output (Schema v1.0)
               </span>
             </div>
             {activeDiagnostic && (
               <div className="flex items-center gap-2 text-xs font-mono-numbers">
                 {activeDiagnostic.validation.status === 'APPROVED' ? (
-                  <span className="inline-flex items-center gap-1 text-emerald-400 font-semibold">
+                  <span className="inline-flex items-center gap-1 text-[#10B981] font-semibold">
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     APPROVED · Score {activeDiagnostic.validation.score}/100
                   </span>
                 ) : activeDiagnostic.validation.status === 'WARN_CAUTION' ? (
-                  <span className="inline-flex items-center gap-1 text-amber-400 font-semibold">
+                  <span className="inline-flex items-center gap-1 text-[#F59E0B] font-semibold">
                     <AlertTriangle className="w-3.5 h-3.5" />
                     CAUTION · Score {activeDiagnostic.validation.score}/100
                   </span>
                 ) : (
-                  <span className="inline-flex items-center gap-1 text-rose-400 font-semibold">
+                  <span className="inline-flex items-center gap-1 text-[#F87171] font-semibold">
                     <XCircle className="w-3.5 h-3.5" />
                     QUARANTINED · Output Blocked
                   </span>
@@ -535,18 +535,18 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
           </div>
 
           {activeDiagnostic && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono-numbers border-y border-slate-800/80 py-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono-numbers border-y border-[#23324B] py-2.5">
               <div>
-                <div className="text-[10px] text-slate-400">Instrument / TF</div>
-                <div className="font-bold text-white mt-0.5">
+                <div className="text-[10px] text-[#94A3B8]">Instrument / TF</div>
+                <div className="font-bold text-[#E2E8F0] mt-0.5">
                   {activeDiagnostic.instrument.canonicalSymbol} · {activeDiagnostic.marketData.timeframe}
                 </div>
               </div>
               <div>
-                <div className="text-[10px] text-slate-400">MA Alignment</div>
+                <div className="text-[10px] text-[#94A3B8]">MA Alignment</div>
                 <div
                   className={`font-bold mt-0.5 ${
-                    activeDiagnostic.validation.maAlignment.aligned ? 'text-emerald-400' : 'text-rose-400'
+                    activeDiagnostic.validation.maAlignment.aligned ? 'text-[#10B981]' : 'text-[#F87171]'
                   }`}
                 >
                   {activeDiagnostic.validation.maAlignment.ema9VsEma20} · {activeDiagnostic.validation.maAlignment.priceVsSma20Pct >= 0 ? '+' : ''}
@@ -554,18 +554,18 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
                 </div>
               </div>
               <div>
-                <div className="text-[10px] text-slate-400">Volatility / ATR(14)</div>
+                <div className="text-[10px] text-[#94A3B8]">Volatility / ATR(14)</div>
                 <div
                   className={`font-bold mt-0.5 ${
-                    activeDiagnostic.validation.volatilityCheck.passed ? 'text-cyan-300' : 'text-rose-400'
+                    activeDiagnostic.validation.volatilityCheck.passed ? 'text-[#38BDF8]' : 'text-[#F87171]'
                   }`}
                 >
                   {activeDiagnostic.validation.volatilityCheck.regime} · {activeDiagnostic.indicators.atrPct.toFixed(2)}%
                 </div>
               </div>
               <div>
-                <div className="text-[10px] text-slate-400">BB Width / Z-Score</div>
-                <div className="font-bold text-slate-200 mt-0.5">
+                <div className="text-[10px] text-[#94A3B8]">BB Width / Z-Score</div>
+                <div className="font-bold text-[#E2E8F0] mt-0.5">
                   {activeDiagnostic.indicators.bollingerWidthPct.toFixed(2)}% · Z {activeDiagnostic.indicators.zScore}
                 </div>
               </div>
@@ -573,13 +573,13 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
           )}
 
           {activeDiagnostic && activeDiagnostic.validation.reasons.length > 0 && (
-            <div className="text-xs text-slate-300 space-y-1">
+            <div className="text-xs text-[#E2E8F0] space-y-1">
               {activeDiagnostic.validation.reasons.map((reason, idx) => (
                 <div key={idx} className="flex items-start gap-1.5">
                   {activeDiagnostic.validation.validForOutput ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981] shrink-0 mt-0.5" />
                   ) : (
-                    <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                    <ShieldAlert className="w-3.5 h-3.5 text-[#F87171] shrink-0 mt-0.5" />
                   )}
                   <span>{reason}</span>
                 </div>
@@ -589,8 +589,8 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
 
           <div className="relative flex-1 flex flex-col">
             <div className="flex items-center justify-between mb-1.5">
-              <span className="text-[11px] text-slate-400 inline-flex items-center gap-1.5">
-                <Terminal className="w-3.5 h-3.5 text-cyan-400" />
+              <span className="text-[11px] text-[#94A3B8] inline-flex items-center gap-1.5">
+                <Terminal className="w-3.5 h-3.5 text-[#38BDF8]" />
                 <span>Standardized Telemetry JSON</span>
               </span>
               <button
@@ -598,11 +598,11 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
                 onClick={handleCopyJson}
                 className="btn-delta-sm btn-secondary inline-flex items-center gap-1 text-[11px]"
               >
-                {copiedJson ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                {copiedJson ? <Check className="w-3 h-3 text-[#10B981]" /> : <Copy className="w-3 h-3" />}
                 <span>{copiedJson ? 'Copied' : 'Copy JSON'}</span>
               </button>
             </div>
-            <pre className="w-full max-h-64 overflow-auto bg-slate-950 border border-slate-800 rounded-lg p-3 text-[11px] leading-relaxed text-emerald-200/90 font-mono-numbers">
+            <pre className="w-full max-h-64 overflow-auto bg-[#060B14] border border-[#23324B] rounded-md p-3 text-[11px] leading-relaxed text-[#10B981] font-mono-numbers">
               {outputJsonText}
             </pre>
           </div>
@@ -611,13 +611,13 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
 
       {/* Validated Stream vs Quarantined Log Table */}
       <div className="panel-delta overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-lg">
+        <div className="px-4 py-2.5 border-b border-[#23324B] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1 p-1 bg-[#060B14] border border-[#23324B] rounded-md">
             <button
               type="button"
               onClick={() => setStreamTab('VALIDATED')}
-              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
-                streamTab === 'VALIDATED' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-white'
+              className={`px-3 py-1 text-xs font-medium rounded transition-colors ${
+                streamTab === 'VALIDATED' ? 'bg-[#1B283E] text-[#38BDF8]' : 'text-[#94A3B8] hover:text-[#E2E8F0]'
               }`}
             >
               Validated Output Stream ({validatedStream.length})
@@ -625,21 +625,21 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
             <button
               type="button"
               onClick={() => setStreamTab('QUARANTINED')}
-              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
-                streamTab === 'QUARANTINED' ? 'bg-slate-800 text-rose-300' : 'text-slate-400 hover:text-white'
+              className={`px-3 py-1 text-xs font-medium rounded transition-colors ${
+                streamTab === 'QUARANTINED' ? 'bg-[#1B283E] text-[#F87171]' : 'text-[#94A3B8] hover:text-[#E2E8F0]'
               }`}
             >
               Quarantined / Blocked ({quarantinedStream.length})
             </button>
           </div>
-          <span className="text-[11px] text-slate-500 font-mono-numbers">
+          <span className="text-[11px] text-[#64748B] font-mono-numbers">
             Persisted to ~/.deltaai-data/telemetry-stream.json
           </span>
         </div>
 
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left">
-            <thead className="bg-slate-900/80 text-slate-400 border-b border-slate-800/80">
+            <thead className="bg-[#0E1626] text-[#94A3B8] border-b border-[#23324B]">
               <tr>
                 <th className="py-2 px-4 font-medium">Time</th>
                 <th className="py-2 px-4 font-medium">Source</th>
@@ -651,10 +651,10 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
                 <th className="py-2 px-4 font-medium text-right">Validation</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800/60 font-mono-numbers">
+            <tbody className="divide-y divide-[#23324B] font-mono-numbers">
               {displayedStream.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-6 text-center text-slate-500 font-sans">
+                  <td colSpan={8} className="py-6 text-center text-[#64748B] font-sans">
                     {streamTab === 'VALIDATED'
                       ? 'No validated telemetry records yet. Click "Normalize & Validate" or "Sync & Validate Live Feeds".'
                       : 'No rejected signals quarantined yet.'}
@@ -672,45 +672,45 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
                         diagnostic: item,
                       })
                     }
-                    className="hover:bg-slate-900/60 cursor-pointer transition-colors"
+                    className="cursor-pointer"
                   >
-                    <td className="py-2.5 px-4 text-slate-400 whitespace-nowrap">
+                    <td className="py-2.5 px-4 text-[#94A3B8] whitespace-nowrap">
                       {new Date(item.receivedAtMs).toLocaleTimeString()}
                     </td>
-                    <td className="py-2.5 px-4 text-slate-300 font-sans">{item.source.provider}</td>
-                    <td className="py-2.5 px-4 font-bold text-white">
+                    <td className="py-2.5 px-4 text-[#E2E8F0] font-sans">{item.source.provider}</td>
+                    <td className="py-2.5 px-4 font-bold text-[#E2E8F0]">
                       {item.instrument.canonicalSymbol} · {item.marketData.timeframe}
                     </td>
-                    <td className="py-2.5 px-4 text-right text-white">
+                    <td className="py-2.5 px-4 text-right text-[#E2E8F0]">
                       ${item.marketData.price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
                     </td>
                     <td className="py-2.5 px-4 text-center font-semibold">
                       <span
                         className={
                           item.signal.action === 'LONG'
-                            ? 'text-emerald-400'
+                            ? 'text-[#10B981]'
                             : item.signal.action === 'SHORT'
-                            ? 'text-rose-400'
-                            : 'text-slate-400'
+                            ? 'text-[#F87171]'
+                            : 'text-[#94A3B8]'
                         }
                       >
                         {item.signal.action}
                       </span>
                     </td>
-                    <td className="py-2.5 px-4 text-right text-slate-300">
+                    <td className="py-2.5 px-4 text-right text-[#E2E8F0]">
                       ${item.indicators.ema9} / ${item.indicators.sma20}
                     </td>
-                    <td className="py-2.5 px-4 text-right text-cyan-300">
+                    <td className="py-2.5 px-4 text-right text-[#38BDF8]">
                       {item.indicators.atrPct.toFixed(2)}% · {item.validation.volatilityCheck.regime}
                     </td>
                     <td className="py-2.5 px-4 text-right font-semibold">
                       <span
                         className={
                           item.validation.status === 'APPROVED'
-                            ? 'text-emerald-400'
+                            ? 'text-[#10B981]'
                             : item.validation.status === 'WARN_CAUTION'
-                            ? 'text-amber-400'
-                            : 'text-rose-400'
+                            ? 'text-[#F59E0B]'
+                            : 'text-[#F87171]'
                         }
                       >
                         {item.validation.status}

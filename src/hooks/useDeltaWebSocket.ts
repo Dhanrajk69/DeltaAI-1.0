@@ -1,5 +1,13 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { MarketTicker } from '../types';
+import { toDeltaExchangeSymbol } from '../utils/pairSpecs';
+import {
+  isOptionContractSymbol,
+  resolveOptionContractValue,
+  resolveContractValue,
+  isValidOptionMarkPrice,
+  isValidLiveMarkPrice,
+} from '../utils/optionPnlSanitizer';
 
 export type WsConnectionStatus = 'CONNECTED' | 'CONNECTING' | 'RECONNECTING' | 'DISCONNECTED';
 
@@ -32,6 +40,7 @@ export function useDeltaWebSocket(options: UseDeltaWebSocketOptions = {}) {
   const [lastCandleTimestamp, setLastCandleTimestamp] = useState<number>(Date.now());
 
   const wsRef = useRef<WebSocket | null>(null);
+  const dynamicPerpSymbolsRef = useRef<Set<string>>(new Set(['BTCUSD', 'ETHUSD', 'SOLUSD', 'PAXGUSD']));
   const pingStartRef = useRef<number>(0);
   const pingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -39,6 +48,7 @@ export function useDeltaWebSocket(options: UseDeltaWebSocketOptions = {}) {
   const manualDisconnectRef = useRef<boolean>(false);
   const flashTimeoutsRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const prevPricesRef = useRef<Record<string, number>>({});
+  const prevOptionMarkPricesRef = useRef<Record<string, number>>({});
   const lastPacketArrivalRef = useRef<number>(0);
   const latestGapRef = useRef<number>(350);
   const lastSymTimestampRef = useRef<Record<string, number>>({});
@@ -120,34 +130,37 @@ export function useDeltaWebSocket(options: UseDeltaWebSocketOptions = {}) {
         reconnectAttemptRef.current = 0;
         setStatus('CONNECTED');
 
-        // Subscribe to public market channels (v2/ticker + candlesticks)
+        // Subscribe to public market channels (v2/ticker + candlesticks across core crypto, PAXG & US Stocks RWA)
+        const baseTickerSymbols = Array.from(
+          new Set([
+            'BTCUSD', 'ETHUSD', 'SOLUSD', 'XRPUSD', 'BNBUSD',
+            'PAXGUSD', 'DOGEUSD', 'ADAUSD', 'AVAXUSD', 'SUIUSD',
+            'LINKUSD', 'TONUSD', 'LTCUSD',
+            'NVDAXUSD', 'TSLAXUSD', 'AAPLXUSD', 'AMZNXUSD',
+            'GOOGLXUSD', 'METAXUSD', 'COINXUSD', 'MSTRBUSD',
+            ...Array.from(dynamicPerpSymbolsRef.current),
+          ])
+        );
+        const candleSymbols = Array.from(dynamicPerpSymbolsRef.current);
         const subscribePayload = {
           type: 'subscribe',
           payload: {
             channels: [
               {
                 name: 'v2/ticker',
-                symbols: [
-                  'BTCUSD', 'BTCUSDT',
-                  'ETHUSD', 'ETHUSDT',
-                  'SOLUSD', 'SOLUSDT',
-                  'XRPUSD', 'XRPUSDT',
-                  'DOGEUSD', 'DOGEUSDT',
-                  'AVAXUSD', 'AVAXUSDT',
-                  'PAXGUSD', 'PAXGUSDT',
-                ],
+                symbols: baseTickerSymbols,
               },
               {
                 name: 'candlestick_1m',
-                symbols: ['BTCUSD', 'ETHUSD', 'SOLUSD'],
+                symbols: candleSymbols,
               },
               {
                 name: 'candlestick_5m',
-                symbols: ['BTCUSD', 'ETHUSD', 'SOLUSD'],
+                symbols: candleSymbols,
               },
               {
                 name: 'candlestick_15m',
-                symbols: ['BTCUSD', 'ETHUSD', 'SOLUSD'],
+                symbols: candleSymbols,
               },
               {
                 name: 'l2_orderbook',
@@ -251,10 +264,10 @@ export function useDeltaWebSocket(options: UseDeltaWebSocketOptions = {}) {
           if (isTickerPacket) {
             const sym = String(data.symbol);
             const upperSym = sym.toUpperCase();
-            const isOptionContract = upperSym.startsWith('C-') || upperSym.startsWith('P-');
-            const rawMark =
-              data.mark_price ?? data.markPrice ?? data.close ?? data.quotes?.mark_price ?? data.price ?? data.last_price;
-            const newPrice = Number(rawMark || 0);
+            const isOptionContract = isOptionContractSymbol(upperSym, data.contract_type);
+            const markCandidates = [data.mark_price, data.markPrice, data.quotes?.mark_price, data.close];
+            const newPrice =
+              markCandidates.map((v) => Number(v)).find((v) => Number.isFinite(v) && v > 0) ?? 0;
             const rawIndex = data.index_price ?? data.indexPrice ?? data.spot_price;
             const newIndex = rawIndex !== undefined ? Number(rawIndex) : undefined;
             const nowTime = Date.now();
@@ -278,12 +291,24 @@ export function useDeltaWebSocket(options: UseDeltaWebSocketOptions = {}) {
             }
 
             if (isOptionContract || data.greeks) {
+              const prevOptMark = prevOptionMarkPricesRef.current[upperSym];
+              // Ignore <=0, NaN, or >80% single-tick option mark_price spikes (transient empty-orderbook flashes)
+              if (!isValidOptionMarkPrice(newPrice, prevOptMark)) {
+                return;
+              }
+              prevOptionMarkPricesRef.current[upperSym] = newPrice;
+              const optContractValue = resolveOptionContractValue(
+                upperSym,
+                data.contract_value ?? data.product?.contract_value,
+                data.contract_type
+              );
               if (typeof window !== 'undefined') {
                 window.dispatchEvent(
                   new CustomEvent('delta:ws-option-ticker', {
                     detail: {
                       symbol: upperSym,
                       markPrice: newPrice,
+                      contractValue: optContractValue,
                       spotPrice: newIndex,
                       greeks: data.greeks || null,
                       markVol: data.mark_vol !== undefined ? Number(data.mark_vol) : undefined,
@@ -294,31 +319,40 @@ export function useDeltaWebSocket(options: UseDeltaWebSocketOptions = {}) {
                 );
               }
             } else {
-              if (newPrice > 0) {
-                const oldPrice = prevPricesRef.current[sym] || newPrice;
-                if (newPrice !== oldPrice) {
-                  const dir = newPrice > oldPrice ? 'UP' : 'DOWN';
-                  setPriceFlashing((prev) => (prev[sym] === dir ? prev : { ...prev, [sym]: dir }));
-                  if (flashTimeoutsRef.current[sym]) {
-                    clearTimeout(flashTimeoutsRef.current[sym]);
-                  }
-                  flashTimeoutsRef.current[sym] = setTimeout(() => {
-                    delete flashTimeoutsRef.current[sym];
-                    setPriceFlashing((prev) => {
-                      if (!prev[sym]) return prev;
-                      const copy = { ...prev };
-                      delete copy[sym];
-                      return copy;
-                    });
-                  }, 800);
-                }
-                prevPricesRef.current[sym] = newPrice;
+              const prevPerpMark = prevPricesRef.current[sym];
+              // Ignore <=0, NaN, or >80% single-tick perpetual mark_price spikes (transient empty-orderbook flashes)
+              if (!isValidLiveMarkPrice(newPrice, prevPerpMark)) {
+                return;
               }
+              const oldPrice = prevPerpMark || newPrice;
+              if (newPrice !== oldPrice) {
+                const dir = newPrice > oldPrice ? 'UP' : 'DOWN';
+                setPriceFlashing((prev) => (prev[sym] === dir ? prev : { ...prev, [sym]: dir }));
+                if (flashTimeoutsRef.current[sym]) {
+                  clearTimeout(flashTimeoutsRef.current[sym]);
+                }
+                flashTimeoutsRef.current[sym] = setTimeout(() => {
+                  delete flashTimeoutsRef.current[sym];
+                  setPriceFlashing((prev) => {
+                    if (!prev[sym]) return prev;
+                    const copy = { ...prev };
+                    delete copy[sym];
+                    return copy;
+                  });
+                }, 800);
+              }
+              prevPricesRef.current[sym] = newPrice;
+
+              const perpContractValue = resolveContractValue(
+                upperSym,
+                data.contract_value ?? data.product?.contract_value,
+                data.contract_type
+              );
 
               if (onTickerUpdate) {
                 onTickerUpdate({
                   symbol: sym,
-                  markPrice: newPrice > 0 ? newPrice : undefined,
+                  markPrice: newPrice,
                   indexPrice: newIndex !== undefined && newIndex > 0 ? newIndex : undefined,
                   high24h: data.high24h ?? data.high ? Number(data.high24h || data.high) : undefined,
                   low24h: data.low24h ?? data.low ? Number(data.low24h || data.low) : undefined,
@@ -335,12 +369,13 @@ export function useDeltaWebSocket(options: UseDeltaWebSocketOptions = {}) {
                 });
               }
 
-              if (typeof window !== 'undefined' && newPrice > 0) {
+              if (typeof window !== 'undefined') {
                 window.dispatchEvent(
                   new CustomEvent('delta:ws-ticker', {
                     detail: {
                       symbol: sym,
                       markPrice: newPrice,
+                      contractValue: perpContractValue,
                       indexPrice: newIndex,
                       timestamp: nowTime,
                     },
@@ -410,7 +445,28 @@ export function useDeltaWebSocket(options: UseDeltaWebSocketOptions = {}) {
     }
   }, []);
 
-  // Allow Options Lab & dynamic modules to subscribe option contract symbols on wss://socket.india.delta.exchange
+  const subscribePerpetualSymbol = useCallback((rawSymbol: string) => {
+    const deltaSym = toDeltaExchangeSymbol(rawSymbol);
+    if (!deltaSym || deltaSym.startsWith('C-') || deltaSym.startsWith('P-')) return;
+    dynamicPerpSymbolsRef.current.add(deltaSym);
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'subscribe',
+          payload: {
+            channels: [
+              { name: 'v2/ticker', symbols: [deltaSym] },
+              { name: 'candlestick_1m', symbols: [deltaSym] },
+              { name: 'candlestick_5m', symbols: [deltaSym] },
+              { name: 'candlestick_15m', symbols: [deltaSym] },
+            ],
+          },
+        })
+      );
+    }
+  }, []);
+
+  // Allow Options Lab & dynamic modules to subscribe option or perpetual symbols on wss://socket.india.delta.exchange
   useEffect(() => {
     const handleOptionSub = (e: any) => {
       const symbols: string[] = Array.isArray(e?.detail?.symbols) ? e.detail.symbols : [];
@@ -425,9 +481,17 @@ export function useDeltaWebSocket(options: UseDeltaWebSocketOptions = {}) {
         );
       }
     };
+    const handlePerpSub = (e: any) => {
+      const sym = typeof e?.detail?.symbol === 'string' ? e.detail.symbol : '';
+      if (sym) subscribePerpetualSymbol(sym);
+    };
     window.addEventListener('delta:ws-subscribe-options', handleOptionSub);
-    return () => window.removeEventListener('delta:ws-subscribe-options', handleOptionSub);
-  }, []);
+    window.addEventListener('delta:ws-subscribe-perpetual', handlePerpSub);
+    return () => {
+      window.removeEventListener('delta:ws-subscribe-options', handleOptionSub);
+      window.removeEventListener('delta:ws-subscribe-perpetual', handlePerpSub);
+    };
+  }, [subscribePerpetualSymbol]);
 
   // Batched telemetry flush & real-time packet gap monitor (~250ms cadence)
   useEffect(() => {
@@ -492,5 +556,6 @@ export function useDeltaWebSocket(options: UseDeltaWebSocketOptions = {}) {
     reconnect: connect,
     disconnect,
     sendManualPing,
+    subscribePerpetualSymbol,
   };
 }

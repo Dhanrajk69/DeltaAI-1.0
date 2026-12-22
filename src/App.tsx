@@ -1,5 +1,9 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { auth, googleProvider, getAuthToken } from './services/firebaseClient';
+import {
+  auth,
+  googleProvider,
+  getAuthToken,
+} from './services/firebaseClient';
 import { signInWithPopup, signInWithRedirect, getRedirectResult, signOut, onAuthStateChanged, User } from 'firebase/auth';
 
 import {
@@ -12,24 +16,45 @@ import {
   AiAnalysisResult,
   AiTradeCardData,
   AppNotification,
+  UpcomingHighImpactEvent,
   DeltaApiCredentials,
   BacktestTradeOverlay,
   LockedSignalSnapshot,
   SniperActiveTrade,
   VirginCprZone,
+  NewsSentimentRadarData,
 } from './types';
 import { Header } from './components/Header';
 import { InteractiveChart } from './components/InteractiveChart';
+import { detectFairValueGaps, FairValueGap } from './utils/fvgDetector';
+import { detectCandleRangeTheorySweeps } from './utils/crtDetector';
+import { getPairSpec, resolvePerpSymbolFromPosition, toAppCanonicalSymbol, computePairCoinQty } from './utils/pairSpecs';
+import { evaluateFullPositionRatchet } from './utils/profitLadder';
+import {
+  isOptionContractSymbol,
+  isValidLiveMarkPrice,
+  computePositionUnrealizedPnlUsd,
+} from './utils/optionPnlSanitizer';
+import {
+  evaluateUnifiedEmaSlopeReadout,
+  evaluateUnifiedGates,
+  resolveUnifiedMicroGate01Direction,
+} from './utils/unifiedConfluence';
+import {
+  normalizeStrategyContextId,
+  resolveEffectiveDailyRiskCap,
+} from './utils/strategyContext';
 import { OrderForm } from './components/OrderForm';
 import { TradingDashboard } from './components/TradingDashboard';
 import { ProDeskTerminal } from './components/ProDeskTerminal';
 import { MarketCentre } from './components/MarketCentre';
 import { StrategyEngine } from './components/StrategyEngine';
+import { OptionsStrategyEngine } from './components/OptionsStrategyEngine';
 import { AiCommandCentre } from './components/AiCommandCentre';
 import { RiskManager } from './components/RiskManager';
 import { PositionsTable } from './components/PositionsTable';
 import { PerformanceAnalytics } from './components/PerformanceAnalytics';
-import { PerformanceDashboard } from './components/PerformanceDashboard';
+import { ReliabilityMonitoringHub } from './components/ReliabilityMonitoringHub';
 import { SettingsModal } from './components/SettingsModal';
 import { NotificationCenter } from './components/NotificationCenter';
 import { WebSocketRadarModal } from './components/WebSocketRadarModal';
@@ -60,9 +85,19 @@ import { DashdarkXSidebar } from './components/DashdarkXSidebar';
 import { FlashLiveStream } from './components/FlashLiveStream';
 import { SignalGradeWinRateSparkline } from './components/SignalGradeWinRateSparkline';
 import { SignalPriceActionMiniChart } from './components/SignalPriceActionMiniChart';
+import { SignalGradeFilterMenu, VisibleSignalGrades } from './components/SignalGradeFilterMenu';
+import { TrendStrengthMeter } from './components/TrendStrengthMeter';
+import { ConvictionTrendSparkline } from './components/ConvictionTrendSparkline';
+import {
+  GradeAAlertMenu,
+  GradeAAlertPrefs,
+  useGradeAAlertPrefs,
+} from './components/GradeAAlertMenu';
+import { PortalPopover } from './components/PortalPopover';
+import { DeltaAiCopilotDrawer } from './components/DeltaAiCopilotDrawer';
 import { DELTA_NAV_ITEMS, DeltaNavId, resolveActiveNavId } from './config/navigation';
-import { ShieldAlert, ShieldCheck, AlertTriangle, X, Flame, Crosshair, Key, Check, Copy, Volume2, VolumeX, Bot, Zap, Sparkles, History, ChevronDown, Clock, TrendingUp, TrendingDown, MoveRight, Brain, LineChart, Bell, BellRing, RefreshCw, Info, Unlock } from 'lucide-react';
-import { motion, AnimatePresence } from 'framer-motion';
+import { ShieldAlert, ShieldCheck, AlertTriangle, X, Flame, Crosshair, Key, Check, Copy, Volume2, VolumeX, Bot, Zap, Sparkles, History, ChevronDown, Clock, TrendingUp, TrendingDown, MoveRight, Brain, LineChart, Bell, BellRing, RefreshCw, Info, Unlock, LayoutDashboard, Sliders, Cpu, Menu, BarChart3 } from 'lucide-react';
+import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
 import { copyToClipboard } from './utils/clipboardUtils';
 import { dispatchMobileAlert } from './services/notificationService';
 import { usePortfolio } from './context/PortfolioContext';
@@ -81,6 +116,11 @@ import { useLiveFuturesAutoExecution } from './context/TradingContext';
 import { LayoutPriorityProvider } from './context/LayoutPriorityContext';
 import { resolveLiveUsdInrRate, getMarketTicker } from './utils/marketUtils';
 import {
+  matchesPositionIdentifier,
+  normalizeContractSymbol,
+  resolvePositionCloseKey,
+} from './utils/positionMatcher';
+import {
   getStoredDeltaCredentials,
   saveStoredDeltaCredentials,
   clearStoredDeltaCredentials,
@@ -89,7 +129,14 @@ import {
   formatDiagnosticBadgeAndMessage,
   isMaskedPlaceholderCredential,
   DeltaOrderDispatchResult,
+  fetchModeTrades,
+  persistModeTrade,
 } from './services/deltaExchangeService';
+import {
+  filterTradesByMode,
+  isPaperTradeRecord,
+  tagTradeWithMode,
+} from './utils/modeIsolation';
 import {
   computeNetZeroBreakEvenPrice,
   computeVirginCprZones,
@@ -103,7 +150,13 @@ import {
 } from './utils/dailyAnchorUtils';
 import type { SniperPositionSyncUpdate } from './hooks/useSniperScalpingEngine';
 import { queueAnalyticsSignal, queueAnalyticsEvent } from './utils/analyticsWarehouseClient';
-import { shouldSuppressDuplicateNotification } from './utils/drawdownRescueUtils';
+import {
+  shouldDispatchNotification,
+  recordTradeLifecycleEvent,
+  MAX_BELL_NOTIFICATIONS,
+  getCandleOpenTimestamp,
+} from './utils/notificationGuard';
+import { buildLiveSetupState } from './utils/liveSetupState';
 
 const ZERO_LIVE_PORTFOLIO: PortfolioData = {
   totalEquity: 0.0,
@@ -166,6 +219,26 @@ interface TradingIntelligenceBarProps {
   apiCredentials?: DeltaApiCredentials;
   sessionToken?: string | null;
   onAutoOrderDispatched?: (res: DeltaOrderDispatchResult) => void;
+  onSendNotification?: (
+    title: string,
+    message: string,
+    type: 'INFO' | 'TRADE' | 'RISK' | 'AI',
+    options?: {
+      silent?: boolean;
+      skipPush?: boolean;
+      skipToast?: boolean;
+      bypassWhitelist?: boolean;
+      symbol?: string;
+      timeframe?: string;
+      direction?: 'LONG' | 'SHORT';
+      entryPrice?: number;
+      candleOpenTimestamp?: number;
+      gatesPassedCount?: number;
+      totalGates?: number;
+      isCircuitBreakerTripped?: boolean;
+      isAutoPilotLocked?: boolean;
+    }
+  ) => void;
   tradeHistory?: ClosedTrade[];
 }
 
@@ -224,10 +297,10 @@ function formatSignalAge(timestamp: number, now: number): {
   const elapsedSec = Math.max(0, Math.floor((now - timestamp) / 1000));
   const toneClass =
     elapsedSec < 300
-      ? 'text-emerald-400'
+      ? 'text-[#10B981]'
       : elapsedSec < 900
-      ? 'text-amber-300'
-      : 'text-slate-500';
+      ? 'text-[#F59E0B]'
+      : 'text-[#64748B]';
 
   if (elapsedSec < 60) {
     return { label: `${elapsedSec}s ago`, toneClass };
@@ -297,6 +370,143 @@ const HistoricalSignalAgeBadge: React.FC<{ timestamp: number }> = React.memo(({ 
   );
 });
 
+const ConvictionTelemetryStrip: React.FC<{
+  sniperEngine: any;
+  liveMarkPrice: number;
+  newsRadarData: NewsSentimentRadarData | null;
+  onOpenNewsRadarModal: () => void;
+}> = React.memo(({ sniperEngine, liveMarkPrice, newsRadarData, onOpenNewsRadarModal }) => {
+  const {
+    aiMatrixScore,
+    maSlopeData,
+    btcCorrelation,
+  } = useAiMatrixCorrelation();
+
+  const convictionVal = Math.max(
+    0,
+    Math.min(100, Math.round(Number(sniperEngine?.currentSignal?.confidence || aiMatrixScore?.convictionPct || 0)))
+  );
+  const gradeCode = normalizeSignalGradeCode(aiMatrixScore?.grade, convictionVal);
+
+  const ema9 = Number(sniperEngine?.currentSignal?.ema921Cross?.ema9_5m ?? sniperEngine?.currentSignal?.ema9 ?? 0);
+  const ema21 = Number(sniperEngine?.currentSignal?.ema921Cross?.ema21_5m ?? sniperEngine?.currentSignal?.ema21 ?? 0);
+  const emaSlopeReadout = evaluateUnifiedEmaSlopeReadout({ maSlopeData, ema9, ema21 });
+  const slopeFormatted = emaSlopeReadout.slopeFormatted;
+  const emaRelationText = emaSlopeReadout.emaRelationLabel;
+  const slopeToneClass =
+    emaSlopeReadout.toneClass === 'WARN'
+      ? 'text-[#F59E0B]'
+      : emaSlopeReadout.toneClass === 'BEAR'
+      ? 'text-[#F87171]'
+      : emaSlopeReadout.toneClass === 'BULL'
+      ? 'text-[#10B981]'
+      : 'text-[#94A3B8]';
+
+  const cam = sniperEngine?.currentSignal?.camarilla;
+  const h3 = Number(cam?.h3 || 0);
+  const l3 = Number(cam?.l3 || 0);
+  const pivot = Number(cam?.pivot || 0);
+  const refPx = liveMarkPrice > 0 ? liveMarkPrice : Number(sniperEngine?.currentSignal?.entryPrice || 0);
+  let camDisplay = 'Range Pivot';
+  if (l3 > 0 && h3 > 0 && refPx > 0) {
+    const distL3 = Math.abs(refPx - l3);
+    const distH3 = Math.abs(refPx - h3);
+    if (distL3 <= distH3) {
+      camDisplay = `L3 Hold ($${l3.toLocaleString('en-US', { maximumFractionDigits: l3 >= 100 ? 0 : 2 })})`;
+    } else {
+      camDisplay = `H3 Test ($${h3.toLocaleString('en-US', { maximumFractionDigits: h3 >= 100 ? 0 : 2 })})`;
+    }
+  } else if (pivot > 0) {
+    camDisplay = `Pivot ($${pivot.toLocaleString('en-US', { maximumFractionDigits: pivot >= 100 ? 0 : 2 })})`;
+  }
+
+  const btcCorrVal =
+    typeof btcCorrelation?.coefficient === 'number' && Number.isFinite(btcCorrelation.coefficient)
+      ? btcCorrelation.coefficient.toFixed(2)
+      : '1.00';
+
+  const rawNewsSentiment = String(newsRadarData?.overallSentiment || 'NEUTRAL').toUpperCase();
+  const newsSentimentLabel =
+    rawNewsSentiment === 'BULLISH'
+      ? 'Bullish'
+      : rawNewsSentiment === 'BEARISH'
+      ? 'Bearish'
+      : 'Neutral';
+  const newsScorePct = Math.round(
+    Math.min(100, Math.max(0, Math.abs(Number(newsRadarData?.aggregateScore ?? 50))))
+  );
+  const newsDotColor =
+    rawNewsSentiment === 'BULLISH'
+      ? 'bg-[#10B981]'
+      : rawNewsSentiment === 'BEARISH'
+      ? 'bg-[#F87171]'
+      : 'bg-[#38BDF8]';
+
+  return (
+    <div className="w-full min-w-0 max-w-full bg-[#0A101D] border-b border-[#23324B] px-3 sm:px-4 py-1 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums shrink-0">
+      <div className="flex items-center flex-wrap gap-x-3 gap-y-0.5 min-w-0">
+        <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+            CONVICTION
+          </span>
+          <span
+            className={`text-[11px] font-semibold ${
+              convictionVal >= 75
+                ? 'text-[#10B981]'
+                : convictionVal >= 55
+                ? 'text-[#38BDF8]'
+                : 'text-[#F59E0B]'
+            }`}
+          >
+            {convictionVal}/100 · Grade {gradeCode}
+          </span>
+        </div>
+
+        <span className="text-[#334155] hidden sm:inline" aria-hidden="true">·</span>
+
+        <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+            15M MA SLOPE
+          </span>
+          <span className={slopeToneClass}>
+            {slopeFormatted} {emaRelationText}
+          </span>
+        </div>
+
+        <span className="text-[#334155] hidden sm:inline" aria-hidden="true">·</span>
+
+        <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+            CAMARILLA
+          </span>
+          <span className="text-[#38BDF8]">{camDisplay}</span>
+        </div>
+
+        <span className="text-[#334155] hidden sm:inline" aria-hidden="true">·</span>
+
+        <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+            BTC CORR
+          </span>
+          <span className="text-[#E2E8F0]">{btcCorrVal}</span>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        onClick={onOpenNewsRadarModal}
+        className="px-2 py-0.5 rounded bg-[#141E30] hover:bg-[#1B283E] border border-[#23324B] inline-flex items-center gap-1.5 text-[10.5px] font-sans font-medium text-[#E2E8F0] transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+        title="Open Live News Sentiment Radar"
+      >
+        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${newsDotColor}`} />
+        <span>
+          News Radar: {newsSentimentLabel} {newsScorePct}%
+        </span>
+      </button>
+    </div>
+  );
+});
+
 const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo(({
   sniperEngine,
   isLiveUnverified,
@@ -333,9 +543,26 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
   apiCredentials,
   sessionToken,
   onAutoOrderDispatched,
+  onSendNotification,
   tradeHistory = [],
 }) => {
-  const { correlatedSignal, lockedActiveSignal: contextLockedSignal, signalValidity: contextSignalValidity, signalCooldown, refreshVersion, refreshLockedSignal, syncLevelToExecutionPad, aiMatrixScore, btcCorrelation, maSlopeData } = useAiMatrixCorrelation();
+  const {
+    correlatedSignal,
+    lockedActiveSignal: contextLockedSignal,
+    signalValidity: contextSignalValidity,
+    signalCooldown,
+    refreshVersion,
+    refreshLockedSignal,
+    syncLevelToExecutionPad,
+    aiMatrixScore,
+    directionalBias,
+    directionalSide,
+    signedDirectionalScore,
+    directionalStrengthPct,
+    directionalStrengthLabel,
+    btcCorrelation,
+    maSlopeData,
+  } = useAiMatrixCorrelation();
   const { isHydrated, autoRegimeEnabled } = useControlState();
   const {
     activeSymbol,
@@ -343,10 +570,18 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
     toggleAutoPilotForPair,
     routeToOptionsLab,
     serverGateEvaluation,
+    postSlCooldownByPair,
   } = useGlobalTrading();
   const portfolioCtx = usePortfolio();
   const { dispatchedHistory } = useTradingIntelligence();
-  const { globalLeverage, marginMode, clampLeverage } = useCapitalAllocation();
+  const {
+    globalLeverage,
+    marginMode,
+    clampLeverage,
+    lotSizeByPair,
+    maxRiskPerTradePct,
+    getContractsCount,
+  } = useCapitalAllocation();
 
   const rangeThetaRec = useMemo(() => {
     if (!autoRegimeEnabled) return null;
@@ -381,7 +616,50 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
   ]);
   const [isSignalsOpen, setIsSignalsOpen] = useState<boolean>(false);
   const [hoveredSignalId, setHoveredSignalId] = useState<string | null>(null);
-  const [signalGradeFilter, setSignalGradeFilter] = useState<SignalGradeFilter>('ALL');
+  const [visibleGrades, setVisibleGrades] = useState<VisibleSignalGrades>({
+    A: true,
+    B: true,
+    C: true,
+  });
+
+  const signalGradeFilter: SignalGradeFilter = useMemo(() => {
+    if (visibleGrades.A && visibleGrades.B && visibleGrades.C) return 'ALL';
+    if (visibleGrades.A && !visibleGrades.B && !visibleGrades.C) return 'GRADE_A';
+    if (!visibleGrades.A && visibleGrades.B && !visibleGrades.C) return 'GRADE_B';
+    if (!visibleGrades.A && !visibleGrades.B && visibleGrades.C) return 'GRADE_C';
+    return 'ALL';
+  }, [visibleGrades]);
+
+  const setSignalGradeFilter = useCallback(
+    (next: SignalGradeFilter | ((prev: SignalGradeFilter) => SignalGradeFilter)) => {
+      setVisibleGrades((prevVisible) => {
+        const currentSingle: SignalGradeFilter =
+          prevVisible.A && prevVisible.B && prevVisible.C
+            ? 'ALL'
+            : prevVisible.A && !prevVisible.B && !prevVisible.C
+            ? 'GRADE_A'
+            : !prevVisible.A && prevVisible.B && !prevVisible.C
+            ? 'GRADE_B'
+            : !prevVisible.A && !prevVisible.B && prevVisible.C
+            ? 'GRADE_C'
+            : 'ALL';
+        const resolved = typeof next === 'function' ? next(currentSingle) : next;
+        if (resolved === 'GRADE_A') return { A: true, B: false, C: false };
+        if (resolved === 'GRADE_B') return { A: false, B: true, C: false };
+        if (resolved === 'GRADE_C') return { A: false, B: false, C: true };
+        return { A: true, B: true, C: true };
+      });
+    },
+    []
+  );
+
+  const handleToggleVisibleGrade = useCallback((grade: keyof VisibleSignalGrades) => {
+    setVisibleGrades((prev) => ({ ...prev, [grade]: !prev[grade] }));
+  }, []);
+
+  const handleResetVisibleGrades = useCallback(() => {
+    setVisibleGrades({ A: true, B: true, C: true });
+  }, []);
   const [isGradeHelpHovered, setIsGradeHelpHovered] = useState<boolean>(false);
   const [isGradeHelpPinned, setIsGradeHelpPinned] = useState<boolean>(false);
   const isGradeHelpOpen = isGradeHelpHovered || isGradeHelpPinned;
@@ -391,8 +669,15 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
     volatilityBreachThreshold.toFixed(1)
   );
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
-  const signalsDropdownRef = useRef<HTMLDivElement | null>(null);
-  const breachPopoverRef = useRef<HTMLDivElement | null>(null);
+  const signalsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const signalsListContainerRef = useRef<HTMLDivElement | null>(null);
+  const topGradeASignalItemRef = useRef<HTMLButtonElement | null>(null);
+  const latestSeenGradeASignalRef = useRef<{ id: string; timestamp: number } | null>(null);
+  const gradeAHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [highlightedGradeASignalId, setHighlightedGradeASignalId] = useState<string | null>(null);
+  const [hasUnreadGradeASignal, setHasUnreadGradeASignal] = useState<boolean>(false);
+  const breachButtonRef = useRef<HTMLButtonElement | null>(null);
+  const gradeHelpButtonRef = useRef<HTMLButtonElement | null>(null);
   const [trackedSignalHistory, setTrackedSignalHistory] = useState<HistoricalSignalItem[]>([]);
 
   const {
@@ -402,8 +687,39 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
     speakMessage,
   } = useVoiceAlerts();
 
+  const activeBarStrategyId = normalizeStrategyContextId(
+    sniperEngine?.sniperStrategyMode ||
+      sniperEngine?.currentSignal?.sniperStrategyMode ||
+      'EMA_9_21_MOMENTUM_5M'
+  );
+  const isMicro15StrategyBar = activeBarStrategyId === 'EMA_9_21_MOMENTUM_5M';
+  const microGate01Bar = useMemo(
+    () =>
+      isMicro15StrategyBar
+        ? resolveUnifiedMicroGate01Direction(sniperEngine?.candles5m)
+        : null,
+    [isMicro15StrategyBar, sniperEngine?.candles5m]
+  );
+
+  const strictMicroCrossDirBar: 'LONG' | 'SHORT' | 'NEUTRAL' | null = isMicro15StrategyBar
+    ? sniperEngine.activeTrade
+      ? sniperEngine.activeTrade.signal === 'SHORT' || sniperEngine.activeTrade.side === 'SHORT'
+        ? 'SHORT'
+        : 'LONG'
+      : microGate01Bar?.gate01Passed
+      ? microGate01Bar.direction
+      : 'NEUTRAL'
+    : null;
+  const isMicro15StandbyNoGate = Boolean(
+    isMicro15StrategyBar &&
+      !sniperEngine.activeTrade &&
+      !sniperEngine.currentSignal?.allGatesPassed &&
+      strictMicroCrossDirBar === 'NEUTRAL'
+  );
+
   const hasMatchedContextLock = Boolean(
     !sniperEngine.activeTrade &&
+      !isMicro15StandbyNoGate &&
       contextLockedSignal &&
       contextLockedSignal.entryPrice > 0 &&
       (!sniperEngine.currentSignal?.symbol ||
@@ -413,7 +729,15 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
   const signalSide: 'LONG' | 'SHORT' =
     sniperEngine.activeTrade?.signal ||
     sniperEngine.activeTrade?.side ||
-    (hasMatchedContextLock && contextLockedSignal
+    (strictMicroCrossDirBar === 'SHORT'
+      ? 'SHORT'
+      : strictMicroCrossDirBar === 'LONG'
+      ? 'LONG'
+      : directionalSide === 'SHORT'
+      ? 'SHORT'
+      : directionalSide === 'LONG'
+      ? 'LONG'
+      : hasMatchedContextLock && contextLockedSignal
       ? contextLockedSignal.direction
       : sniperEngine.currentSignal?.signal === 'SHORT'
       ? 'SHORT'
@@ -422,7 +746,10 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
       : correlatedSignal.side || 'LONG');
 
   const isStandbyOrUnHydrated = Boolean(
-    sniperEngine.currentSignal?.isStandby || sniperEngine.currentSignal?.isHydrated === false
+    !sniperEngine.currentSignal?.allGatesPassed &&
+      (isMicro15StandbyNoGate ||
+        sniperEngine.currentSignal?.isStandby ||
+        sniperEngine.currentSignal?.isHydrated === false)
   );
   const candidateSnapshotId = hasMatchedContextLock && contextLockedSignal
     ? contextLockedSignal.id
@@ -441,48 +768,200 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
     ? correlatedSignal.side
     : sniperEngine.currentSignal?.signal || signalSide;
 
-  const liveCandidateEntry = hasMatchedContextLock && contextLockedSignal
-    ? contextLockedSignal.entryPrice
-    : isStandbyOrUnHydrated
-    ? contextLockedSignal?.entryPrice || correlatedSignal.entryPrice
-    : sniperEngine.currentSignal?.entryPrice > 0
-    ? sniperEngine.currentSignal.entryPrice
-    : correlatedSignal.entryPrice;
-  const liveCandidateStop = hasMatchedContextLock && contextLockedSignal
-    ? contextLockedSignal.stopLoss
-    : isStandbyOrUnHydrated
-    ? contextLockedSignal?.stopLoss || correlatedSignal.stopLoss
-    : sniperEngine.currentSignal?.initialStopLoss > 0
-    ? sniperEngine.currentSignal.initialStopLoss
-    : correlatedSignal.stopLoss;
-  const liveCandidateTp1 = hasMatchedContextLock && contextLockedSignal
-    ? contextLockedSignal.tp1
-    : isStandbyOrUnHydrated
-    ? contextLockedSignal?.tp1 || correlatedSignal.tp1
-    : sniperEngine.currentSignal?.tp1 > 0
-    ? sniperEngine.currentSignal.tp1
-    : correlatedSignal.tp1;
-  const liveCandidateTp2 = hasMatchedContextLock && contextLockedSignal
-    ? contextLockedSignal.tp2
-    : isStandbyOrUnHydrated
-    ? contextLockedSignal?.tp2 || correlatedSignal.tp2
-    : sniperEngine.currentSignal?.tp2 > 0
-    ? sniperEngine.currentSignal.tp2
-    : correlatedSignal.tp2;
-  const liveCandidateTp3 = hasMatchedContextLock && contextLockedSignal
-    ? contextLockedSignal.tp3
-    : isStandbyOrUnHydrated
-    ? contextLockedSignal?.tp3 || correlatedSignal.tp3
-    : sniperEngine.currentSignal?.tp3 > 0
-    ? sniperEngine.currentSignal.tp3
-    : correlatedSignal.tp3;
-  const liveCandidateTp4 = hasMatchedContextLock && contextLockedSignal
-    ? contextLockedSignal.tp4
-    : isStandbyOrUnHydrated
-    ? contextLockedSignal?.tp4 || correlatedSignal.tp4
-    : sniperEngine.currentSignal?.tp4 > 0
-    ? sniperEngine.currentSignal.tp4
-    : correlatedSignal.tp4;
+  const activeMatchingFvg = useMemo(() => {
+    const rawCandles = sniperEngine?.candles5m || [];
+    if (!Array.isArray(rawCandles) || rawCandles.length === 0) return null;
+    const fvgs = detectFairValueGaps(rawCandles);
+    const targetType = signalSide === 'SHORT' ? 'BEARISH' : 'BULLISH';
+    return fvgs.find((f) => f.type === targetType && f.status !== 'FULLY_MITIGATED') || null;
+  }, [sniperEngine?.candles5m, signalSide]);
+
+  const crtAnalysis = useMemo(() => {
+    const raw1H = sniperEngine?.candles1H || [];
+    return detectCandleRangeTheorySweeps(raw1H);
+  }, [sniperEngine?.candles1H]);
+
+  const hasCrtConfluence = useMemo(() => {
+    if (!crtAnalysis.activeEvent || !activeMatchingFvg) return false;
+    if (crtAnalysis.activeBias === 'BULLISH' && activeMatchingFvg.type === 'BULLISH') return true;
+    if (crtAnalysis.activeBias === 'BEARISH' && activeMatchingFvg.type === 'BEARISH') return true;
+    return false;
+  }, [crtAnalysis, activeMatchingFvg]);
+
+  // Single authoritative liveSetupState across DeltaAI
+  const liveSetupState = useMemo(() => {
+    const rawWalletEq = Number(
+      portfolioCtx?.totalEquity || portfolioCtx?.availableMargin || portfolioCtx?.availableBalance || 1000
+    );
+    const safeWalletEq = Number.isFinite(rawWalletEq) && rawWalletEq > 0 ? rawWalletEq : 1000;
+    const fvgCe = Number(activeMatchingFvg?.ceMidpoint || 0);
+    return buildLiveSetupState({
+      symbol: activeSymbol || sniperEngine?.currentSignal?.symbol || 'BTCUSDT',
+      side: signalSide,
+      markPrice: liveMarkPrice,
+      activeTrade: sniperEngine?.activeTrade,
+      currentSignal: sniperEngine?.currentSignal,
+      candles5m: sniperEngine?.candles5m,
+      fvgCe,
+      atr5m: sniperEngine?.currentSignal?.camarilla?.atr5m,
+      walletEquityUsd: safeWalletEq,
+      cpr5mWidthPct: sniperEngine?.currentSignal?.cpr5mWidthPct ?? sniperEngine?.currentSignal?.cpr?.widthPct,
+      allGatesPassed: sniperEngine?.currentSignal?.allGatesPassed,
+      strategyMode: activeBarStrategyId,
+    });
+  }, [
+    activeSymbol,
+    sniperEngine?.currentSignal,
+    sniperEngine?.activeTrade,
+    sniperEngine?.candles5m,
+    signalSide,
+    liveMarkPrice,
+    portfolioCtx?.totalEquity,
+    portfolioCtx?.availableMargin,
+    portfolioCtx?.availableBalance,
+    activeMatchingFvg?.ceMidpoint,
+    activeBarStrategyId,
+  ]);
+
+  const unifiedGatesBar = useMemo(() => {
+    const canonicalBarPair = normalizePairKey(activeSymbol || sniperEngine?.currentSignal?.symbol || 'BTCUSD');
+    const curSig = sniperEngine?.currentSignal;
+    const rc = curSig?.riskChecks;
+    const srvGate =
+      serverGateEvaluation &&
+      (!serverGateEvaluation.symbol || normalizePairKey(serverGateEvaluation.symbol) === canonicalBarPair)
+        ? serverGateEvaluation
+        : null;
+    const barWallet =
+      Number(portfolioCtx?.availableMargin || portfolioCtx?.availableBalance || portfolioCtx?.totalEquity || 0) ||
+      (tradingMode === 'LIVE' ? 135.95 : 1000);
+    const barDailyPnl = Number(
+      (portfolioCtx as any)?.totalPortfolioRealizedPnlUsd ?? (portfolioCtx as any)?.dailyPnl ?? 0
+    );
+    const dailyRiskCapBar = resolveEffectiveDailyRiskCap({
+      dailyNetPnlUsd: barDailyPnl,
+      walletEquityUsd: Math.max(barWallet, Number(portfolioCtx?.totalEquity || barWallet)),
+      configuredMaxRiskPct: Number(maxRiskPerTradePct || 0.5),
+    });
+    const rawLotCfg = Number(lotSizeByPair?.[canonicalBarPair] ?? 10);
+    const barContracts = getContractsCount
+      ? Math.max(1, getContractsCount(canonicalBarPair, rawLotCfg))
+      : Math.max(1, Math.round(rawLotCfg));
+    const live5mCprWidth = Number(
+      curSig?.dualCpr?.cpr5mWidthPct ??
+        curSig?.cpr5mWidthPct ??
+        (curSig?.camarilla?.cprWidthRatio ? curSig.camarilla.cprWidthRatio * 100 : 0)
+    );
+    const unifiedAdxBar = Number(
+      (curSig as any)?.adx14 ??
+        sniperEngine?.regimeRouter?.adx ??
+        (rc?.adx15m && rc.adx15m > 0 ? rc.adx15m : curSig?.regimeRouter?.adx14_15m ?? 0)
+    );
+    const htfClose1h = Number(srvGate?.close1h ?? rc?.close1h ?? curSig?.regimeRouter?.mtfBias?.close1h ?? 0);
+    const htfEma50_1h = Number(srvGate?.ema50_1h ?? rc?.ema50_1h ?? curSig?.regimeRouter?.mtfBias?.ema50_1h ?? 0);
+    const isBelow1hEma50 = Boolean(
+      srvGate?.isBelow1hEma50 ??
+        rc?.htfBelow1hEma50 ??
+        (htfClose1h > 0 && htfEma50_1h > 0 && htfClose1h < htfEma50_1h)
+    );
+    const hasBearish1hCrt = Boolean(
+      srvGate?.hasBearish1hCrt ??
+        rc?.hasBearish1hCrt ??
+        String(srvGate?.crt1hBias || rc?.crt1hBias || '').toUpperCase() === 'BEARISH'
+    );
+    return evaluateUnifiedGates(activeBarStrategyId, {
+      symbol: canonicalBarPair,
+      strategyMode: activeBarStrategyId,
+      candles5m: sniperEngine?.candles5m,
+      candles15m: sniperEngine?.candles15m,
+      candles1h: sniperEngine?.candles1H,
+      cpr5mWidthPct: live5mCprWidth > 0 ? live5mCprWidth : null,
+      adx14: unifiedAdxBar > 0 ? unifiedAdxBar : null,
+      atr5m: Number(curSig?.camarilla?.atr5m || 0) || null,
+      markPrice: liveMarkPrice,
+      side: signalSide,
+      entryPrice: liveSetupState.entryPrice,
+      stopLossPrice: liveSetupState.stopLossPrice,
+      walletBalance: barWallet,
+      contracts: barContracts,
+      lotSize: computePairCoinQty(barContracts, canonicalBarPair),
+      leverage: globalLeverage,
+      dailyRiskCap: {
+        ...dailyRiskCapBar,
+        breakerReason: dailyRiskCapBar.breakerReason ?? undefined,
+      },
+      configuredMaxRiskPct: maxRiskPerTradePct,
+      isAuthReady: tradingMode === 'PAPER' || !isLiveUnverified,
+      isFeedHealthy: true,
+      camarilla: curSig?.camarilla
+        ? {
+            l3: Number(curSig.camarilla.l3 || 0),
+            l4: Number(curSig.camarilla.l4 || 0),
+            h3: Number(curSig.camarilla.h3 || 0),
+            h4: Number(curSig.camarilla.h4 || 0),
+            pdl: Number(curSig.camarilla.pdl || 0),
+            pdh: Number(curSig.camarilla.pdh || 0),
+            pivot: Number(curSig.camarilla.pivot || 0),
+            isWideCpr: Boolean(curSig.camarilla.isWideCpr),
+            cprWidthPct: Number(curSig.camarilla.cprWidthPct || 0),
+          }
+        : null,
+      camSnapbackEval: curSig?.camarillaSnapback,
+      htfBelow1hEma50: isBelow1hEma50,
+      hasBearish1hCrt,
+      crt1hBias: (srvGate?.crt1hBias || rc?.crt1hBias || null) as any,
+      cooldown: {
+        pairCooldownUntilMs: Number(
+          sniperEngine?.pairCooldowns?.[canonicalBarPair] ||
+            sniperEngine?.pairCooldowns?.[activeSymbol] ||
+            0
+        ),
+        postSlHitAtMs: Number(postSlCooldownByPair?.[canonicalBarPair] || 0),
+        postSlCooldownRemainingSec: Number(rc?.postSlCooldownRemainingSec ?? 0),
+        postTpCooldownRemainingSec: Number(rc?.postTpCooldownRemainingSec ?? 0),
+        daily3SlHalted: Boolean(rc?.daily3SlHalted),
+        sl24hCount: Number(srvGate?.sl24hCount ?? rc?.sl24hCount ?? 0),
+        nowMs: nowTick,
+      },
+      serverGateEvaluation: srvGate,
+      deadChopAdxThreshold: srvGate?.deadChopAdxThreshold ?? 15.0,
+      marketRegime: srvGate?.marketRegime ?? null,
+    });
+  }, [
+    activeBarStrategyId,
+    activeSymbol,
+    sniperEngine?.candles5m,
+    sniperEngine?.candles15m,
+    sniperEngine?.candles1H,
+    sniperEngine?.currentSignal,
+    sniperEngine?.regimeRouter?.adx,
+    sniperEngine?.pairCooldowns,
+    portfolioCtx,
+    tradingMode,
+    maxRiskPerTradePct,
+    lotSizeByPair,
+    getContractsCount,
+    liveMarkPrice,
+    signalSide,
+    liveSetupState.entryPrice,
+    liveSetupState.stopLossPrice,
+    globalLeverage,
+    isLiveUnverified,
+    postSlCooldownByPair,
+    serverGateEvaluation,
+    nowTick,
+  ]);
+
+  const allGatesPassedBar = Boolean(
+    unifiedGatesBar.allPassed ?? sniperEngine?.currentSignal?.allGatesPassed
+  );
+
+  const liveCandidateEntry = liveSetupState.entryPrice;
+  const liveCandidateStop = liveSetupState.stopLossPrice;
+  const liveCandidateTp1 = liveSetupState.tp1Price;
+  const liveCandidateTp2 = liveSetupState.tp2Price;
+  const liveCandidateTp3 = liveSetupState.tp3Price;
+  const liveCandidateTp4 = liveSetupState.tp4Price;
   const liveCandidateConviction = hasMatchedContextLock && contextLockedSignal
     ? contextLockedSignal.convictionPct
     : isStandbyOrUnHydrated
@@ -519,8 +998,22 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
       }
       return;
     }
+    // Divergence auto-clear: if staged candidate price diverges > 2% from live spot for unexecuted order, reset locked snapshot
+    if (
+      !sniperEngine.activeTrade &&
+      lockedActiveSignalRef.current &&
+      liveMarkPrice > 0 &&
+      Math.abs(liveMarkPrice - lockedActiveSignalRef.current.entryPrice) / liveMarkPrice > 0.02
+    ) {
+      lockedActiveSignalRef.current = null;
+      setLockedActiveSignal(null);
+    }
     if (hasMatchedContextLock && contextLockedSignal) {
-      if (lockedActiveSignalRef.current?.id !== contextLockedSignal.id) {
+      if (
+        lockedActiveSignalRef.current?.id !== contextLockedSignal.id ||
+        lockedActiveSignalRef.current?.timestamp !== contextLockedSignal.timestamp ||
+        lockedActiveSignalRef.current?.direction !== contextLockedSignal.direction
+      ) {
         lockedActiveSignalRef.current = contextLockedSignal;
         setLockedActiveSignal(contextLockedSignal);
       }
@@ -564,6 +1057,10 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
     liveCandidateTp4,
     liveCandidateConviction,
     liveCandidateTimestamp,
+    liveMarkPrice,
+    sniperEngine.activeTrade,
+    signalCooldown,
+    nowTick,
   ]);
 
   const activeLockedBarSnapshot =
@@ -579,44 +1076,17 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
   const entryVal =
     sniperEngine.activeTrade?.entryPrice && sniperEngine.activeTrade.entryPrice > 0
       ? sniperEngine.activeTrade.entryPrice
-      : activeLockedBarSnapshot?.entryPrice && activeLockedBarSnapshot.entryPrice > 0
-      ? activeLockedBarSnapshot.entryPrice
-      : liveCandidateEntry;
+      : liveSetupState.entryPrice;
 
   const slVal =
     (sniperEngine.activeTrade?.currentStopLoss || sniperEngine.activeTrade?.initialStopLoss) > 0
       ? sniperEngine.activeTrade.currentStopLoss || sniperEngine.activeTrade.initialStopLoss
-      : activeLockedBarSnapshot?.stopLoss && activeLockedBarSnapshot.stopLoss > 0
-      ? activeLockedBarSnapshot.stopLoss
-      : liveCandidateStop;
+      : liveSetupState.stopLossPrice;
 
-  const tp1Val =
-    sniperEngine.activeTrade?.tp1 && sniperEngine.activeTrade.tp1 > 0
-      ? sniperEngine.activeTrade.tp1
-      : activeLockedBarSnapshot?.tp1 && activeLockedBarSnapshot.tp1 > 0
-      ? activeLockedBarSnapshot.tp1
-      : liveCandidateTp1;
-
-  const tp2Val =
-    sniperEngine.activeTrade?.tp2 && sniperEngine.activeTrade.tp2 > 0
-      ? sniperEngine.activeTrade.tp2
-      : activeLockedBarSnapshot?.tp2 && activeLockedBarSnapshot.tp2 > 0
-      ? activeLockedBarSnapshot.tp2
-      : liveCandidateTp2;
-
-  const tp3Val =
-    sniperEngine.activeTrade?.tp3 && sniperEngine.activeTrade.tp3 > 0
-      ? sniperEngine.activeTrade.tp3
-      : activeLockedBarSnapshot?.tp3 && activeLockedBarSnapshot.tp3 > 0
-      ? activeLockedBarSnapshot.tp3
-      : liveCandidateTp3;
-
-  const tp4Val =
-    sniperEngine.activeTrade?.tp4 && sniperEngine.activeTrade.tp4 > 0
-      ? sniperEngine.activeTrade.tp4
-      : activeLockedBarSnapshot?.tp4 && activeLockedBarSnapshot.tp4 > 0
-      ? activeLockedBarSnapshot.tp4
-      : liveCandidateTp4;
+  const tp1Val = liveSetupState.tp1Price;
+  const tp2Val = liveSetupState.tp2Price;
+  const tp3Val = liveSetupState.tp3Price;
+  const tp4Val = liveSetupState.tp4Price;
 
   const signalTimestampDisplay =
     activeLockedBarSnapshot?.timestamp && activeLockedBarSnapshot.timestamp > 0
@@ -685,20 +1155,38 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
 
   const actionText = sniperEngine.activeTrade
     ? sniperEngine.activeTrade.signal || sniperEngine.activeTrade.side
+    : unifiedGatesBar.sharedMetrics?.isRangeThetaAdxPause
+    ? 'BLOCKED (RANGE_THETA)'
+    : unifiedGatesBar.overallStatus === 'BLOCKED'
+    ? `BLOCKED (${unifiedGatesBar.blockCode || 'GATE'})`
+    : allGatesPassedBar
+    ? `${signalSide} (${unifiedGatesBar.passedCount}/${unifiedGatesBar.totalCount} READY)`
+    : isMicro15StrategyBar
+    ? !unifiedGatesBar.gates[0]?.passed
+      ? 'STANDBY (5M CROSS)'
+      : !unifiedGatesBar.gates[1]?.passed
+      ? `WAIT (${unifiedGatesBar.gates[1]?.readout || '5M CPR'})`
+      : `WAIT (${unifiedGatesBar.gates[2]?.readout || 'MARGIN/RISK'})`
     : hasMatchedContextLock && contextLockedSignal
     ? isStandbyOrUnHydrated
       ? `${contextLockedSignal.direction} (AI MATRIX)`
       : contextLockedSignal.direction
     : sniperEngine.currentSignal?.isStandby || sniperEngine.currentSignal?.isHydrated === false
-    ? `${correlatedSignal.side} (AI MATRIX)`
+    ? directionalSide === 'NEUTRAL'
+      ? 'STANDBY'
+      : `${correlatedSignal.side} (AI MATRIX)`
     : sniperEngine.currentSignal?.signal || 'STANDBY';
 
   const actionColor =
-    actionText.includes('LONG')
-      ? 'text-emerald-400'
+    actionText.startsWith('BLOCKED')
+      ? 'text-[#F87171]'
+      : actionText.includes('LONG')
+      ? 'text-[#10B981]'
       : actionText.includes('SHORT')
-      ? 'text-rose-400'
-      : 'text-slate-400';
+      ? 'text-[#F87171]'
+      : actionText.startsWith('WAIT (')
+      ? 'text-[#F59E0B]'
+      : 'text-[#94A3B8]';
 
   // ═══════════════════════════════════════════════════════════
   // SUBTLE ENTRY & STATUS TRANSITION ANIMATION LOGIC
@@ -731,62 +1219,150 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
     correlatedSignal?.side,
   ]);
 
+  const shouldReduceMotion = useReducedMotion();
   const [animClass, setAnimClass] = useState<string>('anim-intelligence-entry-cyan');
   const [animKey, setAnimKey] = useState<number>(0);
+  const [signalPulse, setSignalPulse] = useState<{
+    id: number;
+    direction: 'LONG' | 'SHORT';
+  } | null>(null);
   const [transitionBadge, setTransitionBadge] = useState<{
     text: string;
     type: 'signal-long' | 'signal-short' | 'autopilot-armed' | 'autopilot-off';
   } | null>(null);
 
   const prevSignalKeyRef = useRef<string | null>(null);
+  const prevDispatchedTopIdRef = useRef<string | null>(null);
   const prevAutoPilotRef = useRef<boolean | null>(null);
   const isFirstMountRef = useRef<boolean>(true);
   const badgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastAlertedGradeAKeyRef = useRef<string | null>(null);
 
-  // Live Futures Auto-Execution: When [Auto: ON] is enabled in LIVE mode and a FRESH Grade A/B signal arrives,
-  // automatically submit the bracket order (market_order + stop_loss_order + take_profit_order) to /api/delta/orders
-  // and immediately trigger refreshPositions() and refreshWallet().
-  useLiveFuturesAutoExecution({
-    tradingMode,
-    liveTradingEnabled: Boolean(liveTradingEnabled && !isLiveUnverified),
-    isAutoEnabled: isAutoSniperEnabled,
-    hasActivePosition: Boolean(hasActivePosition || sniperEngine.activeTrade),
-    signal:
-      entryVal > 0
-        ? {
-            id: candidateSnapshotId,
-            symbol: candidateSnapshotSymbol || 'BTCUSDT',
-            direction: signalSide,
-            grade: aiMatrixScore.grade,
-            freshness: activeSignalValidity.status,
-            entryPrice: entryVal,
-            stopLoss: slVal,
-            tp1: tp1Val,
-            tp2: tp2Val,
-            tp3: tp3Val,
-            tp4: tp4Val,
-            size: sniperEngine.currentSignal?.lotSize,
-            leverage: clampLeverage(sniperEngine.currentSignal?.leverage || globalLeverage),
-            marginMode,
-            exposureMode: sniperEngine.currentSignal?.exposureMode,
-            isMicro15: Boolean(
-              sniperEngine.currentSignal?.exposureMode === 'MICRO_15' ||
-              sniperEngine.currentSignal?.isNarrow5mCprAutoRouted ||
-              sniperEngine.currentSignal?.isNarrow5mCpr
-            ),
-            strategyTag:
-              sniperEngine.currentSignal?.isNarrow5mCprAutoRouted ||
-              sniperEngine.currentSignal?.exposureMode === 'MICRO_15'
-                ? 'NARROW_CPR_MICRO_15'
-                : 'CAMARILLA_SNIPER',
-            marginUtilizationSafe: sniperEngine.currentSignal?.riskChecks?.marginUtilizationSafe ?? true,
-            microAntiChopPassed: sniperEngine.currentSignal?.riskChecks?.microAntiChopPassed ?? true,
-          }
-        : null,
-    apiCredentials,
-    sessionToken,
-    onOrderDispatched: onAutoOrderDispatched,
-  });
+  const { playGradeASignalAlert, previewGradeASignalAlert } = useSoundEffects();
+  const { prefs: gradeAAlertPrefs } = useGradeAAlertPrefs();
+
+  const triggerGradeASignalAlert = useCallback(
+    (params: {
+      dedupeKey: string;
+      symbol: string;
+      direction: 'LONG' | 'SHORT';
+      grade?: string;
+      convictionPct: number;
+      entryPrice?: number;
+      sourceLabel?: string;
+      timeframe?: string;
+      gatesPassedCount?: number;
+      totalGates?: number;
+    }) => {
+      const gradeCode = normalizeSignalGradeCode(params.grade, params.convictionPct);
+      const meetsThreshold =
+        gradeAAlertPrefs.minGrade === 'A_PLUS'
+          ? gradeCode === 'A+'
+          : gradeCode === 'A+' || gradeCode === 'A';
+      if (!meetsThreshold) return;
+      if (!gradeAAlertPrefs.soundEnabled && !gradeAAlertPrefs.toastEnabled) return;
+
+      // Suppress automatically when 2R Daily Circuit Breaker is tripped or Auto-Pilot is locked
+      const isCircuitBreakerTripped = Boolean(
+        sniperEngine?.circuitBreaker?.tripped ||
+          sniperEngine?.circuitBreakerTripped ||
+          sniperEngine?.dailyLossLockActive ||
+          sniperEngine?.threeSlLockActive
+      );
+      const isAutoPilotLocked = Boolean(
+        sniperEngine?.isLocked || sniperEngine?.autoPilotLocked || sniperEngine?.circuitBreakerTripped
+      );
+      if (isCircuitBreakerTripped || isAutoPilotLocked) return;
+
+      // Require confirmed 7/7 gates passed (closed-candle readiness) before firing Grade A setup alert
+      const riskChecks = sniperEngine?.currentSignal?.riskChecks;
+      const gatesPassed =
+        typeof params.gatesPassedCount === 'number'
+          ? params.gatesPassedCount
+          : riskChecks?.allPassed
+          ? 7
+          : 0;
+      const totalGates = params.totalGates ?? 7;
+      if (gatesPassed < totalGates) return;
+
+      const tf = params.timeframe || '5m';
+      const title = `Grade ${gradeCode} Setup Ready (7/7 Gates) · ${params.symbol} ${params.direction}`;
+      const entryPart =
+        params.entryPrice && params.entryPrice > 0
+          ? ` @ ${currencyPrefix}${params.entryPrice.toLocaleString()}`
+          : '';
+      const message = `Closed-candle ${gradeCode} ${params.direction} setup passed 7/7 Risk Gates (${Math.round(
+        params.convictionPct
+      )}% conviction${entryPart}${params.sourceLabel ? ` · ${params.sourceLabel}` : ''}).`;
+
+      const guardCheck = shouldDispatchNotification({
+        title,
+        message,
+        type: 'AI',
+        categoryOverride: 'GRADE_A_SETUP',
+        symbol: params.symbol,
+        timeframe: tf,
+        direction: params.direction,
+        entryPrice: params.entryPrice,
+        candleOpenTimestamp: getCandleOpenTimestamp(Date.now(), tf),
+        gatesPassedCount: gatesPassed,
+        totalGates,
+        isCircuitBreakerTripped,
+        isAutoPilotLocked,
+      });
+      if (!guardCheck.allowed) return;
+
+      lastAlertedGradeAKeyRef.current = params.dedupeKey;
+
+      if (gradeAAlertPrefs.soundEnabled) {
+        playGradeASignalAlert();
+      }
+      if (gradeAAlertPrefs.toastEnabled && onSendNotification) {
+        onSendNotification(title, message, 'AI', { bypassWhitelist: true });
+      }
+    },
+    [gradeAAlertPrefs, playGradeASignalAlert, onSendNotification, currencyPrefix, sniperEngine]
+  );
+
+  const handleTestGradeAAlert = useCallback(
+    (activePrefs: GradeAAlertPrefs) => {
+      if (activePrefs.soundEnabled) {
+        previewGradeASignalAlert();
+      }
+      if (activePrefs.toastEnabled && onSendNotification) {
+        const testGradeLabel = activePrefs.minGrade === 'A_PLUS' ? 'A+' : 'A';
+        const testConviction = activePrefs.minGrade === 'A_PLUS' ? 91 : 84;
+        const sym = sniperEngine.currentSignal?.symbol || correlatedSignal?.symbol || activeSymbol || 'BTCUSDT';
+        onSendNotification(
+          `Grade ${testGradeLabel} Setup Ready (Test) · ${sym} ${signalSide}`,
+          `Distinct Grade ${testGradeLabel} alert active (${testConviction}% conviction · 7/7 Gates closed-candle guard enabled).`,
+          'AI',
+          { bypassWhitelist: true }
+        );
+      }
+    },
+    [
+      previewGradeASignalAlert,
+      onSendNotification,
+      sniperEngine.currentSignal?.symbol,
+      correlatedSignal?.symbol,
+      activeSymbol,
+      signalSide,
+    ]
+  );
+
+  const triggerSignalDirectionPulse = useCallback((direction: 'LONG' | 'SHORT') => {
+    setSignalPulse({ id: Date.now(), direction });
+    if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
+    pulseTimerRef.current = setTimeout(() => {
+      setSignalPulse(null);
+    }, 3600);
+  }, []);
+
+  // Pure Remote Control: All automated trading runs 100% headlessly in serverAutoEngine.ts 24/7.
+  // The browser client never submits automated entry orders on mount or signal updates.
+  useLiveFuturesAutoExecution();
 
   useEffect(() => {
     // Initial mount subtle entry animation
@@ -794,6 +1370,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
       isFirstMountRef.current = false;
       prevSignalKeyRef.current = currentSignalKey;
       prevAutoPilotRef.current = isAutoSniperEnabled;
+      prevDispatchedTopIdRef.current = dispatchedHistory[0]?.id ?? null;
       setAnimClass('anim-intelligence-entry-cyan');
       setAnimKey(1);
       return;
@@ -809,7 +1386,6 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
         text: isAutoSniperEnabled ? 'AUTO-PILOT: ARMED' : 'AUTO-PILOT: OFF',
         type: isAutoSniperEnabled ? 'autopilot-armed' : 'autopilot-off',
       });
-      speakMessage(isAutoSniperEnabled ? 'Auto Pilot armed' : 'Auto Pilot disarmed');
       if (badgeTimerRef.current) clearTimeout(badgeTimerRef.current);
       badgeTimerRef.current = setTimeout(() => {
         setTransitionBadge(null);
@@ -820,11 +1396,25 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
     // 2. Detect new signal identified transition (ignoring price ticks & standby transitions)
     if (prevSignalKeyRef.current !== null && prevSignalKeyRef.current !== currentSignalKey) {
       prevSignalKeyRef.current = currentSignalKey;
-      if (!currentSignal?.isStandby) {
+      if (!currentSignal?.isStandby && !isMicro15StandbyNoGate) {
         const isLong = signalSide === 'LONG';
         const nextAnim = isLong ? 'anim-intelligence-entry-emerald' : 'anim-intelligence-entry-rose';
         setAnimClass(nextAnim);
         setAnimKey((prev) => prev + 1);
+        triggerSignalDirectionPulse(signalSide);
+
+        const activeSym = currentSignal?.symbol || correlatedSignal?.symbol || activeSymbol || 'BTCUSDT';
+        const activeConviction = Number(currentSignal?.confidence) || aiMatrixScore.convictionPct || 0;
+        triggerGradeASignalAlert({
+          dedupeKey: currentSignalKey,
+          symbol: activeSym,
+          direction: signalSide,
+          grade: aiMatrixScore.grade,
+          convictionPct: activeConviction,
+          entryPrice: entryVal,
+          sourceLabel: 'AI Matrix Engine',
+        });
+
         const entryFmt = entryVal > 0 ? `$${entryVal.toLocaleString()}` : '';
         setTransitionBadge({
           text: `NEW SIGNAL: ${signalSide} ${entryFmt ? `@ ${entryFmt}` : ''}`.trim(),
@@ -842,12 +1432,46 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
     signalSide,
     entryVal,
     currentSignal,
+    correlatedSignal?.symbol,
+    activeSymbol,
+    aiMatrixScore.grade,
+    aiMatrixScore.convictionPct,
     speakMessage,
+    dispatchedHistory,
+    triggerSignalDirectionPulse,
+    triggerGradeASignalAlert,
   ]);
+
+  // Also pulse & evaluate Grade A alert when a newly dispatched AI signal arrives in TradingIntelligenceContext
+  useEffect(() => {
+    const latest = dispatchedHistory[0];
+    if (!latest?.id) return;
+    if (prevDispatchedTopIdRef.current === null) {
+      prevDispatchedTopIdRef.current = latest.id;
+      return;
+    }
+    if (prevDispatchedTopIdRef.current !== latest.id) {
+      prevDispatchedTopIdRef.current = latest.id;
+      const dir: 'LONG' | 'SHORT' = latest.direction === 'SHORT' ? 'SHORT' : 'LONG';
+      setAnimClass(dir === 'LONG' ? 'anim-intelligence-entry-emerald' : 'anim-intelligence-entry-rose');
+      setAnimKey((prev) => prev + 1);
+      triggerSignalDirectionPulse(dir);
+      triggerGradeASignalAlert({
+        dedupeKey: latest.id,
+        symbol: latest.symbol || activeSymbol || 'BTCUSDT',
+        direction: dir,
+        grade: latest.grade,
+        convictionPct: latest.confidencePct ?? aiMatrixScore.convictionPct ?? 0,
+        entryPrice: latest.entryPrice,
+        sourceLabel: latest.strategy || 'AI Command',
+      });
+    }
+  }, [dispatchedHistory, triggerSignalDirectionPulse, triggerGradeASignalAlert, activeSymbol, aiMatrixScore.convictionPct]);
 
   useEffect(() => {
     return () => {
       if (badgeTimerRef.current) clearTimeout(badgeTimerRef.current);
+      if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
     };
   }, []);
 
@@ -1066,11 +1690,106 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
     return deduped;
   }, [dispatchedHistory, trackedSignalHistory]);
 
+  const signalGradeCounts = useMemo(() => {
+    const counts = { A: 0, B: 0, C: 0 };
+    for (const item of allRecentHistoricalSignals) {
+      const code = normalizeSignalGradeCode(item.grade, item.convictionPct);
+      if (code === 'A+' || code === 'A') counts.A += 1;
+      else if (code === 'B+' || code === 'B') counts.B += 1;
+      else counts.C += 1;
+    }
+    return counts;
+  }, [allRecentHistoricalSignals]);
+
   const recentHistoricalSignals = useMemo<HistoricalSignalItem[]>(() => {
     return allRecentHistoricalSignals
-      .filter((item) => matchesSignalGradeFilter(item, signalGradeFilter))
-      .slice(0, 5);
-  }, [allRecentHistoricalSignals, signalGradeFilter]);
+      .filter((item) => {
+        const code = normalizeSignalGradeCode(item.grade, item.convictionPct);
+        if (code === 'A+' || code === 'A') return visibleGrades.A;
+        if (code === 'B+' || code === 'B') return visibleGrades.B;
+        return visibleGrades.C;
+      })
+      .slice(0, 20);
+  }, [allRecentHistoricalSignals, visibleGrades]);
+
+  const scrollSignalsListToTop = useCallback(() => {
+    const behavior: ScrollBehavior = shouldReduceMotion ? 'auto' : 'smooth';
+    requestAnimationFrame(() => {
+      const container = signalsListContainerRef.current;
+      if (container) {
+        container.scrollTo({ top: 0, behavior });
+      }
+      if (topGradeASignalItemRef.current) {
+        topGradeASignalItemRef.current.scrollIntoView({ behavior, block: 'nearest' });
+      }
+    });
+  }, [shouldReduceMotion]);
+
+  // Detect newly added high-conviction Grade A signals and auto-scroll/highlight the top of the Signals list
+  useEffect(() => {
+    const latestGradeA = allRecentHistoricalSignals.find((item) => {
+      const code = normalizeSignalGradeCode(item.grade, item.convictionPct);
+      return (code === 'A+' || code === 'A') && item.convictionPct >= 78;
+    });
+
+    if (!latestGradeA) return;
+
+    const prevSeen = latestSeenGradeASignalRef.current;
+    if (!prevSeen) {
+      // Seed baseline on initial hydration without triggering a false new-signal flash
+      latestSeenGradeASignalRef.current = {
+        id: latestGradeA.id,
+        timestamp: latestGradeA.timestamp,
+      };
+      return;
+    }
+
+    const isNewerGradeA =
+      latestGradeA.id !== prevSeen.id && latestGradeA.timestamp >= prevSeen.timestamp;
+
+    if (!isNewerGradeA) return;
+
+    latestSeenGradeASignalRef.current = {
+      id: latestGradeA.id,
+      timestamp: latestGradeA.timestamp,
+    };
+
+    setHighlightedGradeASignalId(latestGradeA.id);
+    if (gradeAHighlightTimerRef.current) {
+      clearTimeout(gradeAHighlightTimerRef.current);
+    }
+    gradeAHighlightTimerRef.current = setTimeout(() => {
+      setHighlightedGradeASignalId((curr) => (curr === latestGradeA.id ? null : curr));
+    }, 4500);
+
+    const isVisibleInList = recentHistoricalSignals.some((item) => item.id === latestGradeA.id);
+    if (isSignalsOpen && isVisibleInList) {
+      scrollSignalsListToTop();
+    } else if (!isSignalsOpen && isVisibleInList) {
+      setHasUnreadGradeASignal(true);
+    }
+  }, [allRecentHistoricalSignals, recentHistoricalSignals, isSignalsOpen, scrollSignalsListToTop]);
+
+  // Cleanup highlight timeout on unmount
+  useEffect(() => {
+    return () => {
+      if (gradeAHighlightTimerRef.current) {
+        clearTimeout(gradeAHighlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const activeSignalGradeBucket = useMemo<'A' | 'B' | 'C'>(() => {
+    const code = normalizeSignalGradeCode(
+      aiMatrixScore.grade,
+      sniperEngine.currentSignal?.confidence || aiMatrixScore.convictionPct || 0
+    );
+    if (code === 'A+' || code === 'A') return 'A';
+    if (code === 'B+' || code === 'B') return 'B';
+    return 'C';
+  }, [aiMatrixScore.grade, aiMatrixScore.convictionPct, sniperEngine.currentSignal?.confidence]);
+
+  const isCurrentSignalMutedByGrade = !sniperEngine.activeTrade && !visibleGrades[activeSignalGradeBucket];
 
   // Evaluate signal validity state transitions every 5s (leaf timers handle 1s elapsed text)
   const [dailyAnchorRev, setDailyAnchorRev] = useState<number>(0);
@@ -1089,7 +1808,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
     };
   }, []);
 
-  // Close historical signals dropdown on outside click or Escape
+  // Reset nested help/hover state when historical signals popover closes, and scroll to top on open
   useEffect(() => {
     if (!isSignalsOpen) {
       setIsGradeHelpHovered(false);
@@ -1098,52 +1817,30 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
       return;
     }
     setNowTick(Date.now());
-    const handlePointerDown = (e: MouseEvent) => {
-      if (signalsDropdownRef.current && !signalsDropdownRef.current.contains(e.target as Node)) {
-        setIsSignalsOpen(false);
+    if (hasUnreadGradeASignal) {
+      setHasUnreadGradeASignal(false);
+      const latestGradeA = recentHistoricalSignals.find((item) => {
+        const code = normalizeSignalGradeCode(item.grade, item.convictionPct);
+        return (code === 'A+' || code === 'A') && item.convictionPct >= 78;
+      });
+      if (latestGradeA) {
+        setHighlightedGradeASignalId(latestGradeA.id);
+        if (gradeAHighlightTimerRef.current) {
+          clearTimeout(gradeAHighlightTimerRef.current);
+        }
+        gradeAHighlightTimerRef.current = setTimeout(() => {
+          setHighlightedGradeASignalId((curr) => (curr === latestGradeA.id ? null : curr));
+        }, 4500);
       }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setIsSignalsOpen(false);
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [isSignalsOpen]);
+    }
+    scrollSignalsListToTop();
+  }, [isSignalsOpen, hasUnreadGradeASignal, recentHistoricalSignals, scrollSignalsListToTop]);
 
   useEffect(() => {
     setBreachDraftThreshold(volatilityBreachThreshold.toFixed(1));
   }, [volatilityBreachThreshold]);
 
-  useEffect(() => {
-    if (!isBreachPopoverOpen) return;
-    const handlePointerDown = (e: MouseEvent) => {
-      if (breachPopoverRef.current && !breachPopoverRef.current.contains(e.target as Node)) {
-        setIsBreachPopoverOpen(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setIsBreachPopoverOpen(false);
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [isBreachPopoverOpen]);
-
   const trendMomentum = useMemo(() => {
-    const slopePct = maSlopeData?.slopePct ?? 0;
-    const direction = maSlopeData?.direction ?? 'FLAT';
-    const rawConfidence = maSlopeData?.confidencePct;
-    const confidencePct =
-      typeof rawConfidence === 'number' && Number.isFinite(rawConfidence)
-        ? Math.max(0, Math.min(100, Math.round(rawConfidence)))
-        : Math.max(40, Math.min(98, Math.round(50 + Math.min(1, Math.abs(slopePct) / 0.15) * 45)));
     const rawStreak = maSlopeData?.streakCandles;
     const streakCandles =
       typeof rawStreak === 'number' && Number.isFinite(rawStreak) && rawStreak >= 1
@@ -1163,63 +1860,53 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
         ? 'Developing trend'
         : 'Early emergence';
 
-    if (direction === 'UP' || slopePct >= 0.02) {
-      if (slopePct >= 0.08) {
-        return {
-          label: 'STRONG BULL',
-          confidencePct,
-          streakCandles,
-          streakDurationFormatted,
-          maturityLabel,
-          classes: 'bg-emerald-950/75 border-emerald-500/50 text-emerald-300 shadow-[0_0_10px_rgba(16,185,129,0.22)]',
-          Icon: TrendingUp,
-        };
-      }
+    // Drive badge strictly from single authoritative directionalBias & signedDirectionalScore
+    // so header/Trading Intelligence NEVER show WEAK BULL next to Grade A (BEARISH).
+    if (directionalBias === 'BULLISH') {
+      const isStrong = directionalStrengthLabel === 'STRONG BULL';
       return {
-        label: 'WEAK BULL',
-        confidencePct,
+        label: directionalStrengthLabel,
+        confidencePct: directionalStrengthPct,
         streakCandles,
         streakDurationFormatted,
         maturityLabel,
-        classes: 'bg-emerald-950/45 border-emerald-500/30 text-emerald-400/90',
+        classes: isStrong
+          ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+          : 'bg-[#0E1626] border-[#23324B] text-[#10B981]/90',
         Icon: TrendingUp,
       };
     }
 
-    if (direction === 'DOWN' || slopePct <= -0.02) {
-      if (slopePct <= -0.08) {
-        return {
-          label: 'STRONG BEAR',
-          confidencePct,
-          streakCandles,
-          streakDurationFormatted,
-          maturityLabel,
-          classes: 'bg-rose-950/75 border-rose-500/50 text-rose-300 shadow-[0_0_10px_rgba(244,63,94,0.22)]',
-          Icon: TrendingDown,
-        };
-      }
-      const isGlobalBullish = overallSentiment === 'BULLISH';
+    if (directionalBias === 'BEARISH') {
+      const isStrong = directionalStrengthLabel === 'STRONG BEAR';
       return {
-        label: isGlobalBullish ? '5m Pullback' : 'WEAK BEAR',
-        confidencePct,
+        label: directionalStrengthLabel,
+        confidencePct: directionalStrengthPct,
         streakCandles,
         streakDurationFormatted,
         maturityLabel,
-        classes: 'bg-rose-950/45 border-rose-500/30 text-rose-400/90',
+        classes: isStrong
+          ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+          : 'bg-[#0E1626] border-[#23324B] text-[#F87171]/90',
         Icon: TrendingDown,
       };
     }
 
     return {
       label: 'NEUTRAL',
-      confidencePct,
+      confidencePct: directionalStrengthPct,
       streakCandles,
       streakDurationFormatted,
       maturityLabel,
-      classes: 'bg-slate-900/80 border-slate-700/70 text-slate-300',
+      classes: 'bg-[#141E30] border-[#23324B] text-[#E2E8F0]',
       Icon: MoveRight,
     };
-  }, [maSlopeData?.slopePct, maSlopeData?.direction, maSlopeData?.confidencePct, maSlopeData?.streakCandles]);
+  }, [
+    directionalBias,
+    directionalStrengthLabel,
+    directionalStrengthPct,
+    maSlopeData?.streakCandles,
+  ]);
 
   const cprConfluenceStatus = useMemo(() => {
     const camarilla = sniperEngine.currentSignal?.camarilla;
@@ -1248,7 +1935,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
         label: 'Virgin CPR · High Volatility Potential',
         shortLabel: 'Virgin CPR (High Volatility Potential)',
         classes:
-          'bg-amber-950/85 border-amber-400/85 text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.35)]',
+          'bg-[#0E1626] border-[#23324B] text-[#F59E0B]',
         title: `WARNING (High Volatility Potential): Active signal setup is detected inside unmitigated ${insideVirginZone.ageSessions}D Virgin CPR (${insideVirginZone.sessionDateUtc}: ${currencyPrefix}${insideVirginZone.cprLow.toLocaleString()}–${currencyPrefix}${insideVirginZone.cprHigh.toLocaleString()}) — High Volatility Potential, stop-hunt & breakout/rejection risk.`,
         tone: 'WARNING' as const,
       };
@@ -1259,7 +1946,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
         isInsideVirginCpr: false,
         isVirginCprDetected: true,
         label: 'Virgin CPR Ahead · Vol Caution',
-        classes: 'bg-amber-950/55 border-amber-500/50 text-amber-300',
+        classes: 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]',
         title:
           virginCpr.warningMessage ||
           `Unmitigated Virgin CPR (${currencyPrefix}${virginCpr.blockingZone.cprLow.toLocaleString()}–${currencyPrefix}${virginCpr.blockingZone.cprHigh.toLocaleString()}) lies in trade path.`,
@@ -1272,7 +1959,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
         isInsideVirginCpr: false,
         isVirginCprDetected: true,
         label: 'Virgin CPR Aligned (+8%)',
-        classes: 'bg-purple-950/65 border-purple-400/55 text-purple-200',
+        classes: 'bg-[#1B283E] border-[#38BDF8]/40 text-[#38BDF8]',
         title: virginCpr.summary,
         tone: 'ALIGNED' as const,
       };
@@ -1284,7 +1971,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
         isInsideVirginCpr: false,
         isVirginCprDetected: true,
         label: `Virgin CPR Magnet ${nearestVirgin.relation} (${nearestVirgin.distancePct.toFixed(2)}%)`,
-        classes: 'bg-amber-950/60 border-amber-400/65 text-amber-200 shadow-[0_0_10px_rgba(245,158,11,0.25)]',
+        classes: 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]',
         title: `WARNING (High-Volatility Magnetic Zone): Unmitigated Virgin CPR detected (${nearestVirgin.sessionDateUtc}: ${currencyPrefix}${nearestVirgin.cprLow.toLocaleString()}–${currencyPrefix}${nearestVirgin.cprHigh.toLocaleString()}, ${nearestVirgin.distancePct.toFixed(2)}% ${nearestVirgin.relation.toLowerCase()}). Current setup is operating near a high-volatility Virgin CPR magnetic zone.`,
         tone: 'MAGNET' as const,
       };
@@ -1301,10 +1988,10 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
       label: widthPct ? `${regime} CPR (${widthPct})` : `${regime} CPR`,
       classes:
         regime === 'WIDE'
-          ? 'bg-rose-950/40 border-rose-500/35 text-rose-300'
+          ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
           : regime === 'NARROW'
-          ? 'bg-cyan-950/45 border-cyan-500/35 text-cyan-300'
-          : 'bg-slate-900/80 border-slate-700/70 text-slate-300',
+          ? 'bg-[#1B283E] border-[#38BDF8]/40 text-[#38BDF8]'
+          : 'bg-[#141E30] border-[#23324B] text-[#E2E8F0]',
       title: `Daily CPR Regime: ${regime}${widthPct ? ` (Width ${widthPct})` : ''} · No active Virgin CPR zone in 3-session window.`,
       tone: 'STD' as const,
     };
@@ -1322,140 +2009,121 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
   ]);
 
   const cprStrengthMetric = useMemo(() => {
-    const camarilla = sniperEngine.currentSignal?.camarilla;
-    const refMark = liveMarkPrice > 0 ? liveMarkPrice : entryVal > 0 ? entryVal : 85000;
-    const dailyRange =
-      typeof camarilla?.range === 'number' && camarilla.range > 0
-        ? camarilla.range
-        : +(refMark * 0.022).toFixed(2);
-    const rawCprWidth =
-      typeof camarilla?.cprWidth === 'number' && camarilla.cprWidth > 0
-        ? camarilla.cprWidth
-        : +(dailyRange * 0.16).toFixed(2);
-    const effectiveCprWidth = Math.max(rawCprWidth, dailyRange * 0.02);
-    const ratio = +(dailyRange / effectiveCprWidth).toFixed(1);
-    const isCompressed = ratio >= 5.5;
-    const stateLabel = isCompressed ? 'Compressed' : 'Stretched';
-    const classes = isCompressed
-      ? 'bg-cyan-950/75 border-cyan-400/60 text-cyan-200 shadow-[0_0_10px_rgba(6,182,212,0.22)]'
-      : 'bg-rose-950/70 border-rose-400/60 text-rose-200 shadow-[0_0_10px_rgba(244,63,94,0.22)]';
-    const dotClass = isCompressed ? 'bg-cyan-400' : 'bg-rose-400';
-    const title = `CPR Strength (Daily Range ÷ CPR Width): ${ratio.toFixed(1)}x (${stateLabel} Volatility Setup) • Daily Range: ${currencyPrefix}${dailyRange.toLocaleString(undefined, { maximumFractionDigits: 2 })} • CPR Width: ${currencyPrefix}${rawCprWidth.toLocaleString(undefined, { maximumFractionDigits: 2 })} — ${
-      isCompressed
-        ? 'Compressed (high Range-to-CPR ratio ≥ 5.5x indicates a tight, coiled pivot primed for directional breakout expansion)'
-        : 'Stretched (low Range-to-CPR ratio < 5.5x indicates a wide, dispersed pivot prone to mean-reversion or two-sided whipsaw)'
-    }.`;
+    const ratio = liveSetupState.emaDistanceAtr;
+    const isNormal = liveSetupState.antiExhaustionPass;
+    const stateLabel = isNormal ? 'Normal' : 'Stretched';
+    const classes = isNormal
+      ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+      : 'bg-[#0E1626] border-[#23324B] text-[#F87171]';
+    const dotClass = isNormal ? 'bg-[#10B981]' : 'bg-[#F87171]';
+    const title = `Anti-Exhaustion Zone (Gate 05): ${ratio.toFixed(2)}x ${
+      isNormal ? '<=' : '>'
+    } ${liveSetupState.maxAtrMultiplier.toFixed(1)}x ATR (${liveSetupState.pullbackTargetText}) · ADX: ${liveSetupState.adx.toFixed(1)}.`;
 
     return {
       ratio,
-      dailyRange,
-      cprWidth: rawCprWidth,
-      isCompressed,
+      isNormal,
       stateLabel,
       classes,
       dotClass,
       title,
     };
-  }, [sniperEngine.currentSignal?.camarilla, liveMarkPrice, entryVal, currencyPrefix]);
+  }, [liveSetupState]);
 
-  // Dynamic border and glow values calculated for framer-motion entry and state changes
+  // Dynamic border and directional glow pulse values for Framer Motion when new AI signals arrive
+  const activeGlowDirection: 'LONG' | 'SHORT' | 'AUTOPILOT_ARMED' | 'AUTOPILOT_OFF' | 'IDLE' =
+    signalPulse?.direction === 'LONG'
+      ? 'LONG'
+      : signalPulse?.direction === 'SHORT'
+      ? 'SHORT'
+      : transitionBadge?.type === 'signal-long'
+      ? 'LONG'
+      : transitionBadge?.type === 'signal-short'
+      ? 'SHORT'
+      : transitionBadge?.type === 'autopilot-armed'
+      ? 'AUTOPILOT_ARMED'
+      : transitionBadge?.type === 'autopilot-off'
+      ? 'AUTOPILOT_OFF'
+      : 'IDLE';
+
   const motionBorderColor = useMemo(() => {
-    if (transitionBadge?.type === 'autopilot-armed' || transitionBadge?.type === 'signal-long') {
-      return ['rgba(52, 211, 153, 0.85)', 'rgba(16, 185, 129, 0.5)', 'rgba(6, 182, 212, 0.25)'];
+    if (activeGlowDirection === 'LONG') {
+      return [
+        'rgba(16, 185, 129, 0.35)',
+        'rgba(16, 185, 129, 0.75)',
+        'rgba(16, 185, 129, 0.4)',
+        'rgba(35, 50, 75, 1)',
+      ];
     }
-    if (transitionBadge?.type === 'signal-short') {
-      return ['rgba(251, 113, 133, 0.85)', 'rgba(244, 63, 94, 0.5)', 'rgba(6, 182, 212, 0.25)'];
+    if (activeGlowDirection === 'SHORT') {
+      return [
+        'rgba(248, 113, 113, 0.35)',
+        'rgba(248, 113, 113, 0.75)',
+        'rgba(248, 113, 113, 0.4)',
+        'rgba(35, 50, 75, 1)',
+      ];
     }
-    if (transitionBadge?.type === 'autopilot-off') {
-      return ['rgba(251, 191, 36, 0.85)', 'rgba(245, 158, 11, 0.5)', 'rgba(6, 182, 212, 0.25)'];
+    if (activeGlowDirection === 'AUTOPILOT_ARMED') {
+      return ['rgba(16, 185, 129, 0.75)', 'rgba(16, 185, 129, 0.4)', 'rgba(35, 50, 75, 1)'];
     }
-    return ['rgba(6, 182, 212, 0.75)', 'rgba(6, 182, 212, 0.4)', 'rgba(6, 182, 212, 0.2)'];
-  }, [transitionBadge?.type]);
+    if (activeGlowDirection === 'AUTOPILOT_OFF') {
+      return ['rgba(245, 158, 11, 0.75)', 'rgba(245, 158, 11, 0.4)', 'rgba(35, 50, 75, 1)'];
+    }
+    return 'rgba(35, 50, 75, 1)';
+  }, [activeGlowDirection]);
 
-  const motionBoxShadow = useMemo(() => {
-    if (transitionBadge?.type === 'autopilot-armed' || transitionBadge?.type === 'signal-long') {
-      return [
-        '0 0 0px rgba(16, 185, 129, 0)',
-        '0 0 30px rgba(16, 185, 129, 0.38)',
-        '0 10px 25px -5px rgba(0, 0, 0, 0.3)',
-      ];
-    }
-    if (transitionBadge?.type === 'signal-short') {
-      return [
-        '0 0 0px rgba(244, 63, 94, 0)',
-        '0 0 30px rgba(244, 63, 94, 0.38)',
-        '0 10px 25px -5px rgba(0, 0, 0, 0.3)',
-      ];
-    }
-    if (transitionBadge?.type === 'autopilot-off') {
-      return [
-        '0 0 0px rgba(245, 158, 11, 0)',
-        '0 0 30px rgba(245, 158, 11, 0.38)',
-        '0 10px 25px -5px rgba(0, 0, 0, 0.3)',
-      ];
-    }
-    return [
-      '0 0 0px rgba(6, 182, 212, 0)',
-      '0 0 24px rgba(6, 182, 212, 0.3)',
-      '0 10px 25px -5px rgba(0, 0, 0, 0.3)',
-    ];
-  }, [transitionBadge?.type]);
+  const motionBoxShadow = 'none';
+
+  const isDirectionalSignalPulsing =
+    !shouldReduceMotion && (activeGlowDirection === 'LONG' || activeGlowDirection === 'SHORT');
 
   return (
     <motion.div
       initial={{
-        opacity: 0.85,
-        y: -6,
-        scale: 0.995,
+        opacity: 0.88,
+        y: shouldReduceMotion ? 0 : -6,
+        scale: shouldReduceMotion ? 1 : 0.995,
       }}
       animate={{
         opacity: 1,
         y: 0,
         scale: 1,
-        borderColor: motionBorderColor,
+        borderColor: shouldReduceMotion ? 'rgba(35, 50, 75, 1)' : motionBorderColor,
         boxShadow: motionBoxShadow,
       }}
       transition={{
-        duration: 0.55,
-        ease: [0.16, 1, 0.3, 1],
+        duration: isDirectionalSignalPulsing ? 3.2 : 0.55,
+        ease: isDirectionalSignalPulsing ? 'easeInOut' : [0.16, 1, 0.3, 1],
       }}
-      className={`panel-delta px-3 py-2 flex flex-col gap-1.5 font-mono-numbers relative z-30 transition-colors ${animClass}`}
+      className={`@container panel-delta trading-card px-3 py-2.5 flex flex-col gap-2 font-mono-numbers relative z-30 transition-colors shadow-none ${animClass}`}
     >
-      {/* Subtle sweeping accent hairline that activates on entry and transition via framer-motion */}
-      <div className="absolute top-0 left-0 right-0 h-[1.5px] overflow-hidden pointer-events-none rounded-t-xl">
+      {/* Subtle top hairline accent */}
+      <div className="absolute top-0 left-0 right-0 h-[1px] overflow-hidden pointer-events-none rounded-t-xl">
         <motion.div
           key={`hairline-${animKey}`}
-          initial={{ x: '-100%', opacity: 0.5 }}
-          animate={{ x: '100%', opacity: [0.5, 1, 0.5] }}
-          transition={{ duration: 1.15, ease: 'easeInOut' }}
-          className={`h-full w-full bg-gradient-to-r from-transparent ${
-            transitionBadge?.type === 'autopilot-armed' || transitionBadge?.type === 'signal-long'
-              ? 'via-emerald-400'
-              : transitionBadge?.type === 'signal-short'
-              ? 'via-rose-400'
-              : transitionBadge?.type === 'autopilot-off'
-              ? 'via-amber-400'
-              : 'via-cyan-400'
-          } to-transparent`}
+          initial={{ x: '-100%', opacity: 0.4 }}
+          animate={{ x: '100%', opacity: [0.4, 0.85, 0.4] }}
+          transition={{ duration: shouldReduceMotion ? 0.01 : 1.15, ease: 'easeInOut' }}
+          className="h-full w-full bg-[#23324B]"
         />
       </div>
 
-      {/* Row 1: Intelligence Identity, Trend Controls, Momentum, Conviction & Matrix Telemetry */}
-      <div className="flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1 min-w-0">
-        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+      {/* Row 1A: Identity Header, Transition Indicator & Trend Line Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
           <motion.div
             key={`icon-badge-${animKey}`}
             initial={{ scale: 0.88, rotate: -4 }}
             animate={{ scale: [0.88, 1.12, 1], rotate: [0, 4, -2, 0] }}
             transition={{ duration: 0.45, ease: 'easeOut' }}
-            className={`w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 transition-all duration-300 shadow-[0_0_12px_rgba(6,182,212,0.25)] ${
+            className={`w-7 h-7 rounded-md border flex items-center justify-center shrink-0 transition-all duration-300 ${
               transitionBadge
                 ? transitionBadge.type === 'autopilot-armed' || transitionBadge.type === 'signal-long'
-                  ? 'bg-emerald-950/80 border-emerald-400/60 text-emerald-300 shadow-[0_0_16px_rgba(16,185,129,0.35)] scale-105'
+                  ? 'bg-[#0E1626] border-[#23324B] text-[#10B981] scale-105'
                   : transitionBadge.type === 'signal-short'
-                  ? 'bg-rose-950/80 border-rose-400/60 text-rose-300 shadow-[0_0_16px_rgba(244,63,94,0.35)] scale-105'
-                  : 'bg-amber-950/80 border-amber-400/60 text-amber-300 shadow-[0_0_16px_rgba(245,158,11,0.35)] scale-105'
-                : 'bg-cyan-950/70 border-cyan-500/40 text-cyan-300'
+                  ? 'bg-[#0E1626] border-[#23324B] text-[#F87171] scale-105'
+                  : 'bg-[#0E1626] border-[#23324B] text-[#F59E0B] scale-105'
+                : 'bg-[#141E30] border-[#23324B] text-[#38BDF8]'
             }`}
           >
             {transitionBadge ? (
@@ -1465,118 +2133,64 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                 <Zap className="w-3.5 h-3.5 animate-bounce" />
               )
             ) : (
-              <Crosshair className="w-3.5 h-3.5 text-cyan-300" />
+              <Crosshair className="w-3.5 h-3.5 text-[#38BDF8]" />
             )}
           </motion.div>
 
-          <div className="font-bold text-white tracking-tight flex items-center gap-1.5 flex-wrap text-xs">
-              <span
-                data-virgin-cpr={
-                  cprConfluenceStatus.isInsideVirginCpr || cprConfluenceStatus.isVirginCprDetected
-                    ? 'detected'
-                    : 'none'
-                }
-                title={
-                  cprConfluenceStatus.isInsideVirginCpr || cprConfluenceStatus.isVirginCprDetected
-                    ? cprConfluenceStatus.title
-                    : undefined
-                }
-                className={`inline-flex items-center gap-1.5 flex-wrap anim-intelligence-text-glow ${
-                  isVolatilityBreachWarningActive || cprConfluenceStatus.isInsideVirginCpr
-                    ? 'warning-pulse'
-                    : ''
-                } ${
-                  cprConfluenceStatus.isInsideVirginCpr || cprConfluenceStatus.isVirginCprDetected
-                    ? 'virgin-cpr-border-glow virgin-cpr-magnetic-warning'
-                    : ''
-                }`}
-              >
-                <span>Trading Intelligence</span>
-                {cprConfluenceStatus && (
-                  <span
-                    role="status"
-                    aria-label={`CPR Confluence: ${
-                      cprConfluenceStatus.isInsideVirginCpr
-                        ? 'Virgin CPR · High Volatility Potential'
-                        : cprConfluenceStatus.label
-                    }`}
-                    title={cprConfluenceStatus.title}
-                    className={`badge-delta tabular-nums ${cprConfluenceStatus.classes}`}
-                  >
-                    {cprConfluenceStatus.isInsideVirginCpr ? (
-                      <>
-                        <span
-                          className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0"
-                          aria-hidden="true"
-                        />
-                        <AlertTriangle className="w-3 h-3 text-amber-300 shrink-0" aria-hidden="true" />
-                      </>
-                    ) : cprConfluenceStatus.tone === 'CAUTION' ? (
-                      <AlertTriangle className="w-3 h-3 text-amber-400 shrink-0" aria-hidden="true" />
-                    ) : (
-                      <Crosshair className="w-3 h-3 opacity-80 shrink-0" aria-hidden="true" />
-                    )}
-                    <span className="text-slate-400 font-semibold">CPR:</span>
-                    <span>
-                      {cprConfluenceStatus.isInsideVirginCpr
-                        ? 'Virgin CPR · High Volatility Potential'
-                        : cprConfluenceStatus.label}
-                    </span>
-                  </span>
-                )}
-                {cprStrengthMetric && (
-                  <span
-                    role="status"
-                    aria-label={`CPR Strength: ${cprStrengthMetric.ratio.toFixed(1)}x ${cprStrengthMetric.stateLabel}`}
-                    title={cprStrengthMetric.title}
-                    className={`badge-delta tabular-nums ${cprStrengthMetric.classes}`}
-                  >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${cprStrengthMetric.dotClass}`}
-                      aria-hidden="true"
-                    />
-                    <span className="text-slate-400 font-semibold">Strength:</span>
-                    <span>
-                      {cprStrengthMetric.ratio.toFixed(1)}x · {cprStrengthMetric.stateLabel}
-                    </span>
-                  </span>
-                )}
-                {cprStrengthMetric && (
-                  <span
-                    role="status"
-                    aria-label="Unified Regime Routing Status"
-                    className={`badge-delta font-mono ${
-                      sniperEngine.currentSignal?.isNarrow5mCpr || sniperEngine.currentSignal?.isNarrow5mCprAutoRouted
-                        ? 'badge-delta-live'
-                        : cprStrengthMetric.ratio >= 2.5
-                        ? 'badge-delta-armed animate-pulse'
-                        : 'badge-delta-live'
-                    }`}
-                  >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        sniperEngine.currentSignal?.isNarrow5mCpr || sniperEngine.currentSignal?.isNarrow5mCprAutoRouted
-                          ? 'bg-amber-400 animate-ping'
-                          : cprStrengthMetric.ratio >= 2.5
-                          ? 'bg-cyan-400'
-                          : 'bg-emerald-400'
-                      }`}
-                    />
-                    <span>
-                      {sniperEngine.currentSignal?.isNarrow5mCpr || sniperEngine.currentSignal?.isNarrow5mCprAutoRouted
-                        ? `5m NARROW CPR ${(sniperEngine.currentSignal?.cpr5mWidthPct ?? 0).toFixed(2)}% → $15 MICRO SNIPER${
-                            sniperEngine.currentSignal?.isWide4hCpr
-                              ? ` · 4h WIDE ${(sniperEngine.currentSignal?.cpr4hWidthPct ?? 0).toFixed(2)}% → IRON CONDOR`
-                              : ''
-                          }`
-                        : cprStrengthMetric.ratio >= 2.5
-                        ? 'ACTIVE: OPTIONS LAB · STRETCHED CPR CREDIT'
-                        : 'ACTIVE: CAMARILLA SNIPER'}
-                    </span>
-                  </span>
-                )}
-              </span>
-              {onToggleShortTermTrend && (
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              data-virgin-cpr={
+                cprConfluenceStatus.isInsideVirginCpr || cprConfluenceStatus.isVirginCprDetected
+                  ? 'detected'
+                  : 'none'
+              }
+              title={
+                cprConfluenceStatus.isInsideVirginCpr || cprConfluenceStatus.isVirginCprDetected
+                  ? cprConfluenceStatus.title
+                  : undefined
+              }
+              className={`font-bold text-[#E2E8F0] tracking-tight text-xs whitespace-nowrap truncate ${
+                isVolatilityBreachWarningActive || cprConfluenceStatus.isInsideVirginCpr
+                  ? 'warning-pulse'
+                  : ''
+              } ${
+                cprConfluenceStatus.isInsideVirginCpr || cprConfluenceStatus.isVirginCprDetected
+                  ? 'virgin-cpr-border-glow virgin-cpr-magnetic-warning'
+                  : ''
+              }`}
+            >
+              Trading Intelligence
+            </span>
+            <AnimatePresence mode="wait">
+              {transitionBadge && (
+                <motion.span
+                  key={transitionBadge.text}
+                  initial={{ opacity: 0, scale: 0.75, x: -8 }}
+                  animate={{ opacity: 1, scale: 1, x: 0 }}
+                  exit={{ opacity: 0, scale: 0.8, x: 8 }}
+                  transition={{ type: 'spring', stiffness: 500, damping: 26 }}
+                  className={`inline-flex items-center gap-1.5 text-[9.5px] font-extrabold px-2 py-0.5 rounded-full border shadow-none whitespace-nowrap shrink-0 ${
+                    transitionBadge.type === 'autopilot-armed' || transitionBadge.type === 'signal-long'
+                      ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                      : transitionBadge.type === 'signal-short'
+                      ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                      : 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                  }`}
+                >
+                  <motion.span
+                    animate={{ scale: [1, 1.4, 1], opacity: [0.7, 1, 0.7] }}
+                    transition={{ repeat: Infinity, duration: 1.2, ease: 'easeInOut' }}
+                    className="w-1.5 h-1.5 rounded-full bg-current shrink-0"
+                  />
+                  <span>{transitionBadge.text}</span>
+                </motion.span>
+              )}
+            </AnimatePresence>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+          {onToggleShortTermTrend && (
                 <div className="inline-flex items-center gap-1.5 flex-wrap">
                   <button
                     type="button"
@@ -1588,12 +2202,12 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                         : 'Overlay short-term trend line visualizer on main chart'
                     }
                     className={`btn-delta-sm ${
-                      showShortTermTrend ? 'btn-toggle-active' : 'btn-secondary text-slate-400'
+                      showShortTermTrend ? 'btn-toggle-active' : 'btn-secondary text-[#94A3B8]'
                     }`}
                   >
                     <LineChart
                       className={`w-3 h-3 shrink-0 ${
-                        showShortTermTrend ? 'text-cyan-300' : 'text-slate-400'
+                        showShortTermTrend ? 'text-[#38BDF8]' : 'text-[#94A3B8]'
                       }`}
                       aria-hidden="true"
                     />
@@ -1604,9 +2218,9 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                     <>
                       <div
                         title="Smoothing: Dynamically adjusts the chart trend line smoothing factor (0%–100%)"
-                        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-900/85 border border-cyan-500/35"
+                        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#141E30] border border-[#23324B]"
                       >
-                        <span className="text-[10px] text-slate-400 font-medium hidden sm:inline">
+                        <span className="text-[10px] text-[#94A3B8] font-medium hidden sm:inline">
                           Smoothing
                         </span>
                         <input
@@ -1617,14 +2231,14 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                           value={trendSmoothingFactor}
                           onChange={(e) => onChangeTrendSmoothingFactor(Number(e.target.value))}
                           aria-label="Trend line smoothing factor"
-                          className="w-16 sm:w-20 h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-cyan-400"
+                          className="w-16 sm:w-20 h-1 bg-[#1B283E] rounded-lg appearance-none cursor-pointer accent-[#38BDF8]"
                         />
-                        <span className="font-mono text-[11px] tabular-nums text-cyan-400 leading-none min-w-[2.1rem] text-right">
+                        <span className="font-mono text-[11px] tabular-nums text-[#38BDF8] leading-none min-w-[2.1rem] text-right">
                           {trendSmoothingFactor}%
                         </span>
                       </div>
 
-                      <div className="relative inline-flex items-center gap-1" ref={breachPopoverRef}>
+                      <div className="relative inline-flex items-center gap-1">
                         {trendVariance && (
                           <span
                             title={`Volatility Variance (σ): ${currencyPrefix}${trendVariance.stdDev.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${trendVariance.stdDevPct.toFixed(2)}%) — ${
@@ -1636,13 +2250,13 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                             }`}
                             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-mono tabular-nums leading-none ${
                               trendVariance.stdDevPct >= 0.45
-                                ? 'bg-rose-950/45 border-rose-500/40 text-rose-300'
+                                ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
                                 : trendVariance.stdDevPct >= 0.2
-                                ? 'bg-amber-950/45 border-amber-500/40 text-amber-300'
-                                : 'bg-emerald-950/45 border-emerald-500/40 text-emerald-300'
+                                ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                                : 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
                             }`}
                           >
-                            <span className="text-slate-400 font-sans font-medium">
+                            <span className="text-[#94A3B8] font-sans font-medium">
                               Volatility Variance:
                             </span>
                             <span className="font-bold">
@@ -1657,6 +2271,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                         )}
 
                         <button
+                          ref={breachButtonRef}
                           type="button"
                           onClick={() => setIsBreachPopoverOpen((prev) => !prev)}
                           aria-expanded={isBreachPopoverOpen}
@@ -1672,12 +2287,12 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                           className={`relative inline-flex items-center justify-center w-5 h-5 rounded-md border transition cursor-pointer ${
                             isVolatilityBreachWarningActive ||
                             (volatilityBreachAlertEnabled && trendVariance && trendVariance.stdDevPct > volatilityBreachThreshold)
-                              ? 'bg-rose-950/90 border-rose-400 text-rose-300 shadow-[0_0_10px_rgba(244,63,94,0.4)] animate-pulse'
+                              ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
                               : volatilityBreachAlertEnabled
-                              ? 'bg-amber-950/80 border-amber-400/70 text-amber-300 shadow-[0_0_8px_rgba(245,158,11,0.25)]'
+                              ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
                               : isBreachPopoverOpen
-                              ? 'bg-slate-800 border-amber-400/60 text-amber-200'
-                              : 'bg-slate-900/80 border-slate-700/75 text-slate-400 hover:text-amber-300 hover:border-amber-500/50'
+                              ? 'bg-[#1B283E] border-[#23324B] text-[#F59E0B]'
+                              : 'bg-[#141E30] border-[#23324B] text-[#94A3B8] hover:text-[#F59E0B] hover:border-[#F59E0B]/50'
                           }`}
                         >
                           {volatilityBreachAlertEnabled || isVolatilityBreachWarningActive ? (
@@ -1687,30 +2302,28 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                           )}
                         </button>
 
-                        <AnimatePresence>
-                          {isBreachPopoverOpen && (
-                            <motion.div
-                              role="dialog"
-                              aria-label="Volatility Breach Alert Settings"
-                              initial={{ opacity: 0, y: -4, scale: 0.98 }}
-                              animate={{ opacity: 1, y: 0, scale: 1 }}
-                              exit={{ opacity: 0, y: -4, scale: 0.98 }}
-                              transition={{ duration: 0.16, ease: 'easeOut' }}
-                              className="absolute left-0 top-full mt-2 w-72 sm:w-80 rounded-xl bg-[#080d1a]/95 border border-amber-500/40 shadow-2xl backdrop-blur-md p-3 z-50 font-sans text-left"
-                            >
-                              <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-800/90">
+                        <PortalPopover
+                          isOpen={isBreachPopoverOpen}
+                          onClose={() => setIsBreachPopoverOpen(false)}
+                          triggerRef={breachButtonRef}
+                          align="left"
+                          role="dialog"
+                          ariaLabel="Volatility Breach Alert Settings"
+                          className="w-72 sm:w-80 rounded-md bg-[#0E1626] border border-[#23324B] shadow-none p-3 font-sans text-left"
+                        >
+                              <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#23324B]">
                                 <div className="flex items-center gap-1.5">
                                   <BellRing
                                     className={`w-3.5 h-3.5 ${
                                       isVolatilityBreachWarningActive
-                                        ? 'text-rose-400'
+                                        ? 'text-[#F87171]'
                                         : volatilityBreachAlertEnabled
-                                        ? 'text-amber-400'
-                                        : 'text-slate-400'
+                                        ? 'text-[#F59E0B]'
+                                        : 'text-[#94A3B8]'
                                     }`}
                                     aria-hidden="true"
                                   />
-                                  <span className="text-[11px] font-bold text-white">
+                                  <span className="text-[11px] font-bold text-[#E2E8F0]">
                                     Volatility Breach Alert
                                   </span>
                                 </div>
@@ -1718,10 +2331,10 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                   className={`text-[10px] font-mono tabular-nums font-semibold ${
                                     isVolatilityBreachWarningActive ||
                                     (volatilityBreachAlertEnabled && trendVariance && trendVariance.stdDevPct > volatilityBreachThreshold)
-                                      ? 'text-rose-400'
+                                      ? 'text-[#F87171]'
                                       : volatilityBreachAlertEnabled
-                                      ? 'text-amber-300'
-                                      : 'text-slate-500'
+                                      ? 'text-[#F59E0B]'
+                                      : 'text-[#64748B]'
                                   }`}
                                 >
                                   {isVolatilityBreachWarningActive
@@ -1734,18 +2347,18 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                 </span>
                               </div>
 
-                              <p className="text-[11px] text-slate-300 leading-relaxed mb-2.5">
+                              <p className="text-[11px] text-[#94A3B8] leading-relaxed mb-2.5">
                                 Triggers a breakout or high-risk regime notification when trend standard deviation (σ) exceeds your threshold.
                               </p>
 
                               {trendVariance && (
-                                <div className="flex items-center justify-between text-[11px] bg-slate-900/80 border border-slate-800 rounded-lg px-2.5 py-1.5 mb-2.5">
-                                  <span className="text-slate-400">Current Variance (σ)</span>
+                                <div className="flex items-center justify-between text-[11px] bg-[#141E30] border border-[#23324B] rounded-md px-2.5 py-1.5 mb-2.5">
+                                  <span className="text-[#94A3B8]">Current Variance (σ)</span>
                                   <span
                                     className={`font-mono tabular-nums font-bold ${
                                       trendVariance.stdDevPct > volatilityBreachThreshold
-                                        ? 'text-rose-400'
-                                        : 'text-cyan-300'
+                                        ? 'text-[#F87171]'
+                                        : 'text-[#38BDF8]'
                                     }`}
                                   >
                                     {trendVariance.stdDevPct.toFixed(2)}% ({currencyPrefix}
@@ -1762,7 +2375,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                 <div className="flex items-center justify-between mb-1">
                                   <label
                                     htmlFor="volatility-breach-threshold-input"
-                                    className="text-[10.5px] font-medium text-slate-300"
+                                    className="text-[10.5px] font-medium text-[#E2E8F0]"
                                   >
                                     Threshold (σ % &gt;)
                                   </label>
@@ -1772,7 +2385,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                       setBreachDraftThreshold('1.0');
                                       onChangeVolatilityBreachThreshold?.(1.0);
                                     }}
-                                    className="text-[10px] text-amber-400 hover:text-amber-300 font-mono cursor-pointer"
+                                    className="text-[10px] text-[#F59E0B] hover:text-[#F59E0B] font-mono cursor-pointer"
                                   >
                                     Default: 1.0
                                   </button>
@@ -1801,24 +2414,24 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                       setBreachDraftThreshold(safe.toFixed(1));
                                       onChangeVolatilityBreachThreshold?.(safe);
                                     }}
-                                    className="flex-1 bg-slate-950 border border-slate-700 focus:border-amber-400 rounded-lg px-2.5 py-1 text-xs font-mono tabular-nums text-white outline-none"
+                                    className="flex-1 bg-[#060B14] border border-[#23324B] focus:border-[#F59E0B] rounded-md px-2.5 py-1 text-xs font-mono tabular-nums text-[#E2E8F0] outline-none"
                                   />
-                                  <span className="text-[11px] font-mono text-slate-400">% σ</span>
+                                  <span className="text-[11px] font-mono text-[#94A3B8]">% σ</span>
                                 </div>
                               </div>
 
-                              <div className="flex items-center justify-between gap-2 bg-slate-900/70 border border-slate-800/90 rounded-lg px-2.5 py-2 mb-2">
+                              <div className="flex items-center justify-between gap-2 bg-[#141E30] border border-[#23324B] rounded-md px-2.5 py-2 mb-2">
                                 <div className="flex items-center gap-2 min-w-0">
                                   {volatilityBreachChimeEnabled ? (
-                                    <Volume2 className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+                                    <Volume2 className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" aria-hidden="true" />
                                   ) : (
-                                    <VolumeX className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+                                    <VolumeX className="w-3.5 h-3.5 text-[#64748B] shrink-0" aria-hidden="true" />
                                   )}
                                   <div className="min-w-0">
-                                    <div className="text-[11px] font-medium text-slate-200 leading-tight">
+                                    <div className="text-[11px] font-medium text-[#E2E8F0] leading-tight">
                                       Audible Chime
                                     </div>
-                                    <div className="text-[10px] text-slate-400 leading-tight truncate">
+                                    <div className="text-[10px] text-[#94A3B8] leading-tight truncate">
                                       Independent of general sound mute
                                     </div>
                                   </div>
@@ -1831,40 +2444,40 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                   onClick={() => onToggleVolatilityBreachChime?.(!volatilityBreachChimeEnabled)}
                                   className={`relative inline-flex h-4 w-8 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
                                     volatilityBreachChimeEnabled
-                                      ? 'bg-amber-500/80 border-amber-400'
-                                      : 'bg-slate-800 border-slate-700'
+                                      ? 'bg-[#F59E0B] border-[#F59E0B]'
+                                      : 'bg-[#1B283E] border-[#23324B]'
                                   }`}
                                 >
                                   <span
-                                    className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${
+                                    className={`inline-block h-3 w-3 transform rounded-full bg-[#E2E8F0] transition-transform ${
                                       volatilityBreachChimeEnabled ? 'translate-x-4' : 'translate-x-0.5'
                                     }`}
                                   />
                                 </button>
                               </div>
 
-                              <div className="flex items-center justify-between gap-2 bg-slate-900/70 border border-slate-800/90 rounded-lg px-2.5 py-2 mb-2">
+                              <div className="flex items-center justify-between gap-2 bg-[#141E30] border border-[#23324B] rounded-md px-2.5 py-2 mb-2">
                                 <div className="flex items-center gap-2 min-w-0">
                                   <VolumeX
                                     className={`w-3.5 h-3.5 shrink-0 ${
                                       autoMuteOnBreachEnabled
                                         ? isVolatilityBreachWarningActive
-                                          ? 'text-rose-400'
-                                          : 'text-amber-400'
-                                        : 'text-slate-500'
+                                          ? 'text-[#F87171]'
+                                          : 'text-[#F59E0B]'
+                                        : 'text-[#64748B]'
                                     }`}
                                     aria-hidden="true"
                                   />
                                   <div className="min-w-0">
-                                    <div className="text-[11px] font-medium text-slate-200 leading-tight flex items-center gap-1.5">
+                                    <div className="text-[11px] font-medium text-[#E2E8F0] leading-tight flex items-center gap-1.5">
                                       <span>Auto-Mute Sounds</span>
                                       {autoMuteOnBreachEnabled && isVolatilityBreachWarningActive && (
-                                        <span className="text-[9px] font-bold px-1 py-0.2 rounded bg-rose-500/20 border border-rose-400/50 text-rose-300 leading-none">
+                                        <span className="text-[9px] font-bold px-1 py-0.2 rounded bg-[#1B283E] border border-[#23324B] text-[#F87171] leading-none">
                                           MUTED
                                         </span>
                                       )}
                                     </div>
-                                    <div className="text-[10px] text-slate-400 leading-tight truncate">
+                                    <div className="text-[10px] text-[#94A3B8] leading-tight truncate">
                                       Silence trade sounds during active breach
                                     </div>
                                   </div>
@@ -1878,32 +2491,32 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                   className={`relative inline-flex h-4 w-8 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
                                     autoMuteOnBreachEnabled
                                       ? isVolatilityBreachWarningActive
-                                        ? 'bg-rose-500/80 border-rose-400'
-                                        : 'bg-amber-500/80 border-amber-400'
-                                      : 'bg-slate-800 border-slate-700'
+                                        ? 'bg-[#0E1626] border-[#F87171]'
+                                        : 'bg-[#F59E0B] border-[#F59E0B]'
+                                      : 'bg-[#1B283E] border-[#23324B]'
                                   }`}
                                 >
                                   <span
-                                    className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${
+                                    className={`inline-block h-3 w-3 transform rounded-full bg-[#E2E8F0] transition-transform ${
                                       autoMuteOnBreachEnabled ? 'translate-x-4' : 'translate-x-0.5'
                                     }`}
                                   />
                                 </button>
                               </div>
 
-                              <div className="flex items-center justify-between gap-2 bg-slate-900/70 border border-slate-800/90 rounded-lg px-2.5 py-2 mb-3">
+                              <div className="flex items-center justify-between gap-2 bg-[#141E30] border border-[#23324B] rounded-md px-2.5 py-2 mb-3">
                                 <div className="flex items-center gap-2 min-w-0">
                                   <RefreshCw
                                     className={`w-3.5 h-3.5 shrink-0 ${
-                                      autoResetTrendEnabled ? 'text-cyan-400' : 'text-slate-500'
+                                      autoResetTrendEnabled ? 'text-[#38BDF8]' : 'text-[#64748B]'
                                     }`}
                                     aria-hidden="true"
                                   />
                                   <div className="min-w-0">
-                                    <div className="text-[11px] font-medium text-slate-200 leading-tight">
+                                    <div className="text-[11px] font-medium text-[#E2E8F0] leading-tight">
                                       Auto-Reset Trend
                                     </div>
-                                    <div className="text-[10px] text-slate-400 leading-tight truncate">
+                                    <div className="text-[10px] text-[#94A3B8] leading-tight truncate">
                                       Recalculate trend indicators on breach clear
                                     </div>
                                   </div>
@@ -1916,13 +2529,13 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                   onClick={() => onToggleAutoResetTrend?.(!autoResetTrendEnabled)}
                                   className={`relative inline-flex h-4 w-8 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
                                     autoResetTrendEnabled
-                                      ? 'bg-cyan-500/80 border-cyan-400'
-                                      : 'bg-slate-800 border-slate-700'
+                                      ? 'bg-[#38BDF8] border-[#38BDF8]'
+                                      : 'bg-[#1B283E] border-[#23324B]'
                                   }`}
                                 >
                                   <span
-                                    className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${
-                                      autoResetTrendEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                                    className={`inline-block h-3 w-3 transform rounded-full transition-transform ${
+                                      autoResetTrendEnabled ? 'translate-x-4 bg-[#082F49]' : 'translate-x-0.5 bg-[#E2E8F0]'
                                     }`}
                                   />
                                 </button>
@@ -1944,10 +2557,10 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                       setIsBreachPopoverOpen(false);
                                     }
                                   }}
-                                  className={`flex-1 px-3 py-1.5 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                                  className={`flex-1 px-3 py-1.5 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
                                     volatilityBreachAlertEnabled
-                                      ? 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'
-                                      : 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/70 text-amber-200'
+                                      ? 'bg-[#1B283E] hover:bg-[#23324B] border-[#23324B] text-[#E2E8F0]'
+                                      : 'bg-[#0E1626] hover:bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
                                   }`}
                                 >
                                   {volatilityBreachAlertEnabled
@@ -1963,7 +2576,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                       setIsBreachPopoverOpen(false);
                                     }}
                                     title="Dismiss active volatility breach warning"
-                                    className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/60 text-rose-200 transition cursor-pointer"
+                                    className="px-2.5 py-1.5 rounded-md text-[11px] font-semibold bg-[#141E30] hover:bg-[#1B283E] border border-[#F87171]/50 text-[#F87171] transition cursor-pointer"
                                   >
                                     Clear
                                   </button>
@@ -1977,14 +2590,14 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                       setIsBreachPopoverOpen(false);
                                     }}
                                     title="Send a sample Volatility Breach notification"
-                                    className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition cursor-pointer"
+                                    className="px-2.5 py-1.5 rounded-md text-[11px] font-medium bg-[#141E30] hover:bg-[#1B283E] border border-[#23324B] text-[#E2E8F0] transition cursor-pointer"
                                   >
                                     Test
                                   </button>
                                 )}
                               </div>
 
-                              <div className="mt-2.5 pt-2 border-t border-slate-800/90">
+                              <div className="mt-2.5 pt-2 border-t border-[#23324B]">
                                 <div className="flex items-center justify-between gap-2">
                                   <button
                                     type="button"
@@ -1993,17 +2606,17 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                     aria-controls="volatility-breach-history-timeline"
                                     className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[10.5px] font-semibold border transition cursor-pointer ${
                                       isBreachHistoryOpen
-                                        ? 'bg-amber-950/60 border-amber-500/50 text-amber-200'
-                                        : 'bg-slate-900/80 hover:bg-slate-800 border-slate-700/80 text-slate-300 hover:text-white'
+                                        ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                                        : 'bg-[#141E30] hover:bg-[#1B283E] border-[#23324B] text-[#E2E8F0]'
                                     }`}
                                   >
-                                    <History className="w-3 h-3 text-amber-400 shrink-0" aria-hidden="true" />
+                                    <History className="w-3 h-3 text-[#F59E0B] shrink-0" aria-hidden="true" />
                                     <span>Breach History</span>
-                                    <span className="font-mono tabular-nums text-[9.5px] px-1 py-0.5 rounded bg-slate-950/90 border border-slate-700/80 text-slate-300 leading-none">
+                                    <span className="font-mono tabular-nums text-[9.5px] px-1 py-0.5 rounded bg-[#060B14] border border-[#23324B] text-[#E2E8F0] leading-none">
                                       {volatilityBreachHistory.length}
                                     </span>
                                     <ChevronDown
-                                      className={`w-3 h-3 text-slate-400 transition-transform duration-150 ${
+                                      className={`w-3 h-3 text-[#94A3B8] transition-transform duration-150 ${
                                         isBreachHistoryOpen ? 'rotate-180' : ''
                                       }`}
                                       aria-hidden="true"
@@ -2014,7 +2627,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                     <button
                                       type="button"
                                       onClick={onClearVolatilityBreachHistory}
-                                      className="text-[10px] font-medium text-slate-400 hover:text-rose-300 transition cursor-pointer"
+                                      className="text-[10px] font-medium text-[#94A3B8] hover:text-[#F87171] transition cursor-pointer"
                                     >
                                       Clear Log
                                     </button>
@@ -2031,13 +2644,13 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                       transition={{ duration: 0.16, ease: 'easeOut' }}
                                       className="overflow-hidden"
                                     >
-                                      <div className="mt-2 bg-slate-950/75 border border-slate-800/90 rounded-lg p-2 max-h-44 overflow-y-auto">
+                                      <div className="mt-2 bg-[#060B14] border border-[#23324B] rounded-md p-2 max-h-44 overflow-y-auto">
                                         {volatilityBreachHistory.length === 0 ? (
-                                          <div className="text-[10.5px] text-slate-500 text-center py-2">
+                                          <div className="text-[10.5px] text-[#64748B] text-center py-2">
                                             No volatility breaches recorded yet.
                                           </div>
                                         ) : (
-                                          <ol className="relative ml-1.5 pl-3 border-l border-slate-700/80 space-y-2">
+                                          <ol className="relative ml-1.5 pl-3 border-l border-[#23324B] space-y-2">
                                             {volatilityBreachHistory.slice(0, 5).map((entry) => {
                                               const entryTime = formatSignalGenClock(entry.timestamp);
                                               const isToday =
@@ -2055,33 +2668,33 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                                     aria-hidden="true"
                                                     className={`absolute -left-[16.5px] top-1 w-2 h-2 rounded-full border ${
                                                       entry.isTest
-                                                        ? 'bg-amber-400 border-amber-200'
-                                                        : 'bg-rose-400 border-rose-200'
+                                                        ? 'bg-[#F59E0B] border-[#FDE68A]'
+                                                        : 'bg-[#F87171] border-[#FECACA]'
                                                     }`}
                                                   />
                                                   <div className="flex items-center justify-between gap-1.5">
                                                     <div className="flex items-center gap-1.5 min-w-0">
-                                                      <span className="font-mono tabular-nums text-slate-300 font-semibold">
+                                                      <span className="font-mono tabular-nums text-[#E2E8F0] font-semibold">
                                                         {entryDateShort}
                                                         {entryTime}
                                                       </span>
-                                                      <span className="text-[9.5px] font-bold text-slate-400">
+                                                      <span className="text-[9.5px] font-bold text-[#94A3B8]">
                                                         {entry.symbol}
                                                       </span>
                                                       {entry.isTest && (
-                                                        <span className="text-[8.5px] font-bold px-1 py-0.5 rounded bg-amber-950/80 border border-amber-500/40 text-amber-300 leading-none">
+                                                        <span className="text-[8.5px] font-bold px-1 py-0.5 rounded bg-[#1B283E] border border-[#23324B] text-[#F59E0B] leading-none">
                                                           TEST
                                                         </span>
                                                       )}
                                                     </div>
-                                                    <span className="font-mono tabular-nums text-[9.5px] text-slate-500 shrink-0">
+                                                    <span className="font-mono tabular-nums text-[9.5px] text-[#64748B] shrink-0">
                                                       {formatSignalAge(entry.timestamp, nowTick).label}
                                                     </span>
                                                   </div>
                                                   <div className="mt-0.5 flex items-center justify-between gap-2 font-mono tabular-nums">
                                                     <span
                                                       className={`font-bold ${
-                                                        entry.isTest ? 'text-amber-300' : 'text-rose-300'
+                                                        entry.isTest ? 'text-[#F59E0B]' : 'text-[#F87171]'
                                                       }`}
                                                     >
                                                       σ {entry.stdDevPct.toFixed(2)}% ({currencyPrefix}
@@ -2091,7 +2704,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                                       })}
                                                       )
                                                     </span>
-                                                    <span className="text-[9.5px] text-slate-500">
+                                                    <span className="text-[9.5px] text-[#64748B]">
                                                       &gt; {entry.threshold.toFixed(1)}%
                                                     </span>
                                                   </div>
@@ -2105,347 +2718,315 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                                   )}
                                 </AnimatePresence>
                               </div>
-                            </motion.div>
-                          )}
-                        </AnimatePresence>
+                        </PortalPopover>
                       </div>
                     </>
                   )}
                 </div>
-              )}
-              <div className="flex items-center gap-2 bg-slate-900/90 border border-slate-700/70 rounded-lg px-2.5 py-1 shadow-sm">
-                <span className="text-[10px] font-mono font-bold text-cyan-300 tracking-wider">AI MATRIX: {aiMatrixScore.total}/180 ({aiMatrixScore.grade})</span>
-                <div className="w-px h-3.5 bg-slate-700/80" />
-                <span
-                  title={`${
-                    maSlopeData?.contextNote
-                      ? maSlopeData.contextNote
-                      : `Trend Momentum based on 15m MA Slope (${maSlopeData?.slopeFormatted || '0.00%'})`
-                  } • Model Certainty: ${trendMomentum.confidencePct}% • Streak: ${trendMomentum.streakCandles} ${
-                    trendMomentum.streakCandles === 1 ? 'candle' : 'candles'
-                  } (${trendMomentum.streakDurationFormatted} on 15m — ${trendMomentum.maturityLabel})`}
-                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold tracking-wide leading-none ${trendMomentum.classes}`}
-                >
-                  <trendMomentum.Icon className="w-3 h-3 shrink-0" />
-                  <span>{trendMomentum.label}</span>
-                  <span className="font-mono-numbers tabular-nums text-[9px] opacity-85 border-l border-current/25 pl-1 ml-0.5">
-                    {trendMomentum.confidencePct}%
-                  </span>
-                </span>
-                <ConvictionGauge convictionPct={aiMatrixScore.convictionPct} />
-              </div>
-              <AnimatePresence mode="wait">
-                {transitionBadge && (
-                  <motion.span
-                    key={transitionBadge.text}
-                    initial={{ opacity: 0, scale: 0.75, x: -8 }}
-                    animate={{ opacity: 1, scale: 1, x: 0 }}
-                    exit={{ opacity: 0, scale: 0.8, x: 8 }}
-                    transition={{ type: 'spring', stiffness: 500, damping: 26 }}
-                    className={`inline-flex items-center gap-1.5 text-[9.5px] font-extrabold px-2.5 py-0.5 rounded-full border shadow-sm ${
-                      transitionBadge.type === 'autopilot-armed' || transitionBadge.type === 'signal-long'
-                        ? 'bg-emerald-950/90 border-emerald-400 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.4)]'
-                        : transitionBadge.type === 'signal-short'
-                        ? 'bg-rose-950/90 border-rose-400 text-rose-300 shadow-[0_0_12px_rgba(244,63,94,0.4)]'
-                        : 'bg-amber-950/90 border-amber-400 text-amber-300 shadow-[0_0_12px_rgba(245,158,11,0.4)]'
-                    }`}
-                  >
-                    <motion.span
-                      animate={{ scale: [1, 1.4, 1], opacity: [0.7, 1, 0.7] }}
-                      transition={{ repeat: Infinity, duration: 1.2, ease: 'easeInOut' }}
-                      className="w-1.5 h-1.5 rounded-full bg-current"
-                    />
-                    <span>{transitionBadge.text}</span>
-                  </motion.span>
-                )}
-              </AnimatePresence>
-          </div>
-        </div>
-
-        {/* Right Telemetry Cluster on Row 1 */}
-        <div className="flex items-center gap-1.5 flex-wrap text-xs">
-          <span className="hidden sm:inline-flex badge-delta badge-delta-armed">
-            <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
-            <span>AI MATRIX: {aiMatrixScore.total}/180 • Grade {aiMatrixScore.grade} ({signalSide === 'LONG' ? 'BULLISH' : 'BEARISH'})</span>
-          </span>
-          {maSlopeData && (
-            <MaSlopeTrendIndicator
-              slopeData={maSlopeData}
-              symbol={maSlopeData.symbol || sniperEngine.currentSignal?.symbol || 'BTCUSDT'}
-              signalSide={signalSide}
-              className="hidden sm:inline-flex"
-            />
           )}
-          {btcCorrelation && (
-            <>
-              <BtcCorrelationSparkline
-                btcCorrelation={btcCorrelation}
-                aiMatrixScore={aiMatrixScore}
-                symbol={btcCorrelation.symbol || sniperEngine.currentSignal?.symbol || 'BTCUSDT'}
-                maSlopeData={maSlopeData}
-                className="hidden md:inline-flex"
-              />
-              <span
-                title={btcCorrelation.description}
-                className={`inline-flex md:hidden badge-delta ${
-                  btcCorrelation.isDecoupled
-                    ? 'badge-delta-paper animate-pulse'
-                    : btcCorrelation.coefficient < 0
-                    ? 'badge-delta-warning'
-                    : 'badge-delta-armed'
-                }`}
-              >
-                <span className={`w-1.5 h-1.5 rounded-full ${btcCorrelation.isDecoupled ? 'bg-amber-400' : 'bg-cyan-400'}`} />
-                <span>
-                  BTC CORR: {btcCorrelation.coefficient >= 0 ? `+${btcCorrelation.coefficient.toFixed(2)}` : btcCorrelation.coefficient.toFixed(2)}
-                </span>
-              </span>
-            </>
-          )}
+          <TrendStrengthMeter
+            convictionPct={aiMatrixScore.convictionPct}
+            maSlopeData={maSlopeData}
+            directionalBias={directionalBias}
+            variant="compact"
+            className="hidden @[640px]:inline-flex shrink-0"
+          />
         </div>
       </div>
 
-      {/* Row 2: Active Signal Parameters & Execution Quick Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 pt-1 border-t border-slate-800/70 text-[11px]">
-        <div className="text-slate-300 flex items-center gap-2 flex-wrap min-w-0">
-          <span className="text-cyan-400 font-medium">AI Command Signal</span>
-          <span className="text-slate-600">·</span>
-          <span className="text-emerald-400 font-semibold">
-            {sniperEngine.currentSignal?.confidenceStatus || 'CONFIRMED'} ({sniperEngine.currentSignal?.confidence || aiMatrixScore.convictionPct}%)
+      {/* Row 1B: Responsive Aligned Telemetry Grid (Zero-Wrap Label/Value Pairs on Narrow Viewports) */}
+      {/* Row 1B: Compact Aligned Telemetry Grid (Synced to unified liveSetupState) */}
+      <div className="grid grid-cols-1 @[460px]:grid-cols-2 @[760px]:grid-cols-4 gap-1.5 min-w-0">
+        {/* 1. 5M CPR Regime & Width */}
+        <div
+          role="status"
+          aria-label={`5M CPR: ${liveSetupState.cprRegime} (${liveSetupState.cpr5mWidthPct.toFixed(2)}%)`}
+          title={`5M Central Pivot Range (${liveSetupState.cpr5mWidthPct.toFixed(2)}% Width): ${liveSetupState.cprRegime} CPR Setup -> Routes to ${liveSetupState.cprTargetRoute}.`}
+          className="grid grid-cols-[auto_1fr] items-center gap-2 px-2.5 py-1.5 rounded-md border min-w-0 bg-[#141E30] border-[#23324B] text-[#38BDF8]"
+        >
+          <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] whitespace-nowrap shrink-0">
+            <Crosshair className="w-3 h-3 opacity-80 shrink-0" aria-hidden="true" />
+            <span>5M CPR</span>
           </span>
-          <span className="text-slate-600">·</span>
-          <span
-            className="font-mono-numbers tabular-nums text-[10.5px] text-slate-400"
-            title={`Signal generated at ${new Date(signalTimestampDisplay).toLocaleString()}`}
-          >
-            Gen: {genTimeFormatted}
+          <span className="text-[11px] font-bold tabular-nums text-right whitespace-nowrap truncate">
+            {liveSetupState.cprRegime} ({liveSetupState.cpr5mWidthPct.toFixed(2)}%)
           </span>
-          <span
-            className="badge-delta badge-delta-standby font-mono-numbers tabular-nums"
-            title="Live elapsed time since signal generation"
-          >
-            <Clock className="w-2.5 h-2.5 text-slate-400 shrink-0" />
-            <span>
-              <LiveSignalElapsedText timestamp={signalTimestampDisplay} suffix=" ago" />
-            </span>
-          </span>
-          {activeSignalValidity.breachType === 'SL_INVALIDATED' ||
-          (signalCooldown && signalCooldown.reason === 'SL' && (contextSignalValidity?.cooldownRemainingSec || 0) > 0) ? (
-            <span className="inline-flex items-center gap-1.5 flex-wrap">
-              <span
-                className="badge-delta badge-delta-danger animate-pulse font-mono-numbers tabular-nums"
-                title={activeSignalValidity.reason || 'Stop loss breached — post-SL cooldown active'}
-              >
-                <span>
-                  ✕ SL HIT · INVALIDATED
-                  {(contextSignalValidity?.cooldownRemainingSec || 0) > 0
-                    ? ` (${contextSignalValidity.cooldownRemainingSec}s)`
-                    : ''}
-                </span>
-              </span>
-              <button
-                type="button"
-                onClick={handleRefreshExpiredSignal}
-                title="Scan immediately for the next fresh market setup"
-                className="btn-delta-sm btn-danger"
-              >
-                <RefreshCw className="w-2.5 h-2.5" />
-                <span>Scan Now</span>
-              </button>
-            </span>
-          ) : activeSignalValidity.breachType === 'TP1_COMPLETED' ||
-            activeSignalValidity.breachType === 'TP4_COMPLETED' ||
-            (signalCooldown && signalCooldown.reason === 'TP1' && (contextSignalValidity?.cooldownRemainingSec || 0) > 0) ? (
-            <span className="inline-flex items-center gap-1.5 flex-wrap">
-              <span
-                className="badge-delta badge-delta-live font-mono-numbers tabular-nums"
-                title={activeSignalValidity.reason || 'TP1 reached before entry — avoiding chase'}
-              >
-                <span>
-                  ✓ TP1 REACHED · COMPLETED
-                  {(contextSignalValidity?.cooldownRemainingSec || 0) > 0
-                    ? ` (${contextSignalValidity.cooldownRemainingSec}s)`
-                    : ''}
-                </span>
-              </span>
-              <button
-                type="button"
-                onClick={handleRefreshExpiredSignal}
-                title="Scan immediately for the next fresh market setup"
-                className="btn-delta-sm btn-secondary text-emerald-300 border-emerald-500/40"
-              >
-                <RefreshCw className="w-2.5 h-2.5" />
-                <span>Scan Now</span>
-              </button>
-            </span>
-          ) : activeSignalValidity.status === 'FRESH' ? (
-            <span
-              className="badge-delta badge-delta-live font-mono-numbers tabular-nums"
-              title="Signal is under 5 minutes old and within entry price tolerance"
-            >
-              <span>
-                ● FRESH (<LiveSignalElapsedText timestamp={signalTimestampDisplay} />)
-              </span>
-            </span>
-          ) : activeSignalValidity.status === 'AGING' ? (
-            <span
-              className="badge-delta badge-delta-paper font-mono-numbers tabular-nums"
-              title={activeSignalValidity.reason || 'Signal is 5m–15m old — verify price structure before entry'}
-            >
-              <span>
-                ◐ AGING (<LiveSignalElapsedText timestamp={signalTimestampDisplay} />)
-              </span>
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 flex-wrap">
-              <span
-                className="badge-delta badge-delta-danger animate-pulse"
-                title={activeSignalValidity.reason || 'Signal is overdue or stale'}
-              >
-                <span>⚠ OVERDUE · STALE SETUP</span>
-              </span>
-              <button
-                type="button"
-                onClick={handleRefreshExpiredSignal}
-                title={activeSignalValidity.reason || 'Re-anchor Entry, SL, and TP1–TP4 to live market price'}
-                className="btn-delta-sm btn-danger"
-              >
-                <RefreshCw className="w-2.5 h-2.5" />
-                <span>Refresh Signal</span>
-              </button>
-            </span>
-          )}
-          <span className="text-slate-600">·</span>
-          <span>
-            Action:{' '}
-            <motion.strong
-              key={actionText}
-              initial={{ opacity: 0.5, y: -2 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.25 }}
-              className={actionColor}
-            >
-              {actionText}
-            </motion.strong>
-          </span>
-          <span className="text-slate-600">·</span>
-          <span
-            onClick={() => syncLevelToExecutionPad({ price: entryVal, side: signalSide, type: 'ENTRY' })}
-            className="hover:text-cyan-300 transition-colors cursor-pointer group"
-            title="Click to cue Entry price into Execution Pad"
-          >
-            Entry: <strong className="text-slate-100 group-hover:text-cyan-300 font-bold">${entryVal > 0 ? entryVal.toLocaleString() : '81,700'}</strong>
-          </span>
-          <span className="text-slate-600">·</span>
-          <span
-            onClick={() => syncLevelToExecutionPad({ stopLoss: slVal, type: 'SL' })}
-            className="hover:text-rose-300 transition-colors cursor-pointer group"
-            title="Click to cue Stop Loss price into Execution Pad"
-          >
-            SL: <strong className="text-rose-300 font-bold">${slVal > 0 ? slVal.toLocaleString() : '80,500'}</strong>
-          </span>
-          <span className="text-slate-600">·</span>
-          <span
-            onClick={() => syncLevelToExecutionPad({ takeProfit: tp1Val, type: 'TP1' })}
-            className="hover:text-emerald-300 transition-colors cursor-pointer group"
-            title="Click to cue TP1 target into Execution Pad"
-          >
-            TP1: <strong className="text-emerald-400 font-bold">${tp1Val > 0 ? tp1Val.toLocaleString() : '82,900'}</strong>
-          </span>
-          <span className="text-slate-700 hidden md:inline">|</span>
-          <div className="hidden md:flex items-center gap-1.5 text-[10.5px] text-slate-400">
-            <span
-              title={tp1Val > 0 ? `TP1: $${tp1Val.toLocaleString()}` : undefined}
-              className={`inline-flex items-center gap-0.5 ${sniperEngine.activeTrade?.tp1Hit ? 'text-emerald-400 font-bold' : ''}`}
-            >
-              <span>TP1</span>
-              {sniperEngine.activeTrade?.tp1Hit && <Check className="w-3 h-3 text-emerald-400" />}
-            </span>
-            <span className="text-slate-700">·</span>
-            <span
-              title={tp2Val > 0 ? `TP2: $${tp2Val.toLocaleString()}` : undefined}
-              className={`inline-flex items-center gap-0.5 ${sniperEngine.activeTrade?.tp2Hit ? 'text-amber-400 font-bold' : ''}`}
-            >
-              <span>TP2</span>
-              {sniperEngine.activeTrade?.tp2Hit && <Check className="w-3 h-3 text-amber-400" />}
-            </span>
-            <span className="text-slate-700">·</span>
-            <span
-              title={tp3Val > 0 ? `TP3: $${tp3Val.toLocaleString()}` : undefined}
-              className={`inline-flex items-center gap-0.5 ${sniperEngine.activeTrade?.tp3Hit ? 'text-cyan-400 font-bold' : ''}`}
-            >
-              <span>TP3</span>
-              {sniperEngine.activeTrade?.tp3Hit && <Check className="w-3 h-3 text-cyan-400" />}
-            </span>
-            <span className="text-slate-700">·</span>
-            <span
-              title={tp4Val > 0 ? `TP4: $${tp4Val.toLocaleString()}` : undefined}
-              className={`inline-flex items-center gap-0.5 ${sniperEngine.activeTrade?.tp4Hit ? 'text-purple-400 font-bold' : ''}`}
-            >
-              <span>TP4</span>
-              {sniperEngine.activeTrade?.tp4Hit && <Check className="w-3 h-3 text-purple-400" />}
-            </span>
-          </div>
-          {isLiveUnverified && (
-            <>
-              <span className="text-slate-600">·</span>
-              <span className="badge-delta badge-delta-paper">
-                API Keys Required · Balances Inactive
-              </span>
-            </>
-          )}
-          {sniperEngine.activeTrade && !isLiveUnverified && (
-            <>
-              <span className="text-slate-600">·</span>
-              <span className="text-cyan-300 font-semibold">
-                {sniperEngine.activeTrade.tradeStatus}
-              </span>
-            </>
-          )}
-          {sniperEngine.activeTrade?.riskStatus === 'RISK-FREE' && <span className="text-emerald-400 font-bold">· Risk-Free</span>}
-          {sniperEngine.activeTrade?.profitLocked && <span className="text-amber-400 font-bold">· Profit Locked</span>}
-          {sniperEngine.activeTrade?.trailingStopActive && <span className="text-cyan-400 font-bold">· ATR Trailing</span>}
         </div>
 
-        {/* Right Quick Controls */}
-        <div className="flex items-center gap-1.5 flex-wrap shrink-0 ml-auto">
+        {/* 2. CPR / Anti-Exhaustion Strength Ratio (Synced with Gate 05) */}
+        {cprStrengthMetric && (
+          <div
+            role="status"
+            aria-label={`Anti-Exhaustion Strength: ${cprStrengthMetric.ratio.toFixed(2)}x ${cprStrengthMetric.stateLabel}`}
+            title={cprStrengthMetric.title}
+            className={`grid grid-cols-[auto_1fr] items-center gap-2 px-2.5 py-1.5 rounded-md border min-w-0 ${cprStrengthMetric.classes}`}
+          >
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] whitespace-nowrap shrink-0">
+              Strength
+            </span>
+            <span className="text-[11px] font-bold tabular-nums text-right whitespace-nowrap truncate">
+              {cprStrengthMetric.ratio.toFixed(2)}x · {cprStrengthMetric.stateLabel}
+            </span>
+          </div>
+        )}
+
+        {/* 3. Unified Regime Route */}
+        <div
+          role="status"
+          aria-label={`Strategy Route: ${liveSetupState.cprTargetRoute}`}
+          title={`Strategy Route: ${liveSetupState.cprTargetRoute} based on 5M ${liveSetupState.cprRegime} CPR (${liveSetupState.cpr5mWidthPct.toFixed(2)}%).`}
+          className="grid grid-cols-[auto_1fr] items-center gap-2 px-2.5 py-1.5 rounded-md border min-w-0 bg-[#1B283E] border-[#23324B] text-[#10B981]"
+        >
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] whitespace-nowrap shrink-0">
+            Route
+          </span>
+          <span className="text-[11px] font-bold tabular-nums text-right whitespace-nowrap truncate">
+            {liveSetupState.cprTargetRoute} ({liveSetupState.cpr5mWidthPct.toFixed(2)}%)
+          </span>
+        </div>
+
+        {/* 6. BTC Correlation & 15m MA Slope */}
+        <div
+          role="status"
+          aria-label={
+            btcCorrelation
+              ? `BTC Correlation: ${btcCorrelation.coefficient.toFixed(2)}`
+              : `15m MA Slope: ${maSlopeData?.slopeFormatted || '0.00%'}`
+          }
+          title={
+            btcCorrelation?.description ||
+            `15m MA Slope: ${maSlopeData?.slopeFormatted || '0.00%'}`
+          }
+          className={`grid grid-cols-[auto_1fr] items-center gap-2 px-2.5 py-1.5 rounded-md border min-w-0 ${
+            btcCorrelation?.isDecoupled
+              ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+              : btcCorrelation && btcCorrelation.coefficient < 0
+              ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+              : 'bg-[#141E30] border-[#23324B] text-[#38BDF8]'
+          }`}
+        >
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] whitespace-nowrap shrink-0">
+            {btcCorrelation ? 'BTC Corr' : 'MA Slope'}
+          </span>
+          <span className="text-[11px] font-bold tabular-nums text-right whitespace-nowrap truncate">
+            {btcCorrelation
+              ? `${btcCorrelation.coefficient >= 0 ? `+${btcCorrelation.coefficient.toFixed(2)}` : btcCorrelation.coefficient.toFixed(2)}${
+                  maSlopeData?.slopeFormatted ? ` · ${maSlopeData.slopeFormatted}` : ''
+                }`
+              : maSlopeData?.slopeFormatted || '0.00%'}
+          </span>
+        </div>
+      </div>
+
+      {/* Row 2: Active Signal Telemetry Grid & Execution Quick Actions */}
+      <div className="flex flex-col gap-2 pt-2 border-t border-[#23324B] text-[11px] min-w-0">
+        {/* Signal Freshness & Status Metadata + Quick Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <div className="text-[#E2E8F0] flex items-center gap-1.5 flex-wrap min-w-0">
+            <span className="text-[#38BDF8] font-semibold whitespace-nowrap">AI Command Signal</span>
+            <span className="text-[#64748B]" aria-hidden="true">·</span>
+            <span className="text-[#10B981] font-semibold whitespace-nowrap tabular-nums">
+              {sniperEngine.currentSignal?.confidenceStatus || 'CONFIRMED'} ({sniperEngine.currentSignal?.confidence || aiMatrixScore.convictionPct}%)
+            </span>
+            <span className="text-[#64748B]" aria-hidden="true">·</span>
+            <span
+              className="font-mono-numbers tabular-nums text-[10.5px] text-[#94A3B8] whitespace-nowrap"
+              title={`Signal generated at ${new Date(signalTimestampDisplay).toLocaleString()}`}
+            >
+              Gen {genTimeFormatted}
+            </span>
+            <span
+              className="inline-flex items-center gap-1 text-[10.5px] text-[#94A3B8] font-mono-numbers tabular-nums whitespace-nowrap"
+              title="Live elapsed time since signal generation"
+            >
+              <Clock className="w-3 h-3 text-[#94A3B8] shrink-0" />
+              <LiveSignalElapsedText timestamp={signalTimestampDisplay} suffix=" ago" />
+            </span>
+
+            {activeSignalValidity.breachType === 'SL_INVALIDATED' ||
+            (signalCooldown && signalCooldown.reason === 'SL' && (contextSignalValidity?.cooldownRemainingSec || 0) > 0) ? (
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className="badge-delta badge-delta-danger font-mono-numbers tabular-nums"
+                  title={activeSignalValidity.reason || 'Stop loss breached — post-SL cooldown active'}
+                >
+                  <span>
+                    SL HIT · INVALIDATED
+                    {(contextSignalValidity?.cooldownRemainingSec || 0) > 0
+                      ? ` (${contextSignalValidity.cooldownRemainingSec}s)`
+                      : ''}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRefreshExpiredSignal}
+                  title="Scan immediately for the next fresh market setup"
+                  className="btn-delta-sm btn-danger"
+                >
+                  <RefreshCw className="w-2.5 h-2.5" />
+                  <span>Scan Now</span>
+                </button>
+              </span>
+            ) : activeSignalValidity.breachType === 'TP1_COMPLETED' ||
+              activeSignalValidity.breachType === 'TP4_COMPLETED' ||
+              (signalCooldown && signalCooldown.reason === 'TP1' && (contextSignalValidity?.cooldownRemainingSec || 0) > 0) ? (
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className="badge-delta badge-delta-live font-mono-numbers tabular-nums"
+                  title={activeSignalValidity.reason || 'TP1 reached before entry — avoiding chase'}
+                >
+                  <span>
+                    TP1 REACHED · COMPLETED
+                    {(contextSignalValidity?.cooldownRemainingSec || 0) > 0
+                      ? ` (${contextSignalValidity.cooldownRemainingSec}s)`
+                      : ''}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRefreshExpiredSignal}
+                  title="Scan immediately for the next fresh market setup"
+                  className="btn-delta-sm btn-secondary text-[#10B981] border-[#23324B]"
+                >
+                  <RefreshCw className="w-2.5 h-2.5" />
+                  <span>Scan Now</span>
+                </button>
+              </span>
+            ) : activeSignalValidity.status === 'FRESH' ? (
+              <span
+                className="badge-delta badge-delta-live font-mono-numbers tabular-nums"
+                title="Signal is under 5 minutes old and within entry price tolerance"
+              >
+                <span>
+                  FRESH (<LiveSignalElapsedText timestamp={signalTimestampDisplay} />)
+                </span>
+              </span>
+            ) : activeSignalValidity.status === 'AGING' ? (
+              <span
+                className="badge-delta badge-delta-paper font-mono-numbers tabular-nums"
+                title={activeSignalValidity.reason || 'Signal is 5m–15m old — verify price structure before entry'}
+              >
+                <span>
+                  AGING (<LiveSignalElapsedText timestamp={signalTimestampDisplay} />)
+                </span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className="badge-delta badge-delta-danger"
+                  title={activeSignalValidity.reason || 'Signal is overdue or stale'}
+                >
+                  <span>OVERDUE · STALE</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRefreshExpiredSignal}
+                  title={activeSignalValidity.reason || 'Re-anchor Entry, SL, and TP1–TP4 to live market price'}
+                  className="btn-delta-sm btn-danger"
+                >
+                  <RefreshCw className="w-2.5 h-2.5" />
+                  <span>Refresh Signal</span>
+                </button>
+              </span>
+            )}
+
+            {isLiveUnverified && (
+              <span className="badge-delta badge-delta-paper">
+                API Keys Required
+              </span>
+            )}
+            {sniperEngine.activeTrade && !isLiveUnverified && (
+              <span className="text-[#38BDF8] font-semibold whitespace-nowrap">
+                · {sniperEngine.activeTrade.tradeStatus}
+              </span>
+            )}
+            {sniperEngine.activeTrade?.riskStatus === 'RISK-FREE' && (
+              <span className="text-[#10B981] font-bold whitespace-nowrap">· Risk-Free</span>
+            )}
+            {sniperEngine.activeTrade?.profitLocked && (
+              <span className="text-[#F59E0B] font-bold whitespace-nowrap">· Profit Locked</span>
+            )}
+            {sniperEngine.activeTrade?.trailingStopActive && (
+              <span className="text-[#38BDF8] font-bold whitespace-nowrap">· ATR Trailing</span>
+            )}
+          </div>
+
+          {/* Right Quick Controls */}
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+          {/* Signal Grade Visibility Filter Menu (Grade A / B / C Toggles) */}
+          <SignalGradeFilterMenu
+            visibleGrades={visibleGrades}
+            onToggleGrade={handleToggleVisibleGrade}
+            onResetAll={handleResetVisibleGrades}
+            counts={signalGradeCounts}
+          />
+
+          {/* User-Configurable Grade A Signal Sound & Toast Alert Settings */}
+          <GradeAAlertMenu onTestAlert={handleTestGradeAAlert} />
+
+          {/* Quick Filter: Grade A Only */}
+          <button
+            type="button"
+            onClick={() => setSignalGradeFilter((prev) => (prev === 'GRADE_A' ? 'ALL' : 'GRADE_A'))}
+            className={`h-7 px-2.5 rounded-md inline-flex items-center gap-1.5 font-semibold text-[10px] transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              signalGradeFilter === 'GRADE_A'
+                ? 'bg-[#0E1626] border border-[#23324B] text-[#10B981]'
+                : 'bg-[#141E30] hover:bg-[#1B283E] border border-[#23324B] text-[#E2E8F0] hover:text-[#10B981]'
+            }`}
+            title="Quick filter to show Grade A (≥78% conviction) setups only"
+          >
+            <ShieldCheck className={`w-3.5 h-3.5 ${signalGradeFilter === 'GRADE_A' ? 'text-[#10B981]' : 'text-[#94A3B8]'}`} />
+            <span>Grade A Only</span>
+          </button>
+
           {/* Compact Last 3 Historical Signals Dropdown */}
-          <div className="relative" ref={signalsDropdownRef}>
+          <div className="relative">
             <button
+              ref={signalsButtonRef}
               type="button"
               onClick={() => setIsSignalsOpen((prev) => !prev)}
               aria-expanded={isSignalsOpen}
               aria-haspopup="menu"
-              className={`btn-delta-sm ${
-                isSignalsOpen ? 'btn-toggle-active' : 'btn-secondary'
+              className={`btn-delta-sm relative ${
+                isSignalsOpen
+                  ? 'btn-toggle-active'
+                  : hasUnreadGradeASignal
+                  ? 'btn-secondary border-[#23324B]'
+                  : 'btn-secondary'
               }`}
-              title="View last 3 AI engine signals"
+              title={
+                hasUnreadGradeASignal
+                  ? 'New Grade A signal added — click to view at top'
+                  : 'View recent AI engine signals'
+              }
             >
-              <History className="w-3.5 h-3.5 text-cyan-400" />
+              <History className={`w-3.5 h-3.5 ${hasUnreadGradeASignal ? 'text-[#10B981]' : 'text-[#38BDF8]'}`} />
               <span>Signals</span>
-              <span className="text-[10px] font-mono-numbers tabular-nums text-cyan-300 font-bold">
+              <span className="text-[10px] font-mono-numbers tabular-nums text-[#38BDF8] font-bold">
                 ({recentHistoricalSignals.length})
               </span>
+              {hasUnreadGradeASignal && !isSignalsOpen && (
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-[#10B981]" aria-label="New Grade A signal" />
+              )}
               <ChevronDown
-                className={`w-3 h-3 text-slate-400 transition-transform duration-200 ${
-                  isSignalsOpen ? 'rotate-180 text-cyan-300' : ''
+                className={`w-3 h-3 text-[#94A3B8] transition-transform duration-200 ${
+                  isSignalsOpen ? 'rotate-180 text-[#38BDF8]' : ''
                 }`}
               />
             </button>
 
-            <AnimatePresence>
-              {isSignalsOpen && (
-                <motion.div
-                  role="menu"
-                  initial={{ opacity: 0, y: -4, scale: 0.98 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: -4, scale: 0.98 }}
-                  transition={{ duration: 0.16, ease: 'easeOut' }}
-                  className="absolute left-0 sm:left-auto sm:right-0 top-full mt-2 w-80 sm:w-[368px] rounded-xl bg-[#080d1a]/95 border border-cyan-500/35 shadow-2xl backdrop-blur-md p-2.5 z-50"
-                >
-                  <div className="flex items-center justify-between gap-2 px-1.5 pb-2 mb-1.5 border-b border-slate-800/90">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5 shrink-0">
-                      <Clock className="w-3 h-3 text-cyan-400" />
+            <PortalPopover
+              isOpen={isSignalsOpen}
+              onClose={() => setIsSignalsOpen(false)}
+              triggerRef={signalsButtonRef}
+              align="right"
+              role="menu"
+              ariaLabel="Recent Historical Signals"
+              className="w-80 sm:w-[368px] rounded-md bg-[#0E1626] border border-[#23324B] shadow-none p-2.5"
+            >
+                  <div className="flex items-center justify-between gap-2 px-1.5 pb-2 mb-1.5 border-b border-[#23324B]">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-[#E2E8F0] flex items-center gap-1.5 shrink-0">
+                      <Clock className="w-3 h-3 text-[#38BDF8]" />
                       Recent Historical Signals
                     </span>
                     <div
@@ -2460,7 +3041,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                         aria-label="Filter signals by grade"
                         value={signalGradeFilter}
                         onChange={(e) => setSignalGradeFilter(e.target.value as SignalGradeFilter)}
-                        className="h-6 px-1.5 rounded bg-slate-900 border border-slate-700/90 text-[10px] font-semibold text-cyan-300 focus:outline-none focus:border-cyan-400 cursor-pointer"
+                        className="h-6 px-1.5 rounded bg-[#060B14] border border-[#23324B] text-[10px] font-semibold text-[#38BDF8] focus:outline-none focus:border-[#38BDF8] cursor-pointer"
                       >
                         <option value="ALL">All</option>
                         <option value="GRADE_A">Grade A</option>
@@ -2474,6 +3055,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                         onMouseLeave={() => setIsGradeHelpHovered(false)}
                       >
                         <button
+                          ref={gradeHelpButtonRef}
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
@@ -2488,50 +3070,59 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                           aria-describedby="signals-grade-help-tooltip"
                           className={`h-6 w-6 inline-flex items-center justify-center rounded border transition-colors cursor-pointer ${
                             isGradeHelpOpen
-                              ? 'bg-cyan-500/20 border-cyan-500/60 text-cyan-300'
-                              : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700/90 hover:border-cyan-500/50 text-slate-400 hover:text-cyan-300'
+                              ? 'bg-[#1B283E] border-[#38BDF8]/60 text-[#38BDF8]'
+                              : 'bg-[#141E30] hover:bg-[#1B283E] border-[#23324B] hover:border-[#38BDF8]/50 text-[#94A3B8] hover:text-[#38BDF8]'
                           }`}
                         >
                           <Info className="w-3 h-3" />
                         </button>
 
-                        {isGradeHelpOpen && (
-                          <div
-                            id="signals-grade-help-tooltip"
-                            role="tooltip"
-                            className="absolute right-0 top-full mt-1.5 w-60 sm:w-64 rounded-lg bg-[#060b18]/98 border border-cyan-500/40 shadow-2xl p-2.5 text-[10px] leading-relaxed text-slate-300 z-[60]"
-                          >
-                            <div className="font-bold uppercase tracking-wider text-cyan-300 mb-1.5">
+                        <PortalPopover
+                          isOpen={isGradeHelpOpen}
+                          onClose={() => {
+                            setIsGradeHelpPinned(false);
+                            setIsGradeHelpHovered(false);
+                          }}
+                          triggerRef={gradeHelpButtonRef}
+                          align="right"
+                          role="tooltip"
+                          ariaLabel="Signal Grade Classifications"
+                          pointerEventsNone={!isGradeHelpPinned}
+                          closeOnOutsideClick={isGradeHelpPinned}
+                          className="w-60 sm:w-64 rounded-md bg-[#0E1626] border border-[#23324B] shadow-none p-2.5 text-[10px] leading-relaxed text-[#94A3B8] !z-[10010]"
+                        >
+                          <div id="signals-grade-help-tooltip">
+                            <div className="font-bold uppercase tracking-wider text-[#38BDF8] mb-1.5">
                               Signal Grade Classifications
                             </div>
                             <div className="space-y-1.5">
                               <div className="flex items-start gap-1.5">
-                                <span className="px-1 py-0.2 rounded text-[9px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 shrink-0">
+                                <span className="px-1 py-0.2 rounded text-[9px] font-bold bg-[#1B283E] text-[#10B981] border border-[#23324B] shrink-0">
                                   Grade A
                                 </span>
                                 <span>
-                                  <strong className="text-slate-100">A+ / A (≥78%)</strong>: High-confluence institutional setup aligned across AI Matrix, HTF trend &amp; key pivots.
+                                  <strong className="text-[#E2E8F0]">A+ / A (≥78%)</strong>: High-confluence institutional setup aligned across AI Matrix, HTF trend &amp; key pivots.
                                 </span>
                               </div>
                               <div className="flex items-start gap-1.5">
-                                <span className="px-1 py-0.2 rounded text-[9px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/35 shrink-0">
+                                <span className="px-1 py-0.2 rounded text-[9px] font-bold bg-[#1B283E] text-[#F59E0B] border border-[#23324B] shrink-0">
                                   Grade B
                                 </span>
                                 <span>
-                                  <strong className="text-slate-100">B+ / B (55–77%)</strong>: Moderate-confluence tactical setup; verify structure &amp; risk sizing.
+                                  <strong className="text-[#E2E8F0]">B+ / B (55–77%)</strong>: Moderate-confluence tactical setup; verify structure &amp; risk sizing.
                                 </span>
                               </div>
                               <div className="flex items-start gap-1.5">
-                                <span className="px-1 py-0.2 rounded text-[9px] font-bold bg-slate-500/20 text-slate-300 border border-slate-500/40 shrink-0">
+                                <span className="px-1 py-0.2 rounded text-[9px] font-bold bg-[#141E30] text-[#94A3B8] border border-[#23324B] shrink-0">
                                   Grade C
                                 </span>
                                 <span>
-                                  <strong className="text-slate-100">C (&lt;55%)</strong>: Low-conviction or counter-trend setup; watchlist / observation only.
+                                  <strong className="text-[#E2E8F0]">C (&lt;55%)</strong>: Low-conviction or counter-trend setup; watchlist / observation only.
                                 </span>
                               </div>
                             </div>
                           </div>
-                        )}
+                        </PortalPopover>
                       </div>
                     </div>
                   </div>
@@ -2563,22 +3154,31 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                   />
 
                   {recentHistoricalSignals.length === 0 ? (
-                    <div className="py-3 px-2 text-center text-[11px] text-slate-400">
-                      {signalGradeFilter === 'GRADE_A'
+                    <div className="py-3 px-2 text-center text-[11px] text-[#94A3B8]">
+                      {!visibleGrades.A && !visibleGrades.B && !visibleGrades.C
+                        ? 'All signal grades are hidden by your grade filter.'
+                        : signalGradeFilter === 'GRADE_A'
                         ? 'No Grade A signals in recent history.'
                         : signalGradeFilter === 'GRADE_B'
                         ? 'No Grade B signals in recent history.'
                         : signalGradeFilter === 'GRADE_C'
                         ? 'No Grade C signals in recent history.'
+                        : !(visibleGrades.A && visibleGrades.B && visibleGrades.C)
+                        ? 'No signals match your active Grade filter selection.'
                         : 'Awaiting AI engine signal...'}
                     </div>
                   ) : (
-                    <div className="space-y-1 max-h-64 overflow-y-auto pr-0.5">
+                    <div
+                      ref={signalsListContainerRef}
+                      className="space-y-1 max-h-64 overflow-y-auto pr-0.5 scroll-smooth"
+                    >
                       {recentHistoricalSignals.map((sig, idx) => {
                         const isLong = sig.direction === 'LONG';
                         const gradeCode = normalizeSignalGradeCode(sig.grade, sig.convictionPct);
                         const isGradeA = gradeCode === 'A+' || gradeCode === 'A';
                         const isGradeB = gradeCode === 'B+' || gradeCode === 'B';
+                        const isHighlightedNewGradeA =
+                          isGradeA && sig.id === highlightedGradeASignalId;
                         const formattedTime = new Date(sig.timestamp).toLocaleTimeString([], {
                           hour: '2-digit',
                           minute: '2-digit',
@@ -2586,12 +3186,12 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                         });
                         const sourceMeta =
                           sig.sourceLabel === 'Sniper AI'
-                            ? { Icon: Zap, iconClass: 'text-amber-400' }
+                            ? { Icon: Zap, iconClass: 'text-[#F59E0B]' }
                             : sig.sourceLabel === 'AI Matrix'
-                            ? { Icon: Brain, iconClass: 'text-cyan-400' }
+                            ? { Icon: Brain, iconClass: 'text-[#38BDF8]' }
                             : sig.sourceLabel === 'Auto Conduit'
-                            ? { Icon: Bot, iconClass: 'text-emerald-400' }
-                            : { Icon: Sparkles, iconClass: 'text-indigo-300' };
+                            ? { Icon: Bot, iconClass: 'text-[#10B981]' }
+                            : { Icon: Sparkles, iconClass: 'text-[#94A3B8]' };
                         const SourceIcon = sourceMeta.Icon;
                         const isHoveredRow = hoveredSignalId === sig.id;
                         const matchesActivePair =
@@ -2603,14 +3203,19 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                             : null;
                         return (
                           <motion.button
-                            key={`${sig.id}-${idx}`}
+                            key={sig.id}
+                            ref={isHighlightedNewGradeA ? topGradeASignalItemRef : undefined}
                             type="button"
                             role="menuitem"
-                            initial={{ opacity: 0, y: -4 }}
-                            animate={{ opacity: 1, y: 0 }}
+                            initial={shouldReduceMotion ? { opacity: 1 } : { opacity: 0, y: -6 }}
+                            animate={
+                              isHighlightedNewGradeA && !shouldReduceMotion
+                                ? { opacity: 1, y: 0, scale: [1.015, 1] }
+                                : { opacity: 1, y: 0 }
+                            }
                             transition={{
-                              duration: 0.18,
-                              delay: idx * 0.05,
+                              duration: isHighlightedNewGradeA ? 0.35 : 0.18,
+                              delay: isHighlightedNewGradeA ? 0 : Math.min(idx, 6) * 0.04,
                               ease: [0.16, 1, 0.3, 1],
                             }}
                             onMouseEnter={() => setHoveredSignalId(sig.id)}
@@ -2623,61 +3228,68 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                               });
                               setIsSignalsOpen(false);
                             }}
-                            className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors flex items-center justify-between gap-2 cursor-pointer group ${
-                              isHoveredRow
-                                ? 'bg-slate-800/95 border-cyan-500/60'
-                                : 'bg-slate-900/70 hover:bg-slate-800/90 border-slate-800/90 hover:border-cyan-500/40'
+                            className={`w-full text-left px-2.5 py-2 rounded-md border transition-all duration-300 flex items-center justify-between gap-2 cursor-pointer ${
+                              isHighlightedNewGradeA
+                                ? 'bg-[#0E1626] border-[#23324B] ring-1 ring-[#10B981]/30'
+                                : isHoveredRow
+                                ? 'bg-[#1B283E] border-[#38BDF8]/60'
+                                : 'bg-[#141E30] hover:bg-[#1B283E] border-[#23324B]'
                             }`}
                           >
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5 text-[11px]">
                                 <span
                                   className={`font-bold ${
-                                    isLong ? 'text-emerald-400' : 'text-rose-400'
+                                    isLong ? 'text-[#10B981]' : 'text-[#F87171]'
                                   }`}
                                 >
                                   {sig.direction}
                                 </span>
-                                <span className="text-slate-200 font-semibold truncate">
+                                <span className="text-[#E2E8F0] font-semibold truncate">
                                   {sig.symbol}
                                 </span>
                                 <span
                                   className={`px-1 py-0.2 rounded text-[9px] font-bold font-mono-numbers border ${
                                     isGradeA
-                                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                      ? 'bg-[#0E1626] text-[#10B981] border-[#23324B]'
                                       : isGradeB
-                                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
-                                      : 'bg-slate-500/20 text-slate-300 border-slate-500/40'
+                                      ? 'bg-[#0E1626] text-[#F59E0B] border-[#23324B]'
+                                      : 'bg-[#141E30] text-[#94A3B8] border-[#23324B]'
                                   }`}
                                 >
                                   Grade {gradeCode}
                                 </span>
+                                {isHighlightedNewGradeA && (
+                                  <span className="px-1 py-0.2 rounded text-[8.5px] font-bold uppercase tracking-wider bg-[#1B283E] text-[#10B981] border border-[#23324B]">
+                                    New
+                                  </span>
+                                )}
                               </div>
-                              <div className="flex items-center gap-1.5 text-[10px] text-slate-400 font-mono-numbers tabular-nums mt-0.5">
+                              <div className="flex items-center gap-1.5 text-[10px] text-[#94A3B8] font-mono-numbers tabular-nums mt-0.5">
                                 <span className="inline-flex items-center gap-1 truncate">
                                   <SourceIcon className={`w-2.5 h-2.5 shrink-0 ${sourceMeta.iconClass}`} aria-hidden="true" />
                                   <span className="truncate">{sig.sourceLabel}</span>
                                 </span>
-                                <span className="text-slate-600">·</span>
+                                <span className="text-[#64748B]">·</span>
                                 <span>{formattedTime}</span>
-                                <span className="text-slate-600">·</span>
+                                <span className="text-[#64748B]">·</span>
                                 <HistoricalSignalAgeBadge timestamp={sig.timestamp} />
                               </div>
                             </div>
                             <div className="text-right shrink-0">
-                              <div className="text-[11px] font-mono-numbers font-bold tabular-nums text-slate-100 group-hover:text-cyan-300">
+                              <div className="text-[11px] font-mono-numbers font-bold tabular-nums text-[#E2E8F0]">
                                 $
                                 {sig.entryPrice.toLocaleString(undefined, {
                                   minimumFractionDigits: 1,
                                   maximumFractionDigits: 2,
                                 })}
                               </div>
-                              <div className="text-[10px] font-mono-numbers tabular-nums text-slate-400 flex items-center justify-end gap-1">
+                              <div className="text-[10px] font-mono-numbers tabular-nums text-[#94A3B8] flex items-center justify-end gap-1">
                                 <span>{Math.round(sig.convictionPct)}%</span>
                                 {liveMovePct !== null && (
                                   <span
                                     className={`font-semibold ${
-                                      liveMovePct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                      liveMovePct >= 0 ? 'text-[#10B981]' : 'text-[#F87171]'
                                     }`}
                                   >
                                     {liveMovePct >= 0 ? '+' : ''}
@@ -2691,9 +3303,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                       })}
                     </div>
                   )}
-                </motion.div>
-              )}
-            </AnimatePresence>
+            </PortalPopover>
           </div>
 
           {/* Quick Auto-Pilot Indicator & Armed Toggle with framer-motion */}
@@ -2710,11 +3320,11 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
             disabled={isLiveUnverified || !isHydrated}
             className={`btn-delta-sm ${
               !isHydrated
-                ? 'btn-secondary opacity-70 animate-pulse cursor-not-allowed'
+                ? 'btn-secondary opacity-70 cursor-not-allowed'
                 : isLiveUnverified
                 ? 'btn-secondary'
                 : isAutoSniperEnabled
-                ? 'btn-toggle-active border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+                ? 'btn-toggle-active border-[#23324B] bg-[#1B283E] text-[#10B981]'
                 : 'btn-secondary'
             }`}
             title={
@@ -2728,14 +3338,22 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
             }
           >
             {!isHydrated ? (
-              <span className="flex items-center gap-1.5 text-slate-400">
-                <RefreshCw className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+              <span className="flex items-center gap-1.5 text-[#94A3B8]">
+                <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#38BDF8]" />
                 <span className="text-[10px] font-bold">SYNCING</span>
               </span>
             ) : (
               <>
-                <Bot className={`w-3.5 h-3.5 ${isAutoSniperEnabled && !isLiveUnverified ? 'text-emerald-300 animate-pulse' : 'text-slate-400'}`} />
-                <span>{isLiveUnverified ? 'Auto: Key Required' : isAutoSniperEnabled ? 'Auto: ON' : 'Auto: OFF'}</span>
+                <Bot className={`w-3.5 h-3.5 ${isAutoSniperEnabled && !isLiveUnverified ? 'text-[#10B981]' : 'text-[#94A3B8]'}`} />
+                <span>
+                  {isLiveUnverified
+                    ? 'Auto: Key Required'
+                    : isAutoSniperEnabled
+                    ? allGatesPassedBar
+                      ? `Auto: ON · ${unifiedGatesBar.passedCount}/${unifiedGatesBar.totalCount} READY`
+                      : `Auto: ON · ${unifiedGatesBar.passedCount}/${unifiedGatesBar.totalCount} WAIT`
+                    : 'Auto: OFF'}
+                </span>
               </>
             )}
           </motion.button>
@@ -2754,7 +3372,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
                 : 'Voice Assistant Muted (Click to enable)'
             }
           >
-            {voiceEnabled ? <Volume2 className="w-3.5 h-3.5 text-cyan-300" /> : <VolumeX className="w-3.5 h-3.5 text-slate-400" />}
+            {voiceEnabled ? <Volume2 className="w-3.5 h-3.5 text-[#38BDF8]" /> : <VolumeX className="w-3.5 h-3.5 text-[#94A3B8]" />}
             <span>{voiceEnabled ? 'Voice: ON' : 'Voice: OFF'}</span>
           </button>
           <button
@@ -2762,7 +3380,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
             onClick={() => {
               announceTestVoice();
             }}
-            className="btn-delta-sm btn-secondary text-cyan-300 hover:text-cyan-200 border-cyan-500/35"
+            className="btn-delta-sm btn-secondary text-[#38BDF8] hover:text-[#7DD3FC] border-[#23324B]"
             title="Play an English test announcement to verify browser audio output"
           >
             <span>Test Voice</span>
@@ -2774,43 +3392,194 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
           >
             AI Command
           </button>
-          <button
-            type="button"
-            onClick={onNavigateToStrategies}
-            className="btn-delta-sm btn-primary"
-          >
-            Sniper Engine →
-          </button>
+            <button
+              type="button"
+              onClick={onNavigateToStrategies}
+              className="btn-delta-sm btn-primary"
+            >
+              Sniper Engine →
+            </button>
+          </div>
         </div>
-      </div>
+
+        {/* Aligned Action / Entry / SL / TP1 / Ladder Grid (or Muted Notice when Active Signal Grade is Filtered Out) */}
+        {isCurrentSignalMutedByGrade ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-md bg-[#060B14] border border-[#23324B] text-[11px]">
+            <span className="text-[#94A3B8]">
+              Current <strong className="text-[#E2E8F0]">Grade {activeSignalGradeBucket}</strong> signal is hidden by your Grade filter to reduce noise.
+            </span>
+            <button
+              type="button"
+              onClick={() => handleToggleVisibleGrade(activeSignalGradeBucket)}
+              className="px-2.5 py-1 rounded-md bg-[#141E30] hover:bg-[#1B283E] border border-[#23324B] text-[10px] font-semibold text-[#38BDF8] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              Show Grade {activeSignalGradeBucket}
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            <div className="grid grid-cols-1 @[340px]:grid-cols-2 @[640px]:grid-cols-4 @[960px]:grid-cols-5 gap-1.5 min-w-0 font-mono-numbers">
+              <div className="grid grid-cols-[auto_1fr] items-center gap-2 px-2.5 py-1.5 rounded-md bg-[#060B14] border border-[#23324B] min-w-0">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] whitespace-nowrap shrink-0">
+                  Action
+                </span>
+                <motion.strong
+                  key={actionText}
+                  initial={{ opacity: 0.5, y: -2 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.25 }}
+                  className={`text-[11px] font-bold text-right whitespace-nowrap truncate ${actionColor}`}
+                >
+                  {actionText}
+                </motion.strong>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => syncLevelToExecutionPad({ price: entryVal, side: signalSide, type: 'ENTRY' })}
+                title="Click to cue Entry price into Execution Pad"
+                className="grid grid-cols-[auto_1fr] items-center gap-2 px-2.5 py-1.5 rounded-md bg-[#060B14] hover:bg-[#1B283E] border border-[#23324B] transition-colors cursor-pointer min-w-0 text-left"
+              >
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] whitespace-nowrap shrink-0">
+                  Entry
+                </span>
+                <strong className="text-[11px] font-bold tabular-nums text-[#E2E8F0] text-right whitespace-nowrap truncate">
+                  ${entryVal > 0 ? entryVal.toLocaleString() : '81,700'}
+                </strong>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => syncLevelToExecutionPad({ stopLoss: slVal, type: 'SL' })}
+                title="Click to cue Stop Loss price into Execution Pad"
+                className="grid grid-cols-[auto_1fr] items-center gap-2 px-2.5 py-1.5 rounded-md bg-[#060B14] hover:bg-[#1B283E] border border-[#23324B] transition-colors cursor-pointer min-w-0 text-left"
+              >
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] whitespace-nowrap shrink-0">
+                  Stop Loss
+                </span>
+                <strong className="text-[11px] font-bold tabular-nums text-[#F87171] text-right whitespace-nowrap truncate">
+                  ${slVal > 0 ? slVal.toLocaleString() : '80,500'}
+                </strong>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => syncLevelToExecutionPad({ takeProfit: tp1Val, type: 'TP1' })}
+                title="Click to cue TP1 target into Execution Pad"
+                className="grid grid-cols-[auto_1fr] items-center gap-2 px-2.5 py-1.5 rounded-md bg-[#060B14] hover:bg-[#1B283E] border border-[#23324B] transition-colors cursor-pointer min-w-0 text-left"
+              >
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] whitespace-nowrap shrink-0">
+                  TP1 Target
+                </span>
+                <strong className="text-[11px] font-bold tabular-nums text-[#10B981] text-right whitespace-nowrap truncate">
+                  ${tp1Val > 0 ? tp1Val.toLocaleString() : '82,900'}
+                </strong>
+              </button>
+
+              <div className="grid grid-cols-[auto_1fr] items-center gap-2 px-2.5 py-1.5 rounded-md bg-[#060B14] border border-[#23324B] min-w-0 @[340px]:col-span-2 @[640px]:col-span-4 @[960px]:col-span-1">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] whitespace-nowrap shrink-0">
+                  Ladder
+                </span>
+                <div className="flex items-center justify-end gap-1.5 text-[10.5px] text-[#94A3B8] whitespace-nowrap overflow-hidden">
+                  <span
+                    title={tp1Val > 0 ? `TP1: $${tp1Val.toLocaleString()}` : undefined}
+                    className={`inline-flex items-center gap-0.5 ${sniperEngine.activeTrade?.tp1Hit ? 'text-[#10B981] font-bold' : ''}`}
+                  >
+                    <span>TP1</span>
+                    {sniperEngine.activeTrade?.tp1Hit && <Check className="w-3 h-3 text-[#10B981]" />}
+                  </span>
+                  <span className="text-[#23324B]" aria-hidden="true">·</span>
+                  <span
+                    title={tp2Val > 0 ? `TP2: $${tp2Val.toLocaleString()}` : undefined}
+                    className={`inline-flex items-center gap-0.5 ${sniperEngine.activeTrade?.tp2Hit ? 'text-[#F59E0B] font-bold' : ''}`}
+                  >
+                    <span>TP2</span>
+                    {sniperEngine.activeTrade?.tp2Hit && <Check className="w-3 h-3 text-[#F59E0B]" />}
+                  </span>
+                  <span className="text-[#23324B]" aria-hidden="true">·</span>
+                  <span
+                    title={tp3Val > 0 ? `TP3: $${tp3Val.toLocaleString()}` : undefined}
+                    className={`inline-flex items-center gap-0.5 ${sniperEngine.activeTrade?.tp3Hit ? 'text-[#38BDF8] font-bold' : ''}`}
+                  >
+                    <span>TP3</span>
+                    {sniperEngine.activeTrade?.tp3Hit && <Check className="w-3 h-3 text-[#38BDF8]" />}
+                  </span>
+                  <span className="text-[#23324B]" aria-hidden="true">·</span>
+                  <span
+                    title={tp4Val > 0 ? `TP4: $${tp4Val.toLocaleString()}` : undefined}
+                    className={`inline-flex items-center gap-0.5 ${sniperEngine.activeTrade?.tp4Hit ? 'text-[#A78BFA] font-bold' : ''}`}
+                  >
+                    <span>TP4</span>
+                    {sniperEngine.activeTrade?.tp4Hit && <Check className="w-3 h-3 text-[#A78BFA]" />}
+                  </span>
+                </div>
+              </div>
+            </div>
+            {activeMatchingFvg && (
+              <div className={`flex items-center justify-between gap-2 px-3 py-1.5 rounded-md border text-[11px] font-mono-numbers ${
+                hasCrtConfluence ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]' : 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+              }`}>
+                <div className="flex items-center gap-2 font-bold truncate">
+                  <Zap className={`w-3.5 h-3.5 shrink-0 ${hasCrtConfluence ? 'text-[#F59E0B]' : 'text-[#10B981]'}`} />
+                  <span>
+                    {hasCrtConfluence ? '1H CRT + 5M FVG CONFLUENCE' : `Active ${activeMatchingFvg.type} FVG`} @ 50% CE: ${activeMatchingFvg.ceMidpoint.toLocaleString()}
+                  </span>
+                  <span className="text-[10px] font-normal text-[#94A3B8] hidden md:inline">
+                    · {crtAnalysis.biasLabel}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ce = activeMatchingFvg.ceMidpoint;
+                    const sl = activeMatchingFvg.type === 'BULLISH' ? activeMatchingFvg.bottom - 15 : activeMatchingFvg.top + 15;
+                    syncLevelToExecutionPad({ price: ce, stopLoss: sl, type: 'ENTRY', side: signalSide });
+                    onSendNotification?.(
+                      hasCrtConfluence ? 'CRT + FVG 50% Maker Limit Staged' : 'FVG 50% Limit Staged',
+                      `Staged ${signalSide} limit @ FVG CE $${ce.toLocaleString()} with Stop Loss $${sl.toLocaleString()} (MAKER post_only)`,
+                      'TRADE'
+                    );
+                  }}
+                  title={`Stage limit order at FVG 50% CE ($${activeMatchingFvg.ceMidpoint.toLocaleString()})`}
+                  className={`px-3 py-1 rounded-md font-bold text-[10.5px] transition-colors cursor-pointer whitespace-nowrap ${
+                    hasCrtConfluence ? 'bg-[#F59E0B] hover:bg-[#FBBF24] text-[#060B14]' : 'bg-[#10B981] hover:bg-[#34D399] text-[#022C22]'
+                  }`}
+                >
+                  {hasCrtConfluence ? 'Stage CRT+FVG 50% Limit' : 'Stage FVG 50% Limit'}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
       {rangeThetaRec && (
         <div
           role="status"
-          className="mt-2 px-3 py-2 rounded-lg bg-amber-950/35 border border-amber-500/45 flex flex-wrap items-center justify-between gap-2 text-xs"
+          className="mt-2 px-3 py-2 rounded-md bg-[#0E1626] border border-[#23324B] flex flex-wrap items-center justify-between gap-2 text-xs"
         >
           <div className="flex items-center gap-2 min-w-0 flex-wrap">
-            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-200 font-bold text-[10px] uppercase tracking-wider shrink-0">
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#1B283E] border border-[#23324B] text-[#F59E0B] font-bold text-[10px] uppercase tracking-wider shrink-0">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#F59E0B]" />
               RANGE_THETA
             </span>
-            <span className="font-mono text-[11px] text-amber-100 font-semibold">
+            <span className="font-mono text-[11px] text-[#F59E0B] font-semibold">
               {rangeThetaRec.bannerText}
             </span>
-            <span className="text-[10px] font-mono text-slate-300 hidden md:inline">
+            <span className="text-[10px] font-mono text-[#94A3B8] hidden md:inline">
               · {rangeThetaRec.dteLabel} ({rangeThetaRec.expiryDdMmYy}) · {rangeThetaRec.recommendedLots} lot{rangeThetaRec.recommendedLots > 1 ? 's' : ''} (≤1% risk)
             </span>
           </div>
           <button
             type="button"
             onClick={() => routeToOptionsLab(rangeThetaRec)}
-            className="px-2.5 py-1 rounded-md bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-[11px] inline-flex items-center gap-1.5 transition cursor-pointer shrink-0 shadow-sm shadow-cyan-500/20"
+            className="px-2.5 py-1 rounded-md bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#082F49] font-bold text-[11px] inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
           >
             <Zap className="w-3 h-3" />
             <span>Route to Options Lab</span>
           </button>
         </div>
       )}
+      </div>
     </motion.div>
   );
 });
@@ -2848,6 +3617,15 @@ interface SignalAndPositionLifecycleBridgeProps {
     ((trade: ClosedTrade, posUpdate?: SniperPositionSyncUpdate) => void) | null
   >;
   sniperLifecycleExitRef: React.MutableRefObject<((reason: 'SL' | 'TP4', symbol: string) => void) | null>;
+  latestDirectionalBiasRef: React.MutableRefObject<'BULLISH' | 'BEARISH' | 'NEUTRAL'>;
+  pendingAiSetupToast: {
+    id: number;
+    symbol: string;
+    timeframe: string;
+    confidenceScore: number;
+    rawAction?: 'BUY_LONG' | 'SELL_SHORT' | string;
+  } | null;
+  onClearPendingAiSetupToast: () => void;
 }
 
 const SignalAndPositionLifecycleBridge: React.FC<SignalAndPositionLifecycleBridgeProps> = ({
@@ -2865,9 +3643,26 @@ const SignalAndPositionLifecycleBridge: React.FC<SignalAndPositionLifecycleBridg
   onUpdatePositionSL,
   sniperRecordTradeRef,
   sniperLifecycleExitRef,
+  latestDirectionalBiasRef,
+  pendingAiSetupToast,
+  onClearPendingAiSetupToast,
 }) => {
-  const { lockedActiveSignal, clearLockedSignalForCooldown } = useAiMatrixCorrelation();
+  const { lockedActiveSignal, clearLockedSignalForCooldown, directionalBias } = useAiMatrixCorrelation();
+  const { trailingStopOffsetPct } = useGlobalTrading();
   const processedPosEventsRef = useRef<Set<string>>(new Set());
+  const lastEmittedAiToastIdRef = useRef<number>(0);
+
+  // Keep parent ref synchronized with the exact authoritative directionalBias driving AI Matrix & ExecutionCockpit
+  useEffect(() => {
+    latestDirectionalBiasRef.current = directionalBias;
+  }, [directionalBias, latestDirectionalBiasRef]);
+
+  // Clear pending AI setup toast silently (routine intra-bar score/analysis updates are muted)
+  useEffect(() => {
+    if (!pendingAiSetupToast || pendingAiSetupToast.id === lastEmittedAiToastIdRef.current) return;
+    lastEmittedAiToastIdRef.current = pendingAiSetupToast.id;
+    onClearPendingAiSetupToast();
+  }, [pendingAiSetupToast, onClearPendingAiSetupToast]);
 
   // Listen for Exchange-Confirmed Stop-Loss updates across the applet
   useEffect(() => {
@@ -2880,9 +3675,11 @@ const SignalAndPositionLifecycleBridge: React.FC<SignalAndPositionLifecycleBridg
     };
     window.addEventListener('delta:update-position-sl', handleSlUpdate);
     window.addEventListener('delta:sl-ratchet-synced', handleSlUpdate);
+    window.addEventListener('delta:paper-sl-ratchet', handleSlUpdate);
     return () => {
       window.removeEventListener('delta:update-position-sl', handleSlUpdate);
       window.removeEventListener('delta:sl-ratchet-synced', handleSlUpdate);
+      window.removeEventListener('delta:paper-sl-ratchet', handleSlUpdate);
     };
   }, [onUpdatePositionSL]);
 
@@ -2908,8 +3705,10 @@ const SignalAndPositionLifecycleBridge: React.FC<SignalAndPositionLifecycleBridg
           isFullClose: posUpdate.isFullClose,
         });
       } else {
-        const realised = closedTrade.realisedPnl || 0;
-        setPaperHistory((prev) => [closedTrade, ...prev]);
+        const taggedClosedTrade = tagTradeWithMode(closedTrade, 'PAPER');
+        const realised = taggedClosedTrade.realisedPnl || 0;
+        setPaperHistory((prev) => [taggedClosedTrade, ...filterTradesByMode(prev, 'PAPER')]);
+        void persistModeTrade(taggedClosedTrade, 'PAPER');
         setPaperPortfolio((pf) => ({
           ...pf,
           realisedPnlTotal: +(pf.realisedPnlTotal + realised).toFixed(2),
@@ -2984,237 +3783,62 @@ const SignalAndPositionLifecycleBridge: React.FC<SignalAndPositionLifecycleBridg
         continue;
       }
 
-      const contractStep = pos.symbol?.startsWith('BTC') ? 0.001 : pos.symbol?.startsWith('ETH') ? 0.01 : 0.1;
-      const totalPosContracts = Math.max(1, Math.round(((pos as any).initialSize || pos.size) / contractStep));
-      const isSmallLotPosition = totalPosContracts < 4;
-      const baseQuarterContracts = Math.max(1, Math.floor(totalPosContracts / 4));
+      // 2. Full-Position Ratchet Model (ZERO automatic partial closes — 100% contracts stay open across STEP 01–STEP 04 + RUNNER)
+      const initialSl = Number((pos as any).initialStopLoss || sl || 0);
+      if (initialSl > 0) {
+        const pairSpec = getPairSpec(pos.symbol);
+        const totalPosContracts = Math.max(
+          1,
+          Math.round(Number((pos as any).contracts || (pos.size || 0) / Math.max(1e-9, pairSpec.contractSize)))
+        );
+        const ratchet = evaluateFullPositionRatchet({
+          side: isLong ? 'LONG' : 'SHORT',
+          entryPrice: pos.entryPrice,
+          initialStopLoss: initialSl,
+          currentActiveStopLoss: sl > 0 ? sl : initialSl,
+          markPrice: liveMark,
+          symbol: pos.symbol,
+          contracts: totalPosContracts,
+          extendedRunnerEnabled: Boolean((pos as any).extendedRunnerEnabled ?? true),
+          trailingStopOffsetPct,
+          prevCompletedStages: {
+            step00Be: Boolean((pos as any).step00BeHit),
+            step01Tp1: Boolean(pos.tp1Hit),
+            step02Tp2: Boolean(pos.tp2Hit),
+            step03Tp3: Boolean(pos.tp3Hit),
+          },
+        });
 
-      // 1b. EARLY BREAKEVEN RATCHET (+0.65R): Move SL to Breakeven+Fees ahead of TP1
-      const slDist = sl > 0 ? Math.abs(pos.entryPrice - sl) : 0;
-      const favorableMove = isLong ? liveMark - pos.entryPrice : pos.entryPrice - liveMark;
-      if (!pos.tp1Hit && slDist > 0 && favorableMove >= 0.65 * slDist) {
-        const feeBufferBe = computeNetZeroBreakEvenPrice(pos.entryPrice, pos.side);
-        const alreadyProtected = isLong ? sl >= feeBufferBe : sl <= feeBufferBe;
-        const key = `${pos.id}:EARLY_BE`;
-        if (!alreadyProtected && !processedPosEventsRef.current.has(key)) {
-          processedPosEventsRef.current.add(key);
-          onUpdatePositionSL?.(pos.id, feeBufferBe);
-          addNotification(
-            'Early Breakeven Armed (+0.65R)',
-            `${pos.symbol} reached +0.65R favorable excursion. SL ratcheted to Breakeven+Fees ($${feeBufferBe.toLocaleString()}).`,
-            'TRADE'
-          );
-        }
-      }
-
-      // 2. STEP 01 (TP1 / 1.00R): lots >= 4 -> close 25% & SL -> BE+Fees; lots < 4 -> keep 100% open & SL -> BE+Fees
-      if (tp1 > 0 && !pos.tp1Hit && (isLong ? liveMark >= tp1 : liveMark <= tp1)) {
-        const key = `${pos.id}:TP1`;
-        if (!processedPosEventsRef.current.has(key)) {
-          processedPosEventsRef.current.add(key);
-          const feeBufferBe = computeNetZeroBreakEvenPrice(pos.entryPrice, pos.side);
-          const partialQty = isSmallLotPosition
-            ? 0
-            : Math.min(
-                +(baseQuarterContracts * contractStep).toFixed(4),
-                Math.max(0, +(pos.size - contractStep).toFixed(4))
-              );
-          const tpDiff = isLong ? Math.max(0, tp1 - pos.entryPrice) : Math.max(0, pos.entryPrice - tp1);
-          const realisedPnl = partialQty > 0 ? +(tpDiff * partialQty).toFixed(2) : 0;
-          const portionMargin = pos.size > 0 ? (pos.margin || 0) * (partialQty / pos.size) : 0;
-          const pnlPercent = portionMargin > 0 ? +((realisedPnl / portionMargin) * 100).toFixed(2) : 0;
-
-          if (partialQty > 0) {
-            handlePartialClosePaperPosition(
-              pos,
-              {
-                id: `th-pos-tp1-${Date.now()}`,
-                symbol: pos.symbol,
-                side: pos.side,
-                size: partialQty,
-                entryPrice: pos.entryPrice,
-                exitPrice: tp1,
-                realisedPnl,
-                pnlPercent,
-                openedAt: pos.openedAt,
-                closedAt: Date.now(),
-                reason: 'STEP 01 (1.00R) Hit — 25% Partial Close & SL → Breakeven+Fees',
-                mode: 'PAPER',
-              },
-              {
-                partialSize: partialQty,
-                newStopLoss: feeBufferBe,
-                tp1Hit: true,
-                feeBufferBe,
-              }
-            );
-          } else {
-            onUpdatePositionSL?.(pos.id, feeBufferBe);
-          }
-
-          if (realisedPnl > 0) {
-            announcePartialProfitBooked({
-              eventId: `${pos.id}:TP1_PARTIAL`,
+        if (ratchet.stopTightened && ratchet.intendedStopLoss > 0) {
+          const stageTag = `RATCHET_S${ratchet.highestStepReached}_${ratchet.intendedStopLoss}`;
+          const key = `${pos.id}:${stageTag}`;
+          if (!processedPosEventsRef.current.has(key)) {
+            processedPosEventsRef.current.add(key);
+            onUpdatePositionSL?.(pos.id, ratchet.intendedStopLoss);
+            const stageTitle =
+              ratchet.highestStepReached >= 4
+                ? 'RUNNER — EXTENDED RUNNER'
+                : ratchet.highestStepReached >= 3
+                ? 'STEP 04 — FULL NET TARGET FLOOR'
+                : ratchet.highestStepReached === 2
+                ? 'STEP 03 — MID PROFIT RATCHET'
+                : ratchet.highestStepReached === 1
+                ? 'STEP 02 — FIRST PROFIT LOCK'
+                : 'STEP 01 — FEE-BUFFERED BE / ARM';
+            announceLadderStageUpdate({
+              eventId: key,
               pair: pos.symbol,
-              stage: 'TP1',
-              profitUsd: realisedPnl,
+              stepLabel: stageTitle,
+              newStopLoss: ratchet.intendedStopLoss,
             });
-          }
-          announceLadderStageUpdate({
-            eventId: `${pos.id}:TP1_LADDER`,
-            pair: pos.symbol,
-            stepLabel: 'Step 01',
-            newStopLoss: feeBufferBe,
-          });
-          addNotification(
-            isSmallLotPosition ? 'STEP 01 (1.00R) · SL Ratchet → BE+Fees' : 'STEP 01 (1.00R) · 25% Booked & SL → BE+Fees',
-            isSmallLotPosition
-              ? `${pos.symbol} hit TP1 ($${tp1.toLocaleString()}). Holding ${totalPosContracts} cts; SL ratcheted to BE+Fees ($${feeBufferBe.toLocaleString()}).`
-              : `${pos.symbol} hit TP1 ($${tp1.toLocaleString()}). Closed 25% (+$${realisedPnl.toFixed(2)}) & SL moved to BE+Fees ($${feeBufferBe.toLocaleString()}).`,
-            'TRADE'
-          );
-        }
-        continue;
-      }
-
-      // 3. STEP 02 (TP2 / 1.50R): lots >= 4 -> close 25% & SL -> TP1; lots < 4 -> keep 100% open & SL -> TP1
-      if (tp2 > 0 && pos.tp1Hit && !pos.tp2Hit && (isLong ? liveMark >= tp2 : liveMark <= tp2)) {
-        const key = `${pos.id}:TP2`;
-        if (!processedPosEventsRef.current.has(key)) {
-          processedPosEventsRef.current.add(key);
-          const lockedTp1Sl: number = tp1 > 0 ? tp1 : (pos.stopLoss ?? pos.entryPrice);
-          const partialQty = isSmallLotPosition
-            ? 0
-            : Math.min(
-                +(baseQuarterContracts * contractStep).toFixed(4),
-                Math.max(0, +(pos.size - contractStep).toFixed(4))
-              );
-          const tpDiff = isLong ? Math.max(0, tp2 - pos.entryPrice) : Math.max(0, pos.entryPrice - tp2);
-          const realisedPnl = partialQty > 0 ? +(tpDiff * partialQty).toFixed(2) : 0;
-          const portionMargin = pos.size > 0 ? (pos.margin || 0) * (partialQty / pos.size) : 0;
-          const pnlPercent = portionMargin > 0 ? +((realisedPnl / portionMargin) * 100).toFixed(2) : 0;
-
-          if (partialQty > 0) {
-            handlePartialClosePaperPosition(
-              pos,
-              {
-                id: `th-pos-tp2-${Date.now()}`,
-                symbol: pos.symbol,
-                side: pos.side,
-                size: partialQty,
-                entryPrice: pos.entryPrice,
-                exitPrice: tp2,
-                realisedPnl,
-                pnlPercent,
-                openedAt: pos.openedAt,
-                closedAt: Date.now(),
-                reason: 'STEP 02 (1.50R) Hit — 25% Scale-Out & SL → TP1',
-                mode: 'PAPER',
-              },
-              {
-                partialSize: partialQty,
-                newStopLoss: lockedTp1Sl,
-                tp2Hit: true,
-              }
+            addNotification(
+              `${stageTitle} · Full-Position Ratchet`,
+              `${pos.symbol} holding 100% (${totalPosContracts} cts); active SL ratcheted to $${ratchet.intendedStopLoss.toLocaleString()} (initial SL $${initialSl.toLocaleString()} preserved).`,
+              'TRADE'
             );
-          } else {
-            onUpdatePositionSL?.(pos.id, lockedTp1Sl);
           }
-
-          if (realisedPnl > 0) {
-            announcePartialProfitBooked({
-              eventId: `${pos.id}:TP2_PARTIAL`,
-              pair: pos.symbol,
-              stage: 'TP2',
-              profitUsd: realisedPnl,
-            });
-          }
-          announceLadderStageUpdate({
-            eventId: `${pos.id}:TP2_LADDER`,
-            pair: pos.symbol,
-            stepLabel: 'Step 02',
-            newStopLoss: lockedTp1Sl,
-          });
-          addNotification(
-            isSmallLotPosition ? 'STEP 02 (1.50R) · SL Ratchet → TP1' : 'STEP 02 (1.50R) · 25% Booked & SL → TP1',
-            isSmallLotPosition
-              ? `${pos.symbol} reached TP2 ($${tp2.toLocaleString()}). Holding ${totalPosContracts} cts; SL ratcheted to TP1 ($${lockedTp1Sl.toLocaleString()}).`
-              : `${pos.symbol} reached TP2 ($${tp2.toLocaleString()}). Scaled 25% (+$${realisedPnl.toFixed(2)}) and ratcheted SL to TP1 ($${lockedTp1Sl.toLocaleString()}).`,
-            'TRADE'
-          );
         }
-        continue;
       }
-
-      // 4. STEP 03 (TP3 / 2.25R): lots >= 4 -> close 25% & lock Floor TP2; lots < 4 -> keep 100% Runner & lock Floor TP2
-      if (tp3 > 0 && pos.tp2Hit && !pos.tp3Hit && (isLong ? liveMark >= tp3 : liveMark <= tp3)) {
-        const key = `${pos.id}:TP3`;
-        if (!processedPosEventsRef.current.has(key)) {
-          processedPosEventsRef.current.add(key);
-          const lockedTp2Floor: number = tp2 > 0 ? tp2 : (pos.stopLoss ?? pos.entryPrice);
-          const partialQty = isSmallLotPosition
-            ? 0
-            : Math.min(
-                +(baseQuarterContracts * contractStep).toFixed(4),
-                Math.max(0, +(pos.size - contractStep).toFixed(4))
-              );
-          const tpDiff = isLong ? Math.max(0, tp3 - pos.entryPrice) : Math.max(0, pos.entryPrice - tp3);
-          const realisedPnl = partialQty > 0 ? +(tpDiff * partialQty).toFixed(2) : 0;
-          const portionMargin = pos.size > 0 ? (pos.margin || 0) * (partialQty / pos.size) : 0;
-          const pnlPercent = portionMargin > 0 ? +((realisedPnl / portionMargin) * 100).toFixed(2) : 0;
-
-          if (partialQty > 0) {
-            handlePartialClosePaperPosition(
-              pos,
-              {
-                id: `th-pos-tp3-${Date.now()}`,
-                symbol: pos.symbol,
-                side: pos.side,
-                size: partialQty,
-                entryPrice: pos.entryPrice,
-                exitPrice: tp3,
-                realisedPnl,
-                pnlPercent,
-                openedAt: pos.openedAt,
-                closedAt: Date.now(),
-                reason: 'STEP 03 (2.25R) Hit — 25% Scale-Out · Floor Locked at TP2 · Step 04 Trend Runner Armed',
-                mode: 'PAPER',
-              },
-              {
-                partialSize: partialQty,
-                newStopLoss: lockedTp2Floor,
-                tp3Hit: true,
-              }
-            );
-          } else {
-            onUpdatePositionSL?.(pos.id, lockedTp2Floor);
-          }
-
-          if (realisedPnl > 0) {
-            announcePartialProfitBooked({
-              eventId: `${pos.id}:TP3_PARTIAL`,
-              pair: pos.symbol,
-              stage: 'TP3',
-              profitUsd: realisedPnl,
-            });
-          }
-          announceLadderStageUpdate({
-            eventId: `${pos.id}:TP3_LADDER`,
-            pair: pos.symbol,
-            stepLabel: 'Step 03',
-            newStopLoss: lockedTp2Floor,
-          });
-          addNotification(
-            'STEP 03 (2.25R) · Hybrid Trend Runner Active',
-            `${pos.symbol} hit TP3 ($${tp3.toLocaleString()}). Floor locked at TP2 ($${lockedTp2Floor.toLocaleString()}) — Step 04 uncapped 9 EMA Trail active.`,
-            'TRADE'
-          );
-        }
-        continue;
-      }
-
-      // 5. STEP 04 HYBRID RUNNER (Uncapped — NO fixed 3.00R ceiling exit!)
-      // Remaining runner rides 5m 9 EMA Trail + Opposite 9/21 EMA Cross managed by the Sniper Engine.
     }
   }, [
     tradingMode,
@@ -3226,6 +3850,7 @@ const SignalAndPositionLifecycleBridge: React.FC<SignalAndPositionLifecycleBridg
     handlePartialClosePaperPosition,
     clearLockedSignalForCooldown,
     addNotification,
+    trailingStopOffsetPct,
   ]);
 
   return null;
@@ -3250,6 +3875,7 @@ function AppContent() {
     deactivateAndResetKillSwitch,
     autoPilotByPair,
     toggleAutoPilotForPair,
+    trailingStopOffsetPct,
   } = useGlobalTrading();
 
   const isKillSwitchOrCircuitActive = Boolean(
@@ -3324,6 +3950,8 @@ function AppContent() {
 
   const [currentTab, setCurrentTab] = useState<string>('dashboard');
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(false);
+  const [isCopilotOpen, setIsCopilotOpen] = useState<boolean>(false);
+  const [isLivePulseOpen, setIsLivePulseOpen] = useState<boolean>(true);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
 
   const handleToggleSidebarCollapse = useCallback(() => {
@@ -3439,7 +4067,7 @@ function AppContent() {
     serverIpv4: string;
     serverIpv6: string;
   }>({
-    serverIpv4: '34.47.205.98',
+    serverIpv4: '35.207.255.56',
     serverIpv6: '2600:1900:0:3803::700',
   });
   const [copiedIpType, setCopiedIpType] = useState<'IPV4' | 'IPV6' | null>(null);
@@ -3601,25 +4229,11 @@ function AppContent() {
   // Market State
   const [markets, setMarkets] = useState<Record<string, MarketTicker>>({});
 
-  // App Notifications State & Helper
-  const [notifications, setNotifications] = useState<AppNotification[]>([
-    {
-      id: 'notif-1',
-      timestamp: Date.now() - 180000,
-      title: 'Delta India Gateway Online',
-      message: 'Connected to Delta Exchange India derivative order books via IPv4 (34.47.205.98). Latency: 18ms.',
-      type: 'INFO',
-      read: false,
-    },
-    {
-      id: 'notif-2',
-      timestamp: Date.now() - 90000,
-      title: 'AI Trade Setup Identified',
-      message: 'Gemini detected high-conviction 5m VWAP bounce on BTCUSDT with 93% confidence.',
-      type: 'AI',
-      read: false,
-    },
-  ]);
+  // App Notifications State & Helper (Server-persisted latest 100 notifications + Real-Time SSE + High-Impact Macro)
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [upcomingHighImpactEvent, setUpcomingHighImpactEvent] = useState<UpcomingHighImpactEvent | null>(null);
+  const seenServerNotifIdsRef = useRef<Set<string>>(new Set());
+  const serverNotifHydratedRef = useRef<boolean>(false);
 
   const [activeToasts, setActiveToasts] = useState<ToastItem[]>([]);
 
@@ -3627,7 +4241,217 @@ function AppContent() {
     setActiveToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const recentNotificationMapRef = useRef<Map<string, number>>(new Map());
+  const mapServerNotification = useCallback((raw: any): AppNotification => {
+    const rawType = String(raw?.type || 'TRADE').toUpperCase();
+    const mappedType: AppNotification['type'] =
+      rawType === 'RISK'
+        ? 'RISK'
+        : rawType === 'TRADE'
+        ? 'TRADE'
+        : rawType === 'SIGNAL' || rawType === 'AI'
+        ? 'AI'
+        : 'INFO';
+    return {
+      id: String(raw?.id || `srv-${Date.now()}`),
+      timestamp: Number(raw?.timestamp) || Date.now(),
+      title: String(raw?.title || 'DeltaAI Alert'),
+      message: String(raw?.message || ''),
+      type: mappedType,
+      read: Boolean(raw?.read),
+      category: raw?.category === 'LADDER' || raw?.category === 'MACRO' ? raw.category : 'EXECUTIONS',
+      severity: raw?.severity === 'CRITICAL' || raw?.severity === 'WARNING' ? raw.severity : 'NORMAL',
+      symbol: raw?.symbol ? String(raw.symbol) : undefined,
+      strategy: raw?.strategy ? String(raw.strategy) : undefined,
+      rung: raw?.rung ? String(raw.rung) : undefined,
+      pnlUsd: typeof raw?.pnlUsd === 'number' ? raw.pnlUsd : undefined,
+      pnlInr: typeof raw?.pnlInr === 'number' ? raw.pnlInr : undefined,
+      macroBadge: raw?.macroBadge ? String(raw.macroBadge) : undefined,
+    };
+  }, []);
+
+  const fireBrowserDesktopAlert = useCallback((n: AppNotification) => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    if (window.Notification.permission !== 'granted') return;
+    try {
+      new window.Notification(n.macroBadge ? `${n.macroBadge}` : n.title, {
+        body: n.message,
+        tag: n.id,
+        silent: false,
+      });
+    } catch {
+      // Ignore browser notification errors in restricted frames
+    }
+  }, []);
+
+  const handleIncomingLiveServerNotification = useCallback(
+    (raw: any) => {
+      const mapped = mapServerNotification(raw);
+      if (seenServerNotifIdsRef.current.has(mapped.id)) return;
+      seenServerNotifIdsRef.current.add(mapped.id);
+
+      setNotifications((prev) => {
+        if (prev.some((p) => p.id === mapped.id)) return prev;
+        return [mapped, ...prev].slice(0, MAX_BELL_NOTIFICATIONS);
+      });
+
+      const toastItem: ToastItem = {
+        id: mapped.id,
+        title: mapped.macroBadge || mapped.title,
+        message: mapped.message,
+        type: mapped.type,
+        timestamp: mapped.timestamp,
+        durationMs: mapped.category === 'MACRO' ? 10_000 : TOAST_AUTO_DISMISS_MS,
+      };
+      setActiveToasts((prev) => [toastItem, ...prev.filter((t) => t.id !== mapped.id)].slice(0, 3));
+
+      fireBrowserDesktopAlert(mapped);
+
+      if (!effectiveMuted) {
+        if (mapped.type === 'RISK' || mapped.category === 'MACRO') {
+          playAlert();
+        } else {
+          playTradeFill();
+        }
+        // Strictly English-only concise TTS announcement when voice alerts are enabled
+        const spokenPhrase = mapped.macroBadge
+          ? `${mapped.macroBadge}. ${mapped.message.slice(0, 120)}`
+          : `${mapped.title}. ${mapped.message.slice(0, 120)}`;
+        speakVoiceAlert(spokenPhrase, {
+          urgent: mapped.severity === 'CRITICAL' || mapped.category === 'MACRO',
+          eventKey: `srv-tts:${mapped.id}`,
+        });
+      }
+    },
+    [mapServerNotification, fireBrowserDesktopAlert, effectiveMuted, playAlert, playTradeFill]
+  );
+
+  useEffect(() => {
+    let active = true;
+    let eventSource: EventSource | null = null;
+
+    const hydrateFromRest = async (treatNewAsLive: boolean) => {
+      try {
+        const res = await fetch('/api/notifications', { cache: 'no-store' });
+        if (!res.ok || !active) return;
+        const data = await res.json();
+        if (!active || !data?.success) return;
+
+        if ('upcomingHighImpactEvent' in data) {
+          setUpcomingHighImpactEvent(data.upcomingHighImpactEvent || null);
+        }
+
+        if (Array.isArray(data.notifications)) {
+          const mappedList = data.notifications.map(mapServerNotification).slice(0, MAX_BELL_NOTIFICATIONS);
+          if (!serverNotifHydratedRef.current || !treatNewAsLive) {
+            mappedList.forEach((item: AppNotification) => seenServerNotifIdsRef.current.add(item.id));
+            serverNotifHydratedRef.current = true;
+            setNotifications((prev) => {
+              const byId = new Map<string, AppNotification>();
+              for (const item of mappedList) byId.set(item.id, item);
+              for (const local of prev) {
+                if (!byId.has(local.id)) byId.set(local.id, local);
+              }
+              return Array.from(byId.values())
+                .sort((a, b) => b.timestamp - a.timestamp)
+                .slice(0, MAX_BELL_NOTIFICATIONS);
+            });
+          } else {
+            for (const item of mappedList) {
+              if (!seenServerNotifIdsRef.current.has(item.id) && !item.read) {
+                handleIncomingLiveServerNotification(item);
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-fatal fallback fetch error
+      }
+    };
+
+    void hydrateFromRest(false);
+
+    if (typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
+      try {
+        eventSource = new EventSource('/api/notifications/stream');
+        eventSource.addEventListener('snapshot', (ev: MessageEvent) => {
+          if (!active) return;
+          try {
+            const payload = JSON.parse(ev.data);
+            if ('upcomingHighImpactEvent' in payload) {
+              setUpcomingHighImpactEvent(payload.upcomingHighImpactEvent || null);
+            }
+            if (Array.isArray(payload.notifications)) {
+              const mappedList = payload.notifications.map(mapServerNotification).slice(0, MAX_BELL_NOTIFICATIONS);
+              mappedList.forEach((item: AppNotification) => seenServerNotifIdsRef.current.add(item.id));
+              serverNotifHydratedRef.current = true;
+              setNotifications((prev) => {
+                const byId = new Map<string, AppNotification>();
+                for (const item of mappedList) byId.set(item.id, item);
+                for (const local of prev) {
+                  if (!byId.has(local.id)) byId.set(local.id, local);
+                }
+                return Array.from(byId.values())
+                  .sort((a, b) => b.timestamp - a.timestamp)
+                  .slice(0, MAX_BELL_NOTIFICATIONS);
+              });
+            }
+          } catch {}
+        });
+
+        eventSource.addEventListener('notification', (ev: MessageEvent) => {
+          if (!active) return;
+          try {
+            const payload = JSON.parse(ev.data);
+            if ('upcomingHighImpactEvent' in payload) {
+              setUpcomingHighImpactEvent(payload.upcomingHighImpactEvent || null);
+            }
+            if (payload?.notification) {
+              handleIncomingLiveServerNotification(payload.notification);
+            }
+          } catch {}
+        });
+
+        eventSource.addEventListener('macro', (ev: MessageEvent) => {
+          if (!active) return;
+          try {
+            const payload = JSON.parse(ev.data);
+            if ('upcomingHighImpactEvent' in payload) {
+              setUpcomingHighImpactEvent(payload.upcomingHighImpactEvent || null);
+            }
+          } catch {}
+        });
+
+        eventSource.addEventListener('sync', (ev: MessageEvent) => {
+          if (!active) return;
+          try {
+            const payload = JSON.parse(ev.data);
+            if ('upcomingHighImpactEvent' in payload) {
+              setUpcomingHighImpactEvent(payload.upcomingHighImpactEvent || null);
+            }
+            if (Array.isArray(payload.notifications)) {
+              const mappedList = payload.notifications.map(mapServerNotification).slice(0, MAX_BELL_NOTIFICATIONS);
+              mappedList.forEach((item: AppNotification) => seenServerNotifIdsRef.current.add(item.id));
+              setNotifications(mappedList);
+            }
+          } catch {}
+        });
+      } catch {
+        // Fallback polling below handles disconnected SSE
+      }
+    }
+
+    const fallbackInterval = setInterval(() => {
+      void hydrateFromRest(true);
+    }, 45_000);
+
+    return () => {
+      active = false;
+      clearInterval(fallbackInterval);
+      if (eventSource) {
+        eventSource.close();
+      }
+    };
+  }, [mapServerNotification, handleIncomingLiveServerNotification]);
 
   const addNotification = useCallback((
     title: string,
@@ -3637,23 +4461,50 @@ function AppContent() {
       silent?: boolean;
       skipPush?: boolean;
       skipToast?: boolean;
+      bypassWhitelist?: boolean;
+      symbol?: string;
+      timeframe?: string;
+      direction?: 'LONG' | 'SHORT';
+      entryPrice?: number;
+      candleOpenTimestamp?: number;
+      gatesPassedCount?: number;
+      totalGates?: number;
+      isCircuitBreakerTripped?: boolean;
+      isAutoPilotLocked?: boolean;
       actionLabel?: string;
       onAction?: () => void;
       priority?: 'urgent' | 'high' | 'default' | 'low';
       tags?: string;
     }
   ) => {
-    // Deduplicate consecutive identical notifications (especially Drawdown Rescue Blocked / insufficient_margin) within a 5-minute window
-    if (
-      shouldSuppressDuplicateNotification({
-        recentMap: recentNotificationMapRef.current,
-        title,
-        message,
-        type,
-      })
-    ) {
+    // Central Whitelist + Candle-Lock + 5m Direction Cooldown + 10m Hash Deduplication Gate
+    const guardResult = shouldDispatchNotification({
+      title,
+      message,
+      type,
+      bypassWhitelist: options?.bypassWhitelist,
+      symbol: options?.symbol,
+      timeframe: options?.timeframe,
+      direction: options?.direction,
+      entryPrice: options?.entryPrice,
+      candleOpenTimestamp: options?.candleOpenTimestamp,
+      gatesPassedCount: options?.gatesPassedCount,
+      totalGates: options?.totalGates,
+      isCircuitBreakerTripped: options?.isCircuitBreakerTripped,
+      isAutoPilotLocked: options?.isAutoPilotLocked,
+    });
+    if (!guardResult.allowed) {
       return;
     }
+
+    const lowerCategoryText = `${title} ${message}`.toUpperCase();
+    const inferredCategory: AppNotification['category'] = /\b(HIGH-IMPACT|FOMC|CPI|NFP|FED RATE|SEC|SPOT ETF|CRYPTO SHOCK|VOLATILITY SPIKE|FUNDING ANOMALY)\b/.test(
+      lowerCategoryText
+    )
+      ? 'MACRO'
+      : /\b(STEP 0?[1-4]|TP1|TP2|TP3|TP4|BE STOP|BREAKEVEN|9-EMA RUNNER|LADDER)\b/.test(lowerCategoryText)
+      ? 'LADDER'
+      : 'EXECUTIONS';
 
     const newN: AppNotification = {
       id: `n-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
@@ -3662,8 +4513,12 @@ function AppContent() {
       message,
       type,
       read: false,
+      category: inferredCategory,
+      severity: type === 'RISK' ? 'WARNING' : 'NORMAL',
+      symbol: options?.symbol,
     };
-    setNotifications((prev) => [newN, ...prev]);
+    seenServerNotifIdsRef.current.add(newN.id);
+    setNotifications((prev) => [newN, ...prev].slice(0, MAX_BELL_NOTIFICATIONS));
 
     if (!options?.skipToast) {
       const toastItem: ToastItem = {
@@ -3676,8 +4531,10 @@ function AppContent() {
         actionLabel: options?.actionLabel,
         onAction: options?.onAction,
       };
-      setActiveToasts((prev) => [toastItem, ...prev].slice(0, 4));
+      setActiveToasts((prev) => [toastItem, ...prev].slice(0, 3));
     }
+
+    fireBrowserDesktopAlert(newN);
 
     if (!options?.silent) {
       if (type === 'TRADE') playTradeFill();
@@ -3800,8 +4657,47 @@ function AppContent() {
     tradesToday: 0,
     winRate: 0.0,
   });
-  const [paperPositions, setPaperPositions] = useState<Position[]>([]);
+  const [paperPositions, setPaperPositions] = useState<Position[]>(() => {
+    if (typeof window === 'undefined') return [];
+    try {
+      const saved = localStorage.getItem('deltaai_paper_positions');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed.filter((p: Position) => Math.abs(Number(p.size || 0)) > 0);
+      }
+    } catch {}
+    return [];
+  });
   const [paperHistory, setPaperHistory] = useState<ClosedTrade[]>([]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      localStorage.setItem('deltaai_paper_positions', JSON.stringify(paperPositions));
+    } catch {}
+  }, [paperPositions]);
+
+  const closingPositionTrackerRef = useRef<Map<string, number>>(new Map());
+  const isPositionSuppressed = useCallback((p: Position): boolean => {
+    const now = Date.now();
+    const tracker = closingPositionTrackerRef.current;
+    for (const [key, ts] of tracker.entries()) {
+      if (now - ts > 5000) {
+        tracker.delete(key);
+        continue;
+      }
+      if (
+        p.id === key ||
+        p.symbol?.toUpperCase() === key.toUpperCase() ||
+        p.rawSymbol?.toUpperCase() === key.toUpperCase() ||
+        p.product_symbol?.toUpperCase() === key.toUpperCase() ||
+        matchesPositionIdentifier(p, key)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }, []);
 
   // Live India State (Never inherits Paper Demo balances, positions, or PnL)
   const [livePortfolio, setLivePortfolio] = useState<PortfolioData>(ZERO_LIVE_PORTFOLIO);
@@ -3833,9 +4729,9 @@ function AppContent() {
 
   const history: ClosedTrade[] = useMemo(() => {
     if (tradingMode === 'LIVE') {
-      return isLiveApiAuthenticated ? liveHistory.filter((h) => h.mode === 'LIVE') : [];
+      return isLiveApiAuthenticated ? filterTradesByMode(liveHistory, 'LIVE') : [];
     }
-    return paperHistory.filter((h) => h.mode !== 'LIVE');
+    return filterTradesByMode(paperHistory, 'PAPER');
   }, [tradingMode, isLiveApiAuthenticated, liveHistory, paperHistory]);
 
   // Synchronize Base Perpetual Positions & Realized PnL to PortfolioContext
@@ -3851,6 +4747,7 @@ function AppContent() {
     refreshPositions,
     refreshWallet,
     walletDiagnosticError,
+    walletLastUpdated,
     updatePositionStopLoss,
     netPnl30dUsd,
     netPnl30dInr,
@@ -3883,16 +4780,20 @@ function AppContent() {
 
   useEffect(() => {
     if (!isLiveApiAuthenticated || !Array.isArray(portfolioCtxHistory) || portfolioCtxHistory.length === 0) return;
+    const liveOnlyIncoming = filterTradesByMode(portfolioCtxHistory, 'LIVE').map((item) =>
+      tagTradeWithMode(item, 'LIVE')
+    );
+    if (liveOnlyIncoming.length === 0) return;
     setLiveHistory((prev) => {
       const byKey = new Map<string, ClosedTrade>();
-      for (const item of prev) {
+      for (const item of filterTradesByMode(prev, 'LIVE')) {
         const key = item.fillId ? `fill:${item.fillId}` : item.id;
         byKey.set(key, item);
       }
-      for (const item of portfolioCtxHistory) {
+      for (const item of liveOnlyIncoming) {
         const key = item.fillId ? `fill:${item.fillId}` : item.id;
         const existing = byKey.get(key);
-        byKey.set(key, existing ? { ...existing, ...item, notes: existing.notes ?? item.notes } : item);
+        byKey.set(key, existing ? { ...existing, ...item, mode: 'LIVE', notes: existing.notes ?? item.notes } : item);
       }
       return Array.from(byKey.values())
         .sort((a, b) => Number(b.closedAt || 0) - Number(a.closedAt || 0))
@@ -3903,7 +4804,7 @@ function AppContent() {
   const syncLiveAccountWallet = useCallback(
     async (
       credsOverride?: DeltaApiCredentials | null,
-      options?: { notify?: boolean; serverHasCreds?: boolean }
+      options?: { notify?: boolean; serverHasCreds?: boolean; forceRefresh?: boolean }
     ) => {
       const targetCreds = credsOverride || apiCredentials;
       const hasLocalCreds = Boolean(
@@ -3929,7 +4830,8 @@ function AppContent() {
       const result = await refreshLiveWalletAndPositions(
         hasLocalCreds
           ? targetCreds
-          : { apiKey: '****SERVER', apiSecret: '********', environment: 'PROD' }
+          : { apiKey: '****SERVER', apiSecret: '********', environment: 'PROD' },
+        options?.forceRefresh ? { forceRefresh: true } : undefined
       );
       if (!result) return;
 
@@ -3961,7 +4863,7 @@ function AppContent() {
         if (options?.notify) {
           addNotification(
             'Delta Live Wallet Synced',
-            `Balances verified via IPv4 (34.47.205.98). Total Equity: $${w.totalEquity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} · Available Margin: $${w.availableMargin.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+            `Balances verified via IPv4 (35.207.255.56). Total Equity: $${w.totalEquity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} · Available Margin: $${w.availableMargin.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
             'INFO'
           );
         }
@@ -3969,7 +4871,10 @@ function AppContent() {
         const diag = walletResponse.diagnosticError;
         const isSuppressedMissing =
           diag?.code === 'MISSING_API_CREDENTIALS' && (isCheckingAuth || effectiveServerCreds);
-        if (!isSuppressedMissing) {
+        const isSuppressed429 =
+          diag?.code === 'HTTP_429_RATE_LIMITED' &&
+          Boolean(walletLastUpdated && Date.now() - walletLastUpdated <= 120_000);
+        if (!isSuppressedMissing && !isSuppressed429) {
           const formatted = diag
             ? formatDiagnosticBadgeAndMessage(diag.code, diag.message)
             : null;
@@ -3993,40 +4898,119 @@ function AppContent() {
 
       if (positionsResponse.status === 'success' && Array.isArray(positionsResponse.positions)) {
         const activeOnly = positionsResponse.positions.filter(
-          (p) => Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
+          (p) => !isPositionSuppressed(p) && Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
         );
         setLivePositions(activeOnly);
         setPositionsHydratedLive(true);
       }
     },
-    [apiCredentials, serverHasCredentials, isCheckingAuth, refreshLiveWalletAndPositions, addNotification]
+    [apiCredentials, serverHasCredentials, isCheckingAuth, refreshLiveWalletAndPositions, addNotification, walletLastUpdated]
   );
+
+  const syncTradingModeToBackend = useCallback((modeToSync: TradingMode) => {
+    fetch('/api/control-state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tradingMode: modeToSync,
+        clientLabel: 'top-bar-mode-toggle',
+      }),
+    }).catch(() => {});
+  }, []);
 
   const handleSetTradingMode = useCallback(
     (newMode: TradingMode) => {
+      // Immediately clear previous mode's cached history before switching
+      if (newMode === 'PAPER') {
+        setLiveHistory([]);
+        setPaperHistory([]);
+      } else {
+        setPaperHistory([]);
+        setLiveHistory([]);
+      }
       setTradingMode(newMode);
       try {
         if (typeof window !== 'undefined') {
           window.localStorage.setItem('deltaai_trading_mode', newMode);
+          window.dispatchEvent(new CustomEvent('delta:trading-mode-changed', { detail: { mode: newMode } }));
         }
       } catch {}
+      syncTradingModeToBackend(newMode);
+      void fetchModeTrades(newMode).then((res) => {
+        if (!res.success || !Array.isArray(res.tradeHistory)) return;
+        if (newMode === 'PAPER') {
+          setPaperHistory(
+            filterTradesByMode(res.tradeHistory, 'PAPER')
+              .map((t) => tagTradeWithMode(t, 'PAPER'))
+              .sort((a, b) => Number(b.closedAt || 0) - Number(a.closedAt || 0))
+              .slice(0, 500)
+          );
+        } else {
+          setLiveHistory(
+            filterTradesByMode(res.tradeHistory, 'LIVE')
+              .map((t) => tagTradeWithMode(t, 'LIVE'))
+              .sort((a, b) => Number(b.closedAt || 0) - Number(a.closedAt || 0))
+              .slice(0, 2000)
+          );
+        }
+      });
       if (newMode === 'LIVE') {
-        syncLiveAccountWallet(apiCredentials, { notify: true });
-        addNotification(
-          'Trading Mode: LIVE',
-          'Switched to Live Delta Exchange India trading mode. Syncing real wallet balances & active positions over IPv4 (34.47.205.98)...',
-          'INFO'
-        );
-      } else {
-        addNotification(
-          'Trading Mode: Paper Demo',
-          'Switched to Paper Demo mode. Live funds and orders are strictly isolated.',
-          'INFO'
-        );
+        syncLiveAccountWallet(apiCredentials, { notify: false });
       }
     },
-    [syncLiveAccountWallet, apiCredentials, addNotification]
+    [syncLiveAccountWallet, apiCredentials, syncTradingModeToBackend]
   );
+
+  // Hydrate partitioned Paper and Live trade histories strictly separated on boot / mode change
+  useEffect(() => {
+    let cancelled = false;
+    void fetchModeTrades(tradingMode).then((res) => {
+      if (cancelled || !res.success || !Array.isArray(res.tradeHistory)) return;
+      if (tradingMode === 'PAPER') {
+        const cleaned = filterTradesByMode(res.tradeHistory, 'PAPER')
+          .map((t) => tagTradeWithMode(t, 'PAPER'))
+          .sort((a, b) => Number(b.closedAt || 0) - Number(a.closedAt || 0))
+          .slice(0, 500);
+        setPaperHistory((prev) => {
+          const byId = new Map<string, ClosedTrade>();
+          for (const item of cleaned) byId.set(item.id, item);
+          for (const item of filterTradesByMode(prev, 'PAPER')) {
+            if (!byId.has(item.id)) byId.set(item.id, tagTradeWithMode(item, 'PAPER'));
+          }
+          return Array.from(byId.values())
+            .sort((a, b) => Number(b.closedAt || 0) - Number(a.closedAt || 0))
+            .slice(0, 500);
+        });
+      } else {
+        const cleaned = filterTradesByMode(res.tradeHistory, 'LIVE')
+          .map((t) => tagTradeWithMode(t, 'LIVE'))
+          .sort((a, b) => Number(b.closedAt || 0) - Number(a.closedAt || 0))
+          .slice(0, 2000);
+        setLiveHistory((prev) => {
+          const byKey = new Map<string, ClosedTrade>();
+          for (const item of filterTradesByMode(prev, 'LIVE')) {
+            byKey.set(item.fillId ? `fill:${item.fillId}` : item.id, item);
+          }
+          for (const item of cleaned) {
+            const key = item.fillId ? `fill:${item.fillId}` : item.id;
+            const existing = byKey.get(key);
+            byKey.set(key, existing ? { ...existing, ...item, mode: 'LIVE', notes: existing.notes ?? item.notes } : item);
+          }
+          return Array.from(byKey.values())
+            .sort((a, b) => Number(b.closedAt || 0) - Number(a.closedAt || 0))
+            .slice(0, 2000);
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [tradingMode]);
+
+  // Keep backend serverAutoEngine tradingMode in lockstep with top-bar [Live]/[Paper] toggle
+  useEffect(() => {
+    syncTradingModeToBackend(tradingMode);
+  }, [tradingMode, syncTradingModeToBackend]);
 
   // Sync active mode (Paper or Live) balances into PortfolioContext
   useEffect(() => {
@@ -4208,12 +5192,15 @@ function AppContent() {
               }));
             }
             if (Array.isArray(data.positions)) {
-              setLivePositions(data.positions);
+              const activeOnly = data.positions.filter(
+                (p: Position) => !isPositionSuppressed(p) && Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
+              );
+              setLivePositions(activeOnly);
               setPositionsHydratedLive(true);
               if (typeof window !== 'undefined') {
                 window.dispatchEvent(
                   new CustomEvent('delta:positions-reconciled', {
-                    detail: { activePositions: data.positions, closedPositions: [] },
+                    detail: { activePositions: activeOnly, closedPositions: [] },
                   })
                 );
               }
@@ -4259,7 +5246,7 @@ function AppContent() {
             }
             if (Array.isArray(data.tradeHistory) && data.tradeHistory.length > 0) {
               const normalizedIncoming: ClosedTrade[] = data.tradeHistory
-                .filter((t: any) => t && typeof t === 'object' && (t.id || t.fillId || t.orderId))
+                .filter((t: any) => t && typeof t === 'object' && (t.id || t.fillId || t.orderId) && !isPaperTradeRecord(t))
                 .map((t: any) => {
                   const parsedClosedMs =
                     typeof t.created_at === 'string' && Number.isFinite(Date.parse(t.created_at))
@@ -4272,7 +5259,7 @@ function AppContent() {
                   return {
                     ...t,
                     id: String(t.id || (t.fillId ? `delta-fill-${t.fillId}` : `delta-order-${t.orderId}`)),
-                    mode: t.mode || 'LIVE',
+                    mode: 'LIVE',
                     closedAt: parsedClosedMs,
                     created_at:
                       t.created_at ||
@@ -4284,14 +5271,14 @@ function AppContent() {
 
               setLiveHistory((prev) => {
                 const byKey = new Map<string, ClosedTrade>();
-                for (const item of prev) {
+                for (const item of filterTradesByMode(prev, 'LIVE')) {
                   const key = item.fillId ? `fill:${item.fillId}` : item.id;
                   byKey.set(key, item);
                 }
                 for (const item of normalizedIncoming) {
                   const key = item.fillId ? `fill:${item.fillId}` : item.id;
                   const existing = byKey.get(key);
-                  byKey.set(key, existing ? { ...existing, ...item, notes: existing.notes ?? item.notes } : item);
+                  byKey.set(key, existing ? { ...existing, ...item, mode: 'LIVE', notes: existing.notes ?? item.notes } : item);
                 }
                 return Array.from(byKey.values())
                   .sort((a, b) => Number(b.closedAt || 0) - Number(a.closedAt || 0))
@@ -4305,7 +5292,7 @@ function AppContent() {
                 month: '2-digit',
                 day: '2-digit',
               }).format(new Date());
-              const liveFills = normalizedIncoming.filter((t) => t.mode === 'LIVE' || t.source === 'DELTA_FILL');
+              const liveFills = normalizedIncoming.filter((t) => !isPaperTradeRecord(t) && (t.mode === 'LIVE' || t.source === 'DELTA_FILL'));
               const todayFills = liveFills.filter((t) => {
                 if (!t.closedAt || t.closedAt <= 0) return false;
                 const dKey = new Intl.DateTimeFormat('en-CA', {
@@ -4377,31 +5364,36 @@ function AppContent() {
       const customEv = ev as CustomEvent<ClosedTrade>;
       const trade = customEv?.detail;
       if (!trade || !trade.id) return;
-      if (trade.mode === 'LIVE') {
-        setLiveHistory((prev) =>
-          prev.some((t) => t.id === trade.id || (trade.fillId && t.fillId === trade.fillId))
-            ? prev
-            : [trade, ...prev].slice(0, 2000)
-        );
-        fetch('/api/delta/trade-history', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-admin-email': 'dhanrajk69@gmail.com' },
-          body: JSON.stringify({ trade }),
-        }).catch(() => {});
+      const isPaper = isPaperTradeRecord(trade) || trade.mode !== 'LIVE';
+      if (!isPaper) {
+        const taggedLive = tagTradeWithMode(trade, 'LIVE');
+        setLiveHistory((prev) => {
+          const cleanPrev = filterTradesByMode(prev, 'LIVE');
+          return cleanPrev.some((t) => t.id === taggedLive.id || (taggedLive.fillId && t.fillId === taggedLive.fillId))
+            ? cleanPrev
+            : [taggedLive, ...cleanPrev].slice(0, 2000);
+        });
+        void persistModeTrade(taggedLive, 'LIVE');
       } else {
-        setPaperHistory((prev) =>
-          prev.some((t) => t.id === trade.id) ? prev : [trade, ...prev].slice(0, 500)
-        );
+        const taggedPaper = tagTradeWithMode(trade, 'PAPER');
+        setPaperHistory((prev) => {
+          const cleanPrev = filterTradesByMode(prev, 'PAPER');
+          return cleanPrev.some((t) => t.id === taggedPaper.id)
+            ? cleanPrev
+            : [taggedPaper, ...cleanPrev].slice(0, 500);
+        });
+        void persistModeTrade(taggedPaper, 'PAPER');
       }
     };
 
     const handleFullHistorySynced = (ev: Event) => {
-      const customEv = ev as CustomEvent<{ tradeHistory?: ClosedTrade[] }>;
+      const customEv = ev as CustomEvent<{ tradeHistory?: ClosedTrade[]; mode?: 'PAPER' | 'LIVE' }>;
+      if (customEv?.detail?.mode === 'PAPER') return;
       const incoming = customEv?.detail?.tradeHistory;
       if (!Array.isArray(incoming) || incoming.length === 0) return;
 
       const normalizedIncoming: ClosedTrade[] = incoming
-        .filter((raw: any) => raw && typeof raw === 'object' && (raw.id || raw.fillId || raw.orderId))
+        .filter((raw: any) => raw && typeof raw === 'object' && (raw.id || raw.fillId || raw.orderId) && !isPaperTradeRecord(raw))
         .map((raw: any) => {
           const closedMs =
             typeof raw.created_at === 'string' && Number.isFinite(Date.parse(raw.created_at))
@@ -4410,7 +5402,7 @@ function AppContent() {
           return {
             ...raw,
             id: String(raw.id || (raw.fillId ? `delta-fill-${raw.fillId}` : `delta-order-${raw.orderId}`)),
-            mode: raw.mode || 'LIVE',
+            mode: 'LIVE',
             closedAt: closedMs,
             created_at: raw.created_at || (closedMs > 0 ? new Date(closedMs).toISOString() : undefined),
           };
@@ -4420,13 +5412,13 @@ function AppContent() {
 
       setLiveHistory((prev) => {
         const byKey = new Map<string, ClosedTrade>();
-        for (const item of prev) {
+        for (const item of filterTradesByMode(prev, 'LIVE')) {
           byKey.set(item.fillId ? `fill:${item.fillId}` : item.id, item);
         }
         for (const item of normalizedIncoming) {
           const key = item.fillId ? `fill:${item.fillId}` : item.id;
           const existing = byKey.get(key);
-          byKey.set(key, existing ? { ...existing, ...item, notes: existing.notes ?? item.notes } : item);
+          byKey.set(key, existing ? { ...existing, ...item, mode: 'LIVE', notes: existing.notes ?? item.notes } : item);
         }
         return Array.from(byKey.values())
           .sort((a, b) => Number(b.closedAt || 0) - Number(a.closedAt || 0))
@@ -4439,7 +5431,7 @@ function AppContent() {
         month: '2-digit',
         day: '2-digit',
       }).format(new Date());
-      const liveFills = normalizedIncoming.filter((t) => t.mode === 'LIVE' || t.source === 'DELTA_FILL');
+      const liveFills = normalizedIncoming.filter((t) => !isPaperTradeRecord(t) && (t.mode === 'LIVE' || t.source === 'DELTA_FILL'));
       const todayFills = liveFills.filter((t) => {
         if (!t.closedAt || t.closedAt <= 0) return false;
         const dKey = new Intl.DateTimeFormat('en-CA', {
@@ -4469,7 +5461,7 @@ function AppContent() {
     ) => {
       if (Array.isArray(e.detail?.activePositions)) {
         const activeOnly = e.detail.activePositions.filter(
-          (p) => Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
+          (p) => !isPositionSuppressed(p) && Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
         );
         setLivePositions(activeOnly);
         setPositionsHydratedLive(true);
@@ -4502,9 +5494,19 @@ function AppContent() {
     }, 0);
     return () => clearTimeout(t);
   }, [positions, history, portfolio.realisedPnlTotal, tradingMode, isLiveApiAuthenticated, setBasePositionsPnl, setPositions, setHistory]);
+
   const [aiAnalysis, setAiAnalysis] = useState<AiAnalysisResult | null>(null);
   const [isAiLoading, setIsAiLoading] = useState<boolean>(false);
   const [prefillAiSetup, setPrefillAiSetup] = useState<AiTradeCardData | null>(null);
+  const latestDirectionalBiasRef = useRef<'BULLISH' | 'BEARISH' | 'NEUTRAL'>('NEUTRAL');
+  const [pendingAiSetupToast, setPendingAiSetupToast] = useState<{
+    id: number;
+    symbol: string;
+    timeframe: string;
+    confidenceScore: number;
+    rawAction?: 'BUY_LONG' | 'SELL_SHORT' | string;
+  } | null>(null);
+  const clearPendingAiSetupToast = useCallback(() => setPendingAiSetupToast(null), []);
   const handleUpdateRiskSettings = useCallback(
     (nextSettings: RiskSettings) => {
       updateRiskSettings(nextSettings, { persistServer: true, immediate: true });
@@ -4520,11 +5522,6 @@ function AppContent() {
   const [isWsModalOpen, setIsWsModalOpen] = useState(false);
   const [isNewsRadarOpen, setIsNewsRadarOpen] = useState(false);
   const [isVolatilityModalOpen, setIsVolatilityModalOpen] = useState(false);
-  const [engineTabRequest, setEngineTabRequest] = useState<{
-    tab: 'SNIPER' | 'OPTIONS' | 'COMBINED';
-    nonce: number;
-  } | null>(null);
-  const [activeStrategySubTab, setActiveStrategySubTab] = useState<'SNIPER' | 'OPTIONS' | 'COMBINED'>('SNIPER');
 
   // Live AI News Sentiment Radar
   const {
@@ -4549,12 +5546,9 @@ function AppContent() {
     };
   }, []);
 
-  // Normalize any Delta Exchange USD symbol (e.g. BTCUSD) to canonical USDT symbol (BTCUSDT) to prevent duplicates
+  // Normalize Delta Exchange USD symbols (BTCUSD -> BTCUSDT, PAXGUSD -> PAXGUSDT) while preserving US Stocks RWA (NVDAXUSD, MSTRBUSD)
   const normalizeSymbol = useCallback((rawSym: string): string => {
-    if (rawSym.endsWith('USD') && !rawSym.endsWith('USDT')) {
-      return `${rawSym}T`;
-    }
-    return rawSym;
+    return toAppCanonicalSymbol(rawSym);
   }, []);
 
   const flushPendingMarketTicks = useCallback(() => {
@@ -4569,26 +5563,27 @@ function AppContent() {
       const next = { ...prev };
       for (const targetSym of keys) {
         const tick = batch[targetSym];
-        const rawUsdKey = targetSym.replace(/USDT$/, 'USD');
+        const rawUsdKey = targetSym.endsWith('USDT') ? targetSym.replace(/USDT$/, 'USD') : targetSym;
         if (rawUsdKey !== targetSym && next[rawUsdKey]) {
           delete next[rawUsdKey];
         }
 
+        const initialMark = tick.markPrice && tick.markPrice > 0 ? tick.markPrice : 0;
         const existing = next[targetSym] || {
           symbol: targetSym,
           name: `${targetSym} Perpetual (Delta India)`,
-          markPrice: tick.markPrice || 81702.50,
-          indexPrice: tick.indexPrice || tick.markPrice || 81702.50,
+          markPrice: initialMark,
+          indexPrice: tick.indexPrice || initialMark,
           change24h: tick.change24h || 0,
-          high24h: tick.high24h || 82300,
-          low24h: tick.low24h || 80800,
-          volume24hUsd: tick.volume24hUsd || 880000000,
+          high24h: tick.high24h || initialMark,
+          low24h: tick.low24h || initialMark,
+          volume24hUsd: tick.volume24hUsd || 0,
           fundingRate: tick.fundingRate || 0.01,
           nextFundingCountdown: tick.nextFundingCountdown || '03:42:18',
-          openInterestContracts: 10000,
-          openInterestUsd: 95000000,
-          liquidationsLong24h: 8400000,
-          liquidationsShort24h: 22100000,
+          openInterestContracts: 0,
+          openInterestUsd: 0,
+          liquidationsLong24h: 0,
+          liquidationsShort24h: 0,
         };
 
         const updatedMarkPrice =
@@ -4631,25 +5626,33 @@ function AppContent() {
         if (prev.length === 0) return prev;
         let changed = false;
         const mapped = prev.map((pos) => {
-          const sym = normalizeSymbol(pos.symbol);
+          const rawSym = String(pos.rawSymbol || pos.product_symbol || pos.symbol || '').toUpperCase();
+          const isOpt = isOptionContractSymbol(rawSym, pos.contract_type);
+          const sym = isOpt ? rawSym : normalizeSymbol(pos.symbol);
           const liveMark = updatedMarks[sym];
-          if (liveMark && liveMark > 0) {
+          if (liveMark && Number.isFinite(liveMark) && liveMark > 0) {
+            if (!isValidLiveMarkPrice(liveMark, pos.markPrice > 0 ? pos.markPrice : undefined)) {
+              return pos;
+            }
             changed = true;
-            const rawSym = String(pos.rawSymbol || pos.product_symbol || pos.symbol || '').toUpperCase();
-            const isOpt = rawSym.startsWith('C-') || rawSym.startsWith('P-');
-            const cVal = Number(
-              pos.contractValue ||
-                (rawSym.includes('BTC') ? 0.001 : rawSym.includes('ETH') ? 0.01 : rawSym.includes('DOGE') ? 100 : 1)
-            );
-            const absQty = isOpt
-              ? Math.abs(Number(pos.contracts || pos.size || 0)) * cVal
-              : Math.abs(Number(pos.size || 0));
-            const diff = pos.side === 'SHORT' ? pos.entryPrice - liveMark : liveMark - pos.entryPrice;
-            const uPnl = +(diff * absQty).toFixed(4);
+            const pnlCalc = computePositionUnrealizedPnlUsd({
+              entryPrice: pos.entryPrice,
+              markPrice: liveMark,
+              side: pos.side,
+              size: pos.size,
+              signedSize: pos.signedSize,
+              contracts: pos.contracts,
+              contractValue: pos.contractValue,
+              productContractValue: (pos as any).product?.contract_value,
+              symbol: rawSym,
+              contractType: pos.contract_type,
+            });
+            const uPnl = pnlCalc.unrealizedPnlUsd;
             const uPnlPct = pos.margin > 0 ? (uPnl / pos.margin) * 100 : 0;
-            const notionalUsd = Math.abs(absQty * liveMark);
+            const notionalUsd = Math.abs(pnlCalc.absCoinQty * liveMark);
             return {
               ...pos,
+              contractValue: pnlCalc.contractValue,
               markPrice: liveMark,
               notionalUsd: +notionalUsd.toFixed(2),
               unrealisedPnl: +uPnl.toFixed(4),
@@ -4732,10 +5735,29 @@ function AppContent() {
     messageLogs: wsMessageLogs,
     reconnect: wsReconnect,
     sendManualPing: wsSendPing,
+    subscribePerpetualSymbol: wsSubscribePerpetualSymbol,
   } = useDeltaWebSocket({
     onTickerUpdate: handleTickerFromWs,
     autoConnect: true,
   });
+
+  // Dynamically subscribe live WS ticker + candlesticks for active selectedSymbol and all open perpetual positions
+  useEffect(() => {
+    if (selectedSymbol) {
+      wsSubscribePerpetualSymbol(selectedSymbol);
+    }
+  }, [selectedSymbol, wsSubscribePerpetualSymbol]);
+
+  useEffect(() => {
+    const activePosList = tradingMode === 'LIVE' ? livePositions : paperPositions;
+    for (const pos of activePosList) {
+      if (!pos) continue;
+      const targetSym = resolvePerpSymbolFromPosition(pos);
+      if (targetSym) {
+        wsSubscribePerpetualSymbol(targetSym);
+      }
+    }
+  }, [tradingMode, livePositions, paperPositions, wsSubscribePerpetualSymbol]);
 
   const activeSymbolGap = wsSymbolPacketGaps[selectedSymbol] || wsPacketGap;
 
@@ -4943,14 +5965,30 @@ function AppContent() {
           .filter((pos) => pos.mode !== 'LIVE' && !['pos-1', 'pos-2', 'pos-3'].includes(pos.id))
           .map((pos: Position) => {
             const curMarket = latestMarketsRef.current[pos.symbol];
-            if (curMarket?.markPrice) {
+            if (
+              curMarket?.markPrice &&
+              isValidLiveMarkPrice(curMarket.markPrice, pos.markPrice > 0 ? pos.markPrice : pos.entryPrice)
+            ) {
               const liveMark = curMarket.markPrice;
-              const diff = pos.side === 'SHORT' ? pos.entryPrice - liveMark : liveMark - pos.entryPrice;
-              const uPnl = +(diff * Math.abs(Number(pos.size || 0))).toFixed(4);
+              const rawSym = String(pos.rawSymbol || pos.product_symbol || pos.symbol || '').toUpperCase();
+              const pnlCalc = computePositionUnrealizedPnlUsd({
+                entryPrice: pos.entryPrice,
+                markPrice: liveMark,
+                side: pos.side,
+                size: pos.size,
+                signedSize: pos.signedSize,
+                contracts: pos.contracts,
+                contractValue: pos.contractValue,
+                productContractValue: (pos as any).product?.contract_value,
+                symbol: rawSym,
+                contractType: pos.contract_type,
+              });
+              const uPnl = pnlCalc.unrealizedPnlUsd;
               const uPnlPct = pos.margin > 0 ? (uPnl / pos.margin) * 100 : 0;
               return {
                 ...pos,
                 mode: 'PAPER' as TradingMode,
+                contractValue: pnlCalc.contractValue,
                 markPrice: liveMark,
                 unrealisedPnl: +uPnl.toFixed(4),
                 unrealized_pnl: +uPnl.toFixed(4),
@@ -4962,12 +6000,12 @@ function AppContent() {
         setPaperPositions(paperOnlyPositions);
       }
       if (pData.history) {
-        const serverHistory = (pData.history as ClosedTrade[])
-          .filter((h) => h.mode !== 'LIVE')
-          .map((h) => ({ ...h, mode: 'PAPER' as TradingMode }));
+        const serverHistory = filterTradesByMode(pData.history as ClosedTrade[], 'PAPER').map((h) =>
+          tagTradeWithMode(h, 'PAPER')
+        );
         setPaperHistory((prev) => {
           const serverIds = new Set(serverHistory.map((h) => h.id));
-          const localOnlySniperTrades = prev.filter(
+          const localOnlySniperTrades = filterTradesByMode(prev, 'PAPER').filter(
             (h) => h.id.startsWith('th-sniper-') && !serverIds.has(h.id)
           );
           return [...localOnlySniperTrades, ...serverHistory].sort(
@@ -5097,8 +6135,8 @@ function AppContent() {
     });
   }, [paperPositions]);
 
-  // Fetch AI Analysis from Gemini
-  const refreshAiAnalysis = useCallback(async (sym: string, tf: string) => {
+  // Fetch AI Analysis (On-Demand Gemini 2.5 Flash vs. 0-API-cost local deterministic hydration)
+  const refreshAiAnalysis = useCallback(async (sym: string, tf: string, onDemand = true) => {
     setIsAiLoading(true);
     try {
       const res = await fetch('/api/ai/analyze', {
@@ -5108,29 +6146,34 @@ function AppContent() {
           symbol: sym,
           timeframe: tf,
           strategyType: 'Futures Scalping',
-          forceRefresh: true,
+          forceRefresh: onDemand,
+          onDemand,
         }),
       });
       const data = await res.json();
       if (data.data) {
         setAiAnalysis(data.data);
-        addNotification(
-          'AI Setup Updated',
-          `Analyzed ${sym} (${tf}): ${data.data.confidenceScore}% confidence for ${data.data.tradeCard?.action}.`,
-          'AI'
-        );
+        if (onDemand) {
+          setPendingAiSetupToast({
+            id: Date.now() + Math.random(),
+            symbol: sym,
+            timeframe: tf,
+            confidenceScore: Number(data.data.confidenceScore ?? 0),
+            rawAction: data.data.tradeCard?.action,
+          });
+        }
       }
     } catch {
       // Handled gracefully by server-side cache and deterministic fallback
     } finally {
       setIsAiLoading(false);
     }
-  }, [addNotification]);
+  }, []);
 
-  // Initial AI load
+  // Initial local deterministic hydration at 0 Gemini API cost
   useEffect(() => {
-    refreshAiAnalysis(selectedSymbol, timeframe);
-  }, [selectedSymbol]);
+    void refreshAiAnalysis(selectedSymbol, timeframe, false);
+  }, [selectedSymbol, timeframe, refreshAiAnalysis]);
 
   // Execute Order (Enforces Live Mode Server Gate Check & Paper Demo Isolation)
   const handleExecuteOrder = async (order: any) => {
@@ -5248,10 +6291,12 @@ function AppContent() {
       throw orderErr;
     }
     playTradeFill();
+    recordTradeLifecycleEvent(payload.symbol);
     addNotification(
       `${orderMode} Order Executed`,
       `${data.message || `Order #${data.order_id || data.orderId || data?.order?.order_id || 'LIVE'} (${data.state || data?.order?.state || 'open'}) filled for ${order.side} ${order.size} ${payload.symbol}`}`,
-      'TRADE'
+      'TRADE',
+      { symbol: payload.symbol }
     );
     if (data?.bracketWarning) {
       addNotification('Live Order Filled · Bracket Warning', String(data.bracketWarning), 'RISK');
@@ -5274,75 +6319,156 @@ function AppContent() {
     overrides?: { exitPrice?: number; realisedPnl?: number }
   ) => {
     const cleanReason =
-      typeof reason === 'string' && reason.trim() ? reason.trim() : 'Manual Close (Paper Demo)';
+      typeof reason === 'string' && reason.trim()
+        ? reason.trim()
+        : tradingMode === 'LIVE'
+        ? 'Manual Close (Live)'
+        : 'Manual Close (Paper Demo)';
+
+    const emitCloseAuditLog = (
+      category: 'CLOSE_FAILED' | 'POSITION_CLOSED',
+      title: string,
+      message: string
+    ) => {
+      if (typeof window === 'undefined') return;
+      window.dispatchEvent(
+        new CustomEvent('delta:audit-log', {
+          detail: {
+            type: category === 'CLOSE_FAILED' ? 'ERROR' : 'INFO',
+            category,
+            title,
+            message,
+          },
+        })
+      );
+    };
+
+    const rawIdentifier = String(positionId || '').trim();
+    if (!rawIdentifier) {
+      const msg = `[${tradingMode}] Close aborted: empty position identifier.`;
+      emitCloseAuditLog('CLOSE_FAILED', 'CLOSE POSITION FAILED', msg);
+      addNotification('Close Position Alert', msg, 'RISK');
+      return;
+    }
+
+    const activePool = tradingMode === 'LIVE' ? livePositions : paperPositions;
+    const matchedTargetPos =
+      activePool.find((p) => matchesPositionIdentifier(p, rawIdentifier)) ||
+      positions.find(
+        (p) =>
+          (tradingMode === 'PAPER' ? p.mode !== 'LIVE' : p.mode === 'LIVE') &&
+          matchesPositionIdentifier(p, rawIdentifier)
+      ) ||
+      null;
+
+    const closeExtras = matchedTargetPos
+      ? {
+          symbol: matchedTargetPos.symbol,
+          rawSymbol: matchedTargetPos.rawSymbol || matchedTargetPos.product_symbol,
+          product_id: matchedTargetPos.product_id,
+        }
+      : undefined;
+
+    const isTargetPos = (p: Position) =>
+      matchesPositionIdentifier(p, rawIdentifier, closeExtras);
+
+    const dispatchPositionId = matchedTargetPos
+      ? resolvePositionCloseKey(matchedTargetPos)
+      : rawIdentifier;
+    const canonicalSymbol = normalizeContractSymbol(
+      matchedTargetPos?.rawSymbol ||
+        matchedTargetPos?.product_symbol ||
+        matchedTargetPos?.symbol ||
+        rawIdentifier
+    );
+    const displaySymbol =
+      matchedTargetPos?.rawSymbol || matchedTargetPos?.symbol || canonicalSymbol || rawIdentifier;
+
+    const tracker = closingPositionTrackerRef.current;
+    const trackingTimestamp = Date.now();
+    tracker.set(rawIdentifier, trackingTimestamp);
+    tracker.set(dispatchPositionId, trackingTimestamp);
+    if (canonicalSymbol) tracker.set(canonicalSymbol, trackingTimestamp);
+    if (displaySymbol) tracker.set(displaySymbol, trackingTimestamp);
+    if (matchedTargetPos) {
+      tracker.set(matchedTargetPos.id, trackingTimestamp);
+      if (matchedTargetPos.symbol) tracker.set(matchedTargetPos.symbol, trackingTimestamp);
+      if (matchedTargetPos.rawSymbol) tracker.set(matchedTargetPos.rawSymbol, trackingTimestamp);
+      if (matchedTargetPos.product_symbol) tracker.set(matchedTargetPos.product_symbol, trackingTimestamp);
+      const closeKey = resolvePositionCloseKey(matchedTargetPos);
+      if (closeKey) tracker.set(closeKey, trackingTimestamp);
+    }
 
     // Only close sniperEngine when triggered externally (no automated exit reason)
     if (sniperEngine.activeTrade && !reason) {
-      const normSym = (s?: string) => {
-        const up = String(s || '').toUpperCase().trim();
-        return up.endsWith('USD') && !up.endsWith('USDT') ? `${up}T` : up;
-      };
-      const sniperCanonical = normSym(sniperEngine.activeTrade.symbol);
+      const sniperCanonical = normalizeContractSymbol(sniperEngine.activeTrade.symbol);
       const isSniperMatch =
-        sniperEngine.activeTrade.positionId === positionId ||
-        (tradingMode === 'LIVE'
-          ? livePositions.some((p) => p.id === positionId && normSym(p.symbol) === sniperCanonical)
-          : paperPositions.some((p) => p.id === positionId && normSym(p.symbol) === sniperCanonical));
+        sniperEngine.activeTrade.positionId === rawIdentifier ||
+        sniperEngine.activeTrade.positionId === dispatchPositionId ||
+        Boolean(canonicalSymbol && sniperCanonical && canonicalSymbol === sniperCanonical);
       if (isSniperMatch) {
         sniperEngine.closeActiveSniperTrade('Position Closed');
       }
     }
 
-    const norm = (s?: string) => String(s || '').toUpperCase().trim();
-    const isTargetPos = (p: Position) => {
-      const t = norm(positionId);
-      return (
-        p.id === positionId ||
-        norm(p.symbol) === t ||
-        norm(p.rawSymbol) === t ||
-        norm(p.product_symbol) === t ||
-        (p.product_id && String(p.product_id) === String(positionId))
-      );
-    };
-
-    // Immediate optimistic closure for paper mode
+    // Immediate optimistic closure for paper mode (updates both paperPositions AND shared positions)
     if (tradingMode === 'PAPER') {
-      const targetPos = paperPositions.find(isTargetPos);
-      if (targetPos) {
+      if (matchedTargetPos) {
         const exitPx =
           typeof overrides?.exitPrice === 'number' && overrides.exitPrice > 0
             ? overrides.exitPrice
-            : targetPos.markPrice;
+            : matchedTargetPos.markPrice;
         const computedPnl =
           typeof overrides?.realisedPnl === 'number' && Number.isFinite(overrides.realisedPnl)
             ? +overrides.realisedPnl.toFixed(2)
-            : +((targetPos.side === 'SHORT' ? targetPos.entryPrice - exitPx : exitPx - targetPos.entryPrice) * Math.abs(Number(targetPos.size || 0))).toFixed(2);
-        const pctReturn = targetPos.margin > 0 ? +((computedPnl / targetPos.margin) * 100).toFixed(2) : targetPos.unrealisedPnlPercent;
+            : +(
+                (matchedTargetPos.side === 'SHORT'
+                  ? matchedTargetPos.entryPrice - exitPx
+                  : exitPx - matchedTargetPos.entryPrice) *
+                Math.abs(Number(matchedTargetPos.size || 0))
+              ).toFixed(2);
+        const pctReturn =
+          matchedTargetPos.margin > 0
+            ? +((computedPnl / matchedTargetPos.margin) * 100).toFixed(2)
+            : matchedTargetPos.unrealisedPnlPercent;
 
         const closedTradeEntry: ClosedTrade = {
           id: `th-local-${Date.now()}`,
-          symbol: targetPos.symbol,
-          side: targetPos.side,
-          size: targetPos.size,
-          entryPrice: targetPos.entryPrice,
+          symbol: matchedTargetPos.symbol,
+          side: matchedTargetPos.side,
+          size: matchedTargetPos.size,
+          entryPrice: matchedTargetPos.entryPrice,
           exitPrice: exitPx,
           realisedPnl: computedPnl,
           pnlPercent: pctReturn,
-          openedAt: targetPos.openedAt,
+          openedAt: matchedTargetPos.openedAt,
           closedAt: Date.now(),
           reason: cleanReason,
           mode: 'PAPER',
         };
         const updatedHistory = [closedTradeEntry, ...paperHistory];
         const winsCount = updatedHistory.filter((t) => (t.realisedPnl || 0) >= 0).length;
-        const computedWinRate = updatedHistory.length > 0 ? +((winsCount / updatedHistory.length) * 100).toFixed(1) : 0;
+        const computedWinRate =
+          updatedHistory.length > 0 ? +((winsCount / updatedHistory.length) * 100).toFixed(1) : 0;
 
-        setPaperPositions((prev) => prev.filter((p) => !isTargetPos(p)));
+        const nextPaperPositions = paperPositions.filter((p) => !isTargetPos(p));
+        setPaperPositions(nextPaperPositions);
+        setPositions((prev) => prev.filter((p) => !isTargetPos(p)));
+        try {
+          localStorage.setItem('deltaai_paper_positions', JSON.stringify(nextPaperPositions));
+        } catch {}
         setPaperPortfolio((prev) => {
           const newRealized = +(prev.realisedPnlTotal + computedPnl).toFixed(2);
           const newDaily = +(prev.dailyPnl + computedPnl).toFixed(2);
-          const newMarginUsed = Math.max(0, +(prev.marginUsed - (targetPos.margin || 0)).toFixed(2));
-          const newAvail = +(prev.availableBalance + (targetPos.margin || 0) + computedPnl).toFixed(2);
+          const newMarginUsed = Math.max(
+            0,
+            +(prev.marginUsed - (matchedTargetPos.margin || 0)).toFixed(2)
+          );
+          const newAvail = +(
+            prev.availableBalance +
+            (matchedTargetPos.margin || 0) +
+            computedPnl
+          ).toFixed(2);
           const newEquity = +(newAvail + newMarginUsed).toFixed(2);
           return {
             ...prev,
@@ -5355,13 +6481,37 @@ function AppContent() {
           };
         });
         setPaperHistory(updatedHistory);
+        void persistModeTrade(closedTradeEntry, 'PAPER');
         playTradeFill();
+        recordTradeLifecycleEvent(matchedTargetPos.symbol);
+        emitCloseAuditLog(
+          'POSITION_CLOSED',
+          'PAPER POSITION CLOSED',
+          `Closed ${displaySymbol} (${matchedTargetPos.side} ${matchedTargetPos.size}) @ $${exitPx.toLocaleString()} · PnL ${computedPnl >= 0 ? '+' : ''}$${computedPnl.toFixed(2)}.`
+        );
         addNotification(
           reason ? cleanReason : 'Position Closed',
-          `Paper demo position ${targetPos.symbol} closed @ $${exitPx.toLocaleString()} (PnL: ${computedPnl >= 0 ? '+' : ''}$${computedPnl.toFixed(2)}).`,
+          `Paper demo position ${matchedTargetPos.symbol} closed @ $${exitPx.toLocaleString()} (PnL: ${computedPnl >= 0 ? '+' : ''}$${computedPnl.toFixed(2)}).`,
           computedPnl < 0 ? 'RISK' : 'TRADE'
         );
+      } else {
+        // Still clear any stale matching entry in UI state and log clearly
+        setPaperPositions((prev) => prev.filter((p) => !isTargetPos(p)));
+        setPositions((prev) => prev.filter((p) => !isTargetPos(p)));
+        emitCloseAuditLog(
+          'CLOSE_FAILED',
+          'CLOSE MATCH WARNING',
+          `[PAPER] No local position matched "${rawIdentifier}" (${canonicalSymbol}). Attempting server reconciliation.`
+        );
       }
+    }
+
+    // Immediate optimistic removal for LIVE mode (with snapshot restore if server/exchange rejects)
+    const prevLivePositionsSnapshot = tradingMode === 'LIVE' ? livePositions : [];
+    const prevSharedPositionsSnapshot = tradingMode === 'LIVE' ? positions : [];
+    if (tradingMode === 'LIVE' && matchedTargetPos) {
+      setLivePositions((prev) => prev.filter((p) => !isTargetPos(p)));
+      setPositions((prev) => prev.filter((p) => !isTargetPos(p)));
     }
 
     try {
@@ -5372,7 +6522,11 @@ function AppContent() {
           ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {}),
         },
         body: JSON.stringify({
-          positionId,
+          positionId: dispatchPositionId,
+          symbol: canonicalSymbol || undefined,
+          rawSymbol: matchedTargetPos?.rawSymbol || matchedTargetPos?.product_symbol || undefined,
+          product_id: matchedTargetPos?.product_id ?? undefined,
+          mode: tradingMode,
           reason: cleanReason,
           exitPrice: overrides?.exitPrice,
           realisedPnl: overrides?.realisedPnl,
@@ -5393,6 +6547,11 @@ function AppContent() {
         if (tradingMode === 'LIVE') {
           setLivePositions((prev) => prev.filter((p) => !isTargetPos(p)));
           setPositions((prev) => prev.filter((p) => !isTargetPos(p)));
+          emitCloseAuditLog(
+            'POSITION_CLOSED',
+            'POSITION RECONCILED',
+            `[LIVE] ${displaySymbol} was already closed on exchange. Removed from active list.`
+          );
           addNotification(
             'Position Reconciled',
             data.message || 'Position was already closed on Delta Exchange. Cleared from active view.',
@@ -5400,20 +6559,34 @@ function AppContent() {
           );
         }
       } else if (!res.ok) {
+        const failReason = data.error || data.message || `HTTP ${res.status}`;
         if (tradingMode === 'LIVE') {
-          throw new Error(data.error || `Failed to close live position (status ${res.status})`);
+          throw new Error(failReason);
+        } else {
+          emitCloseAuditLog(
+            'CLOSE_FAILED',
+            'PAPER SERVER SYNC FAILED',
+            `[PAPER] ${displaySymbol} closed locally, but server returned: ${failReason}`
+          );
         }
       } else {
         if (tradingMode === 'LIVE') {
           setLivePositions((prev) => prev.filter((p) => !isTargetPos(p)));
           setPositions((prev) => prev.filter((p) => !isTargetPos(p)));
           playTradeFill();
+          recordTradeLifecycleEvent(matchedTargetPos?.symbol || canonicalSymbol || rawIdentifier);
+          emitCloseAuditLog(
+            'POSITION_CLOSED',
+            'LIVE POSITION CLOSED',
+            `[LIVE] Closed ${displaySymbol} (id: ${dispatchPositionId}). ${data.message || ''}`.trim()
+          );
           addNotification('Position Closed', data.message || 'Position closed successfully', 'TRADE');
         }
       }
       fetchMarketData();
     } catch (err: any) {
-      const errMsg = String(err?.message || '').toLowerCase();
+      const errDetail = String(err?.message || 'Failed to close position on server');
+      const errMsg = errDetail.toLowerCase();
       const isAlreadyClosed =
         errMsg.includes('already closed') ||
         errMsg.includes('no_open_position') ||
@@ -5425,13 +6598,25 @@ function AppContent() {
       if (isAlreadyClosed && tradingMode === 'LIVE') {
         setLivePositions((prev) => prev.filter((p) => !isTargetPos(p)));
         setPositions((prev) => prev.filter((p) => !isTargetPos(p)));
+        emitCloseAuditLog(
+          'POSITION_CLOSED',
+          'POSITION RECONCILED',
+          `[LIVE] ${displaySymbol} was already closed on exchange. Removed from active list.`
+        );
         addNotification(
           'Position Reconciled',
           'Position was already closed on Delta Exchange. Cleared from active view.',
           'INFO'
         );
       } else {
-        addNotification('Close Position Alert', err?.message || 'Failed to close position on server', 'RISK');
+        // Restore LIVE positions if close actually failed so open real-money risk is never hidden
+        if (tradingMode === 'LIVE' && matchedTargetPos) {
+          setLivePositions(prevLivePositionsSnapshot);
+          setPositions(prevSharedPositionsSnapshot);
+        }
+        const logMsg = `[${tradingMode}] Failed to close ${displaySymbol} (id: ${dispatchPositionId}): ${errDetail}`;
+        emitCloseAuditLog('CLOSE_FAILED', 'CLOSE POSITION FAILED', logMsg);
+        addNotification('Close Position Alert', errDetail, 'RISK');
       }
     }
   };
@@ -5520,6 +6705,17 @@ function AppContent() {
     };
   }, [addNotification]);
 
+  const [riskManagerInitialTab, setRiskManagerInitialTab] = useState<'RISK_RULES' | 'LADDER_MANAGEMENT'>('RISK_RULES');
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOpenRiskLadder = () => {
+      setRiskManagerInitialTab('LADDER_MANAGEMENT');
+      setCurrentTab('risk');
+    };
+    window.addEventListener('delta:open-risk-ladder-tab', handleOpenRiskLadder);
+    return () => window.removeEventListener('delta:open-risk-ladder-tab', handleOpenRiskLadder);
+  }, []);
+
   // Dynamic Ratchet Partial Scaling (Stage 1: Scale 25% lots)
   const handleScalePosition = useCallback((posId: string, scalePct: number) => {
     if (tradingMode === 'PAPER') {
@@ -5587,6 +6783,18 @@ function AppContent() {
       localStorage.setItem('deltaai_auto_command_enabled', 'false');
     } catch {}
 
+    const activePool = tradingMode === 'LIVE' ? livePositions : paperPositions;
+    const tracker = closingPositionTrackerRef.current;
+    const now = Date.now();
+    for (const p of activePool) {
+      tracker.set(p.id, now);
+      if (p.symbol) tracker.set(p.symbol, now);
+      if (p.rawSymbol) tracker.set(p.rawSymbol, now);
+      if (p.product_symbol) tracker.set(p.product_symbol, now);
+      const closeKey = resolvePositionCloseKey(p);
+      if (closeKey) tracker.set(closeKey, now);
+    }
+
     try {
       const res = await fetch('/api/delta/emergency-close', {
         method: 'POST',
@@ -5599,6 +6807,9 @@ function AppContent() {
       const data = await res.json().catch(() => ({}));
       if (tradingMode === 'PAPER') {
         setPaperPositions([]);
+        try {
+          localStorage.setItem('deltaai_paper_positions', JSON.stringify([]));
+        } catch {}
       } else {
         setLivePositions([]);
       }
@@ -5610,6 +6821,48 @@ function AppContent() {
       addNotification('Emergency Kill Notice', err?.message || 'Emergency close executed', 'RISK');
     }
     setIsKillModalOpen(false);
+  };
+
+  // Flatten All Positions without triggering emergency kill / locking / disarming auto-pilot
+  const flattenAllPositions = async () => {
+    playTradeFill();
+    const activePool = tradingMode === 'LIVE' ? livePositions : paperPositions;
+    const tracker = closingPositionTrackerRef.current;
+    const now = Date.now();
+    for (const p of activePool) {
+      tracker.set(p.id, now);
+      if (p.symbol) tracker.set(p.symbol, now);
+      if (p.rawSymbol) tracker.set(p.rawSymbol, now);
+      if (p.product_symbol) tracker.set(p.product_symbol, now);
+      const closeKey = resolvePositionCloseKey(p);
+      if (closeKey) tracker.set(closeKey, now);
+    }
+
+    try {
+      const res = await fetch('/api/delta/emergency-close', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {}),
+        },
+        body: JSON.stringify({ activateKillSwitch: false }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (tradingMode === 'PAPER') {
+        setPaperPositions([]);
+        try {
+          localStorage.setItem('deltaai_paper_positions', JSON.stringify([]));
+        } catch {}
+      } else {
+        setLivePositions([]);
+      }
+      setPositions([]);
+      if (!res.ok) throw new Error(data.error || 'Close all positions failed');
+      addNotification('POSITIONS FLATTENED', data.message || 'All open positions closed successfully.', 'TRADE');
+      fetchMarketData();
+    } catch (err: any) {
+      addNotification('Flatten Positions Notice', err?.message || 'Positions closed', 'TRADE');
+    }
   };
 
   // AI Order Validation helper for Semi-Auto / Fully-Auto
@@ -5631,13 +6884,17 @@ function AppContent() {
     }
   };
 
-  // Apply AI Trade Card directly to Order Form
+  // Apply AI Trade Card directly to Order Form (unified with authoritative directionalBias)
   const handleApplyTradeCard = useCallback(
     (card: AiTradeCardData) => {
-      setSelectedSymbol(card.symbol);
-      setPrefillAiSetup(card);
+      const bias = latestDirectionalBiasRef.current;
+      const unifiedAction: 'BUY_LONG' | 'SELL_SHORT' =
+        bias === 'BEARISH' ? 'SELL_SHORT' : bias === 'BULLISH' ? 'BUY_LONG' : card.action;
+      const syncedCard: AiTradeCardData = { ...card, action: unifiedAction };
+      setSelectedSymbol(syncedCard.symbol);
+      setPrefillAiSetup(syncedCard);
       setCurrentTab('dashboard');
-      addNotification('Setup Applied', `Staged ${card.action} for ${card.symbol} on Execution Pad.`, 'INFO');
+      addNotification('Setup Applied', `Staged ${unifiedAction} for ${syncedCard.symbol} on Execution Pad.`, 'INFO');
     },
     [addNotification]
   );
@@ -5660,15 +6917,28 @@ function AppContent() {
   const handleOpenVolatilityModal = useCallback(() => setIsVolatilityModalOpen(true), []);
   const handleNavigateToAi = useCallback(() => setCurrentTab('ai-centre'), []);
   const handleNavigateToStrategies = useCallback(() => {
-    setActiveStrategySubTab('SNIPER');
-    setEngineTabRequest({ tab: 'SNIPER', nonce: Date.now() });
     setCurrentTab('strategies');
   }, []);
   const handleOpenOptionsLab = useCallback(() => {
-    setActiveStrategySubTab('OPTIONS');
-    setCurrentTab('strategies');
-    setEngineTabRequest({ tab: 'OPTIONS', nonce: Date.now() });
+    setCurrentTab('options-lab');
   }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const titleByTab: Record<string, string> = {
+      dashboard: 'Trading Desk · DeltaAI',
+      terminal: 'Trading Desk · DeltaAI',
+      strategies: 'Sniper Engine · DeltaAI',
+      'options-lab': 'Options Lab · DeltaAI',
+      'ai-centre': 'AI Command · DeltaAI',
+      markets: 'Markets & Risk · DeltaAI',
+      'performance-dashboard': 'Performance Dashboard · DeltaAI',
+      performance: 'Analytics & PnL · DeltaAI',
+      positions: 'Positions & Fills · DeltaAI',
+      risk: 'Risk Settings · DeltaAI',
+    };
+    document.title = titleByTab[currentTab] || 'DeltaAI - Institutional Crypto Trading Platform';
+  }, [currentTab]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -5725,11 +6995,13 @@ function AppContent() {
       }
     ) => {
       if (tradingMode !== 'PAPER') return;
-      const realised = closedTrade.realisedPnl || 0;
+      const taggedClosedTrade = tagTradeWithMode(closedTrade, 'PAPER');
+      const realised = taggedClosedTrade.realisedPnl || 0;
+      void persistModeTrade(taggedClosedTrade, 'PAPER');
 
       if (opts.isFullClose) {
         setPaperPositions((prev) => prev.filter((p) => p.id !== pos.id));
-        setPaperHistory((prev) => [closedTrade, ...prev]);
+        setPaperHistory((prev) => [taggedClosedTrade, ...filterTradesByMode(prev, 'PAPER')]);
         setPaperPortfolio((pf) => {
           const newMargin = Math.max(0, +(pf.marginUsed - (pos.margin || 0)).toFixed(2));
           const newAvail = +(pf.availableBalance + (pos.margin || 0) + realised).toFixed(2);
@@ -5766,7 +7038,7 @@ function AppContent() {
           )
         );
 
-        setPaperHistory((prev) => [closedTrade, ...prev]);
+        setPaperHistory((prev) => [taggedClosedTrade, ...filterTradesByMode(prev, 'PAPER')]);
         setPaperPortfolio((pf) => {
           const newMargin = Math.max(0, +(pf.marginUsed - releasedMargin).toFixed(2));
           const newAvail = +(pf.availableBalance + releasedMargin + realised).toFixed(2);
@@ -5862,6 +7134,7 @@ function AppContent() {
     onRefreshAiAnalysis: refreshAiAnalysis,
     isAiLoading,
     positions,
+    trailingStopOffsetPct,
   });
 
   return (
@@ -5884,17 +7157,35 @@ function AppContent() {
         aiAnalysis={aiAnalysis}
         activeSignalSide={
           sniperEngine.activeTrade?.signal ||
-          (sniperEngine.currentSignal &&
-          !sniperEngine.currentSignal.isStandby &&
-          (sniperEngine.currentSignal.signal === 'LONG' || sniperEngine.currentSignal.signal === 'SHORT')
+          (controlState.sniperStrategyMode === 'EMA_9_21_MOMENTUM_5M'
+            ? (() => {
+                const g1 = resolveUnifiedMicroGate01Direction(sniperEngine.candles5m);
+                return g1.gate01Passed && g1.direction !== 'NEUTRAL' ? g1.direction : undefined;
+              })()
+            : sniperEngine.currentSignal &&
+              (!sniperEngine.currentSignal.isStandby || sniperEngine.currentSignal.allGatesPassed) &&
+              (sniperEngine.currentSignal.signal === 'LONG' ||
+                sniperEngine.currentSignal.signal === 'SHORT')
             ? sniperEngine.currentSignal.signal
             : undefined)
         }
         activeSignalId={
           sniperEngine.activeTrade?.id ||
-          (sniperEngine.currentSignal && !sniperEngine.currentSignal.isStandby
+          (sniperEngine.currentSignal &&
+          (!sniperEngine.currentSignal.isStandby || sniperEngine.currentSignal.allGatesPassed)
             ? sniperEngine.currentSignal.id
             : undefined)
+        }
+        sniperStrategyMode={controlState.sniperStrategyMode}
+        strictMicroCrossDirection={
+          sniperEngine.activeTrade
+            ? sniperEngine.activeTrade.signal === 'SHORT'
+              ? 'SHORT'
+              : 'LONG'
+            : (() => {
+                const g1 = resolveUnifiedMicroGate01Direction(sniperEngine.candles5m);
+                return g1.gate01Passed ? g1.direction : 'NEUTRAL';
+              })()
         }
         onUpdatePositionSL={handleUpdatePositionSL}
         onScalePosition={handleScalePosition}
@@ -5918,30 +7209,33 @@ function AppContent() {
           onUpdatePositionSL={handleUpdatePositionSL}
           sniperRecordTradeRef={sniperRecordTradeRef}
           sniperLifecycleExitRef={sniperLifecycleExitRef}
+          latestDirectionalBiasRef={latestDirectionalBiasRef}
+          pendingAiSetupToast={pendingAiSetupToast}
+          onClearPendingAiSetupToast={clearPendingAiSetupToast}
         />
         {isAuthLoading ? (
-          <div className="min-h-screen bg-[#070A14] flex items-center justify-center text-cyan-400 font-mono text-sm">
+          <div className="min-h-screen bg-[#060B14] flex items-center justify-center text-[#38BDF8] font-mono text-sm">
             <div className="flex items-center gap-2">
-              <div className="w-4 h-4 rounded-full border-2 border-cyan-400 border-t-transparent animate-spin" />
+              <div className="w-4 h-4 rounded-full border-2 border-[#38BDF8] border-t-transparent animate-spin" />
               <span>Authenticating DeltaAI Security Realm...</span>
             </div>
           </div>
         ) : !isAuthorizedAdmin ? (
-          <div className="min-h-screen bg-[#070A14] text-slate-100 flex items-center justify-center p-4 selection:bg-cyan-500 selection:text-black">
-            <div className="max-w-md w-full bg-[#0D1224] border border-cyan-500/40 rounded-2xl p-6 shadow-2xl space-y-6">
+          <div className="min-h-screen bg-[#060B14] text-[#E2E8F0] flex items-center justify-center p-4 selection:bg-[#38BDF8] selection:text-[#082F49]">
+            <div className="max-w-md w-full bg-[#141E30] border border-[#23324B] rounded-md p-6 shadow-none space-y-6">
               <div className="text-center space-y-2">
-                <div className="inline-flex p-3 rounded-2xl bg-cyan-500/10 border border-cyan-400/30 text-cyan-400">
+                <div className="inline-flex p-3 rounded-md bg-[#1B283E] border border-[#23324B] text-[#38BDF8]">
                   <Key className="w-8 h-8" />
                 </div>
-                <h1 className="text-xl font-bold tracking-tight text-white font-mono">DeltaAI Security Gate</h1>
-                <p className="text-xs text-slate-400">
-                  Restricted access cloud deployment. Authorized administrator login required for <span className="text-cyan-300 font-mono">dhanrajk69@gmail.com</span>.
+                <h1 className="text-xl font-bold tracking-tight text-[#E2E8F0] font-display">DeltaAI Security Gate</h1>
+                <p className="text-xs text-[#94A3B8]">
+                  Restricted access cloud deployment. Authorized administrator login required for <span className="text-[#38BDF8] font-mono">dhanrajk69@gmail.com</span>.
                 </p>
               </div>
 
               {authError && (
-                <div className="p-3 rounded-xl bg-rose-950/85 border border-rose-500/60 text-xs text-rose-200 flex items-center gap-2">
-                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+                <div className="p-3 rounded-md bg-[#0E1626] border border-[#23324B] text-xs text-[#F87171] flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-[#F87171]" />
                   <span>{authError}</span>
                 </div>
               )}
@@ -5951,7 +7245,7 @@ function AppContent() {
                 onClick={handleGoogleSignIn}
                 className="w-full btn-delta-lg btn-toggle-active font-mono"
               >
-                <Sparkles className="w-4 h-4 text-cyan-200" />
+                <Sparkles className="w-4 h-4 text-[#38BDF8]" />
                 <span>Sign in with Google (dhanrajk69@gmail.com)</span>
               </button>
 
@@ -5960,25 +7254,58 @@ function AppContent() {
                 onClick={handleAdminBypassLogin}
                 className="w-full btn-delta-lg btn-primary font-mono"
               >
-                <ShieldCheck className="w-4 h-4 text-slate-950" />
+                <ShieldCheck className="w-4 h-4" />
                 <span>Quick Admin Sign-In (dhanrajk69@gmail.com)</span>
               </button>
 
-              <div className="text-center text-[10px] text-slate-500 font-mono">
+              <div className="text-center text-[10px] text-[#94A3B8] font-mono">
                 Protected by Firebase Auth & Google Cloud Zero-Trust Access Policy
               </div>
             </div>
           </div>
         ) : (
           <div
-            className={`min-h-screen w-full max-w-full bg-[#060B14] text-slate-100 flex flex-col font-sans relative ${
+            className={`min-h-screen w-full max-w-full overflow-x-hidden bg-[#0A101D] text-[#E2E8F0] flex flex-col lg:flex-row font-sans relative pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] lg:pt-0 lg:pb-0 ${
               currentTab === 'dashboard' || currentTab === 'terminal'
-                ? 'lg:h-screen lg:overflow-hidden overflow-visible'
-                : 'overflow-visible'
+                ? 'lg:h-screen lg:overflow-hidden'
+                : ''
             }`}
           >
-        {/* Top Header */}
-      <Header
+            {/* Full-Height Left Navigation Sidebar */}
+            <DashdarkXSidebar
+              currentTab={currentTab}
+              onSelectTab={setCurrentTab}
+              isSettingsOpen={isSettingsOpen}
+              onOpenOptionsLab={handleOpenOptionsLab}
+              positionsCount={positions.length}
+              isCollapsed={isSidebarCollapsed}
+              onToggleCollapse={handleToggleSidebarCollapse}
+              isOpenMobile={isSidebarOpen}
+              onCloseMobile={() => setIsSidebarOpen(false)}
+              onOpenSettings={handleOpenSettings}
+              onOpenKillSwitch={handleOpenKillModal}
+              soundMuted={effectiveMuted}
+              onToggleSound={handleToggleGeneralSound}
+              wsStatus={wsStatus}
+              wsLatency={wsLatency}
+              apiCredentials={apiCredentials}
+              isLiveApiAuthenticated={isLiveApiAuthenticated}
+              serverLiveGateEnabled={serverLiveGateEnabled}
+              currency={currency}
+              onChangeCurrency={setCurrency}
+              tradingMode={tradingMode}
+              setTradingMode={handleSetTradingMode}
+              isServerLiveUnlocked={Boolean(serverLiveGateEnabled && liveTradingReady)}
+              serverIp={serverOutboundIps.serverIpv4}
+              onOpenWsModal={handleOpenWsModal}
+              unreadNotifications={unreadNotificationsCount}
+              onOpenNotifications={handleOpenNotifications}
+            />
+
+            {/* Right Workspace Column: Header + Live Pulse + Conviction Strip + Main Viewport */}
+            <div className="flex-1 min-w-0 max-w-full flex flex-col min-h-0 overflow-hidden">
+              {/* Top Header */}
+              <Header
         currentTab={currentTab}
         setCurrentTab={setCurrentTab}
         onToggleSidebar={handleToggleMobileSidebar}
@@ -5988,6 +7315,7 @@ function AppContent() {
         setTradingMode={handleSetTradingMode}
         unreadNotifications={unreadNotificationsCount}
         openNotifications={handleOpenNotifications}
+        upcomingHighImpactEvent={upcomingHighImpactEvent}
         openSettings={handleOpenSettings}
         openKillSwitchModal={handleOpenKillModal}
         soundMuted={effectiveMuted}
@@ -6018,7 +7346,7 @@ function AppContent() {
         isServerLiveUnlocked={Boolean(serverLiveGateEnabled && liveTradingReady)}
         portfolio={portfolio}
         positions={positions}
-        onRefreshWallet={() => syncLiveAccountWallet(apiCredentials, { notify: true })}
+        onRefreshWallet={() => syncLiveAccountWallet(apiCredentials, { notify: true, forceRefresh: true })}
         onTopUpPaperWallet={(amountUsd, mode = 'ADD') => {
           setPaperPortfolio((prev) => {
             const nextAvail =
@@ -6042,40 +7370,59 @@ function AppContent() {
             'INFO'
           );
         }}
+        onOpenCopilot={() => setIsCopilotOpen((prev) => !prev)}
+        isCopilotOpen={isCopilotOpen}
+        isLivePulseOpen={isLivePulseOpen}
+        onToggleLivePulse={() => setIsLivePulseOpen((prev) => !prev)}
       />
 
-      {/* Live Market Conduit Stream Ticker */}
-      <FlashLiveStream
-        markets={markets}
-        positions={positions}
-        portfolio={portfolio}
-        tradingMode={tradingMode}
-        selectedSymbol={selectedSymbol}
-        currencyPrefix={currencyPrefix}
-        exchangeRate={exchangeRate}
-        newsRadarData={newsRadarData}
-        wsLatency={wsLatency}
-        lastTickTimestamp={lastTickTimestamp}
-        onSelectBulletin={handleSelectBulletin}
-        onOpenNewsRadar={handleOpenNewsRadarModal}
-        soundAlertsEnabled={!effectiveMuted}
-        onToggleSound={handleToggleGeneralSound}
-        sniperEngine={sniperEngine}
-      />
+      {/* Collapsible / Dismissible LIVE PULSE Ticker Drawer */}
+      {isLivePulseOpen && currentTab !== 'markets' && (
+        <div className="relative w-full min-w-0 max-w-full border-b border-[#23324B] bg-[#060B14] flex items-center">
+          <div className="flex-1 min-w-0">
+            <FlashLiveStream
+              markets={markets}
+              positions={positions}
+              portfolio={portfolio}
+              tradingMode={tradingMode}
+              selectedSymbol={selectedSymbol}
+              currencyPrefix={currencyPrefix}
+              exchangeRate={exchangeRate}
+              newsRadarData={newsRadarData}
+              wsLatency={wsLatency}
+              lastTickTimestamp={lastTickTimestamp}
+              onSelectBulletin={handleSelectBulletin}
+              onOpenNewsRadar={handleOpenNewsRadarModal}
+              soundAlertsEnabled={!effectiveMuted}
+              onToggleSound={handleToggleGeneralSound}
+              sniperEngine={sniperEngine}
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => setIsLivePulseOpen(false)}
+            aria-label="Dismiss Live Pulse Ticker"
+            title="Dismiss Live Pulse Ticker"
+            className="shrink-0 h-8 px-2.5 text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#141E30] transition cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Prominent Kill Switch & 24h Circuit Breaker Active Warning Banner */}
       {isKillSwitchOrCircuitActive && (
-        <div className="w-full min-w-0 max-w-full bg-gradient-to-r from-rose-950/95 via-red-950/90 to-rose-950/95 border-b-2 border-rose-500/80 px-3 sm:px-4 py-2 text-xs text-rose-200 shadow-lg shadow-rose-950/50 flex flex-wrap items-center justify-between gap-2.5 z-40 animate-in fade-in duration-200">
+        <div className="w-full min-w-0 max-w-full bg-[#0E1626] border-b border-[#23324B] px-3 sm:px-4 py-2 text-xs text-[#F87171] flex flex-wrap items-center justify-between gap-2.5 z-40 animate-in fade-in duration-200">
           <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
-            <span className="flex items-center justify-center p-1 rounded-md bg-rose-600/30 text-rose-400 border border-rose-500/50 animate-pulse">
-              <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
+            <span className="flex items-center justify-center p-1 rounded-md bg-[#060B14] text-[#F87171] border border-[#23324B]">
+              <ShieldAlert className="w-4 h-4 text-[#F87171] shrink-0" />
             </span>
             <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2.5 font-mono-numbers">
-              <span className="font-extrabold uppercase tracking-wider text-rose-100 flex items-center gap-1.5">
-                <span className="inline-block w-2 h-2 rounded-full bg-rose-500 animate-ping" />
+              <span className="font-extrabold uppercase tracking-wider text-[#F87171] flex items-center gap-1.5">
+                <span className="inline-block w-2 h-2 rounded-full bg-[#F87171]" />
                 KILL SWITCH &amp; 24H CIRCUIT BREAKER ACTIVE
               </span>
-              <span className="text-rose-200/90 text-[11px]">
+              <span className="text-[#F87171]/90 text-[11px]">
                 {globalCircuitBreakerReason ||
                   (controlState.threeSlLocked || controlState.consecutiveSlCount >= 3
                     ? '3 Consecutive Stop-Loss Hits (3-SL Session Lock)'
@@ -6083,8 +7430,8 @@ function AppContent() {
               </span>
             </div>
             {/* Countdown Badge */}
-            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-black/40 border border-amber-500/40 text-[11px] font-mono-numbers text-amber-300">
-              <Clock className="w-3 h-3 text-amber-400 shrink-0" />
+            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#1B283E] border border-[#23324B] text-[11px] font-mono-numbers text-[#F59E0B]">
+              <Clock className="w-3 h-3 text-[#F59E0B] shrink-0" />
               <span>{normalisationCountdownLabel}</span>
             </div>
           </div>
@@ -6093,16 +7440,16 @@ function AppContent() {
             <button
               type="button"
               onClick={deactivateAndResetKillSwitch}
-              className="px-2.5 py-1 rounded bg-amber-900/60 hover:bg-amber-800 text-amber-200 hover:text-white border border-amber-500/60 text-[11px] font-bold uppercase transition-all active:scale-95 cursor-pointer"
+              className="px-2.5 py-1 rounded bg-[#1B283E] hover:bg-[#1B283E] text-[#F59E0B] border border-[#23324B] text-[11px] font-bold uppercase transition-all active:scale-95 cursor-pointer"
             >
               Reset Now
             </button>
             <button
               type="button"
               onClick={deactivateAndResetKillSwitch}
-              className="px-3 py-1.5 rounded-md bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-extrabold text-xs uppercase tracking-wider border border-emerald-400 shadow-md shadow-emerald-950/50 flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer"
+              className="px-3 py-1.5 rounded-md bg-[#10B981] hover:bg-[#34D399] text-[#022C22] font-extrabold text-xs uppercase tracking-wider border-0 shadow-none flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer"
             >
-              <Unlock className="w-3.5 h-3.5 text-emerald-100 shrink-0" />
+              <Unlock className="w-3.5 h-3.5 text-[#022C22] shrink-0" />
               <span>Deactivate &amp; Reset Kill Switch</span>
             </button>
           </div>
@@ -6121,11 +7468,11 @@ function AppContent() {
 
         if (!hasSavedApiKeys && !isApiAuthenticated && isLiveUnverified) {
           return (
-            <div className="w-full min-w-0 max-w-full bg-amber-950/80 border-b border-amber-500/40 px-3 sm:px-4 py-1.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="w-full min-w-0 max-w-full bg-[#0E1626] border-b border-[#23324B] px-3 sm:px-4 py-1.5 text-xs text-[#F59E0B] flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0 max-w-full flex items-center gap-2 mx-auto font-mono-numbers flex-wrap justify-center">
-                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
                 <span className="badge-delta badge-delta-paper">API KEY REQUIRED</span>
-                <span className="text-amber-200/90 break-words">
+                <span className="text-[#F59E0B] break-words">
                   Connect your Delta Exchange API Key &amp; Secret in Settings.
                 </span>
                 <button
@@ -6158,6 +7505,18 @@ function AppContent() {
             return null;
           }
 
+          // Suppress red HTTP_429_RATE_LIMITED banner unless cached wallet data is older than 2 minutes
+          const isRateLimitBanner =
+            activeDiag.code === 'HTTP_429_RATE_LIMITED' ||
+            /HTTP_429_RATE_LIMITED/i.test(rawErrCode);
+          if (
+            isRateLimitBanner &&
+            walletLastUpdated &&
+            Date.now() - walletLastUpdated <= 120_000
+          ) {
+            return null;
+          }
+
           const formattedDiag = formatDiagnosticBadgeAndMessage(activeDiag.code, activeDiag.message);
           const resolvedIpv4 =
             activeDiag.serverIpv4 ||
@@ -6165,7 +7524,7 @@ function AppContent() {
               ? activeDiag.clientIp
               : '') ||
             serverOutboundIps.serverIpv4 ||
-            '34.47.205.98';
+            '35.207.255.56';
           const resolvedIpv6 =
             activeDiag.serverIpv6 ||
             (activeDiag.clientIp && activeDiag.clientIp.includes(':')
@@ -6179,36 +7538,36 @@ function AppContent() {
             : formattedDiag.message;
 
           return (
-            <div className={`w-full min-w-0 max-w-full ${isPreviewSandbox ? 'bg-amber-950/80 border-b border-amber-500/40 text-amber-200' : 'bg-rose-950/80 border-b border-rose-500/40 text-rose-200'} px-3 sm:px-4 py-1.5 text-xs flex flex-wrap items-center justify-between gap-2`}>
+            <div className={`w-full min-w-0 max-w-full ${isPreviewSandbox ? 'bg-[#0E1626] border-b border-[#23324B] text-[#F59E0B]' : 'bg-[#0E1626] border-b border-[#23324B] text-[#F87171]'} px-3 sm:px-4 py-1.5 text-xs flex flex-wrap items-center justify-between gap-2`}>
               <div className="min-w-0 max-w-full flex items-center gap-2 mx-auto font-mono-numbers flex-wrap justify-center">
-                <span className={`badge-delta ${isPreviewSandbox ? 'bg-amber-900/80 text-amber-300' : 'badge-delta-danger'}`}>
-                  <ShieldAlert className={`w-3 h-3 ${isPreviewSandbox ? 'text-amber-300' : 'text-rose-300'}`} />
+                <span className={`badge-delta ${isPreviewSandbox ? 'bg-[#1B283E] text-[#F59E0B] border-[#23324B]' : 'badge-delta-danger'}`}>
+                  <ShieldAlert className={`w-3 h-3 ${isPreviewSandbox ? 'text-[#F59E0B]' : 'text-[#F87171]'}`} />
                   {isPreviewSandbox ? 'PREVIEW SANDBOX' : `LIVE ACTIVE · ${rawErrCode}`}
                 </span>
-                <span className={`badge-delta ${isPreviewSandbox ? 'bg-amber-900/60 text-amber-200' : 'badge-delta-danger'}`}>
+                <span className={`badge-delta ${isPreviewSandbox ? 'bg-[#1B283E] text-[#F59E0B] border-[#23324B]' : 'badge-delta-danger'}`}>
                   {formattedDiag.label}
                 </span>
-                <span className={`${isPreviewSandbox ? 'text-amber-200/95' : 'text-rose-200/95'} break-words min-w-0`}>{conciseBannerMessage}</span>
+                <span className={`${isPreviewSandbox ? 'text-[#F59E0B]' : 'text-[#F87171]'} break-words min-w-0`}>{conciseBannerMessage}</span>
 
                   {isIpWhitelistError && (
                     <div className="inline-flex items-center gap-1.5 flex-wrap">
                       {resolvedIpv4 && (
                         <span
                           onClick={() => handleCopyServerIp(resolvedIpv4, 'IPV4')}
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-950/90 hover:bg-rose-900 border border-rose-500/50 text-[10.5px] text-rose-100 cursor-pointer transition select-all"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#060B14] border border-[#23324B] text-[10.5px] text-[#E2E8F0] cursor-pointer select-all"
                           title="Click to copy IPv4 address"
                         >
-                          <span className="text-rose-300/90 font-semibold">IPv4:</span>
-                          <code className="font-bold text-white select-all">{resolvedIpv4}</code>
+                          <span className="text-[#94A3B8] font-semibold">IPv4:</span>
+                          <code className="font-bold text-[#E2E8F0] select-all">{resolvedIpv4}</code>
                         </span>
                       )}
                       <span
                         onClick={() => handleCopyServerIp(resolvedIpv6, 'IPV6')}
-                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-950/90 hover:bg-rose-900 border border-rose-500/50 text-[10.5px] text-rose-100 cursor-pointer transition select-all"
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#060B14] border border-[#23324B] text-[10.5px] text-[#E2E8F0] cursor-pointer select-all"
                         title="Click to copy IPv6 address"
                       >
-                        <span className="text-rose-300/90 font-semibold">IPv6:</span>
-                        <code className="font-bold text-white select-all">{resolvedIpv6}</code>
+                        <span className="text-[#94A3B8] font-semibold">IPv6:</span>
+                        <code className="font-bold text-[#E2E8F0] select-all">{resolvedIpv6}</code>
                       </span>
 
                       {resolvedIpv4 && (
@@ -6220,12 +7579,12 @@ function AppContent() {
                         >
                           {copiedIpType === 'IPV4' ? (
                             <>
-                              <Check className="w-3 h-3 text-emerald-300" />
-                              <span className="text-emerald-200">Copied IPv4</span>
+                              <Check className="w-3 h-3 text-[#10B981]" />
+                              <span className="text-[#10B981]">Copied IPv4</span>
                             </>
                           ) : (
                             <>
-                              <Copy className="w-3 h-3 text-rose-300" />
+                              <Copy className="w-3 h-3 text-[#F87171]" />
                               <span>Copy IPv4</span>
                             </>
                           )}
@@ -6240,12 +7599,12 @@ function AppContent() {
                       >
                         {copiedIpType === 'IPV6' ? (
                           <>
-                            <Check className="w-3 h-3 text-emerald-300" />
-                            <span className="text-emerald-200">Copied IPv6</span>
+                            <Check className="w-3 h-3 text-[#10B981]" />
+                            <span className="text-[#10B981]">Copied IPv6</span>
                           </>
                         ) : (
                           <>
-                            <Copy className="w-3 h-3 text-rose-300" />
+                            <Copy className="w-3 h-3 text-[#F87171]" />
                             <span>Copy IPv6</span>
                           </>
                         )}
@@ -6254,7 +7613,7 @@ function AppContent() {
                   )}
 
                   <button
-                    onClick={() => syncLiveAccountWallet(apiCredentials, { notify: true })}
+                    onClick={() => syncLiveAccountWallet(apiCredentials, { notify: true, forceRefresh: true })}
                     className="btn-delta-sm btn-danger"
                   >
                     <RefreshCw className="w-3 h-3" />
@@ -6272,62 +7631,25 @@ function AppContent() {
             );
           }
 
-          return (
-            <div className="w-full min-w-0 max-w-full bg-emerald-950/65 border-b border-emerald-500/30 px-3 sm:px-4 py-1.5 text-xs text-emerald-300 flex items-center justify-between">
-              <div className="min-w-0 max-w-full flex items-center gap-2 mx-auto font-mono-numbers flex-wrap justify-center text-center sm:text-left">
-                <span className="badge-delta badge-delta-live">
-                  <Flame className="w-3 h-3 text-emerald-300" />
-                  LIVE ACTIVE
-                </span>
-                <span className="break-words min-w-0">
-                  API Keys Authenticated · Equity: {currencyPrefix}
-                  {(portfolio.totalEquity * exchangeRate).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} · Avail Margin: {currencyPrefix}
-                  {((portfolio.availableMargin ?? portfolio.availableBalance) * exchangeRate).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} · Orders routed to Delta Exchange India.
-                </span>
-              </div>
-            </div>
-          );
+          // Live auth & wallet equity are already cleanly shown inside the single top Header bar
+          return null;
       })()}
 
-      {/* DeltaAI Workspace Layout: Sidebar + Main Content Viewport */}
-      <div className="flex-1 min-h-0 flex w-full max-w-full overflow-x-hidden">
-        <DashdarkXSidebar
-          currentTab={currentTab}
-          onSelectTab={setCurrentTab}
-          activeStrategySubTab={activeStrategySubTab}
-          isSettingsOpen={isSettingsOpen}
-          onOpenOptionsLab={handleOpenOptionsLab}
-          positionsCount={positions.length}
-          isCollapsed={isSidebarCollapsed}
-          onToggleCollapse={handleToggleSidebarCollapse}
-          isOpenMobile={isSidebarOpen}
-          onCloseMobile={() => setIsSidebarOpen(false)}
-          onOpenSettings={handleOpenSettings}
-          onOpenKillSwitch={handleOpenKillModal}
-          soundMuted={effectiveMuted}
-          onToggleSound={handleToggleGeneralSound}
-          wsStatus={wsStatus}
-          wsLatency={wsLatency}
-          apiCredentials={apiCredentials}
-          isLiveApiAuthenticated={isLiveApiAuthenticated}
-          serverLiveGateEnabled={serverLiveGateEnabled}
-          currency={currency}
-          onChangeCurrency={setCurrency}
-          tradingMode={tradingMode}
-          setTradingMode={handleSetTradingMode}
-          isServerLiveUnlocked={Boolean(serverLiveGateEnabled && liveTradingReady)}
-          serverIp={serverOutboundIps.serverIpv4}
-          onOpenWsModal={handleOpenWsModal}
-          unreadNotifications={unreadNotificationsCount}
-          onOpenNotifications={handleOpenNotifications}
-        />
+      {/* Conviction Telemetry Strip (Consistent across Trading Desk & Inside Pages) */}
+      <ConvictionTelemetryStrip
+        sniperEngine={sniperEngine}
+        liveMarkPrice={getMarketTicker(markets, selectedSymbol).markPrice}
+        newsRadarData={newsRadarData}
+        onOpenNewsRadarModal={handleOpenNewsRadarModal}
+      />
 
-        {/* Main Content Viewport - Zero-Scroll 3-Zone Pro-Desk Grid on Desktop when on Dashboard/Terminal */}
+      {/* Main Content Viewport - Zero-Scroll 3-Zone Pro-Desk Grid on Desktop when on Dashboard/Terminal */}
+      <div className="flex-1 min-h-0 flex w-full min-w-0 max-w-full overflow-x-hidden">
         <main
-          className={`flex-1 min-w-0 max-w-full 2xl:max-w-[1920px] w-full overflow-x-hidden p-2 sm:p-2.5 lg:p-2.5 pb-24 md:pb-2.5 ${
+          className={`flex-1 min-w-0 max-w-full w-full overflow-x-hidden pb-[calc(76px+env(safe-area-inset-bottom))] ${
             currentTab === 'dashboard' || currentTab === 'terminal'
-              ? 'lg:h-full lg:min-h-0 lg:overflow-hidden overflow-y-auto flex flex-col'
-              : 'overflow-y-auto'
+              ? 'p-2 sm:p-2.5 lg:p-2.5 lg:pb-2.5 lg:h-full lg:min-h-0 lg:overflow-hidden overflow-y-auto flex flex-col'
+              : 'px-3 py-4 sm:px-5 sm:py-5 lg:px-6 lg:py-6 lg:pb-8 overflow-y-auto'
           }`}
         >
           {(currentTab === 'dashboard' || currentTab === 'terminal') && (
@@ -6407,6 +7729,7 @@ function AppContent() {
                       );
                     }
                   }}
+                  onSendNotification={addNotification}
                   onTestVolatilityBreachAlert={() => {
                     const currentStdDevPct = Math.max(
                       volatilityBreachThreshold + 0.15,
@@ -6454,7 +7777,7 @@ function AppContent() {
                 onExecuteOrder={handleExecuteOrder}
                 onClosePosition={handleClosePosition}
                 onAutoHedge={handleAutoHedge}
-                onCloseAllPositions={handleOpenKillModal}
+                onCloseAllPositions={flattenAllPositions}
                 prefillAiSetup={prefillAiSetup}
                 onClearPrefill={handleClearPrefill}
                 aiAnalysis={aiAnalysis}
@@ -6464,6 +7787,7 @@ function AppContent() {
                 onPlaySound={playTradeFill}
                 globalLeverage={clampLeverage(globalLeverage)}
                 marginMode={marginMode}
+                onOpenBacktest={() => setCurrentTab('performance')}
               />
             </>
           )}
@@ -6481,9 +7805,29 @@ function AppContent() {
             wsStatus={wsStatus}
             wsLatency={wsLatency}
             openWsModal={handleOpenWsModal}
+            livePulseNode={
+              <FlashLiveStream
+                markets={markets}
+                positions={positions}
+                portfolio={portfolio}
+                tradingMode={tradingMode}
+                selectedSymbol={selectedSymbol}
+                currencyPrefix={currencyPrefix}
+                exchangeRate={exchangeRate}
+                newsRadarData={newsRadarData}
+                wsLatency={wsLatency}
+                lastTickTimestamp={lastTickTimestamp}
+                onSelectBulletin={handleSelectBulletin}
+                onOpenNewsRadar={handleOpenNewsRadarModal}
+                soundAlertsEnabled={!effectiveMuted}
+                onToggleSound={handleToggleGeneralSound}
+                sniperEngine={sniperEngine}
+              />
+            }
           />
         )}
 
+        {/* Dedicated Perpetuals Sniper Engine Page */}
         <div className={currentTab === 'strategies' ? 'block w-full min-w-0' : 'hidden'}>
           <StrategyEngine
             markets={markets}
@@ -6499,15 +7843,37 @@ function AppContent() {
             isAiLoading={isAiLoading}
             onRefreshAiAnalysis={refreshAiAnalysis}
             onNavigateToAi={handleNavigateToAi}
+            onNavigateToOptionsLab={handleOpenOptionsLab}
             isLiveApiAuthenticated={isLiveApiAuthenticated}
             onOpenSettings={handleOpenSettings}
             selectedSymbol={selectedSymbol}
             onSelectSymbol={setSelectedSymbol}
             onPlaySound={playTradeFill}
-            engineTabRequest={engineTabRequest}
-            onActiveTabChange={setActiveStrategySubTab}
             isExchangeHydrated={isExchangeHydrated}
             appBootTimestamp={appBootTimestampRef.current}
+          />
+        </div>
+
+        {/* Dedicated Standalone Options Lab Page */}
+        <div className={currentTab === 'options-lab' ? 'block w-full min-w-0' : 'hidden'}>
+          <OptionsStrategyEngine
+            markets={markets}
+            tradingMode={tradingMode}
+            selectedSymbol={selectedSymbol}
+            onSelectSymbol={setSelectedSymbol}
+            onSendNotification={addNotification}
+            onPlaySound={playTradeFill}
+            currencyPrefix={currencyPrefix}
+            exchangeRate={exchangeRate}
+            aiAnalysis={aiAnalysis}
+            onRefreshAiAnalysis={refreshAiAnalysis}
+            isAiLoading={isAiLoading}
+            isLiveApiAuthenticated={isLiveApiAuthenticated}
+            onOpenSettings={handleOpenSettings}
+            sniperSignal={sniperEngine.currentSignal}
+            isExchangeHydrated={isExchangeHydrated}
+            appBootTimestamp={appBootTimestampRef.current}
+            showPageHeader
           />
         </div>
 
@@ -6522,10 +7888,13 @@ function AppContent() {
             markets={markets}
             onApplyTradeCard={handleApplyTradeCard}
             onSyncToIntelligence={(tradeCard) => {
+              const bias = latestDirectionalBiasRef.current;
+              const unifiedAction: 'BUY_LONG' | 'SELL_SHORT' =
+                bias === 'BEARISH' ? 'SELL_SHORT' : bias === 'BULLISH' ? 'BUY_LONG' : tradeCard.action;
               setSelectedSymbol(tradeCard.symbol);
               addNotification(
                 'Trading Intelligence Synchronized',
-                `Institutional Command Signal for ${tradeCard.action} on ${tradeCard.symbol} linked into Trading Intelligence Engine. Targets T1-T4 primed.`,
+                `Institutional Command Signal for ${unifiedAction} on ${tradeCard.symbol} linked into Trading Intelligence Engine. Targets T1-T4 primed.`,
                 'AI'
               );
               setCurrentTab('strategies');
@@ -6539,27 +7908,13 @@ function AppContent() {
             lastTickTimestamp={lastTickTimestamp}
             lastCandleTimestamp={lastCandleTimestamp}
             sniperEngine={sniperEngine}
-          />
-        )}
-
-        {currentTab === 'performance-dashboard' && (
-          <PerformanceDashboard
-            history={history}
-            portfolio={portfolio}
-            positions={positions}
             tradingMode={tradingMode}
-            currencyPrefix={currencyPrefix}
-            exchangeRate={exchangeRate}
-            markets={markets}
-            onRefresh={() => {
-              fetchMarketData();
-              void syncLiveAccountWallet(apiCredentials, { notify: false });
-            }}
-            onNavigateToDesk={() => setCurrentTab('dashboard')}
+            isLiveApiAuthenticated={isLiveApiAuthenticated}
+            activeSymbolGap={activeSymbolGap}
           />
         )}
 
-        {currentTab === 'performance' && (
+        {(currentTab === 'performance' || currentTab === 'performance-dashboard') && (
           <PerformanceAnalytics
             portfolio={portfolio}
             history={history}
@@ -6570,6 +7925,8 @@ function AppContent() {
             markets={markets}
             selectedSymbol={selectedSymbol}
             isLiveApiAuthenticated={isLiveApiAuthenticated}
+            defaultSection={currentTab === 'performance-dashboard' ? 'EXECUTIVE' : 'ANALYTICS'}
+            onNavigateToDesk={() => setCurrentTab('dashboard')}
             spotSignalSide={
               sniperEngine.currentSignal?.signal === 'SHORT'
                 ? 'SHORT'
@@ -6623,6 +7980,7 @@ function AppContent() {
 
         {currentTab === 'risk' && (
           <RiskManager
+            initialTab={riskManagerInitialTab}
             portfolio={portfolio}
             positions={positions}
             riskSettings={riskSettings}
@@ -6644,15 +8002,34 @@ function AppContent() {
                 const el = document.getElementById('ai-signal-validator');
                 if (el) {
                   el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                  el.classList.add('ring-2', 'ring-emerald-400', 'animate-pulse');
+                  el.classList.add('ring-2', 'ring-[#38BDF8]');
                   const t2 = setTimeout(() => {
                     uiTimersRef.current.delete(t2);
-                    el.classList.remove('ring-2', 'ring-emerald-400', 'animate-pulse');
+                    el.classList.remove('ring-2', 'ring-[#38BDF8]');
                   }, 3000);
                   uiTimersRef.current.add(t2);
                 }
               }, 150);
               uiTimersRef.current.add(t1);
+            }}
+          />
+        )}
+
+        {currentTab === 'intelligence' && (
+          <ReliabilityMonitoringHub
+            defaultSection="intelligence"
+            closedTrades={history}
+            positions={positions}
+            portfolio={portfolio}
+            consecutiveLosses={controlState.consecutiveSlCount}
+            startingEquityUsd={portfolio.totalEquity || 1000}
+            tradingMode={tradingMode}
+            markets={markets}
+            defaultSymbol={selectedSymbol || 'BTCUSDT'}
+            activeStrategyConfig={{
+              sniperStrategyMode: controlState.sniperStrategyMode,
+              autoRegimeEnabled: controlState.autoRegimeEnabled,
+              strategyTargets: controlState.strategyTargets,
             }}
           />
         )}
@@ -6670,14 +8047,15 @@ function AppContent() {
         )}
       </main>
       </div>
+            </div>
 
       {/* Emergency Kill Switch Confirmation Modal */}
       {isKillModalOpen && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="panel-delta w-full max-w-md border-rose-500/60 overflow-hidden shadow-2xl">
-            <div className="panel-delta-header border-rose-500/30">
-              <div className="panel-delta-title text-rose-300">
-                <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-[#060B14]/80 p-4">
+          <div className="panel-delta w-full max-w-md border-[#23324B] overflow-hidden shadow-none">
+            <div className="panel-delta-header border-[#23324B]">
+              <div className="panel-delta-title text-[#F87171]">
+                <ShieldAlert className="w-4 h-4 text-[#F87171] shrink-0" />
                 <span>Confirm Kill Switch</span>
               </div>
               <button
@@ -6690,16 +8068,16 @@ function AppContent() {
               </button>
             </div>
 
-            <div className="panel-delta-body space-y-3 text-xs text-slate-300">
+            <div className="panel-delta-body space-y-3 text-xs text-[#E2E8F0]">
               <p>
                 Triggering the emergency Kill Switch will immediately:
               </p>
-              <ul className="list-disc pl-5 space-y-1 font-mono-numbers text-rose-300">
+              <ul className="list-disc pl-5 space-y-1 font-mono-numbers text-[#F87171]">
                 <li>Cancel all active open limit and stop orders</li>
                 <li>Market close all {positions.length} active positions immediately</li>
                 <li>Halt automated strategies and reset exposure to cash</li>
               </ul>
-              <div className="p-2.5 bg-rose-500/10 border border-rose-500/40 rounded-lg text-[11px] text-rose-200">
+              <div className="p-2.5 bg-[#0E1626] border border-[#23324B] rounded-md text-[11px] text-[#F87171]">
                 Unrealised PnL at liquidation: ${portfolio.unrealisedPnlTotal.toFixed(2)}
               </div>
 
@@ -6730,10 +8108,12 @@ function AppContent() {
         onClose={() => setIsSettingsOpen(false)}
         tradingMode={tradingMode}
         setTradingMode={handleSetTradingMode}
-        onSendTestNotification={(title, msg) => addNotification(title, msg, 'INFO')}
+        onSendTestNotification={(title, msg) => addNotification(title, msg, 'INFO', { bypassWhitelist: true })}
         apiCredentials={apiCredentials}
         sessionToken={sessionToken}
         serverLiveGateEnabled={serverLiveGateEnabled}
+        riskSettings={riskSettings}
+        onUpdateRiskSettings={handleUpdateRiskSettings}
         onToggleServerLiveGate={(unlocked, statusData) => {
           setServerLiveGateEnabled(unlocked);
           setLiveTradingReady(Boolean(statusData?.liveTradingReady ?? unlocked));
@@ -6746,7 +8126,7 @@ function AppContent() {
           addNotification(
             unlocked ? 'Live Execution Gate Unlocked' : 'Live Execution Gate Locked',
             unlocked
-              ? 'Server-side Live Execution Gate is now UNLOCKED (ACTIVE). Syncing Delta Exchange India wallet balances & positions via IPv4 (34.47.205.98).'
+              ? 'Server-side Live Execution Gate is now UNLOCKED (ACTIVE). Syncing Delta Exchange India wallet balances & positions via IPv4 (35.207.255.56).'
               : 'Server-side Live Execution Gate is now LOCKED (SAFETY ON). Live orders are blocked.',
             unlocked ? 'INFO' : 'RISK'
           );
@@ -6798,10 +8178,22 @@ function AppContent() {
         isOpen={isNotificationsOpen}
         onClose={() => setIsNotificationsOpen(false)}
         notifications={notifications}
+        upcomingHighImpactEvent={upcomingHighImpactEvent}
         onMarkAllAsRead={() => {
           setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+          fetch('/api/notifications/mark-read', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+          }).catch(() => {});
         }}
-        onClearAll={() => setNotifications([])}
+        onClearAll={() => {
+          setNotifications([]);
+          fetch('/api/notifications/clear', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+          }).catch(() => {});
+        }}
         onNavigateToValidator={() => {
           setCurrentTab('strategies');
           const t1 = setTimeout(() => {
@@ -6809,10 +8201,10 @@ function AppContent() {
             const el = document.getElementById('ai-signal-validator');
             if (el) {
               el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-              el.classList.add('ring-2', 'ring-emerald-400', 'animate-pulse');
+              el.classList.add('ring-2', 'ring-[#38BDF8]');
               const t2 = setTimeout(() => {
                 uiTimersRef.current.delete(t2);
-                el.classList.remove('ring-2', 'ring-emerald-400', 'animate-pulse');
+                el.classList.remove('ring-2', 'ring-[#38BDF8]');
               }, 3000);
               uiTimersRef.current.add(t2);
             }
@@ -6870,46 +8262,129 @@ function AppContent() {
       {/* Unified Top-Right Toast Notification Stack (strict 10s auto-dismiss, countdown bar, pause-on-hover) */}
       <ToastStack toasts={activeToasts} onDismiss={dismissToast} />
 
-      {/* Android-Style Fixed Bottom Navigation Bar (< 768px only) — Shared 9-Item Canonical Ordering */}
+      {/* Sticky Mobile & Tablet 5-Tab Bottom Navigation Bar (< 1024px) */}
       <nav
         aria-label="Mobile Primary Navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-50 min-h-[60px] pb-safe bg-[#080B17]/95 backdrop-blur-xl border-t border-slate-800/80 shadow-[0_-8px_28px_rgba(0,0,0,0.65)] flex items-stretch overflow-x-auto no-scrollbar gap-1 px-1.5 py-1"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-50 w-full max-w-full bg-[#0E1626] border-t border-[#23324B] min-h-[56px] pb-[env(safe-area-inset-bottom)]"
       >
-        {DELTA_NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
+        {(() => {
           const activeNavId = resolveActiveNavId({
             currentTab,
             isSettingsOpen,
-            activeStrategySubTab,
           });
-          const active = activeNavId === item.id;
+          const isPnlActive = activeNavId === 'performance';
+
+          const mobileTabs = [
+            {
+              id: 'dashboard' as const,
+              label: 'Desk',
+              icon: LayoutDashboard,
+              active: activeNavId === 'dashboard' && !isSidebarOpen,
+              badgeCount: positions.length > 0 ? positions.length : undefined,
+              onClick: () => {
+                setIsSidebarOpen(false);
+                handleDeltaNavSelect('dashboard');
+              },
+            },
+            {
+              id: 'strategies' as const,
+              label: 'Sniper',
+              icon: Crosshair,
+              active: activeNavId === 'strategies' && !isSidebarOpen,
+              onClick: () => {
+                setIsSidebarOpen(false);
+                handleDeltaNavSelect('strategies');
+              },
+            },
+            {
+              id: 'options-lab' as const,
+              label: 'Options',
+              icon: Sliders,
+              active: activeNavId === 'options-lab' && !isSidebarOpen,
+              onClick: () => {
+                setIsSidebarOpen(false);
+                handleDeltaNavSelect('options-lab');
+              },
+            },
+            {
+              id: 'ai-centre' as const,
+              label: 'AI',
+              icon: Cpu,
+              active: activeNavId === 'ai-centre' && !isSidebarOpen,
+              onClick: () => {
+                setIsSidebarOpen(false);
+                handleDeltaNavSelect('ai-centre');
+              },
+            },
+            {
+              id: 'performance' as const,
+              label: 'PnL',
+              icon: BarChart3,
+              active: isPnlActive && !isSidebarOpen,
+              onClick: () => {
+                setIsSidebarOpen(false);
+                handleDeltaNavSelect('performance');
+              },
+            },
+          ];
+
           return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => handleDeltaNavSelect(item.id)}
-              aria-current={active ? 'page' : undefined}
-              className={`shrink-0 min-w-[78px] flex flex-col items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-[10px] font-semibold transition cursor-pointer active:scale-95 ${
-                active ? 'nav-delta-active' : 'nav-delta-inactive'
-              }`}
-            >
-              <div className="relative flex items-center justify-center">
-                <Icon
-                  className={`w-4 h-4 ${
-                    active ? 'text-cyan-300' : 'text-slate-400'
-                  }`}
-                />
-                {item.id === 'positions' && positions.length > 0 && (
-                  <span className="absolute -top-1.5 -right-2.5 badge-delta badge-delta-live !h-4 !px-1 !text-[9px]">
-                    {positions.length}
-                  </span>
-                )}
-              </div>
-              <span className="whitespace-nowrap">{item.label}</span>
-            </button>
+            <div className="grid grid-cols-5 items-stretch px-1 py-1 gap-0.5 max-w-full">
+              {mobileTabs.map((tab) => {
+                const Icon = tab.icon;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={tab.onClick}
+                    aria-current={tab.active ? 'page' : undefined}
+                    className={`min-h-[52px] flex flex-col items-center justify-center gap-0.5 py-1 px-1 rounded-md text-[10px] font-semibold transition cursor-pointer active:scale-95 min-w-0 ${
+                      tab.active
+                        ? 'text-[#38BDF8] bg-[#1B283E] border border-[#23324B]'
+                        : 'text-[#94A3B8] border border-transparent hover:text-[#E2E8F0]'
+                    }`}
+                  >
+                    <div className="relative flex items-center justify-center">
+                      <Icon className={`w-4 h-4 ${tab.active ? 'text-[#38BDF8]' : 'text-[#94A3B8]'}`} />
+                      {tab.badgeCount !== undefined && (
+                        <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-[#10B981] text-[#022C22] font-mono font-black text-[9px] flex items-center justify-center leading-none">
+                          {tab.badgeCount}
+                        </span>
+                      )}
+                    </div>
+                    <span className="whitespace-nowrap truncate leading-none">{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
           );
-        })}
+        })()}
       </nav>
+
+      {/* Context-Aware DeltaAI Co-Pilot Slide-Over Drawer (Gemini 2.5 Flash — On-Demand Only) */}
+      <DeltaAiCopilotDrawer
+        externalOpen={isCopilotOpen}
+        onExternalOpenChange={setIsCopilotOpen}
+        markets={markets}
+        selectedSymbol={selectedSymbol}
+        tradingMode={tradingMode}
+        portfolio={{
+          equity: portfolio.totalEquity,
+          availableMargin: portfolio.availableBalance,
+          usedMargin: portfolio.marginUsed,
+          unrealizedPnl: portfolio.unrealisedPnlTotal,
+          realizedPnlToday: portfolio.realisedPnlTotal,
+        }}
+        positions={positions}
+        sniperCurrentSignal={sniperEngine.currentSignal}
+        sniperActiveTrade={sniperEngine.activeTrade}
+        controlState={{
+          killSwitchActive: controlState.killSwitchActive,
+          threeSlLocked: controlState.threeSlLocked,
+          sniperStrategyMode: controlState.sniperStrategyMode,
+          autoExecuteEnabled: Boolean(autoPilotByPair[normalizePairKey(selectedSymbol)]),
+        }}
+      />
 
       {/* Offline Mode Indicator */}
       <OfflineIndicator />

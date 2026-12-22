@@ -20,8 +20,8 @@
  * 7. Net PnL on Profit Targets (TP1 - TP4) and True Net R:R.
  */
 
-export const MAKER_FEE_RATE = 0.0002; // 0.02%
-export const TAKER_FEE_RATE = 0.0005; // 0.05%
+export const MAKER_FEE_RATE = 0.0002; // 0.02% (post_only limit entries & TP exits)
+export const TAKER_FEE_RATE = 0.00059; // 0.059% (Delta Exchange India Stop-Loss / market exits)
 export const GST_RATE = 0.18; // 18%
 export const DEFAULT_SLIPPAGE_RATE = 0.0003; // 0.03% (3 bps)
 export const DEFAULT_USD_INR_RATE = 85.0; // Standard INR/USD conversion rate
@@ -100,7 +100,7 @@ export function calculateSniperFriction({
   const decimals = safeEntry < 1 ? 4 : safeEntry < 10 ? 3 : 2;
   const netBreakevenPrice = +rawBe.toFixed(decimals);
 
-  const feePctFormatted = isTaker ? '0.05%' : '0.02%';
+  const feePctFormatted = isTaker ? '0.059%' : '0.02%';
   const slippageBps = Math.round(slippageRate * 10000);
   const telemetryChipText = `Friction Drag: $${totalFrictionUsd.toFixed(2)} (₹${totalFrictionInr.toFixed(2)}) · Roundtrip ${isTaker ? 'Taker' : 'Maker'} (${feePctFormatted}) + 18% GST + ${slippageBps} bps Slip`;
 

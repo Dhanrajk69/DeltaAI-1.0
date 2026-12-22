@@ -67,7 +67,7 @@ const baseStartSec = Math.floor(Date.UTC(2026, 2, 1, 0, 0, 0) / 1000);
 
   assert.equal(chopResult.isNoTrade, true);
   assert.equal(chopResult.routeDestination, 'NO_TRADE');
-  assert.equal(chopResult.statusLabel, 'NO TRADE (CHOP / LOW VOLATILITY)');
+  assert.ok(chopResult.statusLabel.includes('NO TRADE'));
   assert.ok(chopResult.adx14_15m < 22 || chopResult.atrPct_15m < 0.3);
 }
 

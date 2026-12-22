@@ -1,31 +1,43 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <title>DeltaAI - Institutional Crypto Trading Platform</title>
     <meta name="description" content="Personal AI crypto trading terminal for Delta Exchange India featuring futures scalping, options strategies, automated risk controls, and real-time market intelligence." />
     <meta property="og:title" content="DeltaAI - Institutional Crypto Trading Platform" />
     <meta property="og:description" content="Personal AI crypto trading terminal for Delta Exchange India featuring futures scalping, options strategies, automated risk controls, and real-time market intelligence." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="theme-color" content="#080b12" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#080b12" />
+    <meta name="theme-color" content="#0A101D" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0A101D" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="application-name" content="DeltaAI" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="DeltaAI" />
-    <meta name="msapplication-TileColor" content="#080b12" />
+    <meta name="msapplication-TileColor" content="#0A101D" />
     <meta name="format-detection" content="telephone=no" />
-    <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="manifest" href="/api/pwa/manifest.json" />
+    <link rel="apple-touch-icon" href="/api/pwa/icon-192.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+    <link rel="icon" type="image/png" sizes="512x512" href="/pwa-512x512.png" />
     <!-- Google Identity Services (GSI) Script for Google Sign-In -->
     <script src="https://accounts.google.com/gsi/client" async defer></script>
+    <!-- Capture early native PWA install prompt before React mounts -->
+    <script>
+      window.__deltaAiDeferredInstallPrompt = null;
+      window.addEventListener('beforeinstallprompt', function(e) {
+        e.preventDefault();
+        window.__deltaAiDeferredInstallPrompt = e;
+      });
+      window.addEventListener('appinstalled', function() {
+        window.__deltaAiDeferredInstallPrompt = null;
+      });
+    </script>
     <!-- Filter benign Vite dev HMR socket disconnections and disable React 19 profiler cross-origin frame inspection -->
     <script>
       (function() {
@@ -164,12 +176,12 @@
         }, true);
       })();
     </script>
-    <!-- Trading Fonts: JetBrains Mono and Outfit -->
+    <!-- Stitch Terminal Fonts: Wix Madefor Display, Instrument Sans, Source Code Pro -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=Source+Code+Pro:wght@500;600&family=Wix+Madefor+Display:wght@600;700&display=swap" rel="stylesheet">
   </head>
-  <body>
+  <body class="bg-[#0A101D] text-[#E2E8F0] antialiased selection:bg-[#38BDF8] selection:text-[#082F49] overflow-x-hidden">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

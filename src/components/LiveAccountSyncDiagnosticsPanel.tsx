@@ -94,33 +94,33 @@ export const LiveAccountSyncDiagnosticsPanel: React.FC<LiveAccountSyncDiagnostic
   const isErrorStatus = report?.syncStatus === 'ERROR' || !report?.upstreamConnected;
 
   return (
-    <div className="panel-delta p-4 space-y-4 font-mono text-slate-100 border border-slate-800/90 shadow-xl rounded-xl bg-slate-950/90">
+    <div className="panel-delta p-4 space-y-4 font-mono text-[#E2E8F0] border border-[#23324B] rounded-lg bg-[#141E30]">
       {/* Header & Status Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800">
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#23324B]">
         <div className="flex items-center gap-3">
-          <div className={`w-10 h-10 rounded-xl flex items-center justify-center border shadow-inner ${
+          <div className={`w-10 h-10 rounded-lg flex items-center justify-center border ${
             isErrorStatus
-              ? 'bg-rose-950/60 border-rose-500/50 text-rose-400'
-              : 'bg-emerald-950/60 border-emerald-500/50 text-emerald-400'
+              ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+              : 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
           }`}>
             {isErrorStatus ? <ShieldAlert className="w-5 h-5" /> : <ShieldCheck className="w-5 h-5" />}
           </div>
           <div>
             <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-sm font-extrabold tracking-wide text-white uppercase">
+              <h2 className="text-sm font-display font-bold tracking-wide text-[#E2E8F0] uppercase">
                 Live Delta Exchange Sync &amp; Diagnostics Report
               </h2>
               <span className={`badge-delta text-[10px] font-bold ${
                 report?.syncStatus === 'SUCCESS'
                   ? 'badge-delta-armed'
                   : report?.syncStatus === 'SYNCING'
-                  ? 'bg-amber-950/80 text-amber-300 border border-amber-600/60'
+                  ? 'bg-[#0E1626] text-[#F59E0B] border border-[#23324B]'
                   : 'badge-delta-danger'
               }`}>
                 {report?.syncStatus || 'UNKNOWN'}
               </span>
             </div>
-            <p className="text-[11px] text-slate-400 mt-0.5 font-sans">
+            <p className="text-[11px] text-[#94A3B8] mt-0.5 font-sans">
               Full cursor-paginated synchronization of orders, fills, positions, and net deposits directly from Delta Exchange India.
             </p>
           </div>
@@ -141,17 +141,17 @@ export const LiveAccountSyncDiagnosticsPanel: React.FC<LiveAccountSyncDiagnostic
 
       {/* Prominent Sync Warning Banner when live sync fails or permissions are missing */}
       {(isErrorStatus || errorMessage || hasErrors) && (
-        <div className="p-3.5 rounded-lg bg-rose-950/50 border border-rose-500/60 text-rose-300 text-xs flex items-start gap-3 shadow-lg">
-          <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5 animate-pulse" />
+        <div className="p-3.5 rounded-md bg-[#0E1626] border border-[#23324B] text-[#F87171] text-xs flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-[#F87171] shrink-0 mt-0.5" />
           <div className="space-y-1.5 flex-1">
-            <div className="font-extrabold uppercase tracking-wider text-rose-200">
+            <div className="font-bold uppercase tracking-wider text-[#F87171]">
               Live Historical Synchronization Warning
             </div>
-            <p className="text-[11px] text-rose-300/95 font-sans leading-relaxed">
+            <p className="text-[11px] text-[#F87171]/90 font-sans leading-relaxed">
               {errorMessage || 'Unable to fully synchronize live records from Delta Exchange India. Please verify API key permissions (read & trade scopes), account status, or IPv4 server whitelist.'}
             </p>
             {report?.apiErrorsEncountered && report.apiErrorsEncountered.length > 0 && (
-              <div className="mt-1 pt-1.5 border-t border-rose-900/80 text-[10px] text-rose-400 space-y-1">
+              <div className="mt-1 pt-1.5 border-t border-[#23324B] text-[10px] text-[#F87171] space-y-1">
                 {report.apiErrorsEncountered.map((err, idx) => (
                   <div key={idx} className="truncate font-mono">• {err}</div>
                 ))}
@@ -163,110 +163,110 @@ export const LiveAccountSyncDiagnosticsPanel: React.FC<LiveAccountSyncDiagnostic
 
       {/* Diagnostic Report Metrics Grid */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
-        <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase flex items-center gap-1">
-            <User className="w-3.5 h-3.5 text-cyan-400" />
+        <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B]">
+          <div className="text-[10px] text-[#94A3B8] uppercase flex items-center gap-1">
+            <User className="w-3.5 h-3.5 text-[#38BDF8]" />
             <span>Connected Account ID</span>
           </div>
-          <div className="text-xs font-bold text-white mt-1.5 truncate" title={report?.connectedAccountId}>
+          <div className="text-xs font-bold text-[#E2E8F0] mt-1.5 truncate" title={report?.connectedAccountId}>
             {report?.connectedAccountId || 'Not Connected'}
           </div>
-          <div className="text-[9px] text-slate-500 truncate mt-0.5">
+          <div className="text-[9px] text-[#64748B] truncate mt-0.5">
             {report?.accountEmail || 'Unauthenticated'}
           </div>
         </div>
 
-        <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase flex items-center gap-1">
-            <Clock className="w-3.5 h-3.5 text-cyan-400" />
+        <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B]">
+          <div className="text-[10px] text-[#94A3B8] uppercase flex items-center gap-1">
+            <Clock className="w-3.5 h-3.5 text-[#38BDF8]" />
             <span>Last Successful Sync Time</span>
           </div>
-          <div className="text-[11px] font-bold text-emerald-400 mt-1 truncate" title={utcFormatted}>
+          <div className="text-[11px] font-bold text-[#10B981] mt-1 truncate" title={utcFormatted}>
             UTC: {utcFormatted}
           </div>
-          <div className="text-[10px] text-cyan-300 truncate mt-0.5" title={istFormatted}>
+          <div className="text-[10px] text-[#38BDF8] truncate mt-0.5" title={istFormatted}>
             IST: {istFormatted}
           </div>
         </div>
 
-        <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase flex items-center gap-1">
-            <Activity className="w-3.5 h-3.5 text-cyan-400" />
+        <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B]">
+          <div className="text-[10px] text-[#94A3B8] uppercase flex items-center gap-1">
+            <Activity className="w-3.5 h-3.5 text-[#38BDF8]" />
             <span>Trades (Fills) Retrieved</span>
           </div>
-          <div className="text-sm font-bold text-cyan-300 mt-1.5">
+          <div className="text-sm font-bold text-[#38BDF8] mt-1.5">
             {report?.tradesRetrievedCount ?? 0}
           </div>
-          <div className="text-[9px] text-slate-500 mt-0.5">
-            Paginated /v2/fills
+          <div className="text-[9px] text-[#64748B] mt-0.5">
+            Executed Fills Ledger
           </div>
         </div>
 
-        <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase flex items-center gap-1">
-            <FileText className="w-3.5 h-3.5 text-cyan-400" />
+        <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B]">
+          <div className="text-[10px] text-[#94A3B8] uppercase flex items-center gap-1">
+            <FileText className="w-3.5 h-3.5 text-[#38BDF8]" />
             <span>Orders Retrieved</span>
           </div>
-          <div className="text-sm font-bold text-cyan-300 mt-1.5">
+          <div className="text-sm font-bold text-[#38BDF8] mt-1.5">
             {report?.ordersRetrievedCount ?? 0}
           </div>
-          <div className="text-[9px] text-slate-500 mt-0.5">
-            Paginated /v2/orders/history
+          <div className="text-[9px] text-[#64748B] mt-0.5">
+            Closed Orders History
           </div>
         </div>
 
-        <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase flex items-center gap-1">
-            <DollarSign className="w-3.5 h-3.5 text-emerald-400" />
+        <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B]">
+          <div className="text-[10px] text-[#94A3B8] uppercase flex items-center gap-1">
+            <DollarSign className="w-3.5 h-3.5 text-[#10B981]" />
             <span>Net Capital Synced</span>
           </div>
-          <div className="text-sm font-bold text-emerald-400 mt-1.5">
+          <div className="text-sm font-bold text-[#10B981] mt-1.5">
             ${(report?.netDepositedCapitalUsd ?? 0).toLocaleString()}
           </div>
-          <div className="text-[9px] text-slate-500 mt-0.5">
+          <div className="text-[9px] text-[#64748B] mt-0.5">
             Deposits minus Withdrawals
           </div>
         </div>
 
-        <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase flex items-center gap-1">
-            <Database className="w-3.5 h-3.5 text-cyan-400" />
+        <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B]">
+          <div className="text-[10px] text-[#94A3B8] uppercase flex items-center gap-1">
+            <Database className="w-3.5 h-3.5 text-[#38BDF8]" />
             <span>Missing Records</span>
           </div>
           <div className={`text-sm font-bold mt-1.5 ${
-            (report?.missingRecordsCount ?? 0) === 0 ? 'text-emerald-400' : 'text-amber-400'
+            (report?.missingRecordsCount ?? 0) === 0 ? 'text-[#10B981]' : 'text-[#F59E0B]'
           }`}>
             {report?.missingRecordsCount ?? 0}
           </div>
-          <div className="text-[9px] text-slate-500 mt-0.5">
+          <div className="text-[9px] text-[#64748B] mt-0.5">
             Discrepancy count
           </div>
         </div>
 
-        <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase flex items-center gap-1">
-            <Key className="w-3.5 h-3.5 text-cyan-400" />
+        <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B]">
+          <div className="text-[10px] text-[#94A3B8] uppercase flex items-center gap-1">
+            <Key className="w-3.5 h-3.5 text-[#38BDF8]" />
             <span>API Permissions</span>
           </div>
           <div className={`text-xs font-bold mt-1.5 ${
-            report?.permissionsVerified ? 'text-emerald-400' : 'text-rose-400'
+            report?.permissionsVerified ? 'text-[#10B981]' : 'text-[#F87171]'
           }`}>
             {report?.permissionsVerified ? 'Verified Active' : 'Unverified'}
           </div>
-          <div className="text-[9px] text-slate-500 mt-0.5">
+          <div className="text-[9px] text-[#64748B] mt-0.5">
             HMAC-SHA256 Signed
           </div>
         </div>
 
-        <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800">
-          <div className="text-[10px] text-slate-400 uppercase flex items-center gap-1">
-            <Server className="w-3.5 h-3.5 text-cyan-400" />
+        <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B]">
+          <div className="text-[10px] text-[#94A3B8] uppercase flex items-center gap-1">
+            <Server className="w-3.5 h-3.5 text-[#38BDF8]" />
             <span>Active Positions</span>
           </div>
-          <div className="text-sm font-bold text-cyan-300 mt-1.5">
+          <div className="text-sm font-bold text-[#38BDF8] mt-1.5">
             {report?.positionsRetrievedCount ?? 0}
           </div>
-          <div className="text-[9px] text-slate-500 mt-0.5">
+          <div className="text-[9px] text-[#64748B] mt-0.5">
             /v2/positions/margined
           </div>
         </div>

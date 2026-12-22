@@ -1,3 +1,16 @@
+import { evaluateMarketRegime, type UnifiedMarketRegime } from './regimeGates';
+import type { SniperStrategyMode } from '../types';
+import { detectCandleRangeTheorySweeps } from './crtDetector';
+import {
+  CAMARILLA_SNAPBACK_PARAMS,
+  MICRO_15_RISK_RULES,
+  STRATEGY_CONTEXT_PROFILES,
+  compute5mMicroCrossStructure,
+  computeMicro15StructuralSl,
+  evaluateMicro15AntiChasePullback,
+  evaluateStrictMicro15EmaCross,
+} from './strategyContext';
+
 export interface OhlcCandle {
   time: number; // UNIX seconds or ms (normalized internally)
   open: number;
@@ -13,13 +26,39 @@ export type RegimeRouteDestination =
   | 'OPTIONS_DEBIT_SPREAD'
   | 'NO_TRADE';
 
+export interface UnifiedMtfBias {
+  bias4h: RegimeDirection;
+  bias1h: RegimeDirection;
+  bias15m: RegimeDirection;
+  bias5m: RegimeDirection;
+  regime4H: 'BULLISH' | 'BEARISH' | 'CHOP' | 'PULLBACK / TRANSITION';
+  regime1H: 'BULLISH' | 'BEARISH' | 'CHOP';
+  regime15M: 'BULLISH' | 'BEARISH' | 'CHOP';
+  regime5M: 'BULLISH' | 'BEARISH' | 'CHOP';
+  rawRegime4H: 'BULLISH' | 'BEARISH' | 'CHOP';
+  is4hPullbackTransition: boolean;
+  isCounterTrendDowngraded: boolean;
+  ema20_4h: number;
+  ema50_4h: number;
+  close1h: number;
+  ema50_1h: number;
+  close15m: number;
+  ema20_15m: number;
+  ema50_15m: number;
+  close5m: number;
+  ema9_5m: number;
+  ema21_5m: number;
+  sessionVwap: number;
+}
+
 export interface UnifiedRegimeRouterResult {
-  statusLabel: string; // e.g. "NO TRADE (CHOP / LOW VOLATILITY)" | "TREND BULL · PERPETUALS" | "WIDE CPR · BULL CALL SPREAD"
+  statusLabel: string; // e.g. "BLOCKED: HTF 4H CONFLICT" | "PERPETUALS · 15M BULL PULLBACK" | "OPTIONS LAB · BULL CALL SPREAD"
   isNoTrade: boolean;
   noTradeReasons: string[];
   routeDestination: RegimeRouteDestination;
   recommendedOptionsStrategy: 'Bull Call Spread' | 'Bear Put Spread' | null;
   direction: RegimeDirection;
+  mtfBias: UnifiedMtfBias;
   // Multi-timeframe telemetry
   close1h: number;
   ema50_1h: number;
@@ -320,6 +359,9 @@ export function evaluateUnifiedRegimeRouter(params: {
   candles5m?: OhlcCandle[];
   dailyCprWidthPct?: number;
   dailyCprPercentile?: number;
+  aiMatrixScore?: number;
+  allowCounterTrendScalps?: boolean;
+  sniperStrategyMode?: string;
 }): UnifiedRegimeRouterResult {
   const sym = String(params.symbol || 'BTCUSDT').toUpperCase();
   const isBtc = sym.includes('BTC') || (!sym && params.markPrice >= 15000);
@@ -351,17 +393,52 @@ export function evaluateUnifiedRegimeRouter(params: {
       ? params.markPrice
       : candles15m[candles15m.length - 1]?.close || candles1h[candles1h.length - 1]?.close || 80000;
 
-  // 15m EMA20, ATR(14), ADX(14), Session VWAP
+  // 15m EMA20, EMA50, ATR(14), ADX(14), Session VWAP
   const closes15m = candles15m.map((c) => c.close);
   const ema20_15mArr = computeEmaSeries(closes15m, 20);
+  const ema50_15mArr = computeEmaSeries(closes15m, 50);
   const atr14_15mArr = computeAtrSeries(candles15m, 14);
   const adx14_15mArr = computeAdxSeries(candles15m, 14);
   const vwap15mArr = computeSessionVwapSeries(candles15m);
 
   const ema20_15m = ema20_15mArr[ema20_15mArr.length - 1] || latestMark;
+  const ema50_15m = ema50_15mArr[ema50_15mArr.length - 1] || ema20_15m;
+  const close15m = closes15m[closes15m.length - 1] || latestMark;
   const atr14_15m = atr14_15mArr[atr14_15mArr.length - 1] || latestMark * 0.004;
   const adx14_15m = +(adx14_15mArr[adx14_15mArr.length - 1] || 0).toFixed(2);
+  const prevAdx14_15m = +(
+    adx14_15mArr[Math.max(0, adx14_15mArr.length - 2)] ?? adx14_15m
+  ).toFixed(2);
+  const unifiedRegimeEval = evaluateMarketRegime({
+    adx: adx14_15m,
+    prevAdx: prevAdx14_15m,
+  });
   const atrPct_15m = latestMark > 0 ? +((atr14_15m / latestMark) * 100).toFixed(3) : 0;
+
+  // 5m trend alignment check
+  const candles5mClean = (params.candles5m || []).filter((c) => c.close > 0);
+  const closes5m = candles5mClean.map((c) => c.close);
+  const ema9_5mArr = closes5m.length > 0 ? computeEmaSeries(closes5m, 9) : [];
+  const ema21_5mArr = closes5m.length > 0 ? computeEmaSeries(closes5m, 21) : [];
+  const close5m = closes5m[closes5m.length - 1] || latestMark;
+  const ema9_5m = ema9_5mArr[ema9_5mArr.length - 1] || close5m;
+  const ema21_5m = ema21_5mArr[ema21_5mArr.length - 1] || close5m;
+
+  let bias15m: RegimeDirection = 'NEUTRAL';
+  if (close15m >= ema20_15m && ema20_15m >= ema50_15m) bias15m = 'LONG';
+  else if (close15m <= ema20_15m && ema20_15m <= ema50_15m) bias15m = 'SHORT';
+
+  let bias5m: RegimeDirection = 'NEUTRAL';
+  if (closes5m.length < 5) {
+    bias5m = bias15m;
+  } else if (ema9_5m >= ema21_5m || close5m >= ema21_5m) {
+    bias5m = 'LONG';
+  } else if (ema9_5m <= ema21_5m || close5m <= ema21_5m) {
+    bias5m = 'SHORT';
+  }
+
+  const is15mAnd5mBullish = bias15m === 'LONG' && (closes5m.length < 5 || bias5m === 'LONG');
+  const is15mAnd5mBearish = bias15m === 'SHORT' && (closes5m.length < 5 || bias5m === 'SHORT');
 
   // Session VWAP (prefer 15m session VWAP, else 1H session VWAP)
   const vwap1hArr = computeSessionVwapSeries(candles1h);
@@ -370,20 +447,27 @@ export function evaluateUnifiedRegimeRouter(params: {
     vwap1hArr[vwap1hArr.length - 1] ||
     latestMark;
 
-  // 1H Close vs 1H EMA 50 & Session VWAP
+  // 1H Close vs 1H EMA 50, Session VWAP, & Active Bearish 1H CRT Sweep
   const closes1h = candles1h.map((c) => c.close);
   const ema50_1hArr = computeEmaSeries(closes1h, 50);
   const close1h = closes1h[closes1h.length - 1] || latestMark;
   const ema50_1h = ema50_1hArr[ema50_1hArr.length - 1] || close1h;
+  const crt1hEval = detectCandleRangeTheorySweeps(candles1h as any);
+  const isBelow1hEma50 = candles1h.length >= 2 && close1h > 0 && ema50_1h > 0 && close1h < ema50_1h;
+  const hasBearish1hCrt = crt1hEval.activeBias === 'BEARISH';
+  const htfBearishLongBlocked = isBelow1hEma50 || hasBearish1hCrt;
 
   let bias1h: RegimeDirection = 'NEUTRAL';
-  if (close1h > ema50_1h && close1h > sessionVwap) {
+  if (htfBearishLongBlocked) {
+    // Hard HTF Bearish Filter: block bullish 1H classification while 1H Close < 1H EMA50 or Bearish 1H CRT is active
+    bias1h = close1h <= ema50_1h || hasBearish1hCrt ? 'SHORT' : 'NEUTRAL';
+  } else if (close1h > ema50_1h && close1h > sessionVwap) {
     bias1h = 'LONG';
   } else if (close1h < ema50_1h && close1h < sessionVwap) {
     bias1h = 'SHORT';
   }
 
-  // 4H EMA 20 vs EMA 50
+  // 4H EMA 20 vs EMA 50 (Single Unified Source of Truth for 4H Bias)
   const closes4h = candles4h.map((c) => c.close);
   const ema20_4hArr = computeEmaSeries(closes4h, 20);
   const ema50_4hArr = computeEmaSeries(closes4h, 50);
@@ -393,6 +477,55 @@ export function evaluateUnifiedRegimeRouter(params: {
   let bias4h: RegimeDirection = 'NEUTRAL';
   if (ema20_4h > ema50_4h) bias4h = 'LONG';
   else if (ema20_4h < ema50_4h) bias4h = 'SHORT';
+
+  const rawRegime4H: 'BULLISH' | 'BEARISH' | 'CHOP' =
+    bias4h === 'LONG' ? 'BULLISH' : bias4h === 'SHORT' ? 'BEARISH' : 'CHOP';
+  const regime1H: 'BULLISH' | 'BEARISH' | 'CHOP' =
+    bias1h === 'LONG' ? 'BULLISH' : bias1h === 'SHORT' ? 'BEARISH' : 'CHOP';
+  const regime15M: 'BULLISH' | 'BEARISH' | 'CHOP' =
+    bias15m === 'LONG' ? 'BULLISH' : bias15m === 'SHORT' ? 'BEARISH' : 'CHOP';
+  const regime5M: 'BULLISH' | 'BEARISH' | 'CHOP' =
+    bias5m === 'LONG' ? 'BULLISH' : bias5m === 'SHORT' ? 'BEARISH' : 'CHOP';
+
+  const hasCounterTrendOverride = Boolean(params.allowCounterTrendScalps);
+  const is15mPullbackMode =
+    !params.sniperStrategyMode || params.sniperStrategyMode === 'UNIFIED_MTF_PULLBACK';
+  const aiMatrixBullOrHigh = params.aiMatrixScore === undefined || params.aiMatrixScore >= 120;
+
+  // Honor [x] Counter-Trend Override OR 15m MTF Pullback mode with AI Matrix >= 120/180 and ADX >= 22
+  const isCounterTrendDowngraded =
+    (hasCounterTrendOverride || (is15mPullbackMode && aiMatrixBullOrHigh && adx14_15m >= 22)) &&
+    ((bias1h === 'LONG' && (hasCounterTrendOverride || is15mAnd5mBullish) && bias4h !== 'LONG') ||
+      (bias1h === 'SHORT' && (hasCounterTrendOverride || is15mAnd5mBearish) && bias4h !== 'SHORT'));
+
+  const is4hPullbackTransition = isCounterTrendDowngraded;
+  const regime4H: 'BULLISH' | 'BEARISH' | 'CHOP' | 'PULLBACK / TRANSITION' =
+    is4hPullbackTransition ? 'PULLBACK / TRANSITION' : rawRegime4H;
+
+  const mtfBias: UnifiedMtfBias = {
+    bias4h,
+    bias1h,
+    bias15m,
+    bias5m,
+    regime4H,
+    regime1H,
+    regime15M,
+    regime5M,
+    rawRegime4H,
+    is4hPullbackTransition,
+    isCounterTrendDowngraded,
+    ema20_4h: roundPx(ema20_4h, latestMark),
+    ema50_4h: roundPx(ema50_4h, latestMark),
+    close1h: roundPx(close1h, latestMark),
+    ema50_1h: roundPx(ema50_1h, latestMark),
+    close15m: roundPx(close15m, latestMark),
+    ema20_15m: roundPx(ema20_15m, latestMark),
+    ema50_15m: roundPx(ema50_15m, latestMark),
+    close5m: roundPx(close5m, latestMark),
+    ema9_5m: roundPx(ema9_5m, latestMark),
+    ema21_5m: roundPx(ema21_5m, latestMark),
+    sessionVwap: roundPx(sessionVwap, latestMark),
+  };
 
   // Daily CPR statistics
   const cprSource = candles15m.length >= 20 ? candles15m : candles1h;
@@ -421,24 +554,40 @@ export function evaluateUnifiedRegimeRouter(params: {
   if (candles15m.length < 15) {
     noTradeReasons.push('Insufficient 15m candles (< 15 bars)');
   }
-  if (adx14_15m < 22) {
-    noTradeReasons.push(`15M ADX(14) ${adx14_15m.toFixed(1)} < 22`);
+  if (!unifiedRegimeEval.perpAllowed) {
+    noTradeReasons.push(`15M ${unifiedRegimeEval.regimeLabel} (ADX ${adx14_15m.toFixed(1)})`);
   }
   if (atrPct_15m < 0.30) {
     noTradeReasons.push(`15M ATR% ${atrPct_15m.toFixed(2)}% < 0.30%`);
   }
-  if (bias4h === 'NEUTRAL' || bias1h === 'NEUTRAL' || bias4h !== bias1h) {
+  if (!is4hPullbackTransition && (bias4h === 'NEUTRAL' || bias1h === 'NEUTRAL' || bias4h !== bias1h)) {
     noTradeReasons.push(`4H (${bias4h}) / 1H (${bias1h}) trend conflict`);
+  }
+  if (htfBearishLongBlocked && (bias15m === 'LONG' || bias5m === 'LONG') && bias1h !== 'SHORT') {
+    noTradeReasons.push('BLOCKED: Below 1H EMA50 / Bearish 1H CRT');
   }
 
   const isNoTrade = noTradeReasons.length > 0;
-  const direction: RegimeDirection = isNoTrade ? 'NEUTRAL' : bias1h;
+  const rawDir: RegimeDirection = isNoTrade ? 'NEUTRAL' : bias1h;
+  const direction: RegimeDirection = htfBearishLongBlocked && rawDir === 'LONG' ? 'NEUTRAL' : rawDir;
 
   let routeDestination: RegimeRouteDestination = 'NO_TRADE';
   let recommendedOptionsStrategy: 'Bull Call Spread' | 'Bear Put Spread' | null = null;
-  let statusLabel = 'NO TRADE (CHOP / LOW VOLATILITY)';
+  let statusLabel = 'BLOCKED: HTF 4H CONFLICT';
 
-  if (!isNoTrade) {
+  if (isNoTrade) {
+    if (!unifiedRegimeEval.perpAllowed) {
+      statusLabel = `NO TRADE (${unifiedRegimeEval.regimeLabel} · ADX ${adx14_15m.toFixed(1)})`;
+    } else if (candles15m.length < 15) {
+      statusLabel = 'AWAITING 15M CANDLE HISTORY';
+    } else if (!is4hPullbackTransition && (bias4h === 'NEUTRAL' || bias1h === 'NEUTRAL' || bias4h !== bias1h)) {
+      statusLabel = 'BLOCKED: HTF 4H CONFLICT';
+    } else if (atrPct_15m < 0.30) {
+      statusLabel = `BLOCKED: LOW 15M ATR (${atrPct_15m.toFixed(2)}% < 0.30%)`;
+    } else {
+      statusLabel = `BLOCKED: ${noTradeReasons[0] || 'GATE PENDING'}`;
+    }
+  } else {
     if (isWideCpr || isHighVolatility) {
       routeDestination = 'OPTIONS_DEBIT_SPREAD';
       recommendedOptionsStrategy = direction === 'LONG' ? 'Bull Call Spread' : 'Bear Put Spread';
@@ -450,7 +599,11 @@ export function evaluateUnifiedRegimeRouter(params: {
       routeDestination = 'PERPETUALS';
       statusLabel =
         direction === 'LONG'
-          ? 'PERPETUALS · 15M BULL PULLBACK'
+          ? is4hPullbackTransition
+            ? 'PERPETUALS · 15M BULL PULLBACK (4H PULLBACK / TRANSITION)'
+            : 'PERPETUALS · 15M BULL PULLBACK'
+          : is4hPullbackTransition
+          ? 'PERPETUALS · 15M BEAR PULLBACK (4H PULLBACK / TRANSITION)'
           : 'PERPETUALS · 15M BEAR PULLBACK';
     }
   }
@@ -503,15 +656,15 @@ export function evaluateUnifiedRegimeRouter(params: {
 
   const feeAdjustedBePrice = roundPx(
     direction === 'SHORT'
-      ? pullbackEntryZone * (1 - 0.0015)
-      : pullbackEntryZone * (1 + 0.0015),
+      ? pullbackEntryZone * (1 - 0.0022)
+      : pullbackEntryZone * (1 + 0.0022),
     latestMark
   );
 
   const tp1Target = roundPx(
     direction === 'SHORT'
-      ? pullbackEntryZone - actualRiskDist * 1.35
-      : pullbackEntryZone + actualRiskDist * 1.35,
+      ? pullbackEntryZone - actualRiskDist * 1.5
+      : pullbackEntryZone + actualRiskDist * 1.5,
     latestMark
   );
   const tp2Target = roundPx(
@@ -522,8 +675,8 @@ export function evaluateUnifiedRegimeRouter(params: {
   );
   const tp3Target = roundPx(
     direction === 'SHORT'
-      ? pullbackEntryZone - actualRiskDist * 3.25
-      : pullbackEntryZone + actualRiskDist * 3.25,
+      ? pullbackEntryZone - actualRiskDist * 3.5
+      : pullbackEntryZone + actualRiskDist * 3.5,
     latestMark
   );
 
@@ -534,6 +687,7 @@ export function evaluateUnifiedRegimeRouter(params: {
     routeDestination,
     recommendedOptionsStrategy,
     direction,
+    mtfBias,
     close1h: roundPx(close1h, latestMark),
     ema50_1h: roundPx(ema50_1h, latestMark),
     sessionVwap: roundPx(sessionVwap, latestMark),
@@ -593,6 +747,13 @@ export interface Ema921MomentumCrossResult {
   tp1DistancePts: number;
   tp4DistancePts: number;
   beOffsetPts: number;
+  barsSinceEmaCross?: number;
+  isFreshCrossGrace?: boolean;
+  microStructureConfirmed?: boolean;
+  microStructureTags?: string[];
+  closedCandleTime?: number;
+  oppositeExitForLong?: boolean;
+  oppositeExitForShort?: boolean;
 }
 
 /**
@@ -673,6 +834,10 @@ export function evaluateEma921MomentumCross5m(params: {
       tp1DistancePts: fallbackSlDist,
       tp4DistancePts: roundPx(fallbackSlDist * 3.0, latestMark),
       beOffsetPts: isBtc ? 35 : roundPx(latestMark * 0.00042, latestMark),
+      barsSinceEmaCross: 99,
+      isFreshCrossGrace: false,
+      microStructureConfirmed: false,
+      microStructureTags: [],
     };
   }
 
@@ -703,92 +868,167 @@ export function evaluateEma921MomentumCross5m(params: {
   const atr14_5m = atr5mArr[closedIdx] || (isBtc ? 78 : bar.close * 0.001);
   const sessionVwap = vwap5mArr[closedIdx] || bar.close;
 
-  // 15m EMA 50 aligned up to closed 5m bar time
+  // 15m EMA 20 & 50 aligned up to closed 5m bar time
   const aligned15m = sorted15m.filter((c) => c.time <= bar.time + 899);
-  const ema50_15mArr = computeEmaSeries(
-    (aligned15m.length > 0 ? aligned15m : sorted15m).map((c) => c.close),
-    50
-  );
+  const target15m = aligned15m.length > 0 ? aligned15m : sorted15m;
+  const closes15m = target15m.map((c) => c.close);
+  const ema20_15mArr = computeEmaSeries(closes15m, 20);
+  const ema50_15mArr = computeEmaSeries(closes15m, 50);
+  const ema20_15m = ema20_15mArr[ema20_15mArr.length - 1] || bar.close;
   const ema50_15m = ema50_15mArr[ema50_15mArr.length - 1] || bar.close;
+  const lastClose15m = closes15m[closes15m.length - 1] || bar.close;
+  const adx14_15mArr = computeAdxSeries(target15m, 14);
+  const adx14_15m = +(adx14_15mArr[adx14_15mArr.length - 1] || adx14_5m).toFixed(2);
+  const prevAdx14_15m = +(
+    adx14_15mArr[Math.max(0, adx14_15mArr.length - 2)] ?? adx14_15m
+  ).toFixed(2);
 
-  const bullCross = ema9Prev <= ema21Prev && ema9Cur > ema21Cur;
-  const bearCross = ema9Prev >= ema21Prev && ema9Cur < ema21Cur;
+  // STRICT SYMMETRIC CLOSED-CANDLE 5M EMA 9/21 CROSSOVER ($15 Target):
+  // - LONG ONLY when fresh closed 5m cross prev.ema9 <= prev.ema21 && curr.ema9 > curr.ema21 (<= 1 closed bar),
+  //   with curr.close > curr.ema9 and distance <= 1.50x ATR.
+  // - SHORT ONLY when fresh closed 5m cross prev.ema9 >= prev.ema21 && curr.ema9 < curr.ema21 (<= 1 closed bar),
+  //   with curr.close < curr.ema9 and distance <= 1.50x ATR.
+  // - Stale EMA alignment (barsSinceCross >= 2) NEVER stages or fires an entry.
+  const microProfile = STRATEGY_CONTEXT_PROFILES.EMA_9_21_MOMENTUM_5M;
+  const strictCross = evaluateStrictMicro15EmaCross(sorted5m, {
+    useLastClosedBar: params.useLastClosedBar,
+    atr5mOverride: atr14_5m,
+  });
 
-  const crossDirection: RegimeDirection = bullCross
+  const crossDirection: RegimeDirection = strictCross.hasFreshBullCross
     ? 'LONG'
-    : bearCross
+    : strictCross.hasFreshBearCross
     ? 'SHORT'
     : 'NEUTRAL';
 
   const trendDir: RegimeDirection =
-    crossDirection !== 'NEUTRAL'
+    strictCross.triggeredDirection !== 'NEUTRAL'
+      ? strictCross.triggeredDirection
+      : crossDirection !== 'NEUTRAL'
       ? crossDirection
-      : ema9Cur >= ema21Cur
-      ? 'LONG'
-      : 'SHORT';
+      : strictCross.trendBiasDirection !== 'NEUTRAL'
+      ? strictCross.trendBiasDirection
+      : 'LONG';
 
-  const ema21SlopeUp = ema21Cur > ema21Prev2;
-  const ema21SlopeDown = ema21Cur < ema21Prev2;
+  const ema21SlopeUp = ema21Cur >= ema21Prev2;
+  const ema21SlopeDown = ema21Cur <= ema21Prev2;
 
   const isLongBias = trendDir === 'LONG';
-  const barBodyConfirmed = isLongBias ? bar.close > bar.open : bar.close < bar.open;
-  const slopeConfirmed = isLongBias ? ema21SlopeUp : ema21SlopeDown;
-  const vwapAligned = isLongBias ? bar.close > sessionVwap : bar.close < sessionVwap;
-  const ema50Aligned = isLongBias ? bar.close > ema50_15m : bar.close < ema50_15m;
-  const adxPassed = adx14_5m >= 20;
+  const sideDir: 'LONG' | 'SHORT' = isLongBias ? 'LONG' : 'SHORT';
+
+  // Derive nearest unmitigated 5m FVG 50% CE & Daily Camarilla H3/L3 structural boundaries for 1.5x ATR SL placement
+  let activeFvg50Ce = 0;
+  for (let idx = closedIdx; idx >= Math.max(2, closedIdx - 36); idx--) {
+    const c1 = sorted5m[idx - 2];
+    const c3 = sorted5m[idx];
+    if (!c1 || !c3) continue;
+    if (isLongBias && c3.low > c1.high) {
+      const ce = (c3.low + c1.high) / 2;
+      if (ce > 0 && Math.abs(bar.close - ce) <= atr14_5m * 2.5) {
+        activeFvg50Ce = ce;
+        break;
+      }
+    } else if (!isLongBias && c3.high < c1.low) {
+      const ce = (c3.high + c1.low) / 2;
+      if (ce > 0 && Math.abs(bar.close - ce) <= atr14_5m * 2.5) {
+        activeFvg50Ce = ce;
+        break;
+      }
+    }
+  }
+  const dayBuckets = new Map<string, { high: number; low: number; close: number }>();
+  for (let idx = 0; idx <= closedIdx; idx++) {
+    const c = sorted5m[idx];
+    const dayKey = new Date(c.time * 1000).toISOString().slice(0, 10);
+    const prev = dayBuckets.get(dayKey);
+    if (!prev) {
+      dayBuckets.set(dayKey, { high: c.high, low: c.low, close: c.close });
+    } else {
+      prev.high = Math.max(prev.high, c.high);
+      prev.low = Math.min(prev.low, c.low);
+      prev.close = c.close;
+    }
+  }
+  const dayKeys = Array.from(dayBuckets.keys()).sort();
+  const prevDayOhlc = dayKeys.length >= 2 ? dayBuckets.get(dayKeys[dayKeys.length - 2]) : null;
+  const prevDayRange = prevDayOhlc ? Math.max(0, prevDayOhlc.high - prevDayOhlc.low) : 0;
+  const camH3 = prevDayOhlc && prevDayRange > 0 ? prevDayOhlc.close + (prevDayRange * 1.1) / 4 : 0;
+  const camL3 = prevDayOhlc && prevDayRange > 0 ? prevDayOhlc.close - (prevDayRange * 1.1) / 4 : 0;
+
+  const microCrossStruct = compute5mMicroCrossStructure(sorted5m, sideDir, {
+    useLastClosedBar: params.useLastClosedBar,
+  });
+
+  const activeBarsSinceCross = isLongBias
+    ? strictCross.barsSinceBullCross
+    : strictCross.barsSinceBearCross;
+  const hasFreshClosedCross = isLongBias
+    ? strictCross.hasFreshBullCross
+    : strictCross.hasFreshBearCross;
+  const closeConfirmsEma9 = isLongBias
+    ? strictCross.longCloseAboveEma9
+    : strictCross.shortCloseBelowEma9;
+  const ema9DistAtr5m = strictCross.emaDistanceAtr;
+  const withinCrossDistanceCap = strictCross.within150Atr;
+
+  const barBodyConfirmed = closeConfirmsEma9;
+  const vwapAligned = isLongBias ? bar.close >= sessionVwap : bar.close <= sessionVwap;
+  const ema50Aligned = hasFreshClosedCross;
 
   const rejectionReasons: string[] = [];
-  if (crossDirection === 'NEUTRAL') {
-    rejectionReasons.push('Awaiting confirmed 5m bar-close EMA 9/21 cross');
+  if (!hasFreshClosedCross) {
+    rejectionReasons.push(isLongBias ? strictCross.longReason : strictCross.shortReason);
   }
-  if (!barBodyConfirmed) {
-    rejectionReasons.push('5m candle body close did not confirm direction');
+  if (hasFreshClosedCross && !closeConfirmsEma9) {
+    rejectionReasons.push(
+      isLongBias
+        ? `Closed 5m close ($${bar.close.toFixed(2)}) must be > 9-EMA ($${ema9Cur.toFixed(2)})`
+        : `Closed 5m close ($${bar.close.toFixed(2)}) must be < 9-EMA ($${ema9Cur.toFixed(2)})`
+    );
   }
-  if (!slopeConfirmed) {
-    rejectionReasons.push('5m EMA 21 slope flat/against signal');
-  }
-  if (!vwapAligned) {
-    rejectionReasons.push(`Price ${isLongBias ? 'below' : 'above'} Session VWAP`);
-  }
-  if (!ema50Aligned) {
-    rejectionReasons.push(`Price ${isLongBias ? 'below' : 'above'} 15m EMA 50`);
-  }
-  if (!adxPassed) {
-    rejectionReasons.push(`5m ADX(14) ${adx14_5m.toFixed(1)} < 20 (chop filter)`);
+  if (hasFreshClosedCross && !withinCrossDistanceCap) {
+    rejectionReasons.push(
+      `Distance stretched (${ema9DistAtr5m.toFixed(2)}x > ${MICRO_15_RISK_RULES.freshCrossGraceAtrMax.toFixed(2)}x 5M ATR)`
+    );
   }
 
-  const hasConfirmedCross = crossDirection !== 'NEUTRAL' && barBodyConfirmed;
-  const filtersPassed =
-    hasConfirmedCross && slopeConfirmed && vwapAligned && ema50Aligned && adxPassed;
+  const hasConfirmedCross = strictCross.hasFreshBullCross || strictCross.hasFreshBearCross;
+  const filtersPassed = strictCross.longEntryValid || strictCross.shortEntryValid;
 
   const entryPrice = roundPx(bar.close, bar.close);
   const swingBars = sorted5m.slice(Math.max(0, closedIdx - 3), closedIdx + 1);
   const swingLow = Math.min(...swingBars.map((b) => b.low));
   const swingHigh = Math.max(...swingBars.map((b) => b.high));
 
-  // Dynamic Anti-Wick Stop-Loss: Math.max(2.2 * atr14_5m, entryPrice * 0.0085 + 50)
-  const fixedWickBuf = isBtc ? 50 : Math.min(50, entryPrice * 0.0006);
-  const dynamicFloorDist = Math.max(atr14_5m * 2.2, entryPrice * 0.0085 + fixedWickBuf);
+  // Hard 1.5x 5M ATR minimum SL floor placed cleanly beyond FVG 50% CE / H3 or L3 structural boundary
+  const swingRoomBuffer = atr14_5m * 0.2;
+  const swingCandidateDist = isLongBias
+    ? Math.max(0, entryPrice - (swingLow - swingRoomBuffer))
+    : Math.max(0, swingHigh + swingRoomBuffer - entryPrice);
+  const structuralSl = computeMicro15StructuralSl({
+    entryPrice,
+    side: sideDir,
+    atr5m: atr14_5m,
+    calculatedSlDistance: Math.min(swingCandidateDist, Math.max(atr14_5m * 2.2, entryPrice * 0.012)),
+    fvg50Ce: activeFvg50Ce,
+    camarillaH3: camH3,
+    camarillaL3: camL3,
+  });
 
-  const swingRoomBuffer = isBtc ? Math.min(50, atr14_5m * 0.25) : atr14_5m * 0.25;
-  let stopLossRaw = isLongBias
-    ? Math.min(entryPrice - dynamicFloorDist, swingLow - swingRoomBuffer)
-    : Math.max(entryPrice + dynamicFloorDist, swingHigh + swingRoomBuffer);
+  const stopLoss = roundPx(structuralSl.stopLoss, entryPrice);
+  const slDistancePts = roundPx(
+    Math.max(Math.abs(entryPrice - stopLoss), structuralSl.minAtrFloorDist),
+    entryPrice
+  );
 
-  // Cap overly distant swing stops at 2.0% while always enforcing the 2.2x ATR / 0.85% + $50 floor
-  const maxSwingSlDist = Math.max(dynamicFloorDist, entryPrice * 0.02);
-  if (Math.abs(entryPrice - stopLossRaw) > maxSwingSlDist) {
-    stopLossRaw = isLongBias ? entryPrice - maxSwingSlDist : entryPrice + maxSwingSlDist;
-  }
-
-  const stopLoss = roundPx(stopLossRaw, entryPrice);
-  const slDistancePts = roundPx(Math.abs(entryPrice - stopLoss), entryPrice);
-
-  const tp1DistancePts = roundPx(slDistancePts * 1.0, entryPrice);
-  const tp2DistancePts = roundPx(slDistancePts * 1.5, entryPrice);
-  const tp3DistancePts = roundPx(slDistancePts * 2.25, entryPrice);
-  const tp4DistancePts = roundPx(slDistancePts * 3.0, entryPrice);
-  const beOffsetPts = isBtc ? Math.max(35, roundPx(entryPrice * 0.0005, entryPrice)) : roundPx(entryPrice * 0.0005, entryPrice);
+  const [tp1R, tp2R, tp3R, tp4R] = microProfile.tpRMultiples;
+  const tp1DistancePts = roundPx(slDistancePts * tp1R, entryPrice);
+  const tp2DistancePts = roundPx(slDistancePts * tp2R, entryPrice);
+  const tp3DistancePts = roundPx(slDistancePts * tp3R, entryPrice);
+  const tp4DistancePts = roundPx(slDistancePts * tp4R, entryPrice);
+  const beOffsetPts = isBtc
+    ? Math.max(35, roundPx(entryPrice * 0.0005, entryPrice))
+    : roundPx(entryPrice * 0.0005, entryPrice);
 
   const sign = isLongBias ? 1 : -1;
   const tp1Target = roundPx(entryPrice + sign * tp1DistancePts, entryPrice);
@@ -798,15 +1038,15 @@ export function evaluateEma921MomentumCross5m(params: {
   const feeAdjustedBePrice = roundPx(entryPrice + sign * beOffsetPts, entryPrice);
 
   const statusLabel = filtersPassed
-    ? `5M EMA 9/21 CROSS ${trendDir} · +$15 NET TARGET (70%) + RUNner`
+    ? `5M EMA 9/21 FRESH CROSS ${strictCross.triggeredDirection} (Bar +${activeBarsSinceCross} · ${ema9DistAtr5m.toFixed(2)}x ATR) · +$15 TARGET`
     : hasConfirmedCross
-    ? `5M CROSS FILTERED OUT (${rejectionReasons[0] || 'CHOP'})`
-    : `5M EMA 9/21 WATCHING · ${rejectionReasons[0] || 'NO CROSS'}`;
+    ? `5M CROSS FILTERED (${rejectionReasons[0] || 'PENDING CLOSE / ATR'})`
+    : `5M EMA 9/21 STANDBY · ${rejectionReasons[0] || 'AWAITING FRESH CLOSED CROSS'}`;
 
   return {
     hasConfirmedCross,
     filtersPassed,
-    direction: filtersPassed ? crossDirection : 'NEUTRAL',
+    direction: strictCross.triggeredDirection,
     crossDirection,
     statusLabel,
     rejectionReasons,
@@ -835,6 +1075,13 @@ export function evaluateEma921MomentumCross5m(params: {
     tp1DistancePts,
     tp4DistancePts,
     beOffsetPts,
+    barsSinceEmaCross: activeBarsSinceCross,
+    isFreshCrossGrace: hasFreshClosedCross,
+    microStructureConfirmed: microCrossStruct.structureConfirmed,
+    microStructureTags: microCrossStruct.structureTags,
+    closedCandleTime: strictCross.closedCandleTime,
+    oppositeExitForLong: strictCross.oppositeExitForLong,
+    oppositeExitForShort: strictCross.oppositeExitForShort,
   };
 }
 
@@ -843,6 +1090,8 @@ export interface CamarillaSnapback25Result {
   filtersPassed: boolean;
   direction: RegimeDirection;
   side: 'LONG' | 'SHORT' | 'NEUTRAL';
+  adx14?: number;
+  adxBelow18Passed?: boolean;
   rsi5m: number;
   rsi14_5m: number;
   pattern: 'PIN+' | 'ENG+' | 'PIN-' | 'ENG-' | 'NONE';
@@ -851,7 +1100,14 @@ export interface CamarillaSnapback25Result {
   activeZoneLabel: string;
   zoneTested: boolean;
   hasRejectionPattern: boolean;
+  closeBackInsideZone?: boolean;
   rsiExtremePassed: boolean;
+  opposing1hTrendBlocked?: boolean;
+  opposing1hTrendReason?: string | null;
+  netRrAfterCosts?: number;
+  minNetRrRequired?: number;
+  rrAfterCostsPassed?: boolean;
+  autoPartialExits?: false;
   entryPrice: number;
   stopLoss: number;
   slPrice: number;
@@ -885,6 +1141,11 @@ export function evaluateCamarillaSnapback25(params: {
   symbol?: string;
   markPrice: number;
   candles5m: OhlcCandle[];
+  candles1h?: OhlcCandle[];
+  /** Explicit ADX(14) override (required < 18 for eligibility) */
+  adx14?: number;
+  /** Optional explicit strong opposing 1H trend state */
+  htf1hStrongTrend?: 'STRONG_BULLISH' | 'STRONG_BEARISH' | 'NEUTRAL';
   l3: number;
   l4: number;
   pdl: number;
@@ -894,9 +1155,21 @@ export function evaluateCamarillaSnapback25(params: {
   centralPivot: number;
   virginCprZones?: Array<{ tc: number; bc: number; pivot: number; isVirgin?: boolean }>;
   useLastClosedBar?: boolean;
+  /** Round-trip fee + GST + slippage fraction (default ~0.113% Delta Maker+Taker+18%GST+2bps slippage) */
+  roundTripCostPct?: number;
+  /** Minimum acceptable net reward-to-risk after fees and slippage (default 1.2) */
+  minNetRr?: number;
 }): CamarillaSnapback25Result {
   const sym = String(params.symbol || 'BTCUSDT').toUpperCase();
   const isBtc = sym.includes('BTC') || (!sym && params.markPrice >= 15000);
+  const minNetRr =
+    typeof params.minNetRr === 'number' && Number.isFinite(params.minNetRr) && params.minNetRr > 0
+      ? params.minNetRr
+      : 1.2;
+  const roundTripCostPct =
+    typeof params.roundTripCostPct === 'number' && Number.isFinite(params.roundTripCostPct) && params.roundTripCostPct >= 0
+      ? params.roundTripCostPct
+      : 0.00115; // Maker 0.02% + Taker 0.059% + 18% GST + 0.02% slippage
 
   const sorted5m = [...(params.candles5m || [])]
     .map((c) => ({ ...c, time: normalizeCandleTimeSec(c.time) }))
@@ -920,6 +1193,8 @@ export function evaluateCamarillaSnapback25(params: {
       filtersPassed: false,
       direction: 'NEUTRAL',
       side: 'NEUTRAL',
+      adx14: typeof params.adx14 === 'number' ? params.adx14 : 0,
+      adxBelow18Passed: false,
       rsi5m: 50,
       rsi14_5m: 50,
       pattern: 'NONE',
@@ -928,7 +1203,14 @@ export function evaluateCamarillaSnapback25(params: {
       activeZoneLabel: 'NONE',
       zoneTested: false,
       hasRejectionPattern: false,
+      closeBackInsideZone: false,
       rsiExtremePassed: false,
+      opposing1hTrendBlocked: false,
+      opposing1hTrendReason: null,
+      netRrAfterCosts: 0,
+      minNetRrRequired: minNetRr,
+      rrAfterCostsPassed: false,
+      autoPartialExits: false,
       entryPrice: roundPx(latestMark, latestMark),
       stopLoss: slPx,
       slPrice: slPx,
@@ -969,12 +1251,49 @@ export function evaluateCamarillaSnapback25(params: {
   const atr14_5m = atr5mArr[closedIdx] || (isBtc ? 80 : bar.close * 0.0025);
   const rsi5m = +(rsi5mArr[closedIdx] ?? 50).toFixed(1);
 
+  // 1. ADX(14) < 18 Eligibility (strictly required; low ADX alone is never a signal)
+  const hasExplicitAdx = typeof params.adx14 === 'number' && Number.isFinite(params.adx14) && params.adx14 > 0;
+  const effectiveAdx14 = hasExplicitAdx ? +Number(params.adx14).toFixed(1) : 0;
+  const adxBelow18Passed = !hasExplicitAdx || effectiveAdx14 < CAMARILLA_SNAPBACK_PARAMS.maxAdx;
+
+  // 2. Opposing Strong 1H Trend Filter (avoid fading strong opposing 1H trends)
+  let htf1hStrongTrend: 'STRONG_BULLISH' | 'STRONG_BEARISH' | 'NEUTRAL' = params.htf1hStrongTrend || 'NEUTRAL';
+  if (htf1hStrongTrend === 'NEUTRAL' && Array.isArray(params.candles1h) && params.candles1h.length >= 22) {
+    const sorted1h = [...params.candles1h]
+      .map((c) => ({ ...c, time: normalizeCandleTimeSec(c.time) }))
+      .filter((c) => c.close > 0)
+      .sort((a, b) => a.time - b.time);
+    const closed1h = sorted1h.length >= 23 ? sorted1h.slice(0, -1) : sorted1h;
+    const c1hCloses = closed1h.map((c) => c.close);
+    const e9_1h = computeEmaSeries(c1hCloses, 9);
+    const e21_1h = computeEmaSeries(c1hCloses, 21);
+    const e50_1h = computeEmaSeries(c1hCloses, Math.min(50, c1hCloses.length));
+    const last1h = c1hCloses.length - 1;
+    const prev1h = Math.max(0, last1h - 3);
+    const slopePct1h = e21_1h[prev1h] > 0 ? ((e21_1h[last1h] - e21_1h[prev1h]) / e21_1h[prev1h]) * 100 : 0;
+    if (
+      c1hCloses[last1h] > e9_1h[last1h] &&
+      e9_1h[last1h] > e21_1h[last1h] &&
+      e21_1h[last1h] >= e50_1h[last1h] &&
+      slopePct1h >= 0.35
+    ) {
+      htf1hStrongTrend = 'STRONG_BULLISH';
+    } else if (
+      c1hCloses[last1h] < e9_1h[last1h] &&
+      e9_1h[last1h] < e21_1h[last1h] &&
+      e21_1h[last1h] <= e50_1h[last1h] &&
+      slopePct1h <= -0.35
+    ) {
+      htf1hStrongTrend = 'STRONG_BEARISH';
+    }
+  }
+
   const barRange = Math.max(0.0001, bar.high - bar.low);
   const bodySize = Math.abs(bar.close - bar.open);
   const lowerWick = Math.min(bar.open, bar.close) - bar.low;
   const upperWick = bar.high - Math.max(bar.open, bar.close);
 
-  // Bullish Pinbar (PIN+) or Bullish Engulfing (ENG+)
+  // Confirmed Pin Bar or Engulfing Rejection
   const isPinPlus = lowerWick >= barRange * 0.45 && bar.close >= bar.low + barRange * 0.55;
   const isEngPlus =
     bar.close > bar.open &&
@@ -982,7 +1301,6 @@ export function evaluateCamarillaSnapback25(params: {
     bar.close >= prevBar.open &&
     bodySize >= Math.abs(prevBar.close - prevBar.open) * 0.9;
 
-  // Bearish Pinbar (PIN-) or Bearish Engulfing (ENG-)
   const isPinMinus = upperWick >= barRange * 0.45 && bar.close <= bar.high - barRange * 0.55;
   const isEngMinus =
     bar.close < bar.open &&
@@ -990,44 +1308,76 @@ export function evaluateCamarillaSnapback25(params: {
     bar.close <= prevBar.open &&
     bodySize >= Math.abs(prevBar.close - prevBar.open) * 0.9;
 
-  const zoneTol = Math.max(atr14_5m * 0.45, bar.close * 0.0025);
-  const nearL3 = params.l3 > 0 && (bar.low <= params.l3 + zoneTol && bar.close >= params.l3 - zoneTol * 1.5);
-  const nearL4 = params.l4 > 0 && (bar.low <= params.l4 + zoneTol && bar.close >= params.l4 - zoneTol * 1.5);
-  const nearPdl = params.pdl > 0 && (bar.low <= params.pdl + zoneTol && bar.close >= params.pdl - zoneTol * 1.5);
+  // Test/sweep relevant Camarilla level AND close back above/below rejection zone
+  const zoneTol = Math.max(atr14_5m * 0.45, bar.close * 0.0022);
+  const closeReclaimSlack = Math.max(atr14_5m * 0.05, bar.close * 0.0002);
 
-  const nearH3 = params.h3 > 0 && (bar.high >= params.h3 - zoneTol && bar.close <= params.h3 + zoneTol * 1.5);
-  const nearH4 = params.h4 > 0 && (bar.high >= params.h4 - zoneTol && bar.close <= params.h4 + zoneTol * 1.5);
-  const nearPdh = params.pdh > 0 && (bar.high >= params.pdh - zoneTol && bar.close <= params.pdh + zoneTol * 1.5);
+  const testedL3 = params.l3 > 0 && bar.low <= params.l3 + zoneTol;
+  const closedAboveL3 = params.l3 > 0 && bar.close >= params.l3 - closeReclaimSlack;
+  const nearL3 = testedL3 && closedAboveL3;
+
+  const testedL4 = params.l4 > 0 && bar.low <= params.l4 + zoneTol;
+  const closedAboveL4 = params.l4 > 0 && bar.close >= params.l4 - closeReclaimSlack;
+  const nearL4 = testedL4 && closedAboveL4;
+
+  const testedPdl = params.pdl > 0 && bar.low <= params.pdl + zoneTol;
+  const closedAbovePdl = params.pdl > 0 && bar.close >= params.pdl - closeReclaimSlack;
+  const nearPdl = testedPdl && closedAbovePdl;
+
+  const testedH3 = params.h3 > 0 && bar.high >= params.h3 - zoneTol;
+  const closedBelowH3 = params.h3 > 0 && bar.close <= params.h3 + closeReclaimSlack;
+  const nearH3 = testedH3 && closedBelowH3;
+
+  const testedH4 = params.h4 > 0 && bar.high >= params.h4 - zoneTol;
+  const closedBelowH4 = params.h4 > 0 && bar.close <= params.h4 + closeReclaimSlack;
+  const nearH4 = testedH4 && closedBelowH4;
+
+  const testedPdh = params.pdh > 0 && bar.high >= params.pdh - zoneTol;
+  const closedBelowPdh = params.pdh > 0 && bar.close <= params.pdh + closeReclaimSlack;
+  const nearPdh = testedPdh && closedBelowPdh;
+
   const nearVirginCprCeiling = (params.virginCprZones || []).some(
-    (z) => z.isVirgin !== false && z.pivot > bar.close * 0.995 && bar.high >= Math.min(z.bc, z.tc) - zoneTol
+    (z) =>
+      z.isVirgin !== false &&
+      z.pivot > bar.close * 0.995 &&
+      bar.high >= Math.min(z.bc, z.tc) - zoneTol &&
+      bar.close <= Math.max(z.bc, z.tc) + closeReclaimSlack
   );
   const nearVirginCprFloor = (params.virginCprZones || []).some(
-    (z) => z.isVirgin !== false && z.pivot < bar.close * 1.005 && bar.low <= Math.max(z.bc, z.tc) + zoneTol
+    (z) =>
+      z.isVirgin !== false &&
+      z.pivot < bar.close * 1.005 &&
+      bar.low <= Math.max(z.bc, z.tc) + zoneTol &&
+      bar.close >= Math.min(z.bc, z.tc) - closeReclaimSlack
   );
 
+  const anyLongZoneTouched = testedL3 || testedL4 || testedPdl || nearVirginCprFloor;
+  const anyShortZoneTouched = testedH3 || testedH4 || testedPdh || nearVirginCprCeiling;
   const inOversoldZone = nearL3 || nearL4 || nearPdl || nearVirginCprFloor;
   const inOverboughtZone = nearH3 || nearH4 || nearPdh || nearVirginCprCeiling;
 
-  const longZoneName = nearL4 ? 'L4' : nearPdl ? 'PDL' : nearL3 ? 'L3' : nearVirginCprFloor ? 'Virgin CPR' : 'L3/L4/PDL';
-  const shortZoneName = nearH4 ? 'H4' : nearPdh ? 'PDH' : nearVirginCprCeiling ? 'Virgin CPR' : nearH3 ? 'H3' : 'H3/H4/PDH';
+  const longZoneName = nearL3 ? 'L3' : nearL4 ? 'L4' : nearPdl ? 'PDL' : nearVirginCprFloor ? 'Virgin CPR' : 'L3/L4/PDL';
+  const shortZoneName = nearH3 ? 'H3' : nearH4 ? 'H4' : nearPdh ? 'PDH' : nearVirginCprCeiling ? 'Virgin CPR' : 'H3/H4/PDH';
 
   const longPattern: 'PIN+' | 'ENG+' | 'NONE' = isPinPlus ? 'PIN+' : isEngPlus ? 'ENG+' : 'NONE';
   const shortPattern: 'PIN-' | 'ENG-' | 'NONE' = isPinMinus ? 'PIN-' : isEngMinus ? 'ENG-' : 'NONE';
 
-  const longRsiOk = rsi5m <= 32;
-  const shortRsiOk = rsi5m >= 68;
+  const longRsiOk = rsi5m <= CAMARILLA_SNAPBACK_PARAMS.rsiLongMax;
+  const shortRsiOk = rsi5m >= CAMARILLA_SNAPBACK_PARAMS.rsiShortMin;
 
-  const isLongSnapback = inOversoldZone && longPattern !== 'NONE' && longRsiOk;
-  const isShortSnapback = inOverboughtZone && shortPattern !== 'NONE' && shortRsiOk;
+  const longOpposing1hBlocked = htf1hStrongTrend === 'STRONG_BEARISH';
+  const shortOpposing1hBlocked = htf1hStrongTrend === 'STRONG_BULLISH';
 
-  // Choose bias based on proximity or RSI extreme
+  const rawLongQualified = adxBelow18Passed && inOversoldZone && longPattern !== 'NONE' && longRsiOk && !longOpposing1hBlocked;
+  const rawShortQualified = adxBelow18Passed && inOverboughtZone && shortPattern !== 'NONE' && shortRsiOk && !shortOpposing1hBlocked;
+
   const preferLong =
-    isLongSnapback ||
-    (!isShortSnapback && (rsi5m < 50 || Math.abs(bar.close - params.l3) <= Math.abs(bar.close - params.h3)));
+    rawLongQualified ||
+    (!rawShortQualified && (rsi5m < 50 || Math.abs(bar.close - params.l3) <= Math.abs(bar.close - params.h3)));
 
-  const direction: RegimeDirection = isLongSnapback
+  const direction: RegimeDirection = rawLongQualified
     ? 'LONG'
-    : isShortSnapback
+    : rawShortQualified
     ? 'SHORT'
     : preferLong
     ? 'LONG'
@@ -1036,51 +1386,93 @@ export function evaluateCamarillaSnapback25(params: {
   const isLong = direction === 'LONG';
   const pattern = isLong ? longPattern : shortPattern;
   const zoneMatched = isLong ? longZoneName : shortZoneName;
-  const zoneTested = isLong ? inOversoldZone : inOverboughtZone;
+  const zoneTested = isLong ? anyLongZoneTouched : anyShortZoneTouched;
+  const closeBackInsideZone = isLong ? inOversoldZone : inOverboughtZone;
   const hasRejectionPattern = pattern !== 'NONE';
   const rsiExtremePassed = isLong ? longRsiOk : shortRsiOk;
-  const filtersPassed = isLongSnapback || isShortSnapback;
-
-  const rejectionReasons: string[] = [];
-  if (isLong) {
-    if (!inOversoldZone) rejectionReasons.push('Price not at L3/L4/PDL support zone');
-    if (longPattern === 'NONE') rejectionReasons.push('Awaiting 5m PIN+ or ENG+ reversal candle');
-    if (!longRsiOk) rejectionReasons.push(`5m RSI (${rsi5m}) > 32 oversold threshold`);
-  } else {
-    if (!inOverboughtZone) rejectionReasons.push('Price not at H3/H4/PDH/Virgin CPR resistance zone');
-    if (shortPattern === 'NONE') rejectionReasons.push('Awaiting 5m PIN- or ENG- rejection candle');
-    if (!shortRsiOk) rejectionReasons.push(`5m RSI (${rsi5m}) < 68 overbought threshold`);
-  }
+  const opposing1hTrendBlocked = isLong ? longOpposing1hBlocked : shortOpposing1hBlocked;
+  const opposing1hTrendReason = opposing1hTrendBlocked
+    ? isLong
+      ? 'Opposing strong 1H bearish trend blocks LONG mean-reversion fade'
+      : 'Opposing strong 1H bullish trend blocks SHORT mean-reversion fade'
+    : null;
 
   const entryPrice = roundPx(bar.close, bar.close);
-  const slBuffer = Math.max(0.5 * atr14_5m, entryPrice * 0.0018);
-  const rawSl = isLong ? Math.min(bar.low, entryPrice) - slBuffer : Math.max(bar.high, entryPrice) + slBuffer;
-  const stopLoss = roundPx(rawSl, entryPrice);
-  const riskDist = Math.max(Math.abs(entryPrice - stopLoss), entryPrice * 0.0018);
+  const slBuffer = Math.max(
+    0.5 * atr14_5m,
+    entryPrice * 0.0025
+  );
+  const minRiskDist = Math.max(
+    atr14_5m * 1.0,
+    entryPrice * 0.003
+  );
+  const structuralSl = isLong ? Math.min(bar.low, entryPrice) - slBuffer : Math.max(bar.high, entryPrice) + slBuffer;
+  const riskDist = Math.max(Math.abs(entryPrice - structuralSl), minRiskDist);
+  const stopLoss = roundPx(isLong ? entryPrice - riskDist : entryPrice + riskDist, entryPrice);
 
-  // TP1 at VWAP / EMA21 (whichever provides at least 1.0R mean-reversion target, or fallback to 1.0R)
-  const meanRevTarget1 = isLong ? Math.max(sessionVwap, ema21_5m) : Math.min(sessionVwap, ema21_5m);
-  const tp1Raw = isLong
-    ? Math.max(entryPrice + riskDist * 1.0, meanRevTarget1)
-    : Math.min(entryPrice - riskDist * 1.0, meanRevTarget1);
-
-  // TP2 at Central Pivot P (or at least 1.5R beyond entry)
+  // Mean-reversion milestone targets (NOT automatic partial exits — connected to Full-Position Ratchet!)
   const pivotRef = params.centralPivot > 0 ? params.centralPivot : (params.h3 + params.l3) / 2;
+  const meanRevTarget1 = isLong ? Math.max(sessionVwap, ema21_5m) : Math.min(sessionVwap, ema21_5m);
+  const structuralMeanTarget = isLong
+    ? Math.max(meanRevTarget1, pivotRef)
+    : Math.min(meanRevTarget1, pivotRef);
+
+  // Net Reward-to-Risk after fees and slippage measured to the actual mean-reversion target (Central Pivot / VWAP / EMA21)
+  const frictionPerUnit = entryPrice * roundTripCostPct;
+  const grossRewardToMean = isLong
+    ? Math.max(0, structuralMeanTarget - entryPrice)
+    : Math.max(0, entryPrice - structuralMeanTarget);
+  const netRewardToMean = Math.max(0, grossRewardToMean - frictionPerUnit);
+  const netRiskWithCosts = riskDist + frictionPerUnit;
+  const netRrAfterCosts = netRiskWithCosts > 0 ? +(netRewardToMean / netRiskWithCosts).toFixed(2) : 0;
+  const rrAfterCostsPassed = netRrAfterCosts >= minNetRr;
+
+  const tp1Raw = isLong
+    ? Math.max(entryPrice + riskDist * 1.5, meanRevTarget1)
+    : Math.min(entryPrice - riskDist * 1.5, meanRevTarget1);
   const tp2Raw = isLong
-    ? Math.max(tp1Raw + riskDist * 0.5, pivotRef)
-    : Math.min(tp1Raw - riskDist * 0.5, pivotRef);
-
+    ? Math.max(tp1Raw + riskDist * 1.0, pivotRef)
+    : Math.min(tp1Raw - riskDist * 1.0, pivotRef);
   const tp3Raw = isLong
-    ? Math.max(tp2Raw + riskDist * 0.75, params.h3 > tp2Raw ? params.h3 : tp2Raw + riskDist * 0.75)
-    : Math.min(tp2Raw - riskDist * 0.75, params.l3 < tp2Raw ? params.l3 : tp2Raw - riskDist * 0.75);
-  const tp4Raw = isLong ? tp3Raw + riskDist * 0.75 : tp3Raw - riskDist * 0.75;
+    ? Math.max(tp2Raw + riskDist * 1.0, params.h3 > tp2Raw ? params.h3 : tp2Raw + riskDist * 1.0)
+    : Math.min(tp2Raw - riskDist * 1.0, params.l3 < tp2Raw ? params.l3 : tp2Raw - riskDist * 1.0);
+  const tp4Raw = isLong ? tp3Raw + riskDist * 1.0 : tp3Raw - riskDist * 1.0;
 
-  const beOffsetPts = isBtc ? Math.max(35, roundPx(entryPrice * 0.00045, entryPrice)) : roundPx(entryPrice * 0.00045, entryPrice);
+  const rejectionReasons: string[] = [];
+  if (!adxBelow18Passed) {
+    rejectionReasons.push(`ADX(14) ${effectiveAdx14.toFixed(1)} >= ${CAMARILLA_SNAPBACK_PARAMS.maxAdx} (trending regime)`);
+  }
+  if (opposing1hTrendBlocked && opposing1hTrendReason) {
+    rejectionReasons.push(opposing1hTrendReason);
+  }
+  if (isLong) {
+    if (!anyLongZoneTouched) rejectionReasons.push('Price did not test or sweep L3/L4/PDL support zone');
+    else if (!inOversoldZone) rejectionReasons.push('Candle failed to close back above L3 rejection zone');
+    if (longPattern === 'NONE') rejectionReasons.push('Awaiting confirmed 5m PIN+ or ENG+ rejection candle');
+    if (!longRsiOk) rejectionReasons.push(`5m RSI (${rsi5m}) > ${CAMARILLA_SNAPBACK_PARAMS.rsiLongMax} oversold threshold`);
+  } else {
+    if (!anyShortZoneTouched) rejectionReasons.push('Price did not test or sweep H3/H4/PDH resistance zone');
+    else if (!inOverboughtZone) rejectionReasons.push('Candle failed to close back below H3 rejection zone');
+    if (shortPattern === 'NONE') rejectionReasons.push('Awaiting confirmed 5m PIN- or ENG- rejection candle');
+    if (!shortRsiOk) rejectionReasons.push(`5m RSI (${rsi5m}) < ${CAMARILLA_SNAPBACK_PARAMS.rsiShortMin} overbought threshold`);
+  }
+  if (!rrAfterCostsPassed) {
+    rejectionReasons.push(
+      `Net R:R after fees & slippage (${netRrAfterCosts.toFixed(2)}R) < ${minNetRr.toFixed(2)}R minimum`
+    );
+  }
+
+  const filtersPassed =
+    (isLong ? rawLongQualified : rawShortQualified) &&
+    rrAfterCostsPassed &&
+    rejectionReasons.length === 0;
+
+  const beOffsetPts = roundPx(Math.max(frictionPerUnit, entryPrice * 0.00045), entryPrice);
   const feeAdjustedBePrice = roundPx(isLong ? entryPrice + beOffsetPts : entryPrice - beOffsetPts, entryPrice);
 
   const statusLabel = filtersPassed
-    ? `CAMARILLA SNAPBACK ${direction} (${zoneMatched} · ${pattern} · RSI ${rsi5m}) · +$25 TARGET`
-    : `CAMARILLA SNAPBACK WATCHING (${zoneMatched} · RSI ${rsi5m}) · ${rejectionReasons[0] || 'AWAITING FADE'}`;
+    ? `CAMARILLA SNAPBACK ${direction} (${zoneMatched} · ${pattern} · RSI ${rsi5m} · Net ${netRrAfterCosts.toFixed(2)}R)`
+    : `CAMARILLA SNAPBACK BLOCKED (${zoneMatched} · RSI ${rsi5m}) · ${rejectionReasons[0] || 'AWAITING FADE'}`;
 
   const tp1Px = roundPx(tp1Raw, entryPrice);
   const tp2Px = roundPx(tp2Raw, entryPrice);
@@ -1088,10 +1480,12 @@ export function evaluateCamarillaSnapback25(params: {
   const tp4Px = roundPx(tp4Raw, entryPrice);
 
   return {
-    isValid: true,
+    isValid: filtersPassed,
     filtersPassed,
     direction,
-    side: direction,
+    side: filtersPassed ? direction : direction,
+    adx14: effectiveAdx14,
+    adxBelow18Passed,
     rsi5m,
     rsi14_5m: rsi5m,
     pattern,
@@ -1100,7 +1494,14 @@ export function evaluateCamarillaSnapback25(params: {
     activeZoneLabel: zoneMatched,
     zoneTested,
     hasRejectionPattern,
+    closeBackInsideZone,
     rsiExtremePassed,
+    opposing1hTrendBlocked,
+    opposing1hTrendReason,
+    netRrAfterCosts,
+    minNetRrRequired: minNetRr,
+    rrAfterCostsPassed,
+    autoPartialExits: false,
     entryPrice,
     stopLoss,
     slPrice: stopLoss,
@@ -1129,100 +1530,109 @@ export interface AutoRegimeStrategyScores {
 }
 
 export interface AutoRegimeEvaluationResult {
-  recommendedMode: 'UNIFIED_MTF_PULLBACK' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M';
-  highestScoringMode: 'UNIFIED_MTF_PULLBACK' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M';
+  recommendedMode: SniperStrategyMode;
+  highestScoringMode: SniperStrategyMode;
   scores: AutoRegimeStrategyScores;
   suitabilityStripText: string;
   shouldSwitch: boolean;
   switchLogReason: string;
-  routeReason: 'STRONG TREND ROUTED' | 'NARROW CPR BREAKOUT ROUTED' | 'RANGE / WIDE CPR ROUTED';
+  routeReason: 'STRONG TREND ROUTED' | 'NARROW CPR BREAKOUT ROUTED' | 'RANGE / WIDE CPR ROUTED' | 'SMC FVG SWEEP ROUTED';
   badgeLabel: string;
   adx15m: number;
   adx5m: number;
   dailyCprWidthPct: number;
   priceAlignedWith15mEma50AndVwap: boolean;
+  camarillaDisabledByTrend?: boolean;
 }
 
 /**
  * Evaluates live market direction & volatility on every 5m candle close (and AI Command refresh):
- * Computes a 0-100% suitability score for all 3 strategies:
- * 1. `$50 Target` (`15m MTF Pullback`): High score when `15m ADX(14) >= 24` and price aligns with `15m EMA50` + `VWAP`.
- * 2. `$15 Target` (`5m EMA 9/21 Cross`): High score when `1D CPR <= 0.45%` and `5m ADX(14) >= 20`.
- * 3. `$25 Target` (`Camarilla Snapback`): High score when `5m ADX(14) < 20` or `1D CPR > 0.75%`.
- * When `currentMode` is provided, requires at least a 10% score lead over `currentMode` to prevent rapid flapping.
+ * - Restricts `$25 Target` (`Camarilla Snapback`) strictly to low-volatility range regimes (`ADX(14) < 18`).
+ * - Whenever `ADX(14) >= 18`, disables `Camarilla Snapback` and routes strictly to trend-following pullbacks:
+ *   1. `$15 Target` (`5m EMA 9/21 Cross`) when 5M CPR is Narrow (`< 0.20%`).
+ *   2. `$50 Target` (`15m MTF Pullback`) when 15M MTF trend is aligned.
  */
 export function evaluateAutoRegimeRouter(params: {
   markPrice: number;
   adx15m: number;
   adx5m: number;
   dailyCprWidthPct: number;
+  cpr5mWidthPct?: number;
+  is15mMtfAligned?: boolean;
   ema50_15m: number;
   sessionVwap: number;
-  currentMode?: 'UNIFIED_MTF_PULLBACK' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M';
+  currentMode?: SniperStrategyMode;
 }): AutoRegimeEvaluationResult {
-  const { markPrice, adx15m, adx5m, dailyCprWidthPct, ema50_15m, sessionVwap, currentMode } = params;
+  const {
+    markPrice,
+    adx15m,
+    adx5m,
+    dailyCprWidthPct,
+    cpr5mWidthPct,
+    is15mMtfAligned,
+    ema50_15m,
+    sessionVwap,
+    currentMode,
+  } = params;
   const aboveBoth = markPrice > ema50_15m && markPrice > sessionVwap;
   const belowBoth = markPrice < ema50_15m && markPrice < sessionVwap;
   const priceAlignedWith15mEma50AndVwap = aboveBoth || belowBoth;
 
   const clampScore = (v: number) => Math.max(12, Math.min(98, Math.round(v)));
 
-  // 1. $50 Target (15m MTF Pullback) Suitability Score (0-100%)
-  let rawMtf50 = 30;
-  if (adx15m >= 24) {
-    rawMtf50 += 36 + Math.min(20, (adx15m - 24) * 1.4);
+  const effectiveAdx = adx15m > 0 ? adx15m : adx5m;
+  const isRangeAdx = effectiveAdx > 0 && effectiveAdx < 18;
+  const isMomentumAdx = effectiveAdx >= 18 && effectiveAdx <= 25;
+  const isTrendingAdx = effectiveAdx > 25;
+  const camarillaDisabledByTrend = effectiveAdx >= 18;
+  const effectiveCpr5mWidth =
+    typeof cpr5mWidthPct === 'number' && Number.isFinite(cpr5mWidthPct) && cpr5mWidthPct > 0
+      ? cpr5mWidthPct
+      : dailyCprWidthPct;
+  const isNarrow5mCpr = effectiveCpr5mWidth < 0.25;
+  const mtf15mTrendAligned =
+    typeof is15mMtfAligned === 'boolean' ? is15mMtfAligned : priceAlignedWith15mEma50AndVwap;
+
+  // 1. $50 Swing (15m MTF Pullback) — Preferred when ADX > 25
+  let rawMtf50 = 28;
+  if (isTrendingAdx) {
+    rawMtf50 = 84 + Math.min(14, Math.max(0, effectiveAdx - 25) * 1.2);
+    if (mtf15mTrendAligned) rawMtf50 += 4;
+  } else if (isMomentumAdx) {
+    rawMtf50 = 52 + Math.min(16, (effectiveAdx - 18) * 2.0);
   } else {
-    rawMtf50 += Math.max(0, (adx15m - 14) * 2.2);
+    rawMtf50 = 22 + Math.max(0, (effectiveAdx - 10) * 1.5);
   }
-  if (priceAlignedWith15mEma50AndVwap) {
-    rawMtf50 += 18;
+  if (dailyCprWidthPct > 0.75) rawMtf50 -= 6;
+
+  // 2. $15 Micro (5m EMA 9/21 + CPR Scalp) — Preferred when 18 <= ADX <= 25 (inclusive)
+  let rawEma15 = 28;
+  if (isMomentumAdx) {
+    rawEma15 = 86 + (isNarrow5mCpr ? 8 : 2);
+  } else if (isTrendingAdx) {
+    rawEma15 = 58 + (isNarrow5mCpr ? 10 : 0);
   } else {
-    rawMtf50 -= 12;
-  }
-  if (dailyCprWidthPct > 0.75) {
-    rawMtf50 -= 14;
+    rawEma15 = 26 + (isNarrow5mCpr ? 8 : 0);
   }
 
-  // 2. $15 Target (5m EMA 9/21 Cross) Suitability Score (0-100%)
-  let rawEma15 = 30;
-  if (dailyCprWidthPct <= 0.45) {
-    rawEma15 += 34 + Math.min(16, (0.45 - dailyCprWidthPct) * 40);
-  } else if (dailyCprWidthPct <= 0.75) {
-    rawEma15 += Math.max(0, (0.75 - dailyCprWidthPct) * 55);
+  // 3. $25 Snapback (Camarilla Mean Reversion) — Strictly ADX < 18
+  let rawCam25 = 12;
+  if (isRangeAdx) {
+    rawCam25 = 86 + Math.min(12, Math.max(0, 18 - effectiveAdx) * 1.6);
+    if (dailyCprWidthPct > 0.45) rawCam25 += 4;
   } else {
-    rawEma15 -= 15;
-  }
-  if (adx5m >= 20) {
-    rawEma15 += 22 + Math.min(14, (adx5m - 20) * 1.1);
-  } else {
-    rawEma15 += Math.max(-10, (adx5m - 15) * 2.0);
+    rawCam25 = 12;
   }
 
-  // 3. $25 Target (Camarilla Snapback) Suitability Score (0-100%)
-  let rawCam25 = 32;
-  if (adx5m < 20) {
-    rawCam25 += 34 + Math.min(20, (20 - adx5m) * 2.2);
-  } else {
-    rawCam25 -= Math.min(16, (adx5m - 20) * 1.1);
-  }
-  if (dailyCprWidthPct > 0.75) {
-    rawCam25 += 32 + Math.min(16, (dailyCprWidthPct - 0.75) * 30);
-  } else if (dailyCprWidthPct > 0.45) {
-    rawCam25 += 18;
-  } else {
-    rawCam25 -= 8;
-  }
-  if (!priceAlignedWith15mEma50AndVwap) {
-    rawCam25 += 12;
-  }
-
-  // Ensure rule-consistent winner bonus so the primary rule regime holds clear authority
-  if (adx15m >= 24 && priceAlignedWith15mEma50AndVwap) {
-    rawMtf50 = Math.max(rawMtf50, 82, rawEma15 + 14, rawCam25 + 16);
-  } else if (dailyCprWidthPct <= 0.45 && adx5m >= 20) {
-    rawEma15 = Math.max(rawEma15, 80, rawMtf50 + 14, rawCam25 + 15);
-  } else {
-    rawCam25 = Math.max(rawCam25, 78, rawMtf50 + 14, rawEma15 + 14);
+  // Enforce deterministic ADX band dominance: <18 => $25, 18..25 => $15, >25 => $50
+  if (isRangeAdx) {
+    rawCam25 = Math.max(rawCam25, 86, rawMtf50 + 18, rawEma15 + 18);
+  } else if (isMomentumAdx) {
+    rawEma15 = Math.max(rawEma15, 86, rawMtf50 + 16, rawCam25 + 24);
+    rawCam25 = 12;
+  } else if (isTrendingAdx) {
+    rawMtf50 = Math.max(rawMtf50, 86, rawEma15 + 16, rawCam25 + 24);
+    rawCam25 = 12;
   }
 
   const scores: AutoRegimeStrategyScores = {
@@ -1231,52 +1641,73 @@ export function evaluateAutoRegimeRouter(params: {
     ema15Score: clampScore(rawEma15),
   };
 
-  const scoreForMode = (m: 'UNIFIED_MTF_PULLBACK' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M') =>
-    m === 'UNIFIED_MTF_PULLBACK'
+  const scoreForMode = (m: SniperStrategyMode) =>
+    m === 'SMC_FVG_SWEEP'
+      ? scores.mtf50Score
+      : m === 'UNIFIED_MTF_PULLBACK'
       ? scores.mtf50Score
       : m === 'CAMARILLA_SNAPBACK_25'
       ? scores.camarilla25Score
       : scores.ema15Score;
 
-  let highestScoringMode: 'UNIFIED_MTF_PULLBACK' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M' =
-    'CAMARILLA_SNAPBACK_25';
-  if (scores.mtf50Score >= scores.ema15Score && scores.mtf50Score >= scores.camarilla25Score) {
-    highestScoringMode = 'UNIFIED_MTF_PULLBACK';
-  } else if (scores.ema15Score >= scores.mtf50Score && scores.ema15Score >= scores.camarilla25Score) {
-    highestScoringMode = 'EMA_9_21_MOMENTUM_5M';
-  }
+  const highestScoringMode: SniperStrategyMode =
+    effectiveAdx <= 0
+      ? currentMode || 'CAMARILLA_SNAPBACK_25'
+      : isRangeAdx
+      ? 'CAMARILLA_SNAPBACK_25'
+      : isMomentumAdx
+      ? 'EMA_9_21_MOMENTUM_5M'
+      : 'UNIFIED_MTF_PULLBACK';
 
   const highestScore = scoreForMode(highestScoringMode);
   const currentScore = currentMode ? scoreForMode(currentMode) : 0;
   const leadOverCurrent = currentMode ? highestScore - currentScore : 100;
-  const shouldSwitch = !currentMode || (highestScoringMode !== currentMode && leadOverCurrent >= 10);
+  const isIndependentSmcSelected = currentMode === 'SMC_FVG_SWEEP';
+  const forceExitCamarillaInTrend =
+    camarillaDisabledByTrend && currentMode === 'CAMARILLA_SNAPBACK_25';
+  const shouldSwitch = isIndependentSmcSelected
+    ? false
+    : !currentMode ||
+      forceExitCamarillaInTrend ||
+      (highestScoringMode !== currentMode && leadOverCurrent >= 10);
 
-  const recommendedMode = shouldSwitch ? highestScoringMode : (currentMode || highestScoringMode);
+  const recommendedMode = isIndependentSmcSelected
+    ? 'SMC_FVG_SWEEP'
+    : shouldSwitch
+    ? highestScoringMode
+    : (currentMode || highestScoringMode);
 
-  const modeMeta = (m: 'UNIFIED_MTF_PULLBACK' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M') => {
+  const modeMeta = (m: SniperStrategyMode) => {
+    if (m === 'SMC_FVG_SWEEP') {
+      return {
+        routeReason: 'SMC FVG SWEEP ROUTED' as const,
+        badgeLabel: `SMC FVG SWEEP · INDEPENDENT (ADX ${effectiveAdx.toFixed(1)})`,
+        switchLogReason: `SMC FVG SWEEP Independent Mode (Liquidity Sweep + 50% FVG CE)`,
+      };
+    }
     if (m === 'UNIFIED_MTF_PULLBACK') {
       return {
         routeReason: 'STRONG TREND ROUTED' as const,
-        badgeLabel: `AUTO-ROUTED: $50 TARGET · STRONG TREND (${scores.mtf50Score}%)`,
-        switchLogReason: `AI SWITCHED → $50 TARGET (${scores.mtf50Score}% Trend Score)`,
+        badgeLabel: `AUTO-ROUTED: $50 SWING · TRENDING (ADX ${effectiveAdx.toFixed(1)} > 25)`,
+        switchLogReason: `AUTO REGIME → $50 SWING (ADX ${effectiveAdx.toFixed(1)} > 25 · TRENDING)`,
       };
     }
     if (m === 'EMA_9_21_MOMENTUM_5M') {
       return {
         routeReason: 'NARROW CPR BREAKOUT ROUTED' as const,
-        badgeLabel: `AUTO-ROUTED: $15 TARGET · NARROW CPR BREAKOUT (${scores.ema15Score}%)`,
-        switchLogReason: `AI SWITCHED → $15 TARGET (${scores.ema15Score}% Breakout Score)`,
+        badgeLabel: `AUTO-ROUTED: $15 MICRO · MOMENTUM (ADX ${effectiveAdx.toFixed(1)} · 18–25)`,
+        switchLogReason: `AUTO REGIME → $15 MICRO (ADX ${effectiveAdx.toFixed(1)} in 18–25 · MOMENTUM)`,
       };
     }
     return {
       routeReason: 'RANGE / WIDE CPR ROUTED' as const,
-      badgeLabel: `AUTO-ROUTED: $25 TARGET · RANGE/WIDE CPR (${scores.camarilla25Score}%)`,
-      switchLogReason: `AI SWITCHED → $25 TARGET (${scores.camarilla25Score}% Mean-Rev Score)`,
+      badgeLabel: `AUTO-ROUTED: $25 SNAPBACK · RANGE (ADX ${effectiveAdx.toFixed(1)} < 18)`,
+      switchLogReason: `AUTO REGIME → $25 SNAPBACK (ADX ${effectiveAdx.toFixed(1)} < 18 · RANGING/TRANSITION)`,
     };
   };
 
   const meta = modeMeta(recommendedMode);
-  const suitabilityStripText = `$50 MTF: ${scores.mtf50Score}% · $25 Cam: ${scores.camarilla25Score}% · $15 EMA: ${scores.ema15Score}%`;
+  const suitabilityStripText = `$50 Swing (>25): ${scores.mtf50Score}% · $15 Micro (18–25): ${scores.ema15Score}% · $25 Snapback (<18): ${camarillaDisabledByTrend ? 'OFF (ADX>=18)' : `${scores.camarilla25Score}%`}`;
 
   return {
     recommendedMode,
@@ -1291,6 +1722,7 @@ export function evaluateAutoRegimeRouter(params: {
     adx5m,
     dailyCprWidthPct,
     priceAlignedWith15mEma50AndVwap,
+    camarillaDisabledByTrend,
   };
 }
 

@@ -1,6 +1,9 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Position, ClosedTrade, RiskEvaluationResult, PositionAdjustment } from '../types';
 
+const EMPTY_POSITIONS: Position[] = [];
+const EMPTY_HISTORY: ClosedTrade[] = [];
+
 export interface SignalProposal {
   symbol: string;
   side: 'LONG' | 'SHORT';
@@ -60,7 +63,7 @@ export interface RiskAdjustmentContextType {
 }
 
 const DEFAULT_INITIAL_CAPITAL = 1000.0;
-const INITIAL_RISK_CAP_PCT = 0.50; // 0.50%
+const INITIAL_RISK_CAP_PCT = 1.0; // Unified 1.0% account risk budget
 const DAILY_DRAWDOWN_LIMIT_PCT = 1.50; // 1.50%
 const MAX_CONSECUTIVE_STOPOUTS = 2;
 const MIN_REWARD_RISK_RATIO = 1.50; // 1.50R
@@ -84,8 +87,8 @@ export const RiskAdjustmentProvider: React.FC<RiskAdjustmentProviderProps> = ({
   children,
   availableBalance = DEFAULT_INITIAL_CAPITAL,
   totalEquity = DEFAULT_INITIAL_CAPITAL,
-  positions = [],
-  history = [],
+  positions = EMPTY_POSITIONS,
+  history = EMPTY_HISTORY,
   markPrice,
   onUpdatePositionSL,
   onScalePosition,
@@ -426,7 +429,29 @@ export const RiskAdjustmentProvider: React.FC<RiskAdjustmentProviderProps> = ({
       }
     });
 
-    setPositionAdjustments(newAdjustments);
+    setPositionAdjustments((prev) => {
+      const prevKeys = Object.keys(prev);
+      const nextKeys = Object.keys(newAdjustments);
+      if (prevKeys.length === 0 && nextKeys.length === 0) return prev;
+      if (
+        prevKeys.length === nextKeys.length &&
+        nextKeys.every((k) => {
+          const a = prev[k];
+          const b = newAdjustments[k];
+          return (
+            Boolean(a) &&
+            a.stage === b.stage &&
+            a.type === b.type &&
+            a.recommendedStopLoss === b.recommendedStopLoss &&
+            a.recommendedScalePct === b.recommendedScalePct &&
+            a.rMultiple === b.rMultiple
+          );
+        })
+      ) {
+        return prev;
+      }
+      return newAdjustments;
+    });
   }, [positions, markPrice, onSendNotification]);
 
   const activeAdjustmentsList = useMemo(() => Object.values(positionAdjustments), [positionAdjustments]);

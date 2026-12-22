@@ -1,53 +1,68 @@
 import { MarketTicker, OptionLeg } from '../types';
+import { toAppCanonicalSymbol, toDeltaExchangeSymbol } from './pairSpecs';
+import { DEFAULT_USD_INR_RATE } from './frictionUtils';
 
 /**
  * Universal Market Resolver:
- * Finds the live MarketTicker from the markets dictionary by checking both
- * the exact symbol and USD/USDT aliases (e.g. BTCUSDT <-> BTCUSD).
+ * Finds the live MarketTicker from the markets dictionary by checking the
+ * exact symbol, app canonical symbol, and Delta Exchange India symbol
+ * (e.g. BTCUSDT <-> BTCUSD, PAXGUSDT <-> PAXGUSD, NVDAXUSD).
  */
 export function getMarketTicker(
   markets: Record<string, MarketTicker> | undefined,
   symbol: string | undefined
 ): MarketTicker {
-  const sym = symbol || 'BTCUSDT';
+  const raw = String(symbol || 'BTCUSDT').trim().toUpperCase();
+  const canonical = toAppCanonicalSymbol(raw);
+  const deltaKey = toDeltaExchangeSymbol(raw);
 
   if (markets) {
-    // 1. Direct match
-    if (markets[sym] && typeof markets[sym].markPrice === 'number' && markets[sym].markPrice > 0) {
-      return markets[sym];
+    // 1. Direct / canonical / Delta symbol match
+    for (const candidate of [raw, canonical, deltaKey]) {
+      if (candidate && markets[candidate] && typeof markets[candidate].markPrice === 'number' && markets[candidate].markPrice > 0) {
+        return markets[candidate];
+      }
     }
 
     // 2. Pair alias (USDT <-> USD)
-    const alias = sym.endsWith('USDT')
-      ? sym.replace('USDT', 'USD')
-      : sym.endsWith('USD')
-      ? sym.replace('USD', 'USDT')
+    const alias = raw.endsWith('USDT')
+      ? raw.replace(/USDT$/, 'USD')
+      : raw.endsWith('USD')
+      ? `${raw}T`
       : null;
     if (alias && markets[alias] && typeof markets[alias].markPrice === 'number' && markets[alias].markPrice > 0) {
       return markets[alias];
     }
 
-    // 3. Fallback to BTC peer
-    if (markets['BTCUSDT'] && markets['BTCUSDT'].markPrice > 0) return markets['BTCUSDT'];
-    if (markets['BTCUSD'] && markets['BTCUSD'].markPrice > 0) return markets['BTCUSD'];
+    // 3. Only fall back to BTC peer when requesting BTC itself
+    if (canonical === 'BTCUSDT') {
+      if (markets['BTCUSDT'] && markets['BTCUSDT'].markPrice > 0) return markets['BTCUSDT'];
+      if (markets['BTCUSD'] && markets['BTCUSD'].markPrice > 0) return markets['BTCUSD'];
+    }
   }
 
-  // Baseline institutional fallback if markets dictionary has not arrived yet
-  const isEth = sym.includes('ETH');
-  const isSol = sym.includes('SOL');
-  const isPaxg = sym.includes('PAXG');
-  const defaultMark = isPaxg ? 3656.50 : isEth ? 2405.50 : isSol ? 102.50 : 64620.00;
+  // Return clean placeholder for the exact requested symbol (never leak BTC price into NVDAXUSD/PAXG/etc.)
+  const defaultMark =
+    canonical === 'BTCUSDT'
+      ? 64620.0
+      : canonical === 'ETHUSDT'
+      ? 2405.5
+      : canonical === 'SOLUSDT'
+      ? 102.5
+      : canonical === 'PAXGUSDT'
+      ? 3150.0
+      : 0;
 
   return {
-    symbol: sym,
-    name: `${sym} Perpetual (Delta India)`,
+    symbol: canonical || raw || 'BTCUSDT',
+    name: `${canonical || raw} Perpetual (Delta India)`,
     markPrice: defaultMark,
-    indexPrice: defaultMark + 15,
-    change24h: 1.45,
-    high24h: defaultMark * 1.018,
-    low24h: defaultMark * 0.982,
-    volume24hUsd: 880000000,
-    fundingRate: 0.0100,
+    indexPrice: defaultMark,
+    change24h: 0,
+    high24h: defaultMark > 0 ? defaultMark * 1.01 : 0,
+    low24h: defaultMark > 0 ? defaultMark * 0.99 : 0,
+    volume24hUsd: 0,
+    fundingRate: 0.01,
     nextFundingCountdown: '03:42:18',
     openInterestContracts: 1170000,
     openInterestUsd: 95000000,
@@ -127,7 +142,7 @@ export function resolveLiveUsdInrRate(
     }
   }
 
-  const resolvedFallback = fallbackRate && fallbackRate > 1 ? fallbackRate : 85.0;
+  const resolvedFallback = fallbackRate && fallbackRate > 1 ? fallbackRate : DEFAULT_USD_INR_RATE;
   return {
     rate: +resolvedFallback.toFixed(2),
     source: 'CURRENCY_FALLBACK',
@@ -158,7 +173,7 @@ export function formatInrFirstPnl(
   const showPlus = options?.showPlusSign ?? true;
   const showApprox = options?.showApproxSymbol ?? true;
   const safeUsd = Number.isFinite(usdAmount) ? usdAmount : 0;
-  const safeRate = Number.isFinite(usdInrRate) && usdInrRate > 0 ? usdInrRate : 85.0;
+  const safeRate = Number.isFinite(usdInrRate) && usdInrRate > 0 ? usdInrRate : DEFAULT_USD_INR_RATE;
   const inrAmount = +(safeUsd * safeRate).toFixed(2);
 
   const isZero = safeUsd === 0 || Object.is(safeUsd, -0);
@@ -182,16 +197,16 @@ export function formatInrFirstPnl(
   const usdText = `${approxPrefix}${usdSign}$${absUsdFormatted}`;
 
   const sentimentClass = isPositive
-    ? 'text-emerald-400'
+    ? 'text-[#10B981]'
     : isNegative
-    ? 'text-rose-400'
-    : 'text-slate-300';
+    ? 'text-[#F87171]'
+    : 'text-[#94A3B8]';
 
   const badgeClass = isPositive
-    ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+    ? 'bg-[#1B283E] text-[#10B981] border-[#23324B]'
     : isNegative
-    ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
-    : 'bg-slate-800/80 text-slate-300 border-slate-700/60';
+    ? 'bg-[#1B283E] text-[#F87171] border-[#23324B]'
+    : 'bg-[#141E30] text-[#94A3B8] border-[#23324B]';
 
   return {
     inrText,

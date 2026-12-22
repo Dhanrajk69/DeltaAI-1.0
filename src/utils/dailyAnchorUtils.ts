@@ -50,6 +50,22 @@ function notifyDailyAnchorListeners() {
   });
 }
 
+export function clearDailyAnchorCandleCaches(symbol?: string): void {
+  if (symbol) {
+    const clean = symbol.trim().toUpperCase();
+    const variants = new Set([clean, clean.replace(/USDT$/i, 'USD'), clean.replace(/USD$/i, 'USDT')]);
+    variants.forEach((sym) => {
+      anchorCache.delete(sym);
+      dailyHistoryCache.delete(sym);
+    });
+  } else {
+    anchorCache.clear();
+    dailyHistoryCache.clear();
+    activeFetches.clear();
+  }
+  notifyDailyAnchorListeners();
+}
+
 /**
  * Normalizes symbol name for Delta Exchange India API endpoints (e.g., BTCUSDT -> BTCUSD).
  */
@@ -140,9 +156,9 @@ async function triggerOfficial1dFetch(symbol: string, currentUtcDayStart: number
   const deltaSym = toDeltaSymbol(symbol);
 
   try {
-    // Primary Target: Local server candles proxy endpoint (avoids browser CORS issues and enforces unified server cache)
-    const proxyUrl = `/api/delta/candles?symbol=${deltaSym}&resolution=1D`;
-    const response = await fetch(proxyUrl).catch(() => null);
+    // Primary Target: Local server candles proxy endpoint (avoids browser CORS issues and bypasses stale caches)
+    const proxyUrl = `/api/delta/candles?symbol=${encodeURIComponent(deltaSym)}&resolution=1D&_ts=${Date.now()}`;
+    const response = await fetch(proxyUrl, { cache: 'no-store' }).catch(() => null);
 
     if (response && response.ok) {
       const json = await response.json();

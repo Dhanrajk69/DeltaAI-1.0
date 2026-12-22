@@ -32,7 +32,8 @@ type StrategyMode =
   | 'UNIFIED_MTF_PULLBACK'
   | 'CAMARILLA_SNAPBACK_25'
   | 'EMA_9_21_MOMENTUM_5M'
-  | 'WAREHOUSE_SIGNALS_REPLAY';
+  | 'WAREHOUSE_SIGNALS_REPLAY'
+  | 'CRT_FVG_SNIPER';
 
 interface BacktestEquityPoint {
   time: number;
@@ -147,28 +148,33 @@ const DATE_RANGES: Array<{ days: number; label: string }> = [
 const STRATEGY_MODES: Array<{ value: StrategyMode; label: string; desc: string }> = [
   {
     value: 'AI_AUTO_REGIME_ROUTER',
-    label: 'AI Auto-Regime Router (All 3 Strategies)',
-    desc: 'Dynamically routes each historical bar to the highest-scoring strategy ($50 MTF, $25 Camarilla, or $15 EMA) using exact live suitability scores & 10% hysteresis rule',
+    label: 'AUTO REGIME Router ($25 / $15 / $50)',
+    desc: 'Routes ADX < 18 ($25 Snapback), 18–25 ($15 Micro), > 25 ($50 Swing) with 2-bar hysteresis, 15m hold, fee+GST+slippage+funding risk sizing, and Full-Position Ratchet (STEP 01 Dynamic BE+Fees through RUNNER)',
   },
   {
     value: 'UNIFIED_MTF_PULLBACK',
-    label: '$50 Target · 15m MTF Pullback',
-    desc: '15m EMA50 + VWAP trend alignment + 5m EMA9/21 pullback entries · Max(2.2 * atr5m, price * 0.0085) SL · 4-Stage Profit Ladder with BE ratchet at +0.75R',
+    label: '$50 Swing · 15m/1H MTF',
+    desc: '1H trend + 15m MTF pullback/breakout · Fee+GST-inclusive sizing · Full-Position Ratchet: STEP 01 (+1.0R Dynamic BE+Fees), STEP 02 (+1.5R → Lock +0.75R), STEP 03 (+2.5R → Lock +1.5R + 5m EMA9+ATR Trail), STEP 04 (+3.5R → Lock +2.5R)',
   },
   {
     value: 'CAMARILLA_SNAPBACK_25',
-    label: '$25 Target · Camarilla Snapback',
-    desc: 'Range/wide-CPR mean-reversion (ADX < 20 or 1D CPR > 0.75%) · Fades L3/L4/PDL (RSI <= 32) & H3/H4/PDH/Virgin CPR (RSI >= 68) · 0.5 * atr5m SL, TP1 @ VWAP/EMA21 (BE+Fees), TP2 @ Central Pivot P',
+    label: '$25 Snapback · Camarilla L3/H3',
+    desc: 'ADX < 18 mean reversion at Camarilla L3/H3 with RSI <= 34 / >= 66 and rejection confirmation · Full-Position Ratchet with zero automatic partial exits',
   },
   {
     value: 'EMA_9_21_MOMENTUM_5M',
-    label: '$15 Target · 5m EMA 9/21 Cross',
-    desc: 'Closed 5m bar EMA 9/21 crossover entries (ADX >= 20, 1.3x volume, 1D CPR <= 0.45%) · 1.2 * atr5m SL, 60% @ +100pt (BE+Fees), 40% -> +220pt',
+    label: '$15 Micro · 5m EMA 9/21 + CPR',
+    desc: 'Closed 5m EMA 9/21 alignment + supportive CPR + anti-chase validation · Exits on opposite closed 5m EMA 9/21 cross or Full-Position Ratchet protective stop',
   },
   {
     value: 'WAREHOUSE_SIGNALS_REPLAY',
     label: 'Cloud Warehouse Signals Replay',
-    desc: 'Replays archived signals from signals_archive.jsonl bar-by-bar against Delta OHLCV',
+    desc: 'Replays archived signals from signals_archive.jsonl with Maker/Taker fees + 18% GST, slippage, funding, and Full-Position Ratchet stop management',
+  },
+  {
+    value: 'CRT_FVG_SNIPER',
+    label: 'SMC FVG Sweep (Independent)',
+    desc: 'Completed 24H High/Low Liquidity Sweep + unmitigated 5M Fair Value Gap (FVG) 50% CE Limit Staging & Full-Position Ratchet Risk Management',
   },
 ];
 
@@ -189,6 +195,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
   const [strategyMode, setStrategyMode] = useState<StrategyMode>('AI_AUTO_REGIME_ROUTER');
   const [initialCapitalUsd, setInitialCapitalUsd] = useState<number>(1000);
   const [leverage, setLeverage] = useState<number>(10);
+  const [requireCrtFilter, setRequireCrtFilter] = useState<boolean>(false);
 
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [isExporting, setIsExporting] = useState<boolean>(false);
@@ -235,6 +242,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
             initialCapitalUsd,
             leverage,
             riskPerTradePct: 1.0,
+            requireCrtConfluence: requireCrtFilter,
             forceRefresh,
           }),
         });
@@ -251,7 +259,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
         setIsRunning(false);
       }
     },
-    [symbol, timeframe, days, strategyMode, initialCapitalUsd, leverage]
+    [symbol, timeframe, days, strategyMode, initialCapitalUsd, leverage, requireCrtFilter]
   );
 
   useEffect(() => {
@@ -325,36 +333,36 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
   const activeStrategyInfo = STRATEGY_MODES.find((m) => m.value === strategyMode);
 
   return (
-    <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 sm:p-5 space-y-4 shadow-xl min-w-0 max-w-full">
+    <div className="panel-delta p-4 sm:p-5 space-y-4 min-w-0 max-w-full">
       {/* Header & Server-Side Hard Drawdown Watchdog Badge */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 border-b border-slate-800/80 pb-3.5 min-w-0">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 border-b border-[#23324B] pb-3.5 min-w-0">
         <div className="space-y-1 min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-            <BarChart3 className="w-4 h-4 text-cyan-400 shrink-0" />
-            <h3 className="text-sm sm:text-base font-bold text-slate-100 tracking-tight break-words">
+            <BarChart3 className="w-4 h-4 text-[#38BDF8] shrink-0" />
+            <h3 className="text-sm sm:text-base font-bold font-display text-[#E2E8F0] tracking-tight break-words">
               Delta Exchange India Historical Backtester & Warehouse Replay
             </h3>
-            <span className="px-2 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/30 text-[10px] font-mono font-semibold text-cyan-300 uppercase tracking-wider max-w-full truncate">
+            <span className="px-2 py-0.5 rounded bg-[#1B283E] border border-[#38BDF8]/40 text-[10px] font-mono font-semibold text-[#38BDF8] uppercase tracking-wider max-w-full truncate">
               Real /v2/history/candles OHLCV
             </span>
           </div>
-          <p className="text-xs text-slate-400 break-words">
-            Candle-by-candle simulation with exact Delta India Taker fees (0.059%) + 18% GST + 2 bps slippage. Disk-cached in{' '}
-            <span className="font-mono text-slate-300 break-all">DELTAAI_DATA_DIR/candles-cache/</span>.
+          <p className="text-xs text-[#94A3B8] break-words">
+            Candle-by-candle simulation: Maker limit entries (0.02% + 18% GST), Taker SL/market exits (0.059% + 18% GST), slippage, funding, tick-size &amp; integer contract sizing, and Full-Position Ratchet (STEP 01 Dynamic BE+Fees → STEP 04 Target Floor + RUNNER · zero automatic partial exits). Cached in{' '}
+            <span className="font-mono text-[#E2E8F0] break-all">DELTAAI_DATA_DIR/candles-cache/</span>.
           </p>
         </div>
 
         {/* Server-side Hard Stop Watchdog Strip */}
-        <div className="flex flex-wrap items-center gap-2 bg-slate-950/80 border border-emerald-500/25 rounded-lg px-3 py-2 shrink-0 max-w-full">
-          <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+        <div className="flex flex-wrap items-center gap-2 bg-[#0E1626] border border-[#23324B] rounded-md px-3 py-2 shrink-0 max-w-full">
+          <ShieldCheck className="w-4 h-4 text-[#10B981] shrink-0" />
           <div className="text-[11px] leading-tight min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5 font-semibold text-emerald-300">
+            <div className="flex flex-wrap items-center gap-1.5 font-semibold text-[#10B981]">
               <span>Hard Stop Watchdog</span>
-              <span className="font-mono text-[10px] text-emerald-400/90">
+              <span className="font-mono text-[10px] text-[#10B981]">
                 10s · &gt;0.15% SL / -1.5R
               </span>
             </div>
-            <div className="text-[10px] text-slate-400 font-mono break-words">
+            <div className="text-[10px] text-[#94A3B8] font-mono break-words">
               {watchdog
                 ? `${watchdog.activeStops.length} Live SL Guarded · ${watchdog.recentExecutions.length} Watchdog Closes`
                 : 'Connecting to watchdog telemetry...'}
@@ -364,16 +372,16 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
       </div>
 
       {/* Controls Bar */}
-      <div className="grid grid-cols-1 md:grid-cols-12 gap-3 bg-slate-950/60 border border-slate-800/80 rounded-lg p-3">
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-3 bg-[#0E1626] border border-[#23324B] rounded-md p-3">
         {/* Symbol */}
         <div className="md:col-span-2">
-          <label className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+          <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] mb-1">
             Symbol
           </label>
           <select
             value={symbol}
             onChange={(e) => setSymbol(e.target.value as HistoricalSymbol)}
-            className="w-full bg-slate-900 border border-slate-700 rounded-md px-2.5 py-1.5 text-xs font-mono font-semibold text-slate-100 focus:outline-none focus:border-cyan-500"
+            className="w-full bg-[#060B14] border border-[#23324B] rounded-md px-2.5 py-1.5 text-xs font-mono font-semibold text-[#E2E8F0] focus:outline-none focus:border-[#38BDF8]"
           >
             {SYMBOLS.map((s) => (
               <option key={s} value={s}>
@@ -385,7 +393,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
 
         {/* Timeframe */}
         <div className="md:col-span-2">
-          <label className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+          <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] mb-1">
             Timeframe
           </label>
           <div className="grid grid-cols-4 gap-1">
@@ -396,8 +404,8 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                 onClick={() => setTimeframe(tf)}
                 className={`py-1.5 rounded text-[11px] font-mono font-semibold transition-colors ${
                   timeframe === tf
-                    ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-500/50'
-                    : 'bg-slate-900 text-slate-400 border border-slate-800 hover:text-slate-200'
+                    ? 'bg-[#38BDF8] text-[#082F49] border border-[#38BDF8]'
+                    : 'bg-[#141E30] text-[#94A3B8] border border-[#23324B] hover:text-[#E2E8F0]'
                 }`}
               >
                 {tf}
@@ -408,7 +416,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
 
         {/* Date Range */}
         <div className="md:col-span-2">
-          <label className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+          <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] mb-1">
             Date Range
           </label>
           <div className="grid grid-cols-4 gap-1">
@@ -419,8 +427,8 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                 onClick={() => setDays(r.days)}
                 className={`py-1.5 rounded text-[11px] font-mono font-semibold transition-colors ${
                   days === r.days
-                    ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/50'
-                    : 'bg-slate-900 text-slate-400 border border-slate-800 hover:text-slate-200'
+                    ? 'bg-[#38BDF8] text-[#082F49] border border-[#38BDF8]'
+                    : 'bg-[#141E30] text-[#94A3B8] border border-[#23324B] hover:text-[#E2E8F0]'
                 }`}
               >
                 {r.label}
@@ -431,7 +439,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
 
         {/* Strategy Mode */}
         <div className="md:col-span-3">
-          <label className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+          <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] mb-1">
             Strategy Engine
           </label>
           <select
@@ -449,7 +457,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                 setTimeframe('15m');
               }
             }}
-            className="w-full bg-slate-900 border border-slate-700 rounded-md px-2.5 py-1.5 text-xs font-semibold text-slate-100 focus:outline-none focus:border-cyan-500"
+            className="w-full bg-[#060B14] border border-[#23324B] rounded-md px-2.5 py-1.5 text-xs font-semibold text-[#E2E8F0] focus:outline-none focus:border-[#38BDF8]"
           >
             {STRATEGY_MODES.map((m) => (
               <option key={m.value} value={m.value}>
@@ -459,10 +467,29 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
           </select>
         </div>
 
+        {/* Require 1H CRT Confluence Filter Toggle */}
+        <div className="md:col-span-3 flex items-center justify-between p-2.5 bg-[#141E30] border border-[#23324B] rounded-md shadow-none">
+          <div>
+            <div className="text-[11px] font-bold text-[#E2E8F0]">Require 1H CRT 24-Bar Vol Absorption</div>
+            <div className="text-[10px] text-[#94A3B8]">Filter entries by 1H candle range theory liquidity sweep volume spikes</div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={requireCrtFilter}
+            onClick={() => setRequireCrtFilter(!requireCrtFilter)}
+            className={`px-3 py-1 rounded text-[11px] font-bold transition-colors cursor-pointer border ${
+              requireCrtFilter ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]' : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8] hover:bg-[#1B283E]'
+            }`}
+          >
+            {requireCrtFilter ? 'REQUIRED' : 'ANY'}
+          </button>
+        </div>
+
         {/* Capital & Leverage + Run */}
         <div className="md:col-span-3 flex items-end gap-2">
           <div className="w-24">
-            <label className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+            <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] mb-1">
               Capital ($)
             </label>
             <input
@@ -472,11 +499,11 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
               step={100}
               value={initialCapitalUsd}
               onChange={(e) => setInitialCapitalUsd(Math.max(50, Number(e.target.value) || 1000))}
-              className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1.5 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
+              className="w-full bg-[#060B14] border border-[#23324B] rounded-md px-2 py-1.5 text-xs font-mono text-[#E2E8F0] focus:outline-none focus:border-[#38BDF8]"
             />
           </div>
           <div className="w-16">
-            <label className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+            <label className="block text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] mb-1">
               Lev
             </label>
             <input
@@ -487,14 +514,14 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
               onChange={(e) =>
                 setLeverage(Math.max(1, Math.min(20, Number(e.target.value) || 10)))
               }
-              className="w-full bg-slate-900 border border-slate-700 rounded-md px-2 py-1.5 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
+              className="w-full bg-[#060B14] border border-[#23324B] rounded-md px-2 py-1.5 text-xs font-mono text-[#E2E8F0] focus:outline-none focus:border-[#38BDF8]"
             />
           </div>
           <button
             type="button"
             disabled={isRunning}
             onClick={() => void runBacktest(false)}
-            className="flex-1 inline-flex items-center justify-center gap-1.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-semibold px-3 py-1.5 rounded-md transition-colors whitespace-nowrap"
+            className="flex-1 inline-flex items-center justify-center gap-1.5 bg-[#38BDF8] hover:bg-[#7DD3FC] disabled:opacity-50 text-[#082F49] border border-[#38BDF8] text-xs font-semibold px-3 py-1.5 rounded-md transition-colors whitespace-nowrap shadow-none"
           >
             {isRunning ? (
               <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -507,14 +534,14 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
       </div>
 
       {/* Strategy description & action metadata row */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#94A3B8]">
         <div className="flex items-center gap-2">
-          <Layers className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+          <Layers className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
           <span>{activeStrategyInfo?.desc}</span>
         </div>
         <div className="flex items-center gap-2">
           {summary && (
-            <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-slate-800/90 text-slate-300 border border-slate-700">
+            <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-[#141E30] text-[#E2E8F0] border border-[#23324B]">
               {summary.candlesCount.toLocaleString()} bars ·{' '}
               {fromCache ? 'Disk Cache' : candleSource === 'DELTA_EXCHANGE_INDIA' ? 'Live Delta API' : 'Synced'}
             </span>
@@ -523,7 +550,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
             type="button"
             disabled={isRunning}
             onClick={() => void runBacktest(true)}
-            className="inline-flex items-center gap-1 text-[11px] text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded px-2 py-1 transition-colors"
+            className="inline-flex items-center gap-1 text-[11px] text-[#E2E8F0] hover:text-[#38BDF8] bg-[#141E30] hover:bg-[#1B283E] border border-[#23324B] rounded px-2 py-1 transition-colors"
             title="Force refresh historical OHLCV candles from Delta Exchange India"
           >
             <RefreshCw className={`w-3 h-3 ${isRunning ? 'animate-spin' : ''}`} />
@@ -533,7 +560,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
             type="button"
             disabled={!summary || summary.trades.length === 0 || isExporting}
             onClick={() => void handleExportCsv()}
-            className="inline-flex items-center gap-1 text-[11px] text-emerald-300 hover:text-emerald-200 bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-40 border border-emerald-500/30 rounded px-2.5 py-1 font-medium transition-colors"
+            className="inline-flex items-center gap-1 text-[11px] text-[#10B981] hover:bg-[#23324B] disabled:opacity-40 bg-[#1B283E] border border-[#23324B] rounded px-2.5 py-1 font-medium transition-colors"
           >
             <Download className="w-3 h-3" />
             <span>{isExporting ? 'Exporting...' : 'Export CSV Log'}</span>
@@ -542,15 +569,15 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
       </div>
 
       {error && (
-        <div className="flex items-center gap-2 bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs rounded-lg px-3 py-2">
+        <div className="flex items-center gap-2 bg-[#0E1626] border border-[#23324B] text-[#F87171] text-xs rounded-md px-3 py-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
           <span>{error}</span>
         </div>
       )}
 
       {summary?.note && (
-        <div className="flex items-center gap-2 bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs rounded-lg px-3 py-2">
-          <Database className="w-4 h-4 shrink-0 text-amber-400" />
+        <div className="flex items-center gap-2 bg-[#0E1626] border border-[#23324B] text-[#F59E0B] text-xs rounded-md px-3 py-2">
+          <Database className="w-4 h-4 shrink-0 text-[#F59E0B]" />
           <span>{summary.note}</span>
         </div>
       )}
@@ -560,18 +587,18 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
         <>
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
             {/* Net Profit */}
-            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            <div className="bg-[#141E30] border border-[#23324B] rounded-md p-3 shadow-none">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
                 Net Profit ({isInr ? '₹' : '$'})
               </div>
               <div
-                className={`mt-1 text-base font-mono font-bold ${
-                  summary.netProfitUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                className={`mt-1 text-base font-mono font-bold tabular-nums ${
+                  summary.netProfitUsd >= 0 ? 'text-[#10B981]' : 'text-[#F87171]'
                 }`}
               >
                 {formatMoney(summary.netProfitUsd)}
               </div>
-              <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+              <div className="text-[10px] font-mono text-[#94A3B8] mt-0.5 tabular-nums">
                 {summary.returnPct >= 0 ? '+' : ''}
                 {summary.returnPct.toFixed(2)}% ·{' '}
                 {isInr
@@ -581,111 +608,111 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
             </div>
 
             {/* Win Rate */}
-            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            <div className="bg-[#141E30] border border-[#23324B] rounded-md p-3 shadow-none">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
                 Win Rate
               </div>
               <div
-                className={`mt-1 text-base font-mono font-bold ${
-                  summary.winRatePct >= 50 ? 'text-emerald-400' : 'text-amber-300'
+                className={`mt-1 text-base font-mono font-bold tabular-nums ${
+                  summary.winRatePct >= 50 ? 'text-[#10B981]' : 'text-[#F59E0B]'
                 }`}
               >
                 {summary.winRatePct.toFixed(1)}%
               </div>
-              <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+              <div className="text-[10px] font-mono text-[#94A3B8] mt-0.5 tabular-nums">
                 {summary.wins}W / {summary.losses}L ({summary.totalTrades} trades)
               </div>
             </div>
 
             {/* Profit Factor */}
-            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            <div className="bg-[#141E30] border border-[#23324B] rounded-md p-3 shadow-none">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
                 Profit Factor
               </div>
               <div
-                className={`mt-1 text-base font-mono font-bold ${
+                className={`mt-1 text-base font-mono font-bold tabular-nums ${
                   summary.profitFactor >= 1.5
-                    ? 'text-emerald-400'
+                    ? 'text-[#10B981]'
                     : summary.profitFactor >= 1.0
-                    ? 'text-cyan-300'
-                    : 'text-rose-400'
+                    ? 'text-[#38BDF8]'
+                    : 'text-[#F87171]'
                 }`}
               >
                 {summary.profitFactor.toFixed(2)}
               </div>
-              <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+              <div className="text-[10px] font-mono text-[#94A3B8] mt-0.5 tabular-nums">
                 Exp: {formatMoney(summary.expectancyUsd)}/trade
               </div>
             </div>
 
             {/* Max Drawdown */}
-            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            <div className="bg-[#141E30] border border-[#23324B] rounded-md p-3 shadow-none">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
                 Max Drawdown
               </div>
-              <div className="mt-1 text-base font-mono font-bold text-rose-400">
+              <div className="mt-1 text-base font-mono font-bold text-[#F87171] tabular-nums">
                 -{summary.maxDrawdownPct.toFixed(2)}%
               </div>
-              <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+              <div className="text-[10px] font-mono text-[#94A3B8] mt-0.5 tabular-nums">
                 Peak Drop: {currencyPrefix}
                 {(isInr ? summary.maxDrawdownUsd * fxRate : summary.maxDrawdownUsd).toFixed(2)}
               </div>
             </div>
 
             {/* Sharpe Ratio */}
-            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            <div className="bg-[#141E30] border border-[#23324B] rounded-md p-3 shadow-none">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
                 Sharpe Ratio
               </div>
               <div
-                className={`mt-1 text-base font-mono font-bold ${
+                className={`mt-1 text-base font-mono font-bold tabular-nums ${
                   summary.sharpeRatio >= 1.2
-                    ? 'text-emerald-400'
+                    ? 'text-[#10B981]'
                     : summary.sharpeRatio >= 0
-                    ? 'text-slate-100'
-                    : 'text-rose-400'
+                    ? 'text-[#E2E8F0]'
+                    : 'text-[#F87171]'
                 }`}
               >
                 {summary.sharpeRatio.toFixed(2)}
               </div>
-              <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+              <div className="text-[10px] font-mono text-[#94A3B8] mt-0.5">
                 Annualized (365d)
               </div>
             </div>
 
             {/* Delta India Fees + GST + Slippage */}
-            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            <div className="bg-[#141E30] border border-[#23324B] rounded-md p-3 shadow-none">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
                 Fees + 18% GST + Slip
               </div>
-              <div className="mt-1 text-base font-mono font-bold text-amber-300">
+              <div className="mt-1 text-base font-mono font-bold text-[#F59E0B] tabular-nums">
                 -{currencyPrefix}
                 {(
                   (summary.totalFeesUsd + summary.totalGstUsd + summary.totalSlippageUsd) *
                   (isInr ? fxRate : 1)
                 ).toFixed(2)}
               </div>
-              <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+              <div className="text-[10px] font-mono text-[#94A3B8] mt-0.5 tabular-nums">
                 Fee ${summary.totalFeesUsd.toFixed(2)} · GST ${summary.totalGstUsd.toFixed(2)}
               </div>
             </div>
           </div>
 
           {/* Equity Curve & Drawdown Overlay */}
-          <div className="bg-slate-950/70 border border-slate-800/90 rounded-lg p-3.5">
+          <div className="bg-[#060B14] border border-[#23324B] rounded-md p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
               <div className="flex items-center gap-2">
-                <Activity className="w-3.5 h-3.5 text-cyan-400" />
-                <span className="text-xs font-semibold text-slate-200">
+                <Activity className="w-3.5 h-3.5 text-[#38BDF8]" />
+                <span className="text-xs font-semibold text-[#E2E8F0]">
                   Simulated Equity Curve & Drawdown Overlay ({summary.symbol} · {summary.timeframe} · {summary.days}D)
                 </span>
               </div>
-              <div className="flex items-center gap-3 text-[10px] font-mono text-slate-400">
+              <div className="flex items-center gap-3 text-[10px] font-mono text-[#94A3B8]">
                 <span className="inline-flex items-center gap-1">
-                  <span className="w-2 h-2 rounded-full bg-cyan-400" /> Equity ({currencyPrefix})
+                  <span className="w-2 h-2 rounded-full bg-[#38BDF8]" /> Equity ({currencyPrefix})
                 </span>
                 <span className="inline-flex items-center gap-1">
-                  <span className="w-2 h-2 rounded-full bg-rose-400" /> Drawdown (%)
+                  <span className="w-2 h-2 rounded-full bg-[#F87171]" /> Drawdown (%)
                 </span>
               </div>
             </div>
@@ -696,39 +723,41 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                   <ComposedChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
                     <defs>
                       <linearGradient id="btEquityGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#22d3ee" stopOpacity={0.32} />
-                        <stop offset="95%" stopColor="#22d3ee" stopOpacity={0.02} />
+                        <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.28} />
+                        <stop offset="95%" stopColor="#38BDF8" stopOpacity={0.02} />
                       </linearGradient>
                     </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                    <CartesianGrid strokeDasharray="3 3" stroke="#23324B" />
                     <XAxis
                       dataKey="label"
-                      tick={{ fill: '#94a3b8', fontSize: 10 }}
+                      tick={{ fill: '#94A3B8', fontSize: 10 }}
                       minTickGap={34}
-                      axisLine={{ stroke: '#334155' }}
+                      axisLine={{ stroke: '#23324B' }}
                     />
                     <YAxis
                       yAxisId="equity"
-                      tick={{ fill: '#94a3b8', fontSize: 10 }}
+                      tick={{ fill: '#94A3B8', fontSize: 10 }}
                       width={62}
                       domain={['auto', 'auto']}
-                      axisLine={{ stroke: '#334155' }}
+                      axisLine={{ stroke: '#23324B' }}
                     />
                     <YAxis
                       yAxisId="dd"
                       orientation="right"
-                      tick={{ fill: '#fb7185', fontSize: 10 }}
+                      tick={{ fill: '#F87171', fontSize: 10 }}
                       width={42}
                       domain={[-Math.max(5, Math.ceil(summary.maxDrawdownPct * 1.3)), 0]}
                       tickFormatter={(v) => `${v}%`}
-                      axisLine={{ stroke: '#334155' }}
+                      axisLine={{ stroke: '#23324B' }}
                     />
                     <Tooltip
                       contentStyle={{
-                        backgroundColor: '#0f172a',
-                        borderColor: '#334155',
-                        borderRadius: '8px',
+                        backgroundColor: '#0E1626',
+                        borderColor: '#23324B',
+                        borderRadius: '6px',
                         fontSize: '11px',
+                        color: '#E2E8F0',
+                        boxShadow: 'none',
                       }}
                       formatter={(value: any, name: any) => {
                         if (name === 'equity') {
@@ -743,14 +772,14 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                     <ReferenceLine
                       yAxisId="equity"
                       y={isInr ? +(summary.initialCapitalUsd * fxRate).toFixed(2) : summary.initialCapitalUsd}
-                      stroke="#475569"
+                      stroke="#64748B"
                       strokeDasharray="4 4"
                     />
                     <Area
                       yAxisId="equity"
                       type="monotone"
                       dataKey="equity"
-                      stroke="#22d3ee"
+                      stroke="#38BDF8"
                       strokeWidth={2}
                       fill="url(#btEquityGrad)"
                       isAnimationActive={false}
@@ -759,7 +788,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                       yAxisId="dd"
                       type="monotone"
                       dataKey="drawdownPct"
-                      stroke="#fb7185"
+                      stroke="#F87171"
                       strokeWidth={1.3}
                       dot={false}
                       isAnimationActive={false}
@@ -768,34 +797,34 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                 </ResponsiveContainer>
               </div>
             ) : (
-              <div className="h-40 flex items-center justify-center text-xs text-slate-500">
+              <div className="h-40 flex items-center justify-center text-xs text-[#64748B]">
                 No equity curve points available for the selected range.
               </div>
             )}
           </div>
 
           {/* Simulated Trade Log Table */}
-          <div className="bg-slate-950/70 border border-slate-800/90 rounded-lg overflow-hidden">
-            <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-slate-800">
+          <div className="bg-[#060B14] border border-[#23324B] rounded-md overflow-hidden">
+            <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-[#23324B] bg-[#0E1626]">
               <div className="flex items-center gap-2">
-                <Clock className="w-3.5 h-3.5 text-slate-400" />
-                <span className="text-xs font-semibold text-slate-200">
+                <Clock className="w-3.5 h-3.5 text-[#94A3B8]" />
+                <span className="text-xs font-semibold text-[#E2E8F0]">
                   Simulated Trade Log ({summary.trades.length} fills)
                 </span>
               </div>
-              <span className="text-[10px] font-mono text-slate-400">
+              <span className="text-[10px] font-mono text-[#94A3B8]">
                 Avg Win {formatMoney(summary.avgWinUsd)} · Avg Loss {formatMoney(summary.avgLossUsd)}
               </span>
             </div>
 
             {summary.trades.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500">
+              <div className="p-6 text-center text-xs text-[#64748B]">
                 No simulated trades triggered under {activeStrategyInfo?.label} in this {summary.days}D window.
               </div>
             ) : (
               <div className="max-h-72 overflow-y-auto overflow-x-auto">
                 <table className="w-full text-left border-collapse">
-                  <thead className="sticky top-0 bg-slate-900/95 text-[10px] font-semibold uppercase tracking-wider text-slate-400 border-b border-slate-800">
+                  <thead className="sticky top-0 bg-[#0E1626] text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8] border-b border-[#23324B]">
                     <tr>
                       <th className="py-2 px-2.5">Entry / Exit (UTC)</th>
                       <th className="py-2 px-2.5">Strategy</th>
@@ -809,7 +838,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                       <th className="py-2 px-2.5">Exit Reason</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-800/60 text-[11px] font-mono">
+                  <tbody className="divide-y divide-[#23324B]/60 text-[11px] font-mono">
                     {summary.trades
                       .slice()
                       .reverse()
@@ -826,18 +855,18 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                             ? 'Warehouse Signal'
                             : '$50 Target · 15m MTF');
                         const stratBadgeStyle = stratLabel.includes('$50')
-                          ? 'bg-cyan-950/80 text-cyan-300 border-cyan-500/50'
+                          ? 'bg-[#1B283E] text-[#38BDF8] border-[#38BDF8]/40'
                           : stratLabel.includes('$25')
-                          ? 'bg-violet-950/80 text-violet-300 border-violet-500/50'
+                          ? 'bg-[#141E30] text-[#E2E8F0] border-[#23324B]'
                           : stratLabel.includes('$15')
-                          ? 'bg-amber-950/80 text-amber-300 border-amber-500/50'
-                          : 'bg-slate-800 text-slate-300 border-slate-700';
+                          ? 'bg-[#0E1626] text-[#F59E0B] border-[#23324B]'
+                          : 'bg-[#141E30] text-[#94A3B8] border-[#23324B]';
 
                         return (
-                          <tr key={tr.id} className="hover:bg-slate-900/70 transition-colors">
-                            <td className="py-1.5 px-2.5 text-slate-300 whitespace-nowrap">
+                          <tr key={tr.id}>
+                            <td className="py-1.5 px-2.5 text-[#E2E8F0] whitespace-nowrap">
                               <div>{formatCompactUtc(tr.entryTimeIso)}</div>
-                              <div className="text-[10px] text-slate-500">
+                              <div className="text-[10px] text-[#64748B]">
                                 → {formatCompactUtc(tr.exitTimeIso)}
                               </div>
                             </td>
@@ -852,8 +881,8 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                               <span
                                 className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold ${
                                   tr.side === 'LONG'
-                                    ? 'bg-emerald-500/15 text-emerald-300'
-                                    : 'bg-rose-500/15 text-rose-300'
+                                    ? 'bg-[#0E1626] text-[#10B981] border border-[#23324B]'
+                                    : 'bg-[#0E1626] text-[#F87171] border border-[#23324B]'
                                 }`}
                               >
                                 {tr.side === 'LONG' ? (
@@ -864,27 +893,27 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                                 {tr.side}
                               </span>
                             </td>
-                            <td className="py-1.5 px-2.5 text-right text-slate-200">
+                            <td className="py-1.5 px-2.5 text-right text-[#E2E8F0] tabular-nums">
                               ${tr.entryPrice.toLocaleString()}
                             </td>
-                            <td className="py-1.5 px-2.5 text-right text-slate-200">
+                            <td className="py-1.5 px-2.5 text-right text-[#E2E8F0] tabular-nums">
                               ${tr.exitPrice.toLocaleString()}
                             </td>
-                            <td className="py-1.5 px-2.5 text-right text-slate-300">{tr.contracts}</td>
-                            <td className="py-1.5 px-2.5 text-right text-amber-300/90">
+                            <td className="py-1.5 px-2.5 text-right text-[#94A3B8] tabular-nums">{tr.contracts}</td>
+                            <td className="py-1.5 px-2.5 text-right text-[#F59E0B] tabular-nums">
                               -${(tr.feeUsd + tr.gstUsd).toFixed(2)}
                             </td>
                             <td
-                              className={`py-1.5 px-2.5 text-right font-semibold ${
-                                tr.rMultiple >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                              className={`py-1.5 px-2.5 text-right font-semibold tabular-nums ${
+                                tr.rMultiple >= 0 ? 'text-[#10B981]' : 'text-[#F87171]'
                               }`}
                             >
                               {tr.rMultiple >= 0 ? '+' : ''}
                               {tr.rMultiple.toFixed(2)}R
                             </td>
                             <td
-                              className={`py-1.5 px-2.5 text-right font-bold whitespace-nowrap ${
-                                isWin ? 'text-emerald-400' : 'text-rose-400'
+                              className={`py-1.5 px-2.5 text-right font-bold whitespace-nowrap tabular-nums ${
+                                isWin ? 'text-[#10B981]' : 'text-[#F87171]'
                               }`}
                             >
                               {formatMoney(tr.netPnlUsd)}
@@ -893,12 +922,12 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
                               <span
                                 className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
                                   tr.exitReason === 'TP_HIT'
-                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    ? 'bg-[#0E1626] text-[#10B981]'
                                     : tr.exitReason === 'BE_STOP'
-                                    ? 'bg-cyan-500/15 text-cyan-300'
+                                    ? 'bg-[#1B283E] text-[#38BDF8]'
                                     : tr.exitReason === 'SL_HIT'
-                                    ? 'bg-rose-500/15 text-rose-300'
-                                    : 'bg-slate-700/60 text-slate-300'
+                                    ? 'bg-[#0E1626] text-[#F87171]'
+                                    : 'bg-[#141E30] text-[#94A3B8]'
                                 }`}
                               >
                                 {tr.exitReason.replace(/_/g, ' ')}

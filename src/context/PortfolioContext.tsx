@@ -18,6 +18,15 @@ import {
   getStoredDeltaCredentials,
 } from '../services/deltaExchangeService';
 import { parseOptionSymbolExpiryUtcMs } from '../utils/optionsExpiryUtils';
+import { computeReconciledDailyPnlSnapshot } from '../utils/dailyPnlBucketing';
+import { DEFAULT_USD_INR_RATE } from '../utils/frictionUtils';
+import { matchesPositionIdentifier } from '../utils/positionMatcher';
+import {
+  isOptionContractSymbol,
+  resolveContractValue,
+  isValidLiveMarkPrice,
+  computePositionUnrealizedPnlUsd,
+} from '../utils/optionPnlSanitizer';
 
 export type { WalletAssetBalanceRow, TradeJournalMetadata, PortfolioTelemetryState, PortfolioContextType };
 
@@ -35,8 +44,6 @@ function isExpiredOptionPosition(p: any): boolean {
 }
 
 
-
-const DEFAULT_USD_INR_RATE = 85.0;
 
 function getDefaultPortfolioState(): PortfolioContextType {
   return {
@@ -89,6 +96,13 @@ function getDefaultPortfolioState(): PortfolioContextType {
     totalFeesUsd: 0,
     totalFills30d: 0,
     winRatePct: 0,
+    todayReconciledRealizedUsd: 0,
+    todayReconciledNetUsd: 0,
+    todayReconciledFillsCount: 0,
+    todayReconciledWins: 0,
+    todayReconciledLosses: 0,
+    todayReconciledBreakeven: 0,
+    todayReconciledDateKey: '',
     historicalPnl: {
       ok: false,
       days: 30,
@@ -540,20 +554,9 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
   }, []);
 
   const updatePositionStopLoss = useCallback((posIdOrSymbol: string, newStopLoss: number) => {
-    const cleanSym = String(posIdOrSymbol || '').trim().toUpperCase();
-    const baseSym = cleanSym.replace(/USDT$/, 'USD');
     setPositionsState((prev) =>
       prev.map((p) => {
-        const pSym = String(p.symbol || '').trim().toUpperCase();
-        const pRaw = String(p.rawSymbol || p.product_symbol || '').trim().toUpperCase();
-        const matches =
-          p.id === posIdOrSymbol ||
-          pSym === cleanSym ||
-          pRaw === cleanSym ||
-          pSym.replace(/USDT$/, 'USD') === baseSym ||
-          pRaw.replace(/USDT$/, 'USD') === baseSym ||
-          (p.product_id && String(p.product_id) === posIdOrSymbol);
-        if (!matches) return p;
+        if (!matchesPositionIdentifier(p, posIdOrSymbol)) return p;
         const prevSl = Number(p.stopLoss || 0);
         const monotonicSl =
           prevSl > 0
@@ -568,11 +571,13 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
 
   const [isSyncingLive, setIsSyncingLive] = useState<boolean>(false);
   const hasCachedLiveWalletRef = useRef(false);
+  const walletLastUpdatedRef = useRef(0);
   const consecutiveFailuresRef = useRef(0);
 
   const refreshLiveWalletAndPositions = useCallback(
     async (
-      creds?: { apiKey?: string; apiSecret?: string; environment?: 'PROD' | 'TESTNET' } | null
+      creds?: { apiKey?: string; apiSecret?: string; environment?: 'PROD' | 'TESTNET' } | null,
+      options?: { forceRefresh?: boolean }
     ): Promise<{
       walletResponse: DeltaLiveWalletResponse;
       positionsResponse: DeltaLivePositionsResponse;
@@ -582,7 +587,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
 
       setIsSyncingLive(true);
       try {
-        const result = await fetchDeltaLiveWalletAndPositions(effectiveCreds);
+        const result = await fetchDeltaLiveWalletAndPositions(effectiveCreds, options);
         const { walletResponse, positionsResponse } = result;
 
         if (walletResponse.status === 'success' && walletResponse.wallet) {
@@ -594,6 +599,8 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
 
           if (hasRows || nextEq > 0 || nextAvail > 0) {
             hasCachedLiveWalletRef.current = true;
+            const syncedTs = Number(w.timestamp) > 0 ? Number(w.timestamp) : Date.now();
+            walletLastUpdatedRef.current = syncedTs;
             setAvailableMargin(nextAvail);
             setAvailableBalance(Number(w.availableBalance ?? nextAvail));
             setTotalEquity(nextEq);
@@ -603,7 +610,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
             if (hasRows) {
               setWalletBalances(w.balances);
             }
-            setWalletLastUpdated(w.timestamp || Date.now());
+            setWalletLastUpdated(syncedTs);
           }
           consecutiveFailuresRef.current = 0;
           setWalletDiagnosticError(null);
@@ -612,7 +619,14 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
           }
         } else if (walletResponse.diagnosticError && walletResponse.diagnosticError.code !== 'MISSING_API_CREDENTIALS') {
           consecutiveFailuresRef.current += 1;
-          if (!hasCachedLiveWalletRef.current || consecutiveFailuresRef.current >= 3) {
+          const isRateLimited429 = walletResponse.diagnosticError.code === 'HTTP_429_RATE_LIMITED';
+          const cacheAgeMs =
+            walletLastUpdatedRef.current > 0
+              ? Math.max(0, Date.now() - walletLastUpdatedRef.current)
+              : Infinity;
+          const suppress429 =
+            isRateLimited429 && hasCachedLiveWalletRef.current && cacheAgeMs <= 120_000;
+          if (!suppress429 && (!hasCachedLiveWalletRef.current || consecutiveFailuresRef.current >= 3)) {
             setWalletDiagnosticError(walletResponse.diagnosticError);
           }
         }
@@ -828,11 +842,14 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
         ? (snapshot.fills as ClosedTrade[])
         : [];
       if (mappedFills.length === 0) {
-        const directHistory = await fetchDeltaTradeHistory(creds).catch(() => null);
+        const directHistory = await fetchDeltaTradeHistory(creds, 'LIVE').catch(() => null);
         if (directHistory && directHistory.success && Array.isArray(directHistory.tradeHistory) && directHistory.tradeHistory.length > 0) {
           mappedFills = directHistory.tradeHistory as ClosedTrade[];
         }
       }
+      mappedFills = mappedFills
+        .filter((f: any) => f && f.mode !== 'PAPER' && f.source !== 'PAPER_SIM')
+        .map((f) => ({ ...f, mode: 'LIVE' as const }));
       if (mappedFills.length > 0) {
         setHistoryState(mappedFills);
         const totalBookedUsd = +mappedFills
@@ -843,6 +860,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
           window.dispatchEvent(
             new CustomEvent('delta:full-history-synced', {
               detail: {
+                mode: 'LIVE',
                 tradeHistory: mappedFills,
                 pairedTradesCount: mappedFills.length,
                 warehouseAddedCount: 0,
@@ -1001,23 +1019,39 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
             );
           }
         } else {
-          const isOpt = rawSym.startsWith('C-') || rawSym.startsWith('P-');
-          const cVal = Number(
-            raw.contract_value ||
-              (rawSym.includes('BTC') ? 0.001 : rawSym.includes('ETH') ? 0.01 : rawSym.includes('DOGE') ? 100 : 1)
-          );
+          const isOpt = isOptionContractSymbol(rawSym, raw.contract_type ?? raw.product?.contract_type);
+          const rawCVal =
+            raw.product?.contract_value ??
+            raw.contract_value ??
+            (matchIdx !== -1 ? next[matchIdx].contractValue : undefined);
+          const cVal = resolveContractValue(rawSym, rawCVal, raw.contract_type ?? raw.product?.contract_type);
           const absContracts = Math.abs(signedContracts);
           const coinSize = isOpt ? absContracts : +(absContracts * cVal).toFixed(6);
           const side: 'LONG' | 'SHORT' = signedContracts < 0 ? 'SHORT' : 'LONG';
           const entryPx = Number(raw.entry_price ?? (matchIdx !== -1 ? next[matchIdx].entryPrice : 0));
-          const markPx = Number(raw.mark_price ?? (matchIdx !== -1 ? next[matchIdx].markPrice : entryPx));
-          const sideDiff = side === 'SHORT' ? entryPx - markPx : markPx - entryPx;
-          const absQty = isOpt ? absContracts * cVal : Math.abs(coinSize);
+          const prevMarkPx = matchIdx !== -1 ? Number(next[matchIdx].markPrice || 0) : 0;
+          const incomingMarkPx = Number(raw.mark_price ?? 0);
+          const markPx = isValidLiveMarkPrice(incomingMarkPx, prevMarkPx > 0 ? prevMarkPx : undefined)
+            ? incomingMarkPx
+            : prevMarkPx > 0
+            ? prevMarkPx
+            : entryPx;
           const uPnl =
-            raw.unrealized_pnl !== undefined && Number.isFinite(Number(raw.unrealized_pnl))
+            entryPx > 0 && markPx > 0
+              ? computePositionUnrealizedPnlUsd({
+                  entryPrice: entryPx,
+                  markPrice: markPx,
+                  side,
+                  size: coinSize,
+                  signedSize: signedContracts,
+                  contracts: absContracts,
+                  contractValue: cVal,
+                  productContractValue: raw.product?.contract_value ?? raw.contract_value,
+                  symbol: rawSym,
+                  contractType: raw.contract_type ?? raw.product?.contract_type,
+                }).unrealizedPnlUsd
+              : raw.unrealized_pnl !== undefined && Number.isFinite(Number(raw.unrealized_pnl))
               ? Number(raw.unrealized_pnl)
-              : entryPx > 0 && markPx > 0
-              ? +(sideDiff * absQty).toFixed(4)
               : 0;
 
           const updatedPos: Position = {
@@ -1141,12 +1175,12 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
       }
     };
 
-    // Live tick-by-tick mark-to-market unrealized P&L recalculation across open perp & option legs
+    // Live tick-by-tick mark-to-market unrealized P&L recalculation across BOTH perpetuals & options
     const handleLiveTickMarkUpdate = (e: any) => {
       const d = e?.detail;
-      if (!d || !d.symbol || !(Number(d.markPrice) > 0)) return;
+      const tickMark = Number(d?.markPrice);
+      if (!d || !d.symbol || !Number.isFinite(tickMark) || tickMark <= 0) return;
       const tickSym = String(d.symbol).toUpperCase().trim();
-      const tickMark = Number(d.markPrice);
 
       setPositionsState((prev) => {
         if (prev.length === 0) return prev;
@@ -1157,29 +1191,32 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
           if (pSym !== tickSym && canonicalPSym !== tickSym && p.symbol?.toUpperCase() !== tickSym) {
             return p;
           }
-          if (Math.abs((p.markPrice || 0) - tickMark) < 0.0001) return p;
-          mutated = true;
-          const isOpt =
-            p.contract_type === 'call_options' ||
-            p.contract_type === 'put_options' ||
-            pSym.startsWith('C-') ||
-            pSym.startsWith('P-');
-          const entryPx = Number(p.entry_price ?? p.entryPrice ?? 0);
-          const cVal = Number(p.contractValue || (pSym.includes('BTC') ? 0.001 : pSym.includes('ETH') ? 0.01 : 1));
-          let nextUpnl = p.unrealisedPnl || 0;
-          if (entryPx > 0) {
-            const sideDiff = p.side === 'SHORT' ? entryPx - tickMark : tickMark - entryPx;
-            if (isOpt) {
-              const contractsCount = Math.abs(Number(p.contracts || p.size || 0));
-              nextUpnl = +(sideDiff * contractsCount * cVal).toFixed(4);
-            } else {
-              const absCoinSize = Math.abs(Number(p.size || 0));
-              nextUpnl = +(sideDiff * absCoinSize).toFixed(4);
-            }
+          const prevMark = Number(p.markPrice ?? p.mark_price ?? 0);
+          // Reject <=0, NaN, or >80% single-tick mark_price spikes for BOTH perpetuals and options
+          if (!isValidLiveMarkPrice(tickMark, prevMark > 0 ? prevMark : undefined)) {
+            return p;
           }
+          if (Math.abs(prevMark - tickMark) < 0.0001) return p;
+          mutated = true;
+
+          const entryPx = Number(p.entry_price ?? p.entryPrice ?? 0);
+          const pnlCalc = computePositionUnrealizedPnlUsd({
+            entryPrice: entryPx,
+            markPrice: tickMark,
+            side: p.side,
+            size: p.size,
+            signedSize: p.signedSize,
+            contracts: p.contracts,
+            contractValue: d.contractValue ?? d.contract_value ?? p.contractValue,
+            productContractValue: (p as any).product?.contract_value,
+            symbol: pSym,
+            contractType: p.contract_type,
+          });
+          const nextUpnl = entryPx > 0 ? pnlCalc.unrealizedPnlUsd : p.unrealisedPnl || 0;
           const nextUpnlPct = p.margin > 0 ? +((nextUpnl / p.margin) * 100).toFixed(2) : p.unrealisedPnlPercent;
           return {
             ...p,
+            contractValue: pnlCalc.contractValue,
             markPrice: tickMark,
             mark_price: tickMark,
             unrealisedPnl: nextUpnl,
@@ -1219,11 +1256,16 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
         updatePositionStopLoss(sym, newSl);
       }
     };
+    const handleModeSwitch = () => {
+      setHistoryState([]);
+    };
     window.addEventListener('delta:update-position-sl', handleSlUpdate);
     window.addEventListener('delta:sl-ratchet-synced', handleSlUpdate);
+    window.addEventListener('delta:trading-mode-changed', handleModeSwitch);
     return () => {
       window.removeEventListener('delta:update-position-sl', handleSlUpdate);
       window.removeEventListener('delta:sl-ratchet-synced', handleSlUpdate);
+      window.removeEventListener('delta:trading-mode-changed', handleModeSwitch);
     };
   }, [updatePositionStopLoss]);
 
@@ -1350,11 +1392,42 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
     .toFixed(6);
   const totalFeesAndCashflowsInr = +(totalFeesAndCashflowsUsd * usdInrRate).toFixed(2);
 
-  const totalPortfolioRealizedPnlUsd = +(
+  // Reconciled TODAY LIVE & 30-Day daily PnL store (shared with 30-Day Heatmap, Cumulative Curve, Trade Summary & Header NET P&L)
+  const reconciledDailySnapshot = useMemo(() => {
+    const isLiveContext =
+      historicalPnl.ok ||
+      positions.some((p) => p.mode === 'LIVE') ||
+      history.some((h) => h.mode === 'LIVE' || h.source === 'DELTA_FILL');
+    return computeReconciledDailyPnlSnapshot({
+      portfolio: {
+        initialCapital: totalEquity > 0 ? totalEquity : 1000,
+        dailyPnl: 0,
+        unrealisedPnlTotal: totalPortfolioUnrealizedPnlUsd,
+        tradesToday: 0,
+        winRate: 0,
+      },
+      history,
+      positions,
+      tradingMode: isLiveContext ? 'LIVE' : 'PAPER',
+      isLiveApiAuthenticated: isLiveContext,
+      days: 30,
+      timezone: 'IST',
+      historicalPnl,
+      instrumentScope: 'ALL',
+    });
+  }, [historicalPnl, history, positions, totalEquity, totalPortfolioUnrealizedPnlUsd]);
+
+  const legacyCombinedRealizedPnlUsd = +(
     baseRealizedPnlUsd +
     sniperRealizedPnlUsd +
     optionsRealizedPnlUsd
   ).toFixed(2);
+
+  // Sync Header NET P&L strictly with reconciled TODAY LIVE realized fills + live floating uPnL
+  const totalPortfolioRealizedPnlUsd =
+    historicalPnl.ok || reconciledDailySnapshot.todayFillsCount > 0
+      ? reconciledDailySnapshot.todayRealizedUsd
+      : legacyCombinedRealizedPnlUsd;
 
   // Derive INR strictly from ONE signed USD float so INR & USD signs never diverge
   const totalPortfolioRealizedPnlInr = +(totalPortfolioRealizedPnlUsd * usdInrRate).toFixed(2);
@@ -1416,6 +1489,13 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
       totalFeesUsd,
       totalFills30d,
       winRatePct,
+      todayReconciledRealizedUsd: reconciledDailySnapshot.todayRealizedUsd,
+      todayReconciledNetUsd: reconciledDailySnapshot.todayNetPnlUsd,
+      todayReconciledFillsCount: reconciledDailySnapshot.todayFillsCount,
+      todayReconciledWins: reconciledDailySnapshot.todayWins,
+      todayReconciledLosses: reconciledDailySnapshot.todayLosses,
+      todayReconciledBreakeven: reconciledDailySnapshot.todayBreakeven,
+      todayReconciledDateKey: reconciledDailySnapshot.todayDateKey,
       historicalPnl,
       refreshPnl30d,
       refreshHistoricalPnl,
@@ -1496,6 +1576,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
       updatePositionStopLoss,
       positionMismatchWarning,
       clearPositionMismatchWarning,
+      reconciledDailySnapshot,
       historicalPnl,
       refreshHistoricalPnl,
     ]

@@ -58,14 +58,14 @@ export function getSideColorClasses(sideOrRegime?: string | null): SideColorClas
   if (tone === 'BULLISH') {
     return {
       tone: 'BULLISH',
-      text: 'text-emerald-400',
-      bg: 'bg-emerald-500/15',
-      border: 'border-emerald-500/40',
-      badge: 'text-emerald-400 bg-emerald-500/15 border border-emerald-500/40',
+      text: 'text-[#10B981]',
+      bg: 'bg-[#141E30]',
+      border: 'border-[#23324B]',
+      badge: 'text-[#10B981] bg-[#1B283E] border border-[#23324B] font-semibold',
       solidButton:
-        'bg-emerald-600 hover:bg-emerald-500 border border-emerald-400/60 text-white shadow-[0_0_20px_rgba(16,185,129,0.35),inset_0_1px_1px_rgba(255,255,255,0.25)]',
-      dot: 'bg-emerald-400',
-      icon: 'text-emerald-400',
+        'bg-[#10B981] hover:bg-[#34D399] border-0 text-[#022C22] font-bold shadow-none',
+      dot: 'bg-[#10B981]',
+      icon: 'text-[#10B981]',
       label: 'LONG',
     };
   }
@@ -73,27 +73,27 @@ export function getSideColorClasses(sideOrRegime?: string | null): SideColorClas
   if (tone === 'BEARISH') {
     return {
       tone: 'BEARISH',
-      text: 'text-rose-400',
-      bg: 'bg-rose-500/15',
-      border: 'border-rose-500/40',
-      badge: 'text-rose-400 bg-rose-500/15 border border-rose-500/40',
+      text: 'text-[#F87171]',
+      bg: 'bg-[#141E30]',
+      border: 'border-[#23324B]',
+      badge: 'text-[#F87171] bg-[#1B283E] border border-[#23324B] font-semibold',
       solidButton:
-        'bg-rose-600 hover:bg-rose-500 border border-rose-400/60 text-white shadow-[0_0_20px_rgba(244,63,94,0.35),inset_0_1px_1px_rgba(255,255,255,0.25)]',
-      dot: 'bg-rose-400',
-      icon: 'text-rose-400',
+        'bg-[#F87171] hover:bg-[#FCA5A5] border-0 text-[#1C1C1C] font-bold shadow-none',
+      dot: 'bg-[#F87171]',
+      icon: 'text-[#F87171]',
       label: 'SHORT',
     };
   }
 
   return {
     tone: 'NEUTRAL',
-    text: 'text-slate-400',
-    bg: 'bg-slate-500/10',
-    border: 'border-slate-500/30',
-    badge: 'text-slate-400 bg-slate-500/10 border border-slate-500/30',
-    solidButton: 'bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200',
-    dot: 'bg-slate-400',
-    icon: 'text-slate-400',
+    text: 'text-[#94A3B8]',
+    bg: 'bg-[#141E30]',
+    border: 'border-[#23324B]',
+    badge: 'text-[#94A3B8] bg-[#141E30] border border-[#23324B]',
+    solidButton: 'bg-[#1B283E] hover:bg-[#141E30] border border-[#23324B] text-[#E2E8F0]',
+    dot: 'bg-[#94A3B8]',
+    icon: 'text-[#94A3B8]',
     label: 'NEUTRAL',
   };
 }

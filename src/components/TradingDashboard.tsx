@@ -91,24 +91,24 @@ const CustomIntradaySparklineTooltip: React.FC<{
   const data: IntradayTradeSparklinePoint = payload[0].payload;
   if (!data || data.tradeNumber === 0) {
     return (
-      <div className="bg-[#0b101d]/95 backdrop-blur-md border border-cyan-500/40 rounded-lg p-2.5 text-xs shadow-xl text-white font-mono-numbers">
-        <div className="text-[10px] text-slate-400 font-semibold uppercase">10-Trade Baseline</div>
-        <div className="text-slate-300 text-xs mt-0.5">Start of Progression Window (0.00)</div>
+      <div className="bg-[#141E30] border border-[#23324B] rounded-md p-2.5 text-xs shadow-none text-[#E2E8F0] font-mono-numbers">
+        <div className="text-[10px] text-[#94A3B8] font-semibold uppercase">10-Trade Baseline</div>
+        <div className="text-[#E2E8F0] text-xs mt-0.5">Start of Progression Window (0.00)</div>
       </div>
     );
   }
 
   return (
-    <div className="bg-[#0b101d]/95 backdrop-blur-md border border-cyan-500/40 rounded-xl p-3 text-xs shadow-2xl text-white font-mono-numbers z-50 min-w-[210px]">
-      <div className="flex items-center justify-between pb-1.5 border-b border-slate-800">
-        <span className="font-bold text-cyan-300 text-[11px] flex items-center gap-1.5">
+    <div className="bg-[#141E30] border border-[#23324B] rounded-lg p-3 text-xs shadow-none text-[#E2E8F0] font-mono-numbers z-50 min-w-[210px]">
+      <div className="flex items-center justify-between pb-1.5 border-b border-[#23324B]">
+        <span className="font-bold text-[#38BDF8] text-[11px] flex items-center gap-1.5">
           <span
             className={`w-2 h-2 rounded-full ${
               data.tradePnl > 0
-                ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]'
+                ? 'bg-[#10B981]'
                 : data.tradePnl < 0
-                ? 'bg-rose-400 shadow-[0_0_6px_rgba(244,63,94,0.8)]'
-                : 'bg-slate-400'
+                ? 'bg-[#F87171]'
+                : 'bg-[#94A3B8]'
             }`}
           />
           Trade #{data.tradeNumber} · {data.symbol}
@@ -116,8 +116,8 @@ const CustomIntradaySparklineTooltip: React.FC<{
         <span
           className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
             data.side === 'LONG'
-              ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-500/30'
-              : 'bg-rose-950/80 text-rose-300 border border-rose-500/30'
+              ? 'bg-[#0E1626] text-[#10B981] border border-[#23324B]'
+              : 'bg-[#0E1626] text-[#F87171] border border-[#23324B]'
           }`}
         >
           {data.side}
@@ -126,7 +126,7 @@ const CustomIntradaySparklineTooltip: React.FC<{
 
       <div className="space-y-1.5 pt-2">
         <div className="flex items-center justify-between">
-          <span className="text-slate-400 text-[10px] uppercase">Trade Realized PnL:</span>
+          <span className="text-[#94A3B8] text-[10px] uppercase">Trade Realized PnL:</span>
           <span className={`font-bold text-xs ${getPnlTextClass(data.tradePnl)}`}>
             {formatPnlSignPrefix(data.tradePnl)}
             {currencyPrefix}
@@ -134,18 +134,18 @@ const CustomIntradaySparklineTooltip: React.FC<{
           </span>
         </div>
         <div className="flex items-center justify-between">
-          <span className="text-slate-400 text-[10px] uppercase">Cumulative 10-T PnL:</span>
+          <span className="text-[#94A3B8] text-[10px] uppercase">Cumulative 10-T PnL:</span>
           <span className={`font-extrabold text-xs ${getPnlTextClass(data.cumulativePnl)}`}>
             {formatPnlSignPrefix(data.cumulativePnl)}
             {currencyPrefix}
             {Math.abs(data.cumulativePnl).toFixed(2)}
           </span>
         </div>
-        <div className="flex items-center justify-between text-[10px] text-slate-400 pt-1 border-t border-slate-800/80">
+        <div className="flex items-center justify-between text-[10px] text-[#94A3B8] pt-1 border-t border-[#23324B]">
           <span className="truncate max-w-[125px]" title={data.reason}>
             {data.reason}
           </span>
-          <span className="text-slate-400 shrink-0">{data.formattedTime}</span>
+          <span className="text-[#94A3B8] shrink-0">{data.formattedTime}</span>
         </div>
       </div>
     </div>
@@ -394,20 +394,20 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
       {/* Live Mode Unverified API Keys Warning Banner above KPI Strip */}
       {isLiveUnverified && (
         <div
-          className="order-[5] bg-amber-950/60 border border-amber-700/80 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200 font-mono-numbers"
+          className="order-[5] bg-[#0E1626] border border-[#23324B] rounded-md px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#F59E0B] font-mono-numbers"
           title="API Keys Required · Balances Inactive"
         >
           <div className="flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-            <span className="font-bold text-amber-300">API Keys Required · Balances Inactive</span>
-            <span className="hidden sm:inline text-amber-200/80">
+            <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0" />
+            <span className="font-bold text-[#F59E0B]">API Keys Required · Balances Inactive</span>
+            <span className="hidden sm:inline text-[#F59E0B]/85">
               — Connect Delta Exchange API Keys in Settings to trade live. Paper Demo state is strictly isolated.
             </span>
           </div>
           {onOpenSettings && (
             <button
               onClick={onOpenSettings}
-              className="px-2.5 py-1 bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold rounded text-[11px] flex items-center gap-1.5 transition cursor-pointer"
+              className="px-2.5 py-1 bg-[#F59E0B] hover:bg-[#FBBF24] text-[#0A101D] font-bold rounded text-[11px] flex items-center gap-1.5 transition cursor-pointer"
             >
               <Key className="w-3 h-3" />
               <span>Connect Delta Exchange API Keys in Settings to trade live</span>
@@ -420,14 +420,14 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
       <div className="order-[10] grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5">
         {/* Card 1: Total Portfolio Equity */}
         <div
-          className={`panel-delta panel-delta-body transition-all duration-200 hover:-translate-y-0.5 flex flex-col justify-between ${
-            isLiveUnverified ? 'border-amber-500/40' : ''
+          className={`panel-delta panel-delta-body trading-card flex flex-col justify-between ${
+            isLiveUnverified ? 'border-[#23324B]' : ''
           }`}
           title={isLiveUnverified ? 'API Keys Required · Balances Inactive' : 'Total Equity / Portfolio Value'}
         >
           <div>
             <div className="flex items-center justify-between pb-1">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-200">
+              <span className="text-xs font-bold uppercase tracking-wider text-[#E2E8F0]">
                 Total Equity
               </span>
               <span className={`badge-delta font-mono tabular-nums ${
@@ -437,35 +437,35 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
               </span>
             </div>
 
-            <div className="text-2xl font-extrabold font-mono text-white tracking-tight mt-1 tabular-nums">
+            <div className="text-2xl font-extrabold font-mono text-[#E2E8F0] tracking-tight mt-1 tabular-nums">
               {currencyPrefix}{(effectivePortfolio.totalEquity * exchangeRate).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </div>
           </div>
 
           {/* Mini Sparkline Curve */}
           <PnlSparkline
-            color="#06B6D4"
+            color="#38BDF8"
             fillId="equitySparklineGrad"
             data={[78, 81, 79, 85, 83, 89, 87, 94, 91, 98]}
           />
 
-          <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 pt-2 border-t border-slate-800/60 mt-1 tabular-nums">
-            <span>Avail: <strong className="text-slate-200 font-semibold">{currencyPrefix}{(effectivePortfolio.availableBalance * exchangeRate).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}</strong></span>
-            <span className="text-slate-600">·</span>
-            <span>Used: <strong className="text-cyan-400 font-semibold">{marginUsagePct}%</strong></span>
+          <div className="flex items-center justify-between text-[11px] font-mono text-[#94A3B8] pt-2 border-t border-[#23324B] mt-1 tabular-nums">
+            <span>Avail: <strong className="text-[#E2E8F0] font-semibold">{currencyPrefix}{(effectivePortfolio.availableBalance * exchangeRate).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}</strong></span>
+            <span className="text-[#64748B]">·</span>
+            <span>Used: <strong className="text-[#38BDF8] font-semibold">{marginUsagePct}%</strong></span>
           </div>
         </div>
 
         {/* Card 2: Open Positions & Fills */}
         <div
-          className={`panel-delta panel-delta-body transition-all duration-200 hover:-translate-y-0.5 flex flex-col justify-between ${
-            isLiveUnverified ? 'border-amber-500/40' : ''
+          className={`panel-delta panel-delta-body trading-card flex flex-col justify-between ${
+            isLiveUnverified ? 'border-[#23324B]' : ''
           }`}
           title={isLiveUnverified ? 'API Keys Required · Balances Inactive' : 'Active Open Positions & Orders'}
         >
           <div>
             <div className="flex items-center justify-between pb-1">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-200">
+              <span className="text-xs font-bold uppercase tracking-wider text-[#E2E8F0]">
                 Active Exposure
               </span>
               <span className={`badge-delta font-mono tabular-nums ${
@@ -479,7 +479,7 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
               </span>
             </div>
 
-            <div className="text-2xl font-extrabold font-mono text-cyan-400 tracking-tight mt-1 tabular-nums">
+            <div className="text-2xl font-extrabold font-mono text-[#38BDF8] tracking-tight mt-1 tabular-nums">
               {effectivePositions.length > 0
                 ? `${currencyPrefix}${(effectiveOpenPositionValueUsd * exchangeRate).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
                 : `0 fills`}
@@ -488,20 +488,21 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
 
           {/* Mini Sparkline Curve */}
           <PnlSparkline
-            color="#8B5CF6"
+            color="#38BDF8"
             fillId="exposureSparklineGrad"
             data={[20, 25, 22, 30, 28, 35, 30, 42, 38, 45]}
           />
 
-          <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 pt-2 border-t border-slate-800/60 mt-1 tabular-nums">
+          <div className="flex items-center justify-between text-[11px] font-mono text-[#94A3B8] pt-2 border-t border-[#23324B] mt-1 tabular-nums">
             <span className="truncate">
               {isLiveUnverified
                 ? 'API Keys Required'
                 : `Mgn: ${currencyPrefix}${(effectivePortfolio.marginUsed * exchangeRate).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
             </span>
             <button
+              type="button"
               onClick={onNavigateToPositions}
-              className="text-cyan-400 hover:text-cyan-300 font-bold hover:underline shrink-0 ml-1 cursor-pointer"
+              className="min-h-[44px] px-2 text-[#38BDF8] hover:text-[#7DD3FC] font-bold hover:underline shrink-0 ml-1 cursor-pointer inline-flex items-center justify-center"
             >
               Ledger →
             </button>
@@ -510,14 +511,14 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
 
         {/* Card 3: Unrealised P&L */}
         <div
-          className={`panel-delta panel-delta-body transition-all duration-200 hover:-translate-y-0.5 flex flex-col justify-between ${
-            isLiveUnverified ? 'border-amber-500/40' : ''
+          className={`panel-delta panel-delta-body trading-card flex flex-col justify-between ${
+            isLiveUnverified ? 'border-[#23324B]' : ''
           }`}
           title={isLiveUnverified ? 'API Keys Required · Balances Inactive' : 'Unrealised P&L (Global Unified Telemetry)'}
         >
           <div>
             <div className="flex items-center justify-between pb-1">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-200">
+              <span className="text-xs font-bold uppercase tracking-wider text-[#E2E8F0]">
                 Unrealised P&L
               </span>
               <span
@@ -543,7 +544,7 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
 
             <div
               className={`text-2xl font-extrabold font-mono tracking-tight mt-1 tabular-nums transition-colors duration-300 ${
-                isLiveUnverified ? 'text-slate-300' : getPnlTextClass(effectiveUnrealizedPnl)
+                isLiveUnverified ? 'text-[#94A3B8]' : getPnlTextClass(effectiveUnrealizedPnl)
               }`}
             >
               {!isLiveUnverified && effectiveUnrealizedPnl !== 0 && (effectiveUnrealizedPnl > 0 ? '+ ' : '- ')}
@@ -564,7 +565,7 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
             }
           />
 
-          <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 pt-2 border-t border-slate-800/60 mt-1 tabular-nums">
+          <div className="flex items-center justify-between text-[11px] font-mono text-[#94A3B8] pt-2 border-t border-[#23324B] mt-1 tabular-nums">
             <span>
               Sniper:{' '}
               <strong className={getPnlTextClass(portfolioTelemetry.sniperUnrealizedPnlUsd)}>
@@ -573,7 +574,7 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                 {Math.abs(isCurrencyInr ? portfolioTelemetry.sniperUnrealizedPnlInr : portfolioTelemetry.sniperUnrealizedPnlUsd).toFixed(1)}
               </strong>
             </span>
-            <span className="text-slate-600">·</span>
+            <span className="text-[#64748B]">·</span>
             <span>
               Opt:{' '}
               <strong className={getPnlTextClass(portfolioTelemetry.optionsUnrealizedPnlUsd)}>
@@ -595,14 +596,14 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
               : Number(effectivePortfolio.dailyPnlPercent || 0);
           return (
             <div
-              className={`panel-delta panel-delta-body transition-all duration-200 hover:-translate-y-0.5 flex flex-col justify-between ${
-                isLiveUnverified ? 'border-amber-500/40' : ''
+              className={`panel-delta panel-delta-body trading-card flex flex-col justify-between ${
+                isLiveUnverified ? 'border-[#23324B]' : ''
               }`}
               title={isLiveUnverified ? 'API Keys Required · Balances Inactive' : 'Daily P&L & Net Performance'}
             >
               <div>
                 <div className="flex items-center justify-between pb-1">
-                  <span className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                  <span className="text-xs font-bold uppercase tracking-wider text-[#E2E8F0]">
                     Daily Performance
                   </span>
                   <span
@@ -624,7 +625,7 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
 
                 <div
                   className={`text-2xl font-extrabold font-mono tracking-tight mt-1 tabular-nums transition-colors duration-300 ${
-                    isLiveUnverified ? 'text-slate-300' : getPnlTextClass(effectiveDailyPnl)
+                    isLiveUnverified ? 'text-[#94A3B8]' : getPnlTextClass(effectiveDailyPnl)
                   }`}
                 >
                   {!isLiveUnverified && effectiveDailyPnl !== 0 && (effectiveDailyPnl > 0 ? '+ ' : '- ')}
@@ -638,14 +639,14 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                   <AreaChart data={intradaySparklineData} margin={{ top: 2, right: 2, left: 2, bottom: 2 }}>
                     <defs>
                       <linearGradient id="card4SparklineGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor={getPnlHexColor(last10Metrics.netPnl)} stopOpacity={0.4} />
+                        <stop offset="5%" stopColor={getPnlHexColor(last10Metrics.netPnl)} stopOpacity={0.35} />
                         <stop offset="95%" stopColor={getPnlHexColor(last10Metrics.netPnl)} stopOpacity={0.0} />
                       </linearGradient>
                     </defs>
                     <Tooltip
                       content={<CustomIntradaySparklineTooltip currencyPrefix={currencyPrefix} />}
                     />
-                    <ReferenceLine y={0} stroke="#334155" strokeDasharray="2 2" strokeWidth={1} />
+                    <ReferenceLine y={0} stroke="#23324B" strokeDasharray="2 2" strokeWidth={1} />
                     <Area
                       type="monotone"
                       dataKey="cumulativePnl"
@@ -660,7 +661,7 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                 </ResponsiveContainer>
               </div>
 
-              <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 pt-2 border-t border-slate-800/60 mt-1 tabular-nums">
+              <div className="flex items-center justify-between text-[11px] font-mono text-[#94A3B8] pt-2 border-t border-[#23324B] mt-1 tabular-nums">
                 <span>
                   10-T Net:{' '}
                   <strong className={`${getPnlTextClass(last10Metrics.netPnl)} font-semibold`}>
@@ -669,8 +670,8 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                     {Math.abs(last10Metrics.netPnl).toFixed(1)}
                   </strong>
                 </span>
-                <span className="text-slate-600">·</span>
-                <span>Trades: <strong className="text-white font-semibold">{last10ClosedTrades.length}</strong></span>
+                <span className="text-[#64748B]">·</span>
+                <span>Trades: <strong className="text-[#E2E8F0] font-semibold">{last10ClosedTrades.length}</strong></span>
               </div>
             </div>
           );
@@ -678,13 +679,13 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
       </div>
 
       {/* TIER 2A: Unified Real-Time Portfolio Telemetry Bar (Delta India Rate 1 USD = ₹85) */}
-      <div className="order-[40] panel-delta panel-delta-body flex flex-wrap items-center justify-between gap-3 text-xs font-mono-numbers">
+      <div className="order-[40] panel-delta panel-delta-body trading-card flex flex-wrap items-center justify-between gap-3 text-xs font-mono-numbers">
         <div className="flex items-center gap-2">
-          <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)] animate-pulse" />
-          <span className="font-bold text-slate-200 uppercase tracking-wider text-xs flex items-center gap-1.5">
-            <span className="text-cyan-400 font-black">DELTA INDIA</span>
+          <span className="w-2 h-2 rounded-full bg-[#10B981]" />
+          <span className="font-bold text-[#E2E8F0] uppercase tracking-wider text-xs flex items-center gap-1.5">
+            <span className="text-[#38BDF8] font-black">DELTA INDIA</span>
             <span>TELEMETRY</span>
-            <span className="text-slate-500 text-[10px]">(1 USD = ₹{portfolioTelemetry.usdInrRate})</span>
+            <span className="text-[#94A3B8] text-[10px]">(1 USD = ₹{portfolioTelemetry.usdInrRate})</span>
           </span>
         </div>
         {(() => {
@@ -701,34 +702,34 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
           return (
             <div className="flex flex-wrap items-center gap-3 sm:gap-4 text-[11px]">
               <div>
-                <span className="text-slate-400">Total Net PnL: </span>
+                <span className="text-[#94A3B8]">Total Net PnL: </span>
                 <span className={`font-extrabold ${getPnlTextClass(effectiveNetPnl)}`}>
                   {formatPnlSignPrefix(effectiveNetPnl)}
                   {currencyPrefix}
                   {Math.abs(effectiveNetPnl).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </span>
               </div>
-              <span className="text-slate-700 hidden sm:inline">|</span>
+              <span className="text-[#23324B] hidden sm:inline">|</span>
               <div>
-                <span className="text-slate-400">Sniper Scalp Engine: </span>
+                <span className="text-[#94A3B8]">Sniper Scalp Engine: </span>
                 <span className={`font-bold ${getPnlTextClass(sniperTotal)}`}>
                   {formatPnlSignPrefix(sniperTotal)}
                   {currSym}
                   {Math.abs(sniperTotal).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </span>
               </div>
-              <span className="text-slate-700 hidden sm:inline">|</span>
+              <span className="text-[#23324B] hidden sm:inline">|</span>
               <div>
-                <span className="text-slate-400">Options Lab: </span>
+                <span className="text-[#94A3B8]">Options Lab: </span>
                 <span className={`font-bold ${getPnlTextClass(optionsTotal)}`}>
                   {formatPnlSignPrefix(optionsTotal)}
                   {currSym}
                   {Math.abs(optionsTotal).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </span>
               </div>
-              <span className="text-slate-700 hidden sm:inline">|</span>
+              <span className="text-[#23324B] hidden sm:inline">|</span>
               <div>
-                <span className="text-slate-400">Base Positions: </span>
+                <span className="text-[#94A3B8]">Base Positions: </span>
                 <span className={`font-bold ${getPnlTextClass(baseTotal)}`}>
                   {formatPnlSignPrefix(baseTotal)}
                   {currSym}
@@ -741,23 +742,23 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
       </div>
 
       {/* TIER 2B: Intraday PnL Trend Sparkline (Last 10 Trades Cumulative Progression) */}
-      <div className="order-[42] panel-delta panel-delta-body relative overflow-hidden">
+      <div className="order-[42] panel-delta panel-delta-body trading-card relative overflow-hidden">
         {/* Panel Header & Summary Telemetry */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#23324B]">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-cyan-500/15 border border-cyan-500/40 flex items-center justify-center shrink-0">
-              <Activity className="w-4 h-4 text-cyan-400" />
+            <div className="w-8 h-8 rounded-md bg-[#1B283E] border border-[#38BDF8]/40 flex items-center justify-center shrink-0">
+              <Activity className="w-4 h-4 text-[#38BDF8]" />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <span className="font-bold text-white text-xs tracking-wider uppercase font-mono">
+                <span className="font-bold text-[#E2E8F0] text-xs tracking-wider uppercase font-mono">
                   Intraday PnL Trend Sparkline
                 </span>
-                <span className="text-[10px] font-mono text-cyan-300/90 bg-cyan-950/60 border border-cyan-500/30 px-2 py-0.5 rounded-full font-semibold">
+                <span className="text-[10px] font-mono text-[#38BDF8] bg-[#1B283E] border border-[#38BDF8]/35 px-2 py-0.5 rounded-full font-semibold">
                   Last 10 Closed Trades
                 </span>
               </div>
-              <p className="text-[11px] text-slate-400 mt-0.5 font-mono-numbers">
+              <p className="text-[11px] text-[#94A3B8] mt-0.5 font-mono-numbers">
                 Cumulative realized profit progression modeled across the most recent 10 executions
               </p>
             </div>
@@ -767,23 +768,23 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
           <div className="flex flex-wrap items-center gap-2 text-xs font-mono-numbers">
             {/* 10-Trade Cumulative Result */}
             <div
-              className={`px-3 py-1.5 rounded-xl border flex items-center gap-2 ${
+              className={`px-3 py-1.5 rounded-md border flex items-center gap-2 ${
                 last10Metrics.netPnl > 0
-                  ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.15)]'
+                  ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
                   : last10Metrics.netPnl < 0
-                  ? 'bg-rose-950/60 border-rose-500/40 text-rose-300 shadow-[0_0_12px_rgba(244,63,94,0.15)]'
-                  : 'bg-slate-900/80 border-slate-700/60 text-slate-300'
+                  ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                  : 'bg-[#0E1626] border-[#23324B] text-[#E2E8F0]'
               }`}
             >
               {last10Metrics.netPnl > 0 ? (
-                <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
+                <TrendingUp className="w-3.5 h-3.5 text-[#10B981]" />
               ) : last10Metrics.netPnl < 0 ? (
-                <TrendingDown className="w-3.5 h-3.5 text-rose-400" />
+                <TrendingDown className="w-3.5 h-3.5 text-[#F87171]" />
               ) : (
-                <Activity className="w-3.5 h-3.5 text-slate-400" />
+                <Activity className="w-3.5 h-3.5 text-[#94A3B8]" />
               )}
               <div className="flex flex-col text-left">
-                <span className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-tight">
+                <span className="text-[9px] uppercase tracking-wider text-[#94A3B8] font-semibold leading-tight">
                   10-T Realized PnL
                 </span>
                 <span className="font-extrabold text-xs">
@@ -798,21 +799,21 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
             </div>
 
             {/* Win Rate Chip */}
-            <div className="px-3 py-1.5 rounded-xl bg-slate-900/80 border border-slate-700/60 flex flex-col text-left">
-              <span className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-tight">
+            <div className="px-3 py-1.5 rounded-md bg-[#0E1626] border border-[#23324B] flex flex-col text-left">
+              <span className="text-[9px] uppercase tracking-wider text-[#94A3B8] font-semibold leading-tight">
                 Win Rate (10-T)
               </span>
-              <span className="font-bold text-xs text-white">
+              <span className="font-bold text-xs text-[#E2E8F0]">
                 {last10Metrics.winRate.toFixed(1)}%{' '}
-                <span className="text-[10px] text-slate-400 font-normal">
+                <span className="text-[10px] text-[#94A3B8] font-normal">
                   ({last10Metrics.wins}W / {last10Metrics.losses}L)
                 </span>
               </span>
             </div>
 
             {/* Peak Realized Profit */}
-            <div className="px-3 py-1.5 rounded-xl bg-slate-900/80 border border-slate-700/60 flex flex-col text-left hidden md:flex">
-              <span className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-tight">
+            <div className="px-3 py-1.5 rounded-md bg-[#0E1626] border border-[#23324B] flex flex-col text-left hidden md:flex">
+              <span className="text-[9px] uppercase tracking-wider text-[#94A3B8] font-semibold leading-tight">
                 Peak Equity Curve
               </span>
               <span className={`font-bold text-xs ${getPnlTextClass(last10Metrics.peakCumulativePnl)}`}>
@@ -823,8 +824,8 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
             </div>
 
             {/* Avg Trade PnL */}
-            <div className="px-3 py-1.5 rounded-xl bg-slate-900/80 border border-slate-700/60 flex flex-col text-left hidden lg:flex">
-              <span className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold leading-tight">
+            <div className="px-3 py-1.5 rounded-md bg-[#0E1626] border border-[#23324B] flex flex-col text-left hidden lg:flex">
+              <span className="text-[9px] uppercase tracking-wider text-[#94A3B8] font-semibold leading-tight">
                 Avg / Trade
               </span>
               <span className={`font-bold text-xs ${getPnlTextClass(last10Metrics.avgTradePnl)}`}>
@@ -845,44 +846,44 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
             >
               <defs>
                 <linearGradient id="intradayPnlAreaGradGreen" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#10B981" stopOpacity={0.45} />
+                  <stop offset="5%" stopColor="#10B981" stopOpacity={0.35} />
                   <stop offset="95%" stopColor="#10B981" stopOpacity={0.0} />
                 </linearGradient>
                 <linearGradient id="intradayPnlAreaGradRed" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#F43F5E" stopOpacity={0.45} />
-                  <stop offset="95%" stopColor="#F43F5E" stopOpacity={0.0} />
+                  <stop offset="5%" stopColor="#F87171" stopOpacity={0.35} />
+                  <stop offset="95%" stopColor="#F87171" stopOpacity={0.0} />
                 </linearGradient>
                 <linearGradient id="intradayPnlAreaGradNeutral" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#94A3B8" stopOpacity={0.3} />
+                  <stop offset="5%" stopColor="#94A3B8" stopOpacity={0.25} />
                   <stop offset="95%" stopColor="#94A3B8" stopOpacity={0.0} />
                 </linearGradient>
               </defs>
               <ReferenceLine
                 y={0}
-                stroke="#475569"
+                stroke="#23324B"
                 strokeDasharray="3 3"
                 strokeWidth={1}
                 label={{
                   value: 'BE 0.00',
-                  fill: '#64748b',
+                  fill: '#94A3B8',
                   fontSize: 10,
                   position: 'right',
                 }}
               />
               <XAxis
                 dataKey="label"
-                stroke="#475569"
+                stroke="#23324B"
                 fontSize={10}
                 tickLine={false}
-                axisLine={{ stroke: '#1e293b' }}
-                tick={{ fill: '#94a3b8', fontFamily: 'monospace' }}
+                axisLine={{ stroke: '#23324B' }}
+                tick={{ fill: '#94A3B8', fontFamily: 'monospace' }}
               />
               <YAxis
-                stroke="#475569"
+                stroke="#23324B"
                 fontSize={10}
                 tickLine={false}
                 axisLine={false}
-                tick={{ fill: '#64748b', fontFamily: 'monospace' }}
+                tick={{ fill: '#94A3B8', fontFamily: 'monospace' }}
                 tickFormatter={(val) =>
                   `${currencyPrefix}${val < 0 ? '-' : ''}${
                     Math.abs(val) >= 1000
@@ -909,7 +910,7 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                 }
                 dot={{
                   r: 3,
-                  fill: '#0A0E1A',
+                  fill: '#060B14',
                   stroke: getPnlHexColor(last10Metrics.netPnl),
                   strokeWidth: 2,
                 }}
@@ -917,11 +918,11 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                   r: 5,
                   fill:
                     last10Metrics.netPnl > 0
-                      ? '#34D399'
+                      ? '#10B981'
                       : last10Metrics.netPnl < 0
-                      ? '#FB7185'
-                      : '#CBD5E1',
-                  stroke: '#ffffff',
+                      ? '#F87171'
+                      : '#E2E8F0',
+                  stroke: '#E2E8F0',
                   strokeWidth: 2,
                 }}
                 isAnimationActive={true}
@@ -931,14 +932,14 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
         </div>
 
         {/* 10-Trade Execution Sequence Badges */}
-        <div className="pt-3 mt-2 border-t border-slate-800/80">
-          <div className="flex items-center justify-between pb-2 text-[10px] uppercase font-mono text-slate-400">
+        <div className="pt-3 mt-2 border-t border-[#23324B]">
+          <div className="flex items-center justify-between pb-2 text-[10px] uppercase font-mono text-[#94A3B8]">
             <span>Chronological Trade Sequence (Oldest → Latest)</span>
             <span>{last10ClosedTrades.length} of 10 slots filled</span>
           </div>
 
           {last10ClosedTrades.length === 0 ? (
-            <div className="py-2.5 px-3 bg-slate-900/50 border border-slate-800 rounded-xl text-center text-xs text-slate-400 font-mono-numbers">
+            <div className="py-2.5 px-3 bg-[#0E1626] border border-[#23324B] rounded-md text-center text-xs text-[#94A3B8] font-mono-numbers">
               Awaiting closed trades — progression sparkline activates automatically upon trade completion.
             </div>
           ) : (
@@ -948,19 +949,19 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                 return (
                   <div
                     key={t.id || `trade-${idx}`}
-                    className={`shrink-0 px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center gap-1.5 transition-all duration-150 hover:-translate-y-0.5 ${
+                    className={`shrink-0 px-2.5 py-1.5 rounded-md border text-[11px] flex items-center gap-1.5 transition-colors duration-150 ${
                       t.realisedPnl > 0
-                        ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300'
+                        ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
                         : t.realisedPnl < 0
-                        ? 'bg-rose-950/40 border-rose-500/30 text-rose-300'
-                        : 'bg-slate-900/70 border-slate-700/60 text-slate-300'
+                        ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                        : 'bg-[#0E1626] border-[#23324B] text-[#E2E8F0]'
                     }`}
                     title={`Trade #${idx + 1} (${t.symbol} ${t.side}): ${t.reason}`}
                   >
-                    <span className="text-[10px] text-slate-400 font-semibold">T{idx + 1}</span>
-                    <span className="text-[10px] text-slate-500">·</span>
-                    <span className="font-medium text-slate-300 truncate max-w-[50px]">{t.symbol}</span>
-                    <span className={`text-[9px] font-bold ${t.side === 'LONG' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    <span className="text-[10px] text-[#94A3B8] font-semibold">T{idx + 1}</span>
+                    <span className="text-[10px] text-[#64748B]">·</span>
+                    <span className="font-medium text-[#E2E8F0] truncate max-w-[50px]">{t.symbol}</span>
+                    <span className={`text-[9px] font-bold ${t.side === 'LONG' ? 'text-[#10B981]' : 'text-[#F87171]'}`}>
                       {t.side === 'LONG' ? '▲' : '▼'}
                     </span>
                     <span className="font-extrabold tabular-nums">
@@ -977,10 +978,10 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
       </div>
 
       {/* TIER 1B: Active Open Positions (Promoted Above the Fold right beneath KPI Summary) */}
-      <div className="order-[15] panel-delta overflow-hidden border-cyan-500/35">
+      <div className="order-[15] panel-delta overflow-hidden border-[#38BDF8]/35 trading-card">
         <div className="panel-delta-header">
           <div className="panel-delta-title">
-            <Layers className="w-4 h-4 text-cyan-400 shrink-0" />
+            <Layers className="w-4 h-4 text-[#38BDF8] shrink-0" />
             <span>Live Open Positions ({effectivePositions.length})</span>
             {effectivePositions.length > 0 && (
               <span className="badge-delta badge-delta-live font-mono-numbers">TIER 1 · ACTIVE</span>
@@ -996,27 +997,27 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
         </div>
         <div className="panel-delta-body">
           {effectivePositions.length === 0 ? (
-            <div className="py-6 text-center text-slate-500 text-xs space-y-2">
+            <div className="py-6 text-center text-[#64748B] text-xs space-y-2">
               {isLiveUnverified ? (
                 <>
-                  <div className="text-amber-400 font-semibold font-mono-numbers">
+                  <div className="text-[#F59E0B] font-semibold font-mono-numbers">
                     API Keys Required · Balances Inactive
                   </div>
                   <div>Connect Delta Exchange API Keys in Settings to trade live.</div>
                 </>
               ) : (
                 <div className="space-y-1">
-                  <div className="text-white text-xs font-bold font-mono-numbers">
+                  <div className="text-[#E2E8F0] text-xs font-bold font-mono-numbers">
                     0 Active Positions · Portfolio Flat · Awaiting Execution
                   </div>
-                  <div className="text-slate-400 text-[11px]">
+                  <div className="text-[#94A3B8] text-[11px]">
                     No active positions open. Execute a trade via Execution Pad or arm Auto-Pilot to establish exposure.
                   </div>
                 </div>
               )}
             </div>
           ) : (
-            <div className="divide-y divide-slate-800/60 mt-1">
+            <div className="divide-y divide-[#23324B] mt-1">
               {effectivePositions.slice(0, 6).map((pos) => {
                 const posNotionalUsd =
                   Number.isFinite(pos.notionalUsd) && (pos.notionalUsd || 0) > 0
@@ -1026,12 +1027,12 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                   <div key={pos.id} className="py-2.5 flex items-center justify-between text-xs gap-2 flex-wrap">
                     <div>
                       <div className="flex items-center gap-1.5">
-                        <span className="font-bold text-white">{pos.symbol}</span>
+                        <span className="font-bold text-[#E2E8F0]">{pos.symbol}</span>
                         <span className={`badge-delta ${pos.side === 'LONG' ? 'badge-delta-live' : 'badge-delta-danger'}`}>
                           {pos.side} {pos.leverage}x
                         </span>
                       </div>
-                      <div className="text-[11px] text-slate-400 font-mono-numbers mt-0.5">
+                      <div className="text-[11px] text-[#94A3B8] font-mono-numbers mt-0.5">
                         Size: {pos.size} · Val: {currencyPrefix}{(posNotionalUsd * exchangeRate).toLocaleString(undefined, { maximumFractionDigits: 2 })} · Mark: ${pos.markPrice.toLocaleString()}
                       </div>
                     </div>
@@ -1061,24 +1062,24 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
         tierLabel="TIER 3 · DIAGNOSTIC"
         className="order-[80]"
         bodyClassName="p-3.5 space-y-4"
-        icon={<BarChart2 className="w-4 h-4 text-cyan-400" />}
+        icon={<BarChart2 className="w-4 h-4 text-[#38BDF8]" />}
         defaultExpandedWhenIdle={effectivePositions.length === 0}
         summary={
           <>
-            <span className="text-cyan-300 font-semibold">D3 Heatmap &amp; Cumulative Curve</span>
-            <span className="text-slate-600">·</span>
+            <span className="text-[#38BDF8] font-semibold">D3 Heatmap &amp; Cumulative Curve</span>
+            <span className="text-[#64748B]">·</span>
             <span>WR {ledgerWinRate.toFixed(1)}%</span>
           </>
         }
         headerActions={
-          <div className="hidden md:flex items-center gap-1 p-0.5 bg-slate-900/70 border border-slate-800/80 rounded-lg">
+          <div className="hidden md:flex items-center gap-1 p-0.5 bg-[#0E1626] border border-[#23324B] rounded-md">
             <button
               type="button"
               onClick={() => setAnalyticsView('BOTH')}
               className={`btn-delta-sm ${
                 analyticsView === 'BOTH'
                   ? 'btn-toggle-active'
-                  : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
+                  : 'btn-secondary !bg-transparent !border-transparent text-[#94A3B8]'
               }`}
             >
               Combined
@@ -1089,7 +1090,7 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
               className={`btn-delta-sm ${
                 analyticsView === 'HEATMAP'
                   ? 'btn-toggle-active'
-                  : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
+                  : 'btn-secondary !bg-transparent !border-transparent text-[#94A3B8]'
               }`}
             >
               Heatmap
@@ -1100,7 +1101,7 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
               className={`btn-delta-sm ${
                 analyticsView === 'CURVE'
                   ? 'btn-toggle-active'
-                  : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
+                  : 'btn-secondary !bg-transparent !border-transparent text-[#94A3B8]'
               }`}
             >
               Curve
@@ -1140,16 +1141,16 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
         tierLabel="TIER 3 · LOGS"
         className="order-[82]"
         bodyClassName="p-3.5"
-        icon={<ShieldCheck className="w-4 h-4 text-cyan-400" />}
+        icon={<ShieldCheck className="w-4 h-4 text-[#38BDF8]" />}
         defaultExpandedWhenIdle={effectivePositions.length === 0}
         summary={
           <>
-            <span className={isLiveUnverified ? 'text-amber-300 font-bold' : 'text-emerald-300 font-bold'}>
+            <span className={isLiveUnverified ? 'text-[#F59E0B] font-bold' : 'text-[#10B981] font-bold'}>
               {isLiveUnverified ? 'KEYS REQ' : 'RISK NOMINAL'}
             </span>
-            <span className="text-slate-600">·</span>
+            <span className="text-[#64748B]">·</span>
             <span>Margin {marginUsagePct}%</span>
-            <span className="text-slate-600">·</span>
+            <span className="text-[#64748B]">·</span>
             <span>{effectiveHistory.length} Closed Trades (WR {ledgerWinRate.toFixed(1)}%)</span>
           </>
         }
@@ -1160,7 +1161,7 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
             <div>
               <div className="panel-delta-header">
                 <div className="panel-delta-title">
-                  <ShieldCheck className="w-4 h-4 text-cyan-400 shrink-0" />
+                  <ShieldCheck className="w-4 h-4 text-[#38BDF8] shrink-0" />
                   <span>Risk Engine Status</span>
                 </div>
                 <span className={`badge-delta font-mono-numbers ${
@@ -1172,14 +1173,14 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
 
               <div className="panel-delta-body space-y-3 text-xs">
                 <div>
-                  <div className="flex justify-between text-slate-400 text-[11px] mb-1">
+                  <div className="flex justify-between text-[#94A3B8] text-[11px] mb-1">
                     <span>Margin Capacity</span>
-                    <span className="font-mono-numbers text-slate-200">{marginUsagePct}% of 100%</span>
+                    <span className="font-mono-numbers text-[#E2E8F0]">{marginUsagePct}% of 100%</span>
                   </div>
-                  <div className="w-full bg-[#030718] border border-slate-800 h-1.5 rounded-full overflow-hidden">
+                  <div className="w-full bg-[#060B14] border border-[#23324B] h-1.5 rounded-full overflow-hidden">
                     <div
                       className={`h-full rounded-full transition-all duration-500 ${
-                        marginUsagePct > 75 ? 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.5)]' : marginUsagePct > 50 ? 'bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.5)]' : 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]'
+                        marginUsagePct > 75 ? 'bg-[#F87171]' : marginUsagePct > 50 ? 'bg-[#F59E0B]' : 'bg-[#10B981]'
                       }`}
                       style={{ width: `${Math.min(100, marginUsagePct)}%` }}
                     />
@@ -1188,22 +1189,22 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
 
                 <div className="space-y-1.5 pt-1 text-[11px] font-mono-numbers">
                   <div className="flex justify-between">
-                    <span className="text-slate-400">Max Daily Drawdown:</span>
-                    <span className="text-slate-200">{isLiveUnverified ? '0.0% / 5.0% Limit' : '1.2% / 5.0% Limit'}</span>
+                    <span className="text-[#94A3B8]">Max Daily Drawdown:</span>
+                    <span className="text-[#E2E8F0]">{isLiveUnverified ? '0.0% / 5.0% Limit' : '1.2% / 5.0% Limit'}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-slate-400">Leverage Utilization:</span>
-                    <span className="text-slate-200">{effectivePositions.length > 0 ? '10x Avg (Max 25x)' : '0x (Flat)'}</span>
+                    <span className="text-[#94A3B8]">Leverage Utilization:</span>
+                    <span className="text-[#E2E8F0]">{effectivePositions.length > 0 ? '10x Avg (Max 25x)' : '0x (Flat)'}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-slate-400">Daily Trades:</span>
-                    <span className="text-slate-200">{effectivePortfolio.tradesToday} / 25 Max</span>
+                    <span className="text-[#94A3B8]">Daily Trades:</span>
+                    <span className="text-[#E2E8F0]">{effectivePortfolio.tradesToday} / 25 Max</span>
                   </div>
                 </div>
               </div>
             </div>
 
-            <div className="px-3 pb-3 md:px-4 md:pb-4 pt-3 border-t border-slate-800/80 flex gap-2">
+            <div className="px-3 pb-3 md:px-4 md:pb-4 pt-3 border-t border-[#23324B] flex gap-2">
               <button
                 type="button"
                 onClick={onNavigateToStrategy}
@@ -1225,7 +1226,7 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
           <div className="panel-delta overflow-hidden">
             <div className="panel-delta-header">
               <div className="panel-delta-title">
-                <BarChart2 className="w-4 h-4 text-cyan-400 shrink-0" />
+                <BarChart2 className="w-4 h-4 text-[#38BDF8] shrink-0" />
                 <span>Recent Trade History</span>
               </div>
               <span className="badge-delta badge-delta-armed font-mono-numbers">
@@ -1234,10 +1235,10 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
             </div>
             <div className="panel-delta-body">
               {effectiveHistory.length === 0 ? (
-                <div className="py-8 text-center text-slate-500 text-xs space-y-2">
+                <div className="py-8 text-center text-[#64748B] text-xs space-y-2">
                   {isLiveUnverified ? (
                     <>
-                      <div className="text-amber-400 font-semibold font-mono-numbers">
+                      <div className="text-[#F59E0B] font-semibold font-mono-numbers">
                         API Keys Required · Balances Inactive
                       </div>
                       <div>No live trade history. Paper Demo trades are isolated to Paper Demo mode.</div>
@@ -1247,22 +1248,22 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                   )}
                 </div>
               ) : (
-                <div className="divide-y divide-cyan-500/10 mt-1">
+                <div className="divide-y divide-[#23324B] mt-1">
                   {effectiveHistory.slice(0, 5).map((trade) => (
                     <div key={trade.id} className="py-2.5 flex items-center justify-between text-xs">
                       <div>
                         <div className="flex items-center gap-1.5">
-                          <span className="font-bold text-white">{trade.symbol}</span>
-                          <span className="text-slate-600">·</span>
-                          <span className={`text-[11px] font-semibold ${trade.side === 'LONG' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          <span className="font-bold text-[#E2E8F0]">{trade.symbol}</span>
+                          <span className="text-[#64748B]">·</span>
+                          <span className={`text-[11px] font-semibold ${trade.side === 'LONG' ? 'text-[#10B981]' : 'text-[#F87171]'}`}>
                             {trade.side}
                           </span>
-                          <span className="text-slate-600">·</span>
-                          <span className="text-[10px] text-slate-400 font-mono-numbers">
+                          <span className="text-[#64748B]">·</span>
+                          <span className="text-[10px] text-[#94A3B8] font-mono-numbers">
                             {trade.reason}
                           </span>
                         </div>
-                        <div className="text-[11px] text-slate-400 font-mono-numbers mt-0.5">
+                        <div className="text-[11px] text-[#94A3B8] font-mono-numbers mt-0.5">
                           ${trade.entryPrice.toLocaleString()} → ${trade.exitPrice.toLocaleString()}
                         </div>
                       </div>
@@ -1272,7 +1273,7 @@ export const TradingDashboard: React.FC<TradingDashboardProps> = ({
                           {currencyPrefix}
                           {Math.abs(trade.realisedPnl * exchangeRate).toFixed(2)}
                         </div>
-                        <div className="text-[10px] text-slate-400">
+                        <div className="text-[10px] text-[#94A3B8]">
                           {new Date(trade.closedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                         </div>
                       </div>

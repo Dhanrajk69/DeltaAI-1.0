@@ -28,7 +28,7 @@ export const CircularProgress: React.FC<LegacyCircularProgressProps> = React.mem
   size = 44,
 }) => {
   const color = isReversing
-    ? '#F43F5E'
+    ? '#F87171'
     : isHit
     ? '#10B981'
     : palette?.solid || '#38BDF8';
@@ -39,7 +39,7 @@ export const CircularProgress: React.FC<LegacyCircularProgressProps> = React.mem
       size={size}
       strokeWidth={4}
       color={color}
-      trackColor="rgba(148, 163, 184, 0.14)"
+      trackColor="rgba(147, 160, 180, 0.14)"
       glowColor={palette?.ringGlow || palette?.glow}
       label={displayLabel}
       isReversing={isReversing}

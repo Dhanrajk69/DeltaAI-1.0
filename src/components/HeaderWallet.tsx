@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { createPortal } from 'react-dom';
+import { PortalPopover } from './PortalPopover';
 import {
   Wallet,
   RefreshCw,
@@ -53,10 +53,6 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
   const [localCurrency, setLocalCurrency] = useState<'USD' | 'INR'>(propCurrency || 'USD');
   const [isOpen, setIsOpen] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [popoverCoords, setPopoverCoords] = useState<{ top: number; right: number }>({
-    top: 58,
-    right: 16,
-  });
 
   useEffect(() => {
     if (propCurrency) {
@@ -91,7 +87,6 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
   );
 
   const buttonRef = useRef<HTMLButtonElement | null>(null);
-  const popoverRef = useRef<HTMLDivElement | null>(null);
 
   const isLiveUnverified = tradingMode === 'LIVE' && !isCheckingAuth && !isLiveApiAuthenticated;
 
@@ -171,45 +166,6 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
   const marginUtilizationPct =
     totalEquityUsd > 0 ? Math.min(100, Math.max(0, (marginUsedUsd / totalEquityUsd) * 100)) : 0;
 
-  const updatePopoverPosition = useCallback(() => {
-    if (!buttonRef.current || typeof window === 'undefined') return;
-    const rect = buttonRef.current.getBoundingClientRect();
-    const right = Math.max(12, window.innerWidth - rect.right);
-    const top = rect.bottom + 8;
-    setPopoverCoords({ top, right });
-  }, []);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    updatePopoverPosition();
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setIsOpen(false);
-    };
-    const handleClickOutside = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (
-        popoverRef.current &&
-        !popoverRef.current.contains(target) &&
-        buttonRef.current &&
-        !buttonRef.current.contains(target)
-      ) {
-        setIsOpen(false);
-      }
-    };
-    const handleReposition = () => updatePopoverPosition();
-
-    window.addEventListener('keydown', handleKeyDown);
-    document.addEventListener('mousedown', handleClickOutside);
-    window.addEventListener('resize', handleReposition);
-    window.addEventListener('scroll', handleReposition, true);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      document.removeEventListener('mousedown', handleClickOutside);
-      window.removeEventListener('resize', handleReposition);
-      window.removeEventListener('scroll', handleReposition, true);
-    };
-  }, [isOpen, updatePopoverPosition]);
 
   const handleManualRefresh = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -222,7 +178,7 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
       if (portfolioCtx.syncNow) {
         await portfolioCtx.syncNow();
       } else if (!onRefreshWallet && tradingMode === 'LIVE') {
-        await portfolioCtx.refreshLiveWalletAndPositions();
+        await portfolioCtx.refreshLiveWalletAndPositions(null, { forceRefresh: true });
       }
     } finally {
       setTimeout(() => setIsRefreshing(false), 350);
@@ -266,14 +222,12 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
   return (
     <>
       <div
-        className={`h-9 pl-2.5 pr-1.5 rounded-lg border transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 select-none ${
+        className={`h-8 px-2.5 rounded border transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 select-none ${
           isLiveUnverified
-            ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+            ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
             : diagnosticError
-            ? 'bg-rose-500/15 border-rose-500/40 text-rose-200'
-            : tradingMode === 'LIVE'
-            ? 'bg-emerald-500/15 border-emerald-500/40 text-white'
-            : 'bg-slate-800/80 border-slate-700/70 text-white'
+            ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+            : 'bg-[#141E30] border-[#23324B] text-[#E2E8F0]'
         }`}
       >
         {/* Main Wallet Popover Trigger */}
@@ -290,131 +244,61 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
               ? `Wallet Sync Diagnostic (${formattedDiag.label}) — Click for details`
               : `Wallet (${activeCurrency}) · Equity: ${formattedPrimaryEquity} · Position Value: ${formattedPositionValue} · Avail Margin: ${formattedPrimaryAvail}`
           }
-          className="flex items-center gap-1.5 cursor-pointer py-0.5 pr-1 focus:outline-none"
+          className="flex items-center gap-1.5 cursor-pointer py-0.5 focus:outline-none shrink-0"
         >
-          <Wallet
-            className={`w-3.5 h-3.5 shrink-0 ${
-              isLiveUnverified
-                ? 'text-amber-400'
-                : diagnosticError
-                ? 'text-rose-400'
-                : tradingMode === 'LIVE'
-                ? 'text-emerald-300'
-                : 'text-cyan-300'
-            }`}
-          />
-          <div className="flex items-center gap-1.5 font-mono tabular-nums text-xs">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-300 hidden sm:inline">
-              Wallet
-            </span>
-            <span className="text-slate-500 hidden sm:inline">·</span>
-            <span className="font-bold text-white">{formattedPrimaryEquity}</span>
-            {activePositionsCount > 0 && (() => {
-              const walletUpnlSentiment = getPnlSentiment(unrealisedPnlUsd);
-              return (
-                <span
-                  className={`badge-delta hidden md:inline-flex tabular-nums ${walletUpnlSentiment.deltaBadgeClass}`}
-                >
-                  <span>{activePositionsCount}P</span>
-                  <span className={walletUpnlSentiment.colorClass}>
-                    {walletUpnlSentiment.prefix}
-                    {activePrefix}
-                    {Math.abs(unrealisedPnlUsd * activeRate).toLocaleString(undefined, {
-                      minimumFractionDigits: activeCurrency === 'INR' ? 0 : 2,
-                      maximumFractionDigits: 2,
-                    })}
-                  </span>
+          <span className="text-[11px] font-medium text-[#94A3B8]">
+            Wallet
+          </span>
+          <span className="font-mono tabular-nums text-[13px] font-bold text-[#E2E8F0] whitespace-nowrap">
+            {formattedPrimaryEquity}
+          </span>
+          {activePositionsCount > 0 && (() => {
+            const walletUpnlSentiment = getPnlSentiment(unrealisedPnlUsd);
+            return (
+              <span
+                className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#060B14] border border-[#23324B] font-mono tabular-nums text-[10.5px] font-semibold"
+              >
+                <span className="text-[#94A3B8]">{activePositionsCount}P</span>
+                <span className={walletUpnlSentiment.colorClass}>
+                  {walletUpnlSentiment.prefix}
+                  {activePrefix}
+                  {Math.abs(unrealisedPnlUsd * activeRate).toLocaleString(undefined, {
+                    minimumFractionDigits: activeCurrency === 'INR' ? 0 : 2,
+                    maximumFractionDigits: 2,
+                  })}
                 </span>
-              );
-            })()}
-          </div>
-          <ChevronDown
-            className={`w-3 h-3 text-slate-300 transition-transform duration-150 shrink-0 ${
-              isOpen ? 'rotate-180 text-cyan-300' : ''
-            }`}
-          />
+              </span>
+            );
+          })()}
         </button>
-
-        {/* Inline 1-Click USD / INR Toggle Switch inside Header Wallet */}
-        <div
-          onClick={handleToggleCurrency}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              handleToggleCurrency(e as any);
-            }
-          }}
-          title={`Toggle Wallet Currency: Currently ${activeCurrency} (1 USD = ₹${usdInrRate})`}
-          className="flex items-center p-0.5 rounded-lg bg-[#050918]/90 border border-slate-700/80 text-[10px] font-mono font-bold cursor-pointer shrink-0"
-        >
-          <span
-            className={`px-1.5 py-0.5 rounded-md transition-colors ${
-              activeCurrency === 'USD'
-                ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/60'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            $ USD
-          </span>
-          <span
-            className={`px-1.5 py-0.5 rounded-md transition-colors ${
-              activeCurrency === 'INR'
-                ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/60'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            ₹ INR
-          </span>
-        </div>
-
-        {/* Manual [Sync Now] Button in Top Wallet Bar */}
-        {tradingMode === 'LIVE' && isLiveApiAuthenticated && (
-          <button
-            type="button"
-            onClick={handleManualRefresh}
-            disabled={isRefreshing || portfolioCtx.isSyncingLive}
-            title="Sync Live Delta Exchange India Wallet & Positions Now (3s Auto-Poll Active)"
-            className="btn-delta-sm btn-secondary font-mono"
-          >
-            <RefreshCw
-              className={`w-3 h-3 ${
-                isRefreshing || portfolioCtx.isSyncingLive ? 'animate-spin text-emerald-400' : 'text-cyan-400'
-              }`}
-            />
-            <span className="hidden lg:inline">Sync Now</span>
-          </button>
-        )}
       </div>
 
-      {isOpen &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            ref={popoverRef}
-            role="dialog"
-            aria-label="Account Wallet Overview"
-            style={{ top: `${popoverCoords.top}px`, right: `${popoverCoords.right}px` }}
-            className="fixed z-[100] w-[370px] max-w-[calc(100vw-24px)] panel-delta panel-delta-body text-slate-100"
-          >
+      <PortalPopover
+        isOpen={isOpen}
+        onClose={() => setIsOpen(false)}
+        triggerRef={buttonRef}
+        align="right"
+        role="dialog"
+        ariaLabel="Account Wallet Overview"
+        className="w-[370px] panel-delta panel-delta-body text-[#E2E8F0]"
+      >
           {/* Header Row with Segmented USD / INR Toggle */}
-          <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#23324B]">
             <div className="flex items-center gap-2 min-w-0">
               <div
-                className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${
+                className={`w-8 h-8 rounded-md border flex items-center justify-center shrink-0 ${
                   tradingMode === 'LIVE'
-                    ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-300'
-                    : 'bg-cyan-950/70 border-cyan-500/40 text-cyan-300'
+                    ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                    : 'bg-[#1B283E] border-[#23324B] text-[#38BDF8]'
                 }`}
               >
                 <Wallet className="w-4 h-4" />
               </div>
               <div className="min-w-0">
-                <div className="text-xs font-bold text-white tracking-tight truncate">
+                <div className="text-xs font-bold text-[#E2E8F0] tracking-tight truncate">
                   {tradingMode === 'LIVE' ? 'Delta India Live Wallet' : 'Paper Trading Wallet'}
                 </div>
-                <div className="text-[10.5px] text-slate-400 font-mono truncate">
+                <div className="text-[10.5px] text-[#94A3B8] font-mono truncate">
                   1 USD = ₹{usdInrRate.toFixed(2)} INR · Synced with Open Positions
                 </div>
               </div>
@@ -422,14 +306,14 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
 
             <div className="flex items-center gap-1.5 shrink-0">
               {/* Segmented USD / INR Toggle in Popover */}
-              <div className="flex items-center p-0.5 rounded-lg bg-[#060A17] border border-slate-700/90 text-[10.5px] font-mono font-bold">
+              <div className="flex items-center p-0.5 rounded-md bg-[#060B14] border border-[#23324B] text-[10.5px] font-mono font-bold">
                 <button
                   type="button"
                   onClick={() => setWalletCurrency('USD')}
-                  className={`px-2 py-1 rounded-md transition cursor-pointer ${
+                  className={`px-2 py-1 rounded transition cursor-pointer ${
                     activeCurrency === 'USD'
-                      ? 'bg-cyan-500/30 text-cyan-200 border border-cyan-400/50'
-                      : 'text-slate-400 hover:text-white'
+                      ? 'bg-[#1B283E] text-[#38BDF8] border border-[#38BDF8]/50'
+                      : 'text-[#94A3B8] hover:text-[#E2E8F0]'
                   }`}
                 >
                   $ USD
@@ -437,10 +321,10 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => setWalletCurrency('INR')}
-                  className={`px-2 py-1 rounded-md transition cursor-pointer ${
+                  className={`px-2 py-1 rounded transition cursor-pointer ${
                     activeCurrency === 'INR'
-                      ? 'bg-emerald-500/30 text-emerald-200 border border-emerald-400/50'
-                      : 'text-slate-400 hover:text-white'
+                      ? 'bg-[#0E1626] text-[#10B981] border border-[#23324B]'
+                      : 'text-[#94A3B8] hover:text-[#E2E8F0]'
                   }`}
                 >
                   ₹ INR
@@ -453,7 +337,7 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
                   onClick={handleManualRefresh}
                   disabled={isRefreshing || portfolioCtx.isSyncingLive}
                   title="Sync Now: Refresh Delta India Wallet & Positions"
-                  className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-cyan-500/40 text-[10.5px] font-mono font-bold text-cyan-300 hover:text-cyan-200 flex items-center gap-1 transition cursor-pointer shrink-0 disabled:opacity-50"
+                  className="px-2 py-1 rounded-md bg-[#141E30] hover:bg-[#1B283E] border border-[#23324B] text-[10.5px] font-mono font-bold text-[#38BDF8] flex items-center gap-1 transition cursor-pointer shrink-0 disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3 h-3 ${isRefreshing || portfolioCtx.isSyncingLive ? 'animate-spin' : ''}`} />
                   <span>Sync Now</span>
@@ -463,39 +347,39 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
           </div>
 
           {/* Primary Balance Card */}
-          <div className="mt-3 bg-[#10162B] border border-slate-800/90 rounded-xl p-3 space-y-2.5">
+          <div className="mt-3 bg-[#141E30] border border-[#23324B] rounded-md p-3 space-y-2.5">
             <div className="flex items-baseline justify-between gap-2">
               <div>
-                <div className="text-[10.5px] uppercase tracking-wider text-slate-400 font-medium">
+                <div className="text-[10.5px] uppercase tracking-wider text-[#94A3B8] font-medium">
                   Total Equity ({activeCurrency})
                 </div>
-                <div className="text-xl font-extrabold font-mono tabular-nums text-white mt-0.5">
+                <div className="text-xl font-extrabold font-mono tabular-nums text-[#E2E8F0] mt-0.5">
                   {formattedPrimaryEquity}
                 </div>
-                <div className="text-[10.5px] font-mono tabular-nums text-slate-400">
+                <div className="text-[10.5px] font-mono tabular-nums text-[#94A3B8]">
                   ≈ {formattedSecondaryEquity}
                 </div>
               </div>
               <div className="text-right">
-                <div className="text-[10.5px] uppercase tracking-wider text-slate-400 font-medium">
+                <div className="text-[10.5px] uppercase tracking-wider text-[#94A3B8] font-medium">
                   Avail. Margin
                 </div>
-                <div className="text-sm font-bold font-mono tabular-nums text-emerald-400 mt-0.5">
+                <div className="text-sm font-bold font-mono tabular-nums text-[#10B981] mt-0.5">
                   {formattedPrimaryAvail}
                 </div>
-                <div className="text-[10px] font-mono tabular-nums text-slate-400">
+                <div className="text-[10px] font-mono tabular-nums text-[#94A3B8]">
                   ≈ {formattedSecondaryAvail}
                 </div>
               </div>
             </div>
 
             {/* Cash Balance & Open Position Notional Value Sync Row */}
-            <div className="pt-2 border-t border-slate-800/80 grid grid-cols-2 gap-2 text-[10.5px] font-mono tabular-nums">
-              <div className="bg-[#0B1020]/90 border border-slate-800/80 rounded-lg px-2.5 py-1.5">
-                <div className="text-[9.5px] uppercase tracking-wider text-slate-400">
+            <div className="pt-2 border-t border-[#23324B] grid grid-cols-2 gap-2 text-[10.5px] font-mono tabular-nums">
+              <div className="bg-[#060B14] border border-[#23324B] rounded-md px-2.5 py-1.5">
+                <div className="text-[9.5px] uppercase tracking-wider text-[#94A3B8]">
                   Wallet Cash
                 </div>
-                <div className="font-bold text-slate-200 mt-0.5">
+                <div className="font-bold text-[#E2E8F0] mt-0.5">
                   {activePrefix}
                   {(walletCashBalanceUsd * activeRate).toLocaleString(undefined, {
                     minimumFractionDigits: 2,
@@ -503,20 +387,20 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
                   })}
                 </div>
               </div>
-              <div className="bg-[#0B1020]/90 border border-slate-800/80 rounded-lg px-2.5 py-1.5 text-right">
-                <div className="text-[9.5px] uppercase tracking-wider text-cyan-300/90">
+              <div className="bg-[#060B14] border border-[#23324B] rounded-md px-2.5 py-1.5 text-right">
+                <div className="text-[9.5px] uppercase tracking-wider text-[#38BDF8]">
                   Open Pos. Value ({activePositionsCount})
                 </div>
-                <div className="font-bold text-cyan-300 mt-0.5">{formattedPositionValue}</div>
+                <div className="font-bold text-[#38BDF8] mt-0.5">{formattedPositionValue}</div>
               </div>
             </div>
 
             {/* Margin Utilization Bar */}
-            <div className="pt-2 border-t border-slate-800/80 space-y-1">
+            <div className="pt-2 border-t border-[#23324B] space-y-1">
               <div className="flex items-center justify-between text-[10.5px] font-mono tabular-nums">
-                <span className="text-slate-400">
+                <span className="text-[#94A3B8]">
                   Margin Used:{' '}
-                  <strong className="text-slate-200">
+                  <strong className="text-[#E2E8F0]">
                     {activePrefix}
                     {(marginUsedUsd * activeRate).toLocaleString(undefined, {
                       minimumFractionDigits: 2,
@@ -538,9 +422,9 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
                   );
                 })()}
               </div>
-              <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
+              <div className="w-full h-1.5 bg-[#060B14] rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-200"
+                  className="h-full bg-[#38BDF8] transition-all duration-200"
                   style={{ width: `${marginUtilizationPct}%` }}
                 />
               </div>
@@ -549,14 +433,14 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
 
           {/* Live Open Positions Breakdown Synced with Wallet */}
           {effectivePositions.length > 0 && (
-            <div className="mt-2.5 bg-[#0F1426] border border-cyan-500/30 rounded-xl p-2.5 space-y-1.5">
-              <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-cyan-300 font-semibold">
+            <div className="mt-2.5 bg-[#060B14] border border-[#23324B] rounded-md p-2.5 space-y-1.5">
+              <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-[#38BDF8] font-semibold">
                 <span>Open Positions Sync ({effectivePositions.length})</span>
-                <span className="font-mono text-slate-400">
+                <span className="font-mono text-[#94A3B8]">
                   Val: {formattedPositionValue}
                 </span>
               </div>
-              <div className="divide-y divide-slate-800/60 max-h-36 overflow-y-auto pr-0.5">
+              <div className="divide-y divide-[#23324B] max-h-36 overflow-y-auto pr-0.5">
                 {effectivePositions.slice(0, 4).map((pos) => {
                   const posNotionalUsd =
                     Number.isFinite(pos.notionalUsd) && (pos.notionalUsd || 0) > 0
@@ -570,18 +454,18 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
                     >
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
-                          <span className="font-bold text-white">{pos.symbol}</span>
+                          <span className="font-bold text-[#E2E8F0]">{pos.symbol}</span>
                           <span
                             className={`text-[9.5px] font-bold px-1 py-0.2 rounded ${
                               pos.side === 'LONG'
-                                ? 'bg-emerald-950/80 text-emerald-400'
-                                : 'bg-rose-950/80 text-rose-400'
+                                ? 'bg-[#0E1626] text-[#10B981]'
+                                : 'bg-[#0E1626] text-[#F87171]'
                             }`}
                           >
                             {pos.side} {pos.leverage}x
                           </span>
                         </div>
-                        <div className="text-[10px] text-slate-400 truncate">
+                        <div className="text-[10px] text-[#94A3B8] truncate">
                           Size: {pos.size}
                           {pos.contracts ? ` (${pos.contracts} cont)` : ''} · Val:{' '}
                           {activePrefix}
@@ -599,7 +483,7 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
                             maximumFractionDigits: 2,
                           })}
                         </div>
-                        <div className="text-[9.5px] text-slate-400">
+                        <div className="text-[9.5px] text-[#94A3B8]">
                           Mgn: {activePrefix}
                           {((pos.margin || 0) * activeRate).toLocaleString(undefined, {
                             maximumFractionDigits: 2,
@@ -615,10 +499,10 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
 
           {/* Paper Mode Quick Top-Up / Reset Controls */}
           {tradingMode === 'PAPER' && onTopUpPaperWallet && (
-            <div className="mt-2.5 bg-[#0F1426] border border-slate-800/80 rounded-xl p-2.5 space-y-1.5">
-              <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+            <div className="mt-2.5 bg-[#060B14] border border-[#23324B] rounded-md p-2.5 space-y-1.5">
+              <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-[#94A3B8] font-semibold">
                 <span>Paper Capital Controls</span>
-                <span className="font-mono text-cyan-400">Instant Demo Top-Up</span>
+                <span className="font-mono text-[#38BDF8]">Instant Demo Top-Up</span>
               </div>
               <div className="grid grid-cols-3 gap-1.5">
                 <button
@@ -652,25 +536,25 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
 
           {/* Live Asset Breakdown */}
           {tradingMode === 'LIVE' && isLiveApiAuthenticated && walletBalances.length > 0 && (
-            <div className="mt-2.5 bg-[#0F1426] border border-slate-800/80 rounded-xl p-2.5 space-y-1.5">
-              <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+            <div className="mt-2.5 bg-[#060B14] border border-[#23324B] rounded-md p-2.5 space-y-1.5">
+              <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-[#94A3B8] font-semibold">
                 <span>Exchange Asset Breakdown</span>
-                <span className="font-mono text-slate-500">1 USD = ₹{usdInrRate}</span>
+                <span className="font-mono text-[#94A3B8]">1 USD = ₹{usdInrRate}</span>
               </div>
-              <div className="divide-y divide-slate-800/60">
+              <div className="divide-y divide-[#23324B]">
                 {walletBalances.slice(0, 4).map((row) => (
                   <div
                     key={row.assetSymbol}
                     className="py-1 flex items-center justify-between text-[11px] font-mono tabular-nums"
                   >
-                    <span className="font-bold text-slate-200">{row.assetSymbol}</span>
+                    <span className="font-bold text-[#E2E8F0]">{row.assetSymbol}</span>
                     <div className="text-right">
-                      <span className="text-slate-100 font-semibold">
+                      <span className="text-[#E2E8F0] font-semibold">
                         {row.assetSymbol === 'INR'
                           ? `₹${row.availableBalance.toLocaleString(undefined, { maximumFractionDigits: 2 })}`
                           : row.availableBalance.toLocaleString(undefined, { maximumFractionDigits: 4 })}
                       </span>
-                      <span className="text-slate-500 ml-1.5 text-[10px]">
+                      <span className="text-[#94A3B8] ml-1.5 text-[10px]">
                         ({activeCurrency === 'INR'
                           ? `₹${(row.availableMarginUsd * usdInrRate).toFixed(0)}`
                           : `$${row.availableMarginUsd.toFixed(2)}`})
@@ -684,21 +568,21 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
 
           {/* Unverified Keys or Upstream Diagnostic Alert */}
           {isLiveUnverified ? (
-            <div className="mt-2.5 p-2.5 rounded-xl bg-amber-950/60 border border-amber-700/70 text-[11px] text-amber-200 flex items-start gap-2">
-              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+            <div className="mt-2.5 p-2.5 rounded-md bg-[#0E1626] border border-[#23324B] text-[11px] text-[#F59E0B] flex items-start gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B] shrink-0 mt-0.5" />
               <div className="flex-1 min-w-0">
-                <div className="font-bold text-amber-300">API KEY REQUIRED</div>
-                <p className="text-amber-200/85 text-[10.5px] leading-snug mt-0.5">
+                <div className="font-bold text-[#F59E0B]">API KEY REQUIRED</div>
+                <p className="text-[#F59E0B]/90 text-[10.5px] leading-snug mt-0.5">
                   Connect your Delta Exchange API Key &amp; Secret in Settings.
                 </p>
               </div>
             </div>
           ) : formattedDiag ? (
-            <div className="mt-2.5 p-2.5 rounded-xl bg-rose-950/70 border border-rose-700/70 text-[11px] text-rose-200 flex items-start gap-2">
-              <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+            <div className="mt-2.5 p-2.5 rounded-md bg-[#0E1626] border border-[#23324B] text-[11px] text-[#F87171] flex items-start gap-2">
+              <ShieldAlert className="w-3.5 h-3.5 text-[#F87171] shrink-0 mt-0.5" />
               <div className="flex-1 min-w-0">
-                <div className="font-bold text-rose-200">{formattedDiag.label}</div>
-                <p className="text-rose-200/85 text-[10.5px] leading-snug mt-0.5 break-words">
+                <div className="font-bold text-[#F87171]">{formattedDiag.label}</div>
+                <p className="text-[#F87171]/90 text-[10.5px] leading-snug mt-0.5 break-words">
                   {formattedDiag.message}
                 </p>
               </div>
@@ -706,7 +590,7 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
           ) : null}
 
           {/* Footer Quick Actions */}
-          <div className="mt-3 pt-2.5 border-t border-slate-800/80 grid grid-cols-2 gap-2">
+          <div className="mt-3 pt-2.5 border-t border-[#23324B] grid grid-cols-2 gap-2">
             <button
               type="button"
               onClick={() => {
@@ -715,7 +599,7 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
               }}
               className="btn-delta btn-secondary"
             >
-              <Layers className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <Layers className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
               <span>Positions ({activePositionsCount})</span>
             </button>
 
@@ -729,21 +613,19 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
             >
               {isLiveUnverified ? (
                 <>
-                  <Key className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <Key className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
                   <span>Connect Keys</span>
                 </>
               ) : (
                 <>
-                  <Settings className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                  <Settings className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
                   <span>API & Keys</span>
-                  <ArrowUpRight className="w-3 h-3 text-cyan-300 shrink-0" />
+                  <ArrowUpRight className="w-3 h-3 text-[#38BDF8] shrink-0" />
                 </>
               )}
             </button>
           </div>
-        </div>,
-        document.body
-      )}
+      </PortalPopover>
     </>
   );
 });

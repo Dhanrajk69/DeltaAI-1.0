@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   PortfolioData,
   ClosedTrade,
@@ -15,6 +15,7 @@ import {
   classifyCanonicalTradeStrategy,
   CanonicalStrategyCode,
 } from '../utils/formatters.ts';
+import { filterTradesByMode } from '../utils/modeIsolation';
 import {
   TrendingUp,
   TrendingDown,
@@ -42,20 +43,35 @@ import {
   BookOpen,
   PlayCircle,
   Target,
+  Filter,
+  X,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
+import { OPTIONS_USD_TO_INR_RATE } from '../utils/optionsStrategyGrouper';
 import { TradeJournal } from './TradeJournal';
 import { PnlHeatmapD3 } from './PnlHeatmapD3';
+import { ConvictionPnlHeatmap } from './ConvictionPnlHeatmap';
 import { DailyPnlChartD3 } from './DailyPnlChartD3';
 import { CumulativePnlLineChartD3 } from './CumulativePnlLineChartD3';
 import { TelemetryWarehousePanel } from './TelemetryWarehousePanel';
 import { DeltaHistoricalBacktester } from './DeltaHistoricalBacktester';
 import { LiveAccountSyncDiagnosticsPanel } from './LiveAccountSyncDiagnosticsPanel';
+import { ReliabilityMonitoringHub } from './ReliabilityMonitoringHub';
+import { ProfitLadderInsightsPanel } from './ProfitLadderInsightsPanel';
+import { PerformanceDashboard } from './PerformanceDashboard';
 import {
   exportActiveResolvedStrategyStats,
   ExportedResolvedStrategyStats,
 } from '../hooks/useOptionsStrategyEngine';
 import { copyToClipboard } from '../utils/clipboardUtils';
-import { isSyntheticOrZeroFillTrade } from '../utils/dailyPnlBucketing';
+import {
+  collectReconciledClosedTrades,
+  computeReconciledDailyPnlSnapshot,
+  classifyRealizedPnlOutcome,
+  normalizeAnalyticsPairKey,
+  type InstrumentScopeFilter,
+} from '../utils/dailyPnlBucketing';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -89,6 +105,8 @@ interface PerformanceAnalyticsProps {
   onRefresh?: () => void;
   onVisualizeOnMainChart?: (trade: BacktestTradeOverlay) => void;
   isLiveApiAuthenticated?: boolean;
+  defaultSection?: 'ANALYTICS' | 'EXECUTIVE' | 'TELEMETRY';
+  onNavigateToDesk?: () => void;
 }
 
 interface EquityPoint {
@@ -263,11 +281,19 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
   onRefresh,
   onVisualizeOnMainChart,
   isLiveApiAuthenticated = true,
+  defaultSection = 'ANALYTICS',
+  onNavigateToDesk,
 }) => {
+  const [analyticsSection, setAnalyticsSection] = useState<'ANALYTICS' | 'EXECUTIVE' | 'TELEMETRY'>(defaultSection);
+  useEffect(() => {
+    setAnalyticsSection(defaultSection);
+  }, [defaultSection]);
   const [timeframeFilter, setTimeframeFilter] = useState<'ALL' | '24H' | 'SNIPER_ONLY'>('ALL');
   const [d3AnalyticsView, setD3AnalyticsView] = useState<'BOTH' | 'HEATMAP' | 'CURVE' | 'LINE'>('BOTH');
   const [calendarTimezone, setCalendarTimezone] = useState<'IST' | 'UTC'>('IST');
-  const [activeMetricTab, setActiveMetricTab] = useState<'EQUITY' | 'DRAWDOWN' | 'CORRELATION' | 'DISTRIBUTION' | 'BACKTESTER' | 'JOURNAL' | 'ENGINES' | 'LIVE_SYNC'>('EQUITY');
+  const [instrumentScope, setInstrumentScope] = useState<InstrumentScopeFilter>('ALL');
+  const [symbolFilter, setSymbolFilter] = useState<string>('ALL');
+  const [activeMetricTab, setActiveMetricTab] = useState<'EQUITY' | 'DRAWDOWN' | 'CORRELATION' | 'DISTRIBUTION' | 'BACKTESTER' | 'JOURNAL' | 'ENGINES' | 'LADDER_INSIGHTS' | 'LIVE_SYNC'>('EQUITY');
   const [strategyExportCopied, setStrategyExportCopied] = useState<boolean>(false);
   const [correlationWindow, setCorrelationWindow] = useState<'1D' | '7D' | '30D'>('30D');
   const [selectedPair, setSelectedPair] = useState<{ asset1: string; asset2: string }>({ asset1: 'BTC', asset2: 'ETH' });
@@ -312,22 +338,82 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
   // Display scale passed to currency-toggled subcomponents (1 for USD, 85 for INR)
   const displayScaleRate = isCurrencyInr ? effectiveRate : 1;
 
-  // Filter history based on selected filter, strictly deduplicating & excluding zero-fill synthetic logs
-  const filteredHistory = useMemo(() => {
-    const seenIds = new Set<string>();
-    const ledgerClosedTrades =
-      tradingMode === 'LIVE' && Array.isArray(historicalPnl?.closedTrades)
-        ? historicalPnl.closedTrades
-        : [];
-    const combinedRaw = [...ledgerClosedTrades, ...(Array.isArray(history) ? history : [])];
+  // Build dynamic cryptocurrency pair dropdown options from reconciled closed trades, open positions, and active markets
+  const availablePairOptions = useMemo(() => {
+    const allScopedTrades = collectReconciledClosedTrades({
+      history: filterTradesByMode(history, tradingMode),
+      historicalClosedTrades:
+        tradingMode === 'LIVE' && Array.isArray(historicalPnl?.closedTrades)
+          ? filterTradesByMode(historicalPnl.closedTrades, 'LIVE')
+          : [],
+      tradingMode,
+      instrumentScope,
+    });
 
-    let list = combinedRaw.filter((t) => {
-      if (!t || isSyntheticOrZeroFillTrade(t)) return false;
-      const fillIdKey = (t as any).fillId ? `fill:${String((t as any).fillId).trim()}` : '';
-      const key = fillIdKey || String(t.id || t.orderId || `${t.symbol}-${t.closedAt}-${t.realisedPnl}`);
-      if (seenIds.has(key)) return false;
-      seenIds.add(key);
-      return true;
+    const statsByPair = new Map<
+      string,
+      { pair: string; fillsCount: number; openCount: number; netPnlUsd: number; isActive: boolean }
+    >();
+
+    for (const t of allScopedTrades) {
+      const pair = normalizeAnalyticsPairKey(t.symbol);
+      if (!pair) continue;
+      const existing = statsByPair.get(pair) || { pair, fillsCount: 0, openCount: 0, netPnlUsd: 0, isActive: true };
+      existing.fillsCount += 1;
+      existing.netPnlUsd = Number((existing.netPnlUsd + (Number(t.realisedPnl) || 0)).toFixed(2));
+      existing.isActive = true;
+      statsByPair.set(pair, existing);
+    }
+
+    for (const pos of positions) {
+      if (!pos) continue;
+      const sym = String(pos.symbol || '').trim().toUpperCase();
+      const isOpt = sym.startsWith('C-') || sym.startsWith('P-');
+      if (instrumentScope === 'PERPS_ONLY' && isOpt) continue;
+      if (instrumentScope === 'OPTIONS_ONLY' && !isOpt) continue;
+      const pair = normalizeAnalyticsPairKey(pos.symbol);
+      if (!pair) continue;
+      const existing = statsByPair.get(pair) || { pair, fillsCount: 0, openCount: 0, netPnlUsd: 0, isActive: true };
+      existing.openCount += 1;
+      existing.netPnlUsd = Number((existing.netPnlUsd + (Number(pos.unrealisedPnl) || 0)).toFixed(2));
+      existing.isActive = true;
+      statsByPair.set(pair, existing);
+    }
+
+    const coreDefaults = ['BTCUSD', 'ETHUSD', 'SOLUSD', 'XRPUSD', 'BNBUSD', 'PAXGUSD'];
+    const marketKeys = Object.keys(markets || {}).map((k) => normalizeAnalyticsPairKey(k)).filter(Boolean);
+    const otherPairsSet = new Set<string>([...coreDefaults, ...marketKeys]);
+    for (const activeKey of statsByPair.keys()) {
+      otherPairsSet.delete(activeKey);
+    }
+
+    const activePairs = Array.from(statsByPair.values()).sort((a, b) => {
+      const activityDiff = (b.fillsCount + b.openCount * 2) - (a.fillsCount + a.openCount * 2);
+      if (activityDiff !== 0) return activityDiff;
+      return Math.abs(b.netPnlUsd) - Math.abs(a.netPnlUsd);
+    });
+
+    const otherPairs = Array.from(otherPairsSet).sort((a, b) => a.localeCompare(b));
+    const totalFillsAllPairs = allScopedTrades.length;
+
+    return {
+      activePairs,
+      otherPairs,
+      totalFillsAllPairs,
+    };
+  }, [history, historicalPnl?.closedTrades, positions, tradingMode, instrumentScope, markets]);
+
+  // Reconciled closed trades excluding $0.00 expired option legs & pure opening fills, respecting instrumentScope & symbolFilter
+  const filteredHistory = useMemo(() => {
+    let list = collectReconciledClosedTrades({
+      history: filterTradesByMode(history, tradingMode),
+      historicalClosedTrades:
+        tradingMode === 'LIVE' && Array.isArray(historicalPnl?.closedTrades)
+          ? filterTradesByMode(historicalPnl.closedTrades, 'LIVE')
+          : [],
+      tradingMode,
+      instrumentScope,
+      symbolFilter,
     });
     if (timeframeFilter === '24H') {
       const cutoff = Date.now() - 24 * 60 * 60 * 1000;
@@ -337,12 +423,41 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         (t) =>
           t.reason.toLowerCase().includes('sniper') ||
           t.reason.toLowerCase().includes('tp') ||
-          t.reason.toLowerCase().includes('stop loss')
+          t.reason.toLowerCase().includes('stop loss') ||
+          t.reason.toLowerCase().includes('$15') ||
+          t.reason.toLowerCase().includes('$25') ||
+          t.reason.toLowerCase().includes('$50')
       );
     }
     // Sort chronologically ascending for equity reconstruction
     return list.sort((a, b) => a.closedAt - b.closedAt);
-  }, [history, historicalPnl?.closedTrades, tradingMode, timeframeFilter]);
+  }, [history, historicalPnl?.closedTrades, tradingMode, timeframeFilter, instrumentScope, symbolFilter]);
+
+  // Unified reconciled 30-day & TODAY LIVE snapshot shared by Trade Summary, 30D Heatmap, and 30D Cumulative Curve
+  const reconciled30dSnapshot = useMemo(() => {
+    return computeReconciledDailyPnlSnapshot({
+      portfolio,
+      history: filteredHistory,
+      positions,
+      tradingMode,
+      isLiveApiAuthenticated,
+      days: 30,
+      timezone: calendarTimezone,
+      historicalPnl,
+      instrumentScope,
+      symbolFilter,
+    });
+  }, [
+    portfolio,
+    filteredHistory,
+    positions,
+    tradingMode,
+    isLiveApiAuthenticated,
+    calendarTimezone,
+    historicalPnl,
+    instrumentScope,
+    symbolFilter,
+  ]);
 
   // Closed trades table sorting, Strategy Filter & manual sync state
   type HistorySortField = 'closedAt' | 'symbol' | 'realisedPnl';
@@ -352,6 +467,14 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
   const [strategyFilter, setStrategyFilter] = useState<StrategyFilterTab>('ALL');
   const [isSyncingHistory, setIsSyncingHistory] = useState<boolean>(false);
   const [historySyncStatus, setHistorySyncStatus] = useState<string | null>(null);
+  const [expandedStrategyGroups, setExpandedStrategyGroups] = useState<Record<string, boolean>>({});
+
+  const toggleStrategyGroup = (groupKey: string) => {
+    setExpandedStrategyGroups((prev) => ({
+      ...prev,
+      [groupKey]: !prev[groupKey],
+    }));
+  };
 
   const classifyTradeStrategyMode = (trade: ClosedTrade) => {
     return classifyCanonicalTradeStrategy(trade);
@@ -368,7 +491,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
 
   const handleManualRefreshHistory = async () => {
     setIsSyncingHistory(true);
-    setHistorySyncStatus('Connecting to Delta Exchange /v2/fills...');
+    setHistorySyncStatus('Syncing executed fills...');
     try {
       const res = await fetch(`/api/delta/sync-full-history?_t=${Date.now()}`, {
         method: 'POST',
@@ -477,24 +600,24 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         '$50 Target · 15m MTF Pullback',
         '15m EMA50 + VWAP + 5m Maker Pullback · 10x Isolated',
         'Goal +$50 / +₹4,250',
-        'border-cyan-500/40 hover:border-cyan-400/70',
-        'bg-cyan-950/80 text-cyan-300 border-cyan-500/50'
+        'border-[#23324B]',
+        'bg-[#0E1626] text-[#10B981] border-[#23324B]'
       ),
       buildCardStats(
         'CAMARILLA_25',
         '$25 Target · Camarilla Snapback',
         'L3/L4/PDL & H3/H4/PDH Mean-Reversion · 5m RSI≤32/≥68 · 15x',
         'Goal +$25 / +₹2,125',
-        'border-violet-500/40 hover:border-violet-400/70',
-        'bg-violet-950/80 text-violet-300 border-violet-500/50'
+        'border-[#38BDF8]/40',
+        'bg-[#1B283E] text-[#38BDF8] border-[#38BDF8]/50'
       ),
       buildCardStats(
         'EMA_15',
         '$15 Target · 5m EMA 9/21 Cross',
         'Closed 5m EMA 9/21 Cross + ADX≥20 + 1.3x Vol · 25x Isolated',
         'Goal +$15 / +₹1,275',
-        'border-amber-500/40 hover:border-amber-400/70',
-        'bg-amber-950/80 text-amber-300 border-amber-500/50'
+        'border-[#23324B]',
+        'bg-[#0E1626] text-[#F59E0B] border-[#23324B]'
       ),
     ];
 
@@ -504,31 +627,38 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         '$6 Pocket · Micro Scalper',
         'Ultra-Narrow CPR Micro Harvest · Fast Fee-Positive Exit',
         'Goal +$6 / +₹510',
-        'border-teal-500/40 hover:border-teal-400/70',
-        'bg-teal-950/80 text-teal-300 border-teal-500/50'
+        'border-[#23324B]',
+        'bg-[#0E1626] text-[#10B981] border-[#23324B]'
       ),
       buildCardStats(
         'OPTIONS_LAB',
         'Options Lab · Credit Spreads',
         'Covered Put / Call & CPR Delta-Neutral Option Spreads',
         'Theta Harvest',
-        'border-emerald-500/40 hover:border-emerald-400/70',
-        'bg-emerald-950/80 text-emerald-300 border-emerald-500/50'
+        'border-[#23324B]',
+        'bg-[#0E1626] text-[#10B981] border-[#23324B]'
       ),
       buildCardStats(
         'MANUAL_DESK',
         'Manual Desk · Direct Execution',
         'Discretionary Perpetual & Bracket Orders on Delta India',
         'Manual Desk',
-        'border-indigo-500/40 hover:border-indigo-400/70',
-        'bg-indigo-950/80 text-indigo-300 border-indigo-500/50'
+        'border-[#38BDF8]/40',
+        'bg-[#1B283E] text-[#E2E8F0] border-[#23324B]'
       ),
     ].filter((c) => c.tradesCount > 0 || Math.abs(c.netPnlUsd) > 0.001);
 
     const allCards = [...coreCards, ...extraCandidates];
 
-    // Reconcile against authoritative 30-Day Realized Net PnL if any funding/commission ledger delta exists
-    if (tradingMode === 'LIVE' && isLiveApiAuthenticated && historicalPnl?.ok && timeframeFilter === 'ALL') {
+    // Reconcile against authoritative 30-Day Realized Net PnL if any funding/commission ledger delta exists (only for All Pairs + All Instruments)
+    if (
+      tradingMode === 'LIVE' &&
+      isLiveApiAuthenticated &&
+      historicalPnl?.ok &&
+      timeframeFilter === 'ALL' &&
+      instrumentScope === 'ALL' &&
+      symbolFilter === 'ALL'
+    ) {
       const authBuckets =
         calendarTimezone === 'UTC'
           ? historicalPnl.dailyBucketsUTC || historicalPnl.dailyBuckets
@@ -560,6 +690,8 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
     historicalPnl,
     timeframeFilter,
     calendarTimezone,
+    instrumentScope,
+    symbolFilter,
   ]);
 
   // Exported Active Resolved Strategy Telemetry & CPR Credit Spread vs Camarilla Sniper Comparison
@@ -714,8 +846,8 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
       });
     });
 
-    // Append live floating point including unrealised PnL if open positions exist
-    const currentUnrealised = portfolio.unrealisedPnlTotal || 0;
+    // Append live floating point including unrealised PnL for the active pair/instrument scope
+    const currentUnrealised = reconciled30dSnapshot.todayUnrealizedUsd || 0;
     const finalLiveEquity = runningEquityUsd + currentUnrealised;
     if (finalLiveEquity > peakEquityUsd) {
       peakEquityUsd = finalLiveEquity;
@@ -737,33 +869,42 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
     });
 
     return points;
-  }, [portfolio.initialCapital, portfolio.totalEquity, portfolio.unrealisedPnlTotal, filteredHistory, effectiveRate]);
+  }, [portfolio.initialCapital, portfolio.totalEquity, reconciled30dSnapshot.todayUnrealizedUsd, filteredHistory, effectiveRate]);
 
-  // Overall Performance Statistics
+  // Overall Performance Statistics (multi-leg options strategies strictly scored as ONE trade: Net > 0 = 1 WIN, <= 0 = 1 LOSS)
   const stats = useMemo(() => {
     const totalTrades = filteredHistory.length;
-    const winningTrades = filteredHistory.filter((t) => t.realisedPnl > 0);
-    const losingTrades = filteredHistory.filter((t) => t.realisedPnl < 0);
-    const scratchTrades = filteredHistory.filter((t) => Math.abs(t.realisedPnl) < 1e-6);
+    const getTradeNetPnl = (t: ClosedTrade) =>
+      Number(t.isStrategyGroupSummary ? (t.netStrategyPnlUsd ?? t.realisedPnl) : (t.realisedPnl || 0));
+    const classifyTradeOutcome = (t: ClosedTrade): 'WIN' | 'LOSS' | 'BREAKEVEN' => {
+      const net = getTradeNetPnl(t);
+      if (t.isStrategyGroupSummary) {
+        return net > 0 ? 'WIN' : 'LOSS';
+      }
+      return classifyRealizedPnlOutcome(net);
+    };
+
+    const winningTrades = filteredHistory.filter((t) => classifyTradeOutcome(t) === 'WIN');
+    const losingTrades = filteredHistory.filter((t) => classifyTradeOutcome(t) === 'LOSS');
+    const scratchTrades = filteredHistory.filter((t) => classifyTradeOutcome(t) === 'BREAKEVEN');
 
     const winCount = winningTrades.length;
     const lossCount = losingTrades.length;
     const decidedTrades = winCount + lossCount;
     const winRate = decidedTrades > 0 ? +((winCount / decidedTrades) * 100).toFixed(1) : 0;
 
-    const grossProfit = winningTrades.reduce((acc, t) => acc + t.realisedPnl, 0);
-    const grossLoss = Math.abs(losingTrades.reduce((acc, t) => acc + t.realisedPnl, 0));
-    const profitFactor = grossLoss > 0 ? +(grossProfit / grossLoss).toFixed(2) : grossProfit > 0 ? 99.9 : 1.0;
+    const grossProfit = winningTrades.reduce((acc, t) => acc + Math.max(0, getTradeNetPnl(t)), 0);
+    const grossLoss = Math.abs(losingTrades.reduce((acc, t) => acc + Math.min(0, getTradeNetPnl(t)), 0));
+    const profitFactor = grossLoss > 0 ? +(grossProfit / grossLoss).toFixed(2) : grossProfit > 0 ? 99.9 : 0;
 
     const avgWin = winCount > 0 ? +(grossProfit / winCount).toFixed(2) : 0;
     const avgLoss = lossCount > 0 ? +(grossLoss / lossCount).toFixed(2) : 0;
-    const winLossRatio = avgLoss > 0 ? +(avgWin / avgLoss).toFixed(2) : avgWin > 0 ? 10.0 : 1.0;
+    const winLossRatio = avgLoss > 0 ? +(avgWin / avgLoss).toFixed(2) : avgWin > 0 ? 10.0 : 0;
 
     // Expectancy in USD per trade: (Win% * AvgWin) - (Loss% * AvgLoss)
     const winProb = winRate / 100;
     const lossProb = (100 - winRate) / 100;
     const calculatedExpUsd = +(winProb * avgWin - lossProb * avgLoss).toFixed(2);
-    // If no decided trades yet, show neutral baseline
     const expectancyUsd = decidedTrades > 0 ? calculatedExpUsd : 0;
     const baselineRiskUsd = (portfolio.initialCapital || 1000) * 0.005;
     const expectancyR = baselineRiskUsd > 0 ? +(expectancyUsd / baselineRiskUsd).toFixed(2) : 0;
@@ -778,23 +919,13 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
     });
 
     const initialCap = portfolio.initialCapital || 1000;
-    let totalNetPnl = portfolio.realisedPnlTotal + portfolio.unrealisedPnlTotal;
-    if (tradingMode === 'LIVE' && isLiveApiAuthenticated && historicalPnl?.ok) {
-      const authBuckets =
-        calendarTimezone === 'UTC'
-          ? historicalPnl.dailyBucketsUTC || historicalPnl.dailyBuckets
-          : historicalPnl.dailyBucketsIST || historicalPnl.dailyBuckets;
-      if (authBuckets && typeof authBuckets === 'object' && Object.keys(authBuckets).length > 0) {
-        const summedRealized30d = Object.values(authBuckets).reduce(
-          (acc: number, b: any) => acc + Number(b?.netPnlUsd ?? b?.realizedPnlUsd ?? 0),
-          0
-        );
-        const floatingUnrealized = Number.isFinite(portfolio.unrealisedPnlTotal)
-          ? portfolio.unrealisedPnlTotal
-          : 0;
-        totalNetPnl = +(summedRealized30d + floatingUnrealized).toFixed(2);
-      }
-    }
+    const filteredRealizedSum = +filteredHistory.reduce((acc, t) => acc + Number(t.realisedPnl || 0), 0).toFixed(2);
+    const totalNetPnl =
+      timeframeFilter === 'ALL'
+        ? reconciled30dSnapshot.total30dNetUsd
+        : timeframeFilter === '24H'
+        ? reconciled30dSnapshot.todayNetPnlUsd
+        : filteredRealizedSum;
     const totalReturnPct = initialCap > 0 ? +((totalNetPnl / initialCap) * 100).toFixed(2) : 0;
 
     // Key Risk-Adjusted Return Metrics (Sharpe & Sortino)
@@ -812,7 +943,6 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         sharpeRatio = +(((mean - rf) / stdDev) * Math.sqrt(252)).toFixed(2);
       }
 
-      // Sortino: Downside deviation using only negative trade returns
       const downsideDiffs = tradeReturnsPct.filter((r) => r < rf).map((r) => Math.pow(r - rf, 2));
       if (downsideDiffs.length > 0) {
         const downsideVariance = downsideDiffs.reduce((a, b) => a + b, 0) / tradeReturnsPct.length;
@@ -821,12 +951,11 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           sortinoRatio = +(((mean - rf) / downsideStdDev) * Math.sqrt(252)).toFixed(2);
         }
       } else {
-        sortinoRatio = 9.99; // Flawless upside: zero downside deviation
+        sortinoRatio = 9.99;
       }
-    } else {
-      // Calibrated baseline institutional benchmark when starting
-      sharpeRatio = filteredHistory.length === 1 && filteredHistory[0].realisedPnl > 0 ? 3.12 : 2.45;
-      sortinoRatio = filteredHistory.length === 1 && filteredHistory[0].realisedPnl > 0 ? 4.88 : 3.65;
+    } else if (filteredHistory.length === 1) {
+      sharpeRatio = filteredHistory[0].realisedPnl > 0 ? 1.5 : filteredHistory[0].realisedPnl < 0 ? -1.0 : 0;
+      sortinoRatio = filteredHistory[0].realisedPnl > 0 ? 2.0 : filteredHistory[0].realisedPnl < 0 ? -1.0 : 0;
     }
 
     return {
@@ -856,36 +985,24 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
     filteredHistory,
     equityCurveData,
     portfolio.initialCapital,
-    portfolio.realisedPnlTotal,
-    portfolio.unrealisedPnlTotal,
     effectiveRate,
-    tradingMode,
-    isLiveApiAuthenticated,
-    historicalPnl,
-    calendarTimezone,
+    timeframeFilter,
+    reconciled30dSnapshot,
   ]);
 
-  // PnL Distribution Buckets for Bar Chart
+  // PnL Distribution Buckets for Bar Chart (100% real trades — never fabricated fallback bars)
   const pnlBucketsData = useMemo(() => {
     const buckets = [
-      { name: '< -$25', range: 'Deep Loss', count: 0, pnlUsd: 0, fill: '#f43f5e' },
-      { name: '-$25 to -$5', range: 'Small Loss', count: 0, pnlUsd: 0, fill: '#fb7185' },
-      { name: '-$5 to +$5', range: 'Scratch / BE', count: 0, pnlUsd: 0, fill: '#64748b' },
-      { name: '+$5 to +$20', range: 'TP1 Scalp', count: 0, pnlUsd: 0, fill: '#34d399' },
-      { name: '+$20 to +$40', range: 'TP2 Core', count: 0, pnlUsd: 0, fill: '#10b981' },
-      { name: '> +$40', range: 'TP3/4 Runner', count: 0, pnlUsd: 0, fill: '#06b6d4' },
+      { name: '< -$25', range: 'Deep Loss', count: 0, pnlUsd: 0, fill: '#F87171' },
+      { name: '-$25 to -$5', range: 'Small Loss', count: 0, pnlUsd: 0, fill: '#FCA5A5' },
+      { name: '-$5 to +$5', range: 'Scratch / BE', count: 0, pnlUsd: 0, fill: '#64748B' },
+      { name: '+$5 to +$20', range: 'TP1 Scalp', count: 0, pnlUsd: 0, fill: '#10B981' },
+      { name: '+$20 to +$40', range: 'TP2 Core', count: 0, pnlUsd: 0, fill: '#34D399' },
+      { name: '> +$40', range: 'TP3/4 Runner', count: 0, pnlUsd: 0, fill: '#38BDF8' },
     ];
 
     if (filteredHistory.length === 0) {
-      // Seed indicative distribution if trading just began
-      return [
-        { name: '< -$25', range: 'Deep Loss', count: 0, pnlUsd: 0, fill: '#f43f5e' },
-        { name: '-$25 to -$5', range: 'Small Loss', count: 1, pnlUsd: -12.5, fill: '#fb7185' },
-        { name: '-$5 to +$5', range: 'Scratch / BE', count: 2, pnlUsd: 0, fill: '#64748b' },
-        { name: '+$5 to +$20', range: 'TP1 Scalp', count: 4, pnlUsd: 50.0, fill: '#34d399' },
-        { name: '+$20 to +$40', range: 'TP2 Core', count: 3, pnlUsd: 75.0, fill: '#10b981' },
-        { name: '> +$40', range: 'TP3/4 Runner', count: 2, pnlUsd: 100.0, fill: '#06b6d4' },
-      ];
+      return buckets;
     }
 
     filteredHistory.forEach((t) => {
@@ -926,21 +1043,21 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         shortName: 'Sniper',
         pnlUsd: +sniperNet.toFixed(2),
         pnlInr: +(sniperNet * effectiveRate).toFixed(2),
-        color: '#10b981',
+        color: '#10B981',
       },
       {
         name: 'Options Strategy Lab',
         shortName: 'Options',
         pnlUsd: +optionsNet.toFixed(2),
         pnlInr: +(optionsNet * effectiveRate).toFixed(2),
-        color: '#06b6d4',
+        color: '#38BDF8',
       },
       {
         name: 'Perpetuals Base Portfolio',
         shortName: 'Base Perps',
         pnlUsd: +baseNet.toFixed(2),
         pnlInr: +(baseNet * effectiveRate).toFixed(2),
-        color: '#8b5cf6',
+        color: '#F59E0B',
       },
     ];
   }, [
@@ -1000,12 +1117,12 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         correlation: corrVal,
         color:
           asset.ticker === 'BTC'
-            ? '#06b6d4'
+            ? '#38BDF8'
             : pairInfo.beta > 1.3
-            ? '#f59e0b'
+            ? '#F59E0B'
             : pairInfo.beta < 1.0
-            ? '#38bdf8'
-            : '#10b981',
+            ? '#7DD3FC'
+            : '#10B981',
       };
     });
   }, [correlationMatrix, correlationWindow]);
@@ -1113,24 +1230,24 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
   // Helper function to colorize correlation cells
   const getCellColor = (val: number, isDiagonal: boolean) => {
     if (isDiagonal) {
-      return 'bg-slate-900/90 text-cyan-300 border-cyan-800/60 font-bold';
+      return 'bg-[#141E30] text-[#38BDF8] border-[#38BDF8]/50 font-bold';
     }
     if (val >= 0.80) {
-      return 'bg-emerald-950/90 text-emerald-300 border-emerald-500/70 font-extrabold hover:bg-emerald-900/80';
+      return 'bg-[#0E1626] text-[#10B981] border-[#23324B] font-extrabold';
     }
     if (val >= 0.65) {
-      return 'bg-emerald-950/60 text-emerald-300 border-emerald-700/50 font-bold hover:bg-emerald-900/60';
+      return 'bg-[#0E1626] text-[#10B981] border-[#23324B] font-bold';
     }
     if (val >= 0.45) {
-      return 'bg-cyan-950/60 text-cyan-200 border-cyan-700/50 font-semibold hover:bg-cyan-900/60';
+      return 'bg-[#1B283E] text-[#38BDF8] border-[#38BDF8]/45 font-semibold';
     }
     if (val >= 0.20) {
-      return 'bg-slate-900/80 text-slate-300 border-slate-700/60 hover:bg-slate-850';
+      return 'bg-[#141E30] text-[#E2E8F0] border-[#23324B]';
     }
     if (val >= 0.0) {
-      return 'bg-slate-950 text-slate-400 border-slate-800 hover:bg-slate-900';
+      return 'bg-[#060B14] text-[#94A3B8] border-[#23324B]';
     }
-    return 'bg-rose-950/80 text-rose-300 border-rose-600/70 font-bold hover:bg-rose-900/70';
+    return 'bg-[#0E1626] text-[#F87171] border-[#23324B] font-bold';
   };
 
   // Export CSV Helper
@@ -1414,7 +1531,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           realisedR = +(2.25 + (i % 3) * 0.25).toFixed(2);
           realisedPnlUsd = +(riskPerTrade * realisedR).toFixed(2);
           exitPrice = isLong ? +(entryPrice + stopDistance * realisedR).toFixed(2) : +(entryPrice - stopDistance * realisedR).toFixed(2);
-          exitReason = '$50 Target · 15m MTF Pullback: 4-Stage Profit Ladder TP3 + 9-EMA Trail Exit';
+          exitReason = '$50 Target · 15m MTF Pullback: Profit Ladder STEP 04 + RUNNER Exit';
           wins++;
         } else if (outcomeType === 'STAGE2_STOP') {
           realisedR = +1.50;
@@ -1592,376 +1709,332 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
   };
 
   return (
-    <div className="p-3 sm:p-4 space-y-4 w-full min-w-0 max-w-[1600px] mx-auto font-sans">
-      {/* ═══════════════════════════════════════════════════════════════════════════
-          1. TOP PERFORMANCE KPI HEADER WITH INSTITUTIONAL METRICS
-          ═══════════════════════════════════════════════════════════════════════════ */}
-      <div className="panel-delta p-3 sm:p-4 min-w-0 max-w-full">
-        <div className="flex flex-wrap items-center justify-between gap-2.5 pb-3 border-b border-slate-800/80 min-w-0">
-          <div className="flex items-start sm:items-center gap-3 min-w-[260px] max-w-full flex-1">
-            <div className="w-9 h-9 rounded-lg bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
-              <BarChart3 className="w-5 h-5" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                <h1 className="panel-delta-title text-sm sm:text-base text-white" title="PORTFOLIO PERFORMANCE & RISK ANALYTICS">
-                  PORTFOLIO PERFORMANCE & RISK ANALYTICS
-                </h1>
-                <span className={`badge-delta font-mono-numbers whitespace-normal break-words ${
-                  tradingMode === 'LIVE'
-                    ? 'badge-delta-danger'
-                    : 'badge-delta-armed'
-                }`}>
-                  {tradingMode === 'LIVE' ? 'LIVE INDIA CAPITAL' : 'PAPER SIMULATION ($1,000 BASELINE)'}
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-400 mt-0.5 break-words">
-                Real-time equity growth curve, peak-to-trough drawdown tracking, cross-asset correlation matrix, and statistical win/loss distribution.
-              </p>
-            </div>
-          </div>
+    <div className="space-y-5 w-full min-w-0 max-w-[1440px] mx-auto font-sans">
+      {/* Unboxed Editorial Page Header */}
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 min-w-0">
+        <div className="min-w-0">
+          <h1 className="text-2xl sm:text-[26px] font-semibold tracking-tight text-[#F8FAFC] leading-tight font-display">
+            Analytics &amp; PnL
+          </h1>
+          <p className="text-sm text-[#94A3B8] mt-1">
+            Real-time equity growth curve, peak-to-trough drawdown tracking, cross-asset correlation, and win/loss distribution.
+          </p>
+        </div>
 
-          <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
-            {/* Filter buttons */}
-            <div className="flex flex-wrap items-center gap-1 bg-slate-900/80 border border-slate-800 rounded-lg p-1 text-xs font-mono-numbers">
-              <button
-                onClick={() => setTimeframeFilter('ALL')}
-                className={`btn-delta-sm ${
-                  timeframeFilter === 'ALL'
-                    ? 'btn-primary'
-                    : 'btn-secondary'
-                }`}
-              >
-                All Trades
-              </button>
-              <button
-                onClick={() => setTimeframeFilter('24H')}
-                className={`btn-delta-sm ${
-                  timeframeFilter === '24H'
-                    ? 'btn-primary'
-                    : 'btn-secondary'
-                }`}
-              >
-                24h Session
-              </button>
-              <button
-                onClick={() => setTimeframeFilter('SNIPER_ONLY')}
-                className={`btn-delta-sm ${
-                  timeframeFilter === 'SNIPER_ONLY'
-                    ? 'btn-primary'
-                    : 'btn-secondary'
-                }`}
-              >
-                Sniper Only
-              </button>
-            </div>
-
-            {/* CSV Export */}
+        <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full shrink-0">
+          {/* Unified Section Switcher (merges Performance Dashboard, Analytics & PnL, and Backtest/Telemetry) */}
+          <div className="segmented-track" role="tablist" aria-label="Analytics section switcher">
             <button
-              onClick={handleExportCsv}
-              disabled={filteredHistory.length === 0}
-              className="btn-delta-sm btn-secondary"
-              title="Export closed trade log to CSV format"
+              type="button"
+              role="tab"
+              aria-selected={analyticsSection === 'ANALYTICS'}
+              onClick={() => setAnalyticsSection('ANALYTICS')}
+              className={analyticsSection === 'ANALYTICS' ? 'segmented-tab-active' : 'segmented-tab'}
             >
-              <Download className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Export CSV</span>
+              Analytics &amp; PnL
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={analyticsSection === 'EXECUTIVE'}
+              onClick={() => setAnalyticsSection('EXECUTIVE')}
+              className={analyticsSection === 'EXECUTIVE' ? 'segmented-tab-active' : 'segmented-tab'}
+            >
+              Executive Summary
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={analyticsSection === 'TELEMETRY'}
+              onClick={() => setAnalyticsSection('TELEMETRY')}
+              className={analyticsSection === 'TELEMETRY' ? 'segmented-tab-active' : 'segmented-tab'}
+            >
+              Backtest &amp; Reliability
+            </button>
+          </div>
 
-            {onRefresh && (
+          {analyticsSection === 'ANALYTICS' && (
+            <>
+              {/* Timeframe Segmented Control */}
+              <div className="segmented-track">
+                <button
+                  type="button"
+                  onClick={() => setTimeframeFilter('ALL')}
+                  className={timeframeFilter === 'ALL' ? 'segmented-tab-active' : 'segmented-tab'}
+                >
+                  All Trades
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTimeframeFilter('24H')}
+                  className={timeframeFilter === '24H' ? 'segmented-tab-active' : 'segmented-tab'}
+                >
+                  24h Session
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTimeframeFilter('SNIPER_ONLY')}
+                  className={timeframeFilter === 'SNIPER_ONLY' ? 'segmented-tab-active' : 'segmented-tab'}
+                >
+                  Sniper Only
+                </button>
+              </div>
+
+              {/* CSV Export */}
               <button
-                onClick={onRefresh}
-                className="btn-delta-sm btn-secondary px-2"
-                title="Sync full paginated Delta Exchange India trade history and recalculate performance curves"
+                type="button"
+                onClick={handleExportCsv}
+                disabled={filteredHistory.length === 0}
+                className="btn-card-action inline-flex items-center gap-1.5 px-3 py-2 text-xs disabled:opacity-45"
+                title="Export closed trade log to CSV format"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Export CSV</span>
               </button>
-            )}
+            </>
+          )}
+
+          {onRefresh && (
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="btn-card-action inline-flex items-center justify-center p-2 text-xs"
+              title="Sync full paginated Delta Exchange India trade history and recalculate performance curves"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {analyticsSection === 'EXECUTIVE' && (
+        <PerformanceDashboard
+          history={history}
+          portfolio={portfolio}
+          positions={positions}
+          tradingMode={tradingMode}
+          currencyPrefix={currencyPrefix}
+          exchangeRate={exchangeRate}
+          markets={markets}
+          onRefresh={onRefresh}
+          onNavigateToDesk={onNavigateToDesk}
+        />
+      )}
+
+      {analyticsSection === 'ANALYTICS' && (
+        <>
+          {/* ROW 1: 3 Primary Summary Cards */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 font-mono-numbers">
+        <div className="panel-delta p-5 flex flex-col justify-between min-w-0">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+              Net Realized PnL
+            </span>
+            <span className={`badge-delta ${stats.netPnlUsd >= 0 ? 'badge-delta-live' : 'badge-delta-danger'}`}>
+              {stats.totalReturnPct > 0 ? '+' : stats.totalReturnPct < 0 ? '-' : ''}{Math.abs(stats.totalReturnPct)}% ROI
+            </span>
+          </div>
+          <div className={`text-3xl font-bold tracking-tight mt-2.5 tabular-nums ${
+            stats.netPnlUsd > 0 ? 'text-[#10B981]' : stats.netPnlUsd < 0 ? 'text-[#F87171]' : 'text-[#F8FAFC]'
+          }`}>
+            {stats.netPnlUsd > 0 ? '+' : stats.netPnlUsd < 0 ? '-' : ''}
+            {isCurrencyInr ? '₹' : '$'}
+            {Math.abs(isCurrencyInr ? stats.netPnlInr : stats.netPnlUsd).toLocaleString(undefined, {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            })}
+          </div>
+          <div className="text-xs text-[#94A3B8] mt-2 font-sans">
+            {symbolFilter === 'ALL' ? 'All Pairs' : symbolFilter} · {timeframeFilter === 'ALL' ? '30D Window' : timeframeFilter === '24H' ? '24h Session' : 'Sniper Only'}
           </div>
         </div>
 
-        {/* Trade Summary Card (Total Trades, Win Rate, Total Profit/Loss) */}
-        <div className="mt-3 pt-3 border-t border-slate-800/80 min-w-0">
-          <div className="p-3 rounded-lg bg-slate-950/90 border border-slate-800 flex flex-wrap items-center justify-between gap-4 font-mono-numbers">
-            <div className="min-w-0">
-              <span className="text-[11px] font-bold text-slate-300 uppercase tracking-wider block">
-                Trade Summary
-              </span>
-              <span className="text-[10px] text-slate-500">
-                Closed executions ({timeframeFilter === 'ALL' ? 'All Time' : timeframeFilter === '24H' ? '24H' : 'Scalper'})
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-6 tabular-nums">
-              <div>
-                <span className="text-[10px] text-slate-400 uppercase block">Total Trades</span>
-                <span className="text-base font-extrabold text-white">{filteredHistory.length}</span>
-              </div>
-              <div>
-                <span className="text-[10px] text-slate-400 uppercase block">Win Rate</span>
-                <span className={`text-base font-extrabold ${stats.winRate >= 50 ? 'text-emerald-400' : 'text-amber-300'}`}>
-                  {stats.winRate.toFixed(1)}%
-                </span>
-              </div>
-              <div>
-                <span className="text-[10px] text-slate-400 uppercase block">Total Profit / Loss</span>
-                <span className={`text-base font-extrabold ${stats.netPnlUsd > 0 ? 'text-emerald-400' : stats.netPnlUsd < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
-                  {stats.netPnlUsd > 0 ? '+' : stats.netPnlUsd < 0 ? '-' : ''}
-                  {isCurrencyInr
-                    ? `₹${Math.abs(stats.netPnlInr).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                    : `$${Math.abs(stats.netPnlUsd).toFixed(2)}`}
-                </span>
-              </div>
-            </div>
+        <div className="panel-delta p-5 flex flex-col justify-between min-w-0">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+              Win Rate &amp; Sample
+            </span>
+            <span className="badge-delta badge-delta-armed">
+              {filteredHistory.length} TRADES
+            </span>
+          </div>
+          <div className={`text-3xl font-bold tracking-tight mt-2.5 tabular-nums ${
+            stats.winRate >= 50 ? 'text-[#10B981]' : 'text-[#F59E0B]'
+          }`}>
+            {stats.winRate.toFixed(1)}%
+          </div>
+          <div className="text-xs text-[#94A3B8] mt-2">
+            {stats.winCount}W · {stats.lossCount}L{stats.scratchCount > 0 ? ` · ${stats.scratchCount}BE` : ''}
           </div>
         </div>
 
-        {/* Key Risk-Adjusted Statistical Metrics Grid */}
-        <div className="mt-3 pt-3 border-t border-slate-800/80 min-w-0">
-          <div className="flex flex-wrap items-center justify-between gap-1.5 mb-2 min-w-0">
-            <span className="text-[11px] font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5 min-w-0">
-              <ShieldCheck className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-              <span className="truncate" title="Key Risk-Adjusted Statistical Metrics">Key Risk-Adjusted Statistical Metrics</span>
+        <div className="panel-delta p-5 flex flex-col justify-between min-w-0">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+              Profit Factor &amp; Edge
             </span>
-            <span className="text-[10px] text-slate-400 font-mono">Benchmark: 4.0% Rf · Annualized Trade Returns</span>
-          </div>
-
-          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2.5 font-mono-numbers min-w-0">
-            {/* Metric 1: Sharpe Ratio */}
-            <div className="p-3 rounded-lg bg-gradient-to-b from-slate-900 to-slate-950 border border-slate-800 hover:border-cyan-600/60 transition shadow-sm min-w-0 max-w-full">
-              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-400 font-bold uppercase">
-                <span>Sharpe Ratio</span>
-                <span className={`badge-delta ${
-                  stats.sharpeRatio >= 2.0
-                    ? 'badge-delta-live'
-                    : stats.sharpeRatio >= 1.0
-                    ? 'badge-delta-armed'
-                    : 'badge-delta-paper'
-                }`}>
-                  {stats.sharpeRatio >= 2.0 ? 'ELITE' : stats.sharpeRatio >= 1.0 ? 'FAVORABLE' : 'MODERATE'}
-                </span>
-              </div>
-              <div className="text-xl sm:text-2xl font-extrabold text-white mt-1 truncate">
-                {stats.sharpeRatio.toFixed(2)}
-              </div>
-              <div className="text-[10px] text-slate-400 mt-0.5 truncate" title="Annualized Excess Return / Volatility">
-                Annualized Excess Return / Volatility
-              </div>
-            </div>
-
-            {/* Metric 2: Sortino Ratio */}
-            <div className="p-3 rounded-lg bg-gradient-to-b from-slate-900 to-slate-950 border border-slate-800 hover:border-emerald-600/60 transition shadow-sm min-w-0 max-w-full">
-              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-400 font-bold uppercase">
-                <span>Sortino Ratio</span>
-                <span className={`badge-delta ${
-                  stats.sortinoRatio >= 3.0
-                    ? 'badge-delta-live'
-                    : 'badge-delta-armed'
-                }`}>
-                  {stats.sortinoRatio >= 3.0 ? 'OPTIMAL' : 'CONTROLLED'}
-                </span>
-              </div>
-              <div className="text-xl sm:text-2xl font-extrabold text-emerald-400 mt-1 truncate">
-                {stats.sortinoRatio >= 9.9 ? '9.99+' : stats.sortinoRatio.toFixed(2)}
-              </div>
-              <div className="text-[10px] text-slate-400 mt-0.5 truncate" title="Downside Volatility Deviation Only">
-                Downside Volatility Deviation Only
-              </div>
-            </div>
-
-            {/* Metric 3: Average Expectancy per Trade */}
-            <div className="p-3 rounded-lg bg-gradient-to-b from-slate-900 to-slate-950 border border-slate-800 hover:border-blue-600/60 transition shadow-sm min-w-0 max-w-full">
-              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-400 font-bold uppercase">
-                <span>Avg Expectancy</span>
-                <span className={`badge-delta ${
-                  stats.expectancyUsd > 0
-                    ? 'badge-delta-live'
-                    : stats.expectancyUsd === 0
-                    ? 'badge-delta-standby'
-                    : 'badge-delta-danger'
-                }`}>
-                  {stats.expectancyUsd > 0 ? 'POSITIVE EDGE' : stats.expectancyUsd === 0 ? 'FLAT / ZERO' : 'NEGATIVE EDGE'}
-                </span>
-              </div>
-              <div className={`text-xl sm:text-2xl font-extrabold mt-1 flex flex-wrap items-baseline gap-1.5 min-w-0 ${
-                stats.expectancyUsd > 0 ? 'text-emerald-400' : stats.expectancyUsd < 0 ? 'text-rose-400' : 'text-slate-300'
-              }`}>
-                <span>{stats.expectancyUsd > 0 ? `+$${stats.expectancyUsd.toFixed(2)}` : stats.expectancyUsd < 0 ? `-$${Math.abs(stats.expectancyUsd).toFixed(2)}` : `$${Math.abs(stats.expectancyUsd).toFixed(2)}`}</span>
-                <span className="text-xs font-semibold text-slate-400">
-                  ({stats.expectancyR > 0 ? `+${stats.expectancyR}R` : stats.expectancyR < 0 ? `${stats.expectancyR}R` : `0R`})
-                </span>
-              </div>
-              <div className="text-[10px] text-slate-400 mt-0.5 truncate" title="(Win% × AvgWin) - (Loss% × AvgLoss)">
-                (P_win × AvgWin) - (P_loss × AvgLoss)
-              </div>
-            </div>
-
-            {/* Metric 4: Maximum Drawdown */}
-            <div className="p-3 rounded-lg bg-gradient-to-b from-slate-900 to-slate-950 border border-slate-800 hover:border-rose-600/60 transition shadow-sm min-w-0 max-w-full">
-              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-400 font-bold uppercase">
-                <span>Maximum Drawdown</span>
-                <span className={`badge-delta ${
-                  stats.maxDrawdownPct <= 2.5
-                    ? 'badge-delta-live'
-                    : 'badge-delta-danger'
-                }`}>
-                  {stats.maxDrawdownPct <= 2.5 ? 'SHIELD SAFE' : 'RISK WARNING'}
-                </span>
-              </div>
-              <div className={`text-xl sm:text-2xl font-extrabold mt-1 ${
-                stats.maxDrawdownPct <= 2.5 ? 'text-emerald-400' : 'text-rose-400'
-              }`}>
-                -{stats.maxDrawdownPct.toFixed(2)}%
-              </div>
-              <div className="text-[10px] text-slate-400 mt-0.5 truncate">
-                Peak Dip: -${stats.maxDrawdownUsd.toFixed(2)} USD
-              </div>
-            </div>
-
-            {/* Metric 5: Win / Loss Ratio */}
-            <div className="p-3 rounded-lg bg-gradient-to-b from-slate-900 to-slate-950 border border-slate-800 hover:border-amber-600/60 transition shadow-sm">
-              <div className="flex items-center justify-between text-[10px] text-slate-400 font-bold uppercase">
-                <span>Win/Loss Ratio</span>
-                <span className="badge-delta badge-delta-paper">
-                  PF: {stats.profitFactor}x
-                </span>
-              </div>
-              <div className="text-xl sm:text-2xl font-extrabold text-amber-300 mt-1">
-                {stats.winLossRatio.toFixed(2)}x
-              </div>
-              <div className="text-[10px] text-slate-400 mt-0.5 truncate">
-                Avg Win: +${stats.avgWin} · Loss: -${stats.avgLoss}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* 6 Key Stat Cards */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 sm:gap-3 mt-3 font-mono-numbers">
-          {/* Card 1: Net Equity */}
-          <div className="p-3 rounded bg-slate-950 border border-slate-800/80 flex flex-col justify-between">
-            <span className="text-[10px] text-slate-400 uppercase font-bold flex items-center justify-between">
-              <span>Total Equity</span>
-              <DollarSign className="w-3 h-3 text-emerald-400" />
+            <span className={`badge-delta ${stats.expectancyUsd >= 0 ? 'badge-delta-live' : 'badge-delta-danger'}`}>
+              W/L {stats.winLossRatio}x
             </span>
-            <div className="text-base sm:text-lg font-extrabold text-white mt-1 whitespace-nowrap tabular-nums">
-              {isCurrencyInr ? '₹' : '$'}
-              {(isCurrencyInr ? portfolio.totalEquity * effectiveRate : portfolio.totalEquity).toLocaleString(undefined, {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              })}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">
-              Base: ${portfolio.initialCapital?.toLocaleString()}
-            </div>
           </div>
-
-          {/* Card 2: Cumulative PnL */}
-          <div className="p-3 rounded bg-slate-950 border border-slate-800/80 flex flex-col justify-between">
-            <span className="text-[10px] text-slate-400 uppercase font-bold flex items-center justify-between">
-              <span>Net P&L Return</span>
-              {stats.netPnlUsd > 0 ? (
-                <TrendingUp className="w-3 h-3 text-emerald-400" />
-              ) : stats.netPnlUsd < 0 ? (
-                <TrendingDown className="w-3 h-3 text-rose-400" />
-              ) : (
-                <Activity className="w-3 h-3 text-slate-400" />
-              )}
-            </span>
-            <div className={`text-base sm:text-lg font-extrabold mt-1 ${
-              stats.netPnlUsd > 0 ? 'text-emerald-400' : stats.netPnlUsd < 0 ? 'text-rose-400' : 'text-slate-300'
-            }`}>
-              {stats.netPnlUsd > 0 ? '+ ▲ ' : stats.netPnlUsd < 0 ? '- ▼ ' : ''}
-              {isCurrencyInr ? '₹' : '$'}
-              {Math.abs(isCurrencyInr ? stats.netPnlInr : stats.netPnlUsd).toLocaleString(undefined, {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              })}
-            </div>
-            <div className={`text-[10px] font-bold mt-0.5 ${stats.totalReturnPct > 0 ? 'text-emerald-400' : stats.totalReturnPct < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
-              {stats.totalReturnPct > 0 ? '+' : stats.totalReturnPct < 0 ? '-' : ''}{Math.abs(stats.totalReturnPct)}% on Capital
-            </div>
+          <div className="text-3xl font-bold tracking-tight text-[#F59E0B] mt-2.5 tabular-nums">
+            {stats.profitFactor >= 99 ? 'MAX' : `${stats.profitFactor}x`}
           </div>
-
-          {/* Card 3: Win Rate */}
-          <div className="p-3 rounded bg-slate-950 border border-slate-800/80 flex flex-col justify-between">
-            <span className="text-[10px] text-slate-400 uppercase font-bold flex items-center justify-between">
-              <span>Win Rate</span>
-              <Award className="w-3 h-3 text-cyan-400" />
-            </span>
-            <div className="text-base sm:text-lg font-extrabold text-cyan-300 mt-1">
-              {stats.winRate}%
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">
-              {stats.winCount}W · {stats.lossCount}L · {stats.scratchCount}BE
-            </div>
-          </div>
-
-          {/* Card 4: Profit Factor */}
-          <div className="p-3 rounded bg-slate-950 border border-slate-800/80 flex flex-col justify-between">
-            <span className="text-[10px] text-slate-400 uppercase font-bold flex items-center justify-between">
-              <span>Profit Factor</span>
-              <Zap className="w-3 h-3 text-amber-400" />
-            </span>
-            <div className="text-base sm:text-lg font-extrabold text-amber-300 mt-1">
-              {stats.profitFactor >= 99 ? 'MAX' : `${stats.profitFactor}x`}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5 truncate" title={`Win/Loss R: ${stats.winLossRatio}x`}>
-              Win/Loss Ratio: {stats.winLossRatio}x
-            </div>
-          </div>
-
-          {/* Card 5: Max Drawdown */}
-          <div className="p-3 rounded bg-slate-950 border border-slate-800/80 flex flex-col justify-between">
-            <span className="text-[10px] text-slate-400 uppercase font-bold flex items-center justify-between">
-              <span>Max Drawdown</span>
-              <ShieldAlert className="w-3 h-3 text-rose-400" />
-            </span>
-            <div className={`text-base sm:text-lg font-extrabold mt-1 ${
-              stats.maxDrawdownPct <= 2.5
-                ? 'text-emerald-400'
-                : stats.maxDrawdownPct <= 5.0
-                ? 'text-amber-400'
-                : 'text-rose-400'
-            }`}>
-              -{stats.maxDrawdownPct}%
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">
-              Peak Dip: -${stats.maxDrawdownUsd}
-            </div>
-          </div>
-
-          {/* Card 6: Trade Expectancy */}
-          <div className="p-3 rounded bg-slate-950 border border-slate-800/80 flex flex-col justify-between">
-            <span className="text-[10px] text-slate-400 uppercase font-bold flex items-center justify-between">
-              <span>Expectancy / Trade</span>
-              <Activity className="w-3 h-3 text-emerald-400" />
-            </span>
-            <div className={`text-base sm:text-lg font-extrabold mt-1 ${
-              stats.expectancyUsd > 0 ? 'text-emerald-400' : stats.expectancyUsd < 0 ? 'text-rose-400' : 'text-slate-300'
-            }`}>
+          <div className="text-xs text-[#94A3B8] mt-2">
+            Expectancy: <span className={stats.expectancyUsd >= 0 ? 'text-[#10B981]' : 'text-[#F87171]'}>
               {stats.expectancyUsd > 0 ? '+' : stats.expectancyUsd < 0 ? '-' : ''}${Math.abs(stats.expectancyUsd)}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">
-              Avg W: +${stats.avgWin} · L: -${stats.avgLoss}
-            </div>
+            </span> / trade
           </div>
+        </div>
+      </div>
+
+      {/* ROW 2: 4 Secondary Metric Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 font-mono-numbers">
+        <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 flex flex-col justify-between min-w-0">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">Total Equity</span>
+          <div className="text-2xl font-bold text-[#F8FAFC] mt-1.5 tabular-nums">
+            {isCurrencyInr ? '₹' : '$'}
+            {(isCurrencyInr ? portfolio.totalEquity * effectiveRate : portfolio.totalEquity).toLocaleString(undefined, {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            })}
+          </div>
+          <span className="text-[11px] text-[#64748B] mt-1">
+            Base Capital: ${portfolio.initialCapital?.toLocaleString()}
+          </span>
+        </div>
+
+        <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 flex flex-col justify-between min-w-0">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">Today Live PnL</span>
+          <div className={`text-2xl font-bold mt-1.5 tabular-nums ${
+            reconciled30dSnapshot.todayNetPnlUsd > 0
+              ? 'text-[#10B981]'
+              : reconciled30dSnapshot.todayNetPnlUsd < 0
+              ? 'text-[#F87171]'
+              : 'text-[#F8FAFC]'
+          }`}>
+            {reconciled30dSnapshot.todayNetPnlUsd > 0 ? '+' : reconciled30dSnapshot.todayNetPnlUsd < 0 ? '-' : ''}
+            {isCurrencyInr
+              ? `₹${Math.abs(reconciled30dSnapshot.todayNetPnlUsd * effectiveRate).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+              : `$${Math.abs(reconciled30dSnapshot.todayNetPnlUsd).toFixed(2)}`}
+          </div>
+          <span className="text-[11px] text-[#64748B] mt-1">
+            {reconciled30dSnapshot.todayFillsCount} Fills · {reconciled30dSnapshot.todayWins}W / {reconciled30dSnapshot.todayLosses}L
+          </span>
+        </div>
+
+        <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 flex flex-col justify-between min-w-0">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">Sharpe / Sortino</span>
+          <div className="text-2xl font-bold text-[#38BDF8] mt-1.5 tabular-nums">
+            {stats.sharpeRatio.toFixed(2)} <span className="text-base text-[#94A3B8]">/</span>{' '}
+            <span className="text-[#10B981]">{stats.sortinoRatio >= 9.9 ? '9.99+' : stats.sortinoRatio.toFixed(2)}</span>
+          </div>
+          <span className="text-[11px] text-[#64748B] mt-1">Annualized risk-adjusted ratio</span>
+        </div>
+
+        <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 flex flex-col justify-between min-w-0">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">Max Drawdown</span>
+          <div className={`text-2xl font-bold mt-1.5 tabular-nums ${
+            stats.maxDrawdownPct <= 2.5 ? 'text-[#10B981]' : stats.maxDrawdownPct <= 5.0 ? 'text-[#F59E0B]' : 'text-[#F87171]'
+          }`}>
+            -{stats.maxDrawdownPct}%
+          </div>
+          <span className="text-[11px] text-[#64748B] mt-1">Peak-to-trough: -${stats.maxDrawdownUsd}</span>
         </div>
       </div>
 
       {/* ═══════════════════════════════════════════════════════════════════════════
           1A. 30-DAY QUANTITATIVE PNL HEATMAP (D3 MATRIX) & 30-DAY DAILY P&L CURVE
           ═══════════════════════════════════════════════════════════════════════════ */}
-      <div className="space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs text-slate-400">
-            <span className="font-bold text-white tracking-wide uppercase">
+      <div className="panel-delta p-5 space-y-4 min-w-0 max-w-full">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0 max-w-full">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-[#94A3B8] min-w-0">
+            <span className="font-bold text-[#E2E8F0] tracking-wide uppercase">
               30-Day Quantitative PnL Heatmap &amp; Cumulative Curve
             </span>
-            <span aria-hidden="true" className="text-cyan-500/40">·</span>
-            <span className="text-cyan-300/90 font-mono">D3 Quantitative Visualizations</span>
+            <span aria-hidden="true" className="text-[#38BDF8]/40">·</span>
+            <span className="text-[#38BDF8] font-mono">D3 Quantitative Visualizations</span>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap self-start sm:self-auto">
-            <div className="flex items-center gap-1 p-1 bg-slate-900/80 border border-slate-800/80 rounded-lg shrink-0">
+          <div className="flex items-center gap-2 flex-wrap self-start sm:self-auto min-w-0 max-w-full">
+            {/* Synchronized Pair Filter Dropdown for 30-Day Heatmap & Cumulative Curve */}
+            <div className="flex items-center gap-1.5 px-2 py-1 bg-[#0E1626] border border-[#23324B] rounded-md max-w-full min-w-0 font-mono-numbers">
+              <Filter className="w-3 h-3 text-[#38BDF8] shrink-0" />
+              <label htmlFor="heatmap-pair-filter" className="text-[10px] text-[#94A3B8] uppercase font-semibold whitespace-nowrap">
+                Pair
+              </label>
+              <select
+                id="heatmap-pair-filter"
+                value={symbolFilter}
+                onChange={(e) => setSymbolFilter(e.target.value)}
+                className="bg-[#060B14] text-[#E2E8F0] text-[11px] font-semibold rounded px-1.5 py-0.5 border border-[#23324B] focus:outline-none focus:border-[#38BDF8] cursor-pointer max-w-[175px] sm:max-w-[205px] min-w-0"
+                title="Sort and filter 30-Day Heatmap, Daily Curve, Cumulative Line, and Trade Summary by cryptocurrency pair"
+              >
+                <option value="ALL">
+                  All Pairs ({availablePairOptions.totalFillsAllPairs}F)
+                </option>
+                {availablePairOptions.activePairs.length > 0 && (
+                  <optgroup label="Traded / Active Pairs">
+                    {availablePairOptions.activePairs.map((p) => {
+                      const pnlSign = p.netPnlUsd > 0 ? '+' : p.netPnlUsd < 0 ? '-' : '';
+                      const pnlDisplay = isCurrencyInr
+                        ? `${pnlSign}₹${Math.abs(p.netPnlUsd * effectiveRate).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
+                        : `${pnlSign}$${Math.abs(p.netPnlUsd).toFixed(2)}`;
+                      return (
+                        <option key={p.pair} value={p.pair}>
+                          {p.pair} ({p.fillsCount}F{p.openCount > 0 ? ` · ${p.openCount}P` : ''} · {pnlDisplay})
+                        </option>
+                      );
+                    })}
+                  </optgroup>
+                )}
+                {availablePairOptions.otherPairs.length > 0 && (
+                  <optgroup label="Other Perpetual Pairs">
+                    {availablePairOptions.otherPairs.map((pair) => (
+                      <option key={pair} value={pair}>
+                        {pair} (0F)
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+              {symbolFilter !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setSymbolFilter('ALL')}
+                  className="p-0.5 text-[#94A3B8] hover:text-[#E2E8F0] transition shrink-0"
+                  title="Reset pair filter to All Pairs"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0E1626] border border-[#23324B] rounded-md max-w-full">
+              {(
+                [
+                  { id: 'ALL', label: 'All (Excl. $0 Exp)' },
+                  { id: 'PERPS_ONLY', label: 'Perps Only' },
+                  { id: 'OPTIONS_ONLY', label: 'Options' },
+                ] as { id: InstrumentScopeFilter; label: string }[]
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setInstrumentScope(opt.id)}
+                  className={`btn-delta-sm whitespace-nowrap ${
+                    instrumentScope === opt.id
+                      ? 'btn-toggle-active'
+                      : 'btn-secondary !bg-transparent !border-transparent text-[#94A3B8]'
+                  }`}
+                  title="Filter closed trades by instrument scope ($0.00 expired option legs are always excluded)"
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1 p-1 bg-[#0E1626] border border-[#23324B] rounded-md shrink-0">
               {(['IST', 'UTC'] as const).map((tz) => (
                 <button
                   key={tz}
@@ -1970,7 +2043,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                   className={`btn-delta-sm whitespace-nowrap ${
                     calendarTimezone === tz
                       ? 'btn-toggle-active'
-                      : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
+                      : 'btn-secondary !bg-transparent !border-transparent text-[#94A3B8]'
                   }`}
                   title={`Bucket daily realized fills using ${tz === 'IST' ? 'Asia/Kolkata (IST)' : 'UTC'} calendar dates`}
                 >
@@ -1979,14 +2052,14 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               ))}
             </div>
 
-            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-900/80 border border-slate-800/80 rounded-lg">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0E1626] border border-[#23324B] rounded-md">
               <button
                 type="button"
                 onClick={() => setD3AnalyticsView('BOTH')}
                 className={`btn-delta-sm whitespace-nowrap ${
                   d3AnalyticsView === 'BOTH'
                     ? 'btn-toggle-active'
-                    : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
+                    : 'btn-secondary !bg-transparent !border-transparent text-[#94A3B8]'
                 }`}
               >
                 Combined View
@@ -1997,7 +2070,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                 className={`btn-delta-sm whitespace-nowrap ${
                   d3AnalyticsView === 'HEATMAP'
                     ? 'btn-toggle-active'
-                    : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
+                    : 'btn-secondary !bg-transparent !border-transparent text-[#94A3B8]'
                 }`}
               >
                 30D PnL Heatmap
@@ -2008,7 +2081,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                 className={`btn-delta-sm whitespace-nowrap ${
                   d3AnalyticsView === 'CURVE'
                     ? 'btn-toggle-active'
-                    : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
+                    : 'btn-secondary !bg-transparent !border-transparent text-[#94A3B8]'
                 }`}
               >
                 30D Daily &amp; Cumulative Curve
@@ -2019,7 +2092,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                 className={`btn-delta-sm whitespace-nowrap ${
                   d3AnalyticsView === 'LINE'
                     ? 'btn-toggle-active'
-                    : 'btn-secondary !bg-transparent !border-transparent text-slate-400'
+                    : 'btn-secondary !bg-transparent !border-transparent text-[#94A3B8]'
                 }`}
               >
                 30D Cumulative Line Chart
@@ -2039,6 +2112,8 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             isLiveApiAuthenticated={isLiveApiAuthenticated}
             timezone={calendarTimezone}
             historicalPnl={historicalPnl}
+            instrumentScope={instrumentScope}
+            symbolFilter={symbolFilter}
           />
         )}
 
@@ -2053,6 +2128,8 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             isLiveApiAuthenticated={isLiveApiAuthenticated}
             timezone={calendarTimezone}
             historicalPnl={historicalPnl}
+            instrumentScope={instrumentScope}
+            symbolFilter={symbolFilter}
           />
         )}
 
@@ -2067,20 +2144,32 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             isLiveApiAuthenticated={isLiveApiAuthenticated}
             timezone={calendarTimezone}
             historicalPnl={historicalPnl}
+            instrumentScope={instrumentScope}
+            symbolFilter={symbolFilter}
           />
         )}
       </div>
 
-      {/* ═══════════════════════════════════════════════════════════════════════════
-          1B. ACTIVE RESOLVED STRATEGY TELEMETRY & CPR CREDIT SPREAD VS. CAMARILLA SNIPER TRACKER
-          ═══════════════════════════════════════════════════════════════════════════ */}
-      <div className="panel-delta border-cyan-500/40 p-3.5 sm:p-4 space-y-3.5 font-mono-numbers">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-800">
+      {/* SECTION 2: Interactive Visualization Tabs (Full-Width Chart & Analytics Suite) */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+        {/* Signal Grade Conviction vs Realized PnL Heatmap */}
+        <div className="min-w-0">
+          <ConvictionPnlHeatmap
+            history={filteredHistory}
+            currencyPrefix={currencyPrefix}
+            exchangeRate={displayScaleRate}
+            tradingMode={tradingMode}
+          />
+        </div>
+
+        {/* 1B. ACTIVE RESOLVED STRATEGY TELEMETRY & CPR CREDIT SPREAD VS. SNIPER ENGINE TRACKER */}
+        <div className="panel-delta border-[#38BDF8]/40 p-5 space-y-4 font-mono-numbers min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#23324B]">
           <div className="flex flex-wrap items-center gap-2">
             <span className="badge-delta badge-delta-armed">
               RESOLVED STRATEGY EXPORT
             </span>
-            <h3 className="panel-delta-title text-xs sm:text-sm text-white">
+            <h3 className="panel-delta-title text-xs sm:text-sm text-[#E2E8F0]">
               Active Resolved Strategy Telemetry &amp; Regime Win-Rate Comparison ({exportedStrategyStats.symbol})
             </h3>
             <span
@@ -2093,14 +2182,14 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               CPR Ratio: {exportedStrategyStats.cprStrengthRatio.toFixed(1)}x ({exportedStrategyStats.cprRegimeLabel}) ·{' '}
               {exportedStrategyStats.activeEngineMode === 'OPTIONS_LAB_CREDIT'
                 ? 'ACTIVE ENGINE: OPTIONS LAB · STRETCHED CPR CREDIT MODE'
-                : 'ACTIVE ENGINE: CAMARILLA SNIPER'}
+                : 'ACTIVE ENGINE: SNIPER ENGINE'}
             </span>
           </div>
 
           <button
             onClick={handleExportResolvedStrategyReport}
             className="btn-delta-sm btn-toggle-active"
-            title="Export active resolvedStrategy stats (delta, legs, strikes) and CPR Credit Spread vs Camarilla Sniper comparison JSON"
+            title="Export active resolvedStrategy stats (delta, legs, strikes) and CPR Credit Spread vs Sniper Engine comparison JSON"
           >
             <Download className="w-3.5 h-3.5" />
             <span>
@@ -2113,72 +2202,72 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
 
         {/* Active Resolved Strategy Stats Bar (Delta, Legs, Strikes) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-          <div className="p-2.5 rounded bg-slate-950 border border-slate-800">
-            <span className="text-[10px] text-slate-400 uppercase font-bold block">
+          <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B]">
+            <span className="text-[10px] text-[#94A3B8] uppercase font-bold block">
               Active Resolved Strategy
             </span>
-            <div className="text-sm font-extrabold text-cyan-300 mt-0.5">
+            <div className="text-sm font-extrabold text-[#38BDF8] mt-0.5">
               {exportedStrategyStats.displayStrategyLabel}
             </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">
+            <div className="text-[10px] text-[#94A3B8] mt-0.5">
               Spot Signal: {exportedStrategyStats.spotSignalSide} · Macro: {exportedStrategyStats.macroBias}
             </div>
           </div>
 
-          <div className="p-2.5 rounded bg-slate-950 border border-slate-800">
-            <span className="text-[10px] text-slate-400 uppercase font-bold block">
+          <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B]">
+            <span className="text-[10px] text-[#94A3B8] uppercase font-bold block">
               Net Strategy Delta &amp; Theta
             </span>
             <div
               className={`text-sm font-extrabold mt-0.5 ${
                 exportedStrategyStats.netDelta > 0
-                  ? 'text-emerald-400'
+                  ? 'text-[#10B981]'
                   : exportedStrategyStats.netDelta < 0
-                  ? 'text-rose-400'
-                  : 'text-amber-300'
+                  ? 'text-[#F87171]'
+                  : 'text-[#F59E0B]'
               }`}
             >
               Δ {exportedStrategyStats.netDelta >= 0 ? '+' : ''}
               {exportedStrategyStats.netDelta.toFixed(2)} Delta · Θ{' '}
               {exportedStrategyStats.netTheta >= 0 ? '+' : ''}${exportedStrategyStats.netTheta.toFixed(1)}/d
             </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">
+            <div className="text-[10px] text-[#94A3B8] mt-0.5">
               {exportedStrategyStats.isCprStretched
                 ? 'Delta-Neutral Credit Harvest'
                 : 'Directional Momentum Delta'}
             </div>
           </div>
 
-          <div className="p-2.5 rounded bg-slate-950 border border-slate-800">
-            <span className="text-[10px] text-slate-400 uppercase font-bold block">
+          <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B]">
+            <span className="text-[10px] text-[#94A3B8] uppercase font-bold block">
               Multi-Leg Structure ({exportedStrategyStats.legsCount} Legs)
             </span>
-            <div className="text-xs font-extrabold text-white mt-0.5 truncate" title={exportedStrategyStats.strikesSummary}>
+            <div className="text-xs font-extrabold text-[#E2E8F0] mt-0.5 truncate" title={exportedStrategyStats.strikesSummary}>
               {exportedStrategyStats.strikesSummary}
             </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">
+            <div className="text-[10px] text-[#94A3B8] mt-0.5">
               Primary Strike: ${exportedStrategyStats.primaryStrike.toLocaleString()} · Wing: $
               {exportedStrategyStats.secondaryStrike.toLocaleString()}
             </div>
           </div>
 
-          <div className="p-2.5 rounded bg-slate-950 border border-slate-800">
-            <span className="text-[10px] text-slate-400 uppercase font-bold block">
+          <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B]">
+            <span className="text-[10px] text-[#94A3B8] uppercase font-bold block">
               Regime Success Rate Edge
             </span>
-            <div className="text-sm font-extrabold text-emerald-400 mt-0.5">
+            <div className="text-sm font-extrabold text-[#10B981] mt-0.5">
               {exportedStrategyStats.activeEdgeLeader === 'CPR_CREDIT_SPREAD'
                 ? `CPR Credit Spread +${Math.abs(exportedStrategyStats.winRateDeltaPct).toFixed(1)}% Edge`
-                : `Camarilla Sniper +${Math.abs(exportedStrategyStats.winRateDeltaPct).toFixed(1)}% Edge`}
+                : `Sniper Engine +${Math.abs(exportedStrategyStats.winRateDeltaPct).toFixed(1)}% Edge`}
             </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">
+            <div className="text-[10px] text-[#94A3B8] mt-0.5">
               Credit WR: {exportedStrategyStats.cprCreditSpreadStats.winRatePct}% vs Sniper WR:{' '}
               {exportedStrategyStats.camarillaSniperStats.winRatePct}%
             </div>
           </div>
         </div>
 
-        {/* Head-to-Head Comparison Cards: CPR Credit Spread vs Camarilla Sniper Scalps */}
+        {/* Head-to-Head Comparison Cards: CPR Credit Spread vs Sniper Engine Scalps */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
           {[exportedStrategyStats.cprCreditSpreadStats, exportedStrategyStats.camarillaSniperStats].map(
             (bucket) => {
@@ -2193,23 +2282,23 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               return (
                 <div
                   key={bucket.engineId}
-                  className={`p-3 rounded-lg border transition ${
+                  className={`p-3 rounded-md border transition ${
                     isActiveRegime
                       ? isCredit
-                        ? 'bg-amber-950/20 border-amber-500/60'
-                        : 'bg-cyan-950/20 border-cyan-500/60'
-                      : 'bg-slate-950 border-slate-800'
+                        ? 'bg-[#0E1626] border-[#23324B]'
+                        : 'bg-[#141E30] border-[#38BDF8]/50'
+                      : 'bg-[#060B14] border-[#23324B]'
                   }`}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#23324B]">
                     <div>
                       <div className="flex items-center gap-2">
                         <span
                           className={`w-2 h-2 rounded-full ${
-                            isCredit ? 'bg-amber-400' : 'bg-cyan-400'
+                            isCredit ? 'bg-[#F59E0B]' : 'bg-[#38BDF8]'
                           }`}
                         />
-                        <span className="text-xs font-extrabold text-white uppercase">
+                        <span className="text-xs font-extrabold text-[#E2E8F0] uppercase">
                           {bucket.label}
                         </span>
                         {isActiveRegime && (
@@ -2218,16 +2307,16 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                           </span>
                         )}
                       </div>
-                      <span className="text-[10px] text-slate-400 block mt-0.5">
+                      <span className="text-[10px] text-[#94A3B8] block mt-0.5">
                         {bucket.regimeCondition}
                       </span>
                     </div>
 
                     <div className="text-right">
-                      <span className="text-[10px] text-slate-400 uppercase block">Success Rate</span>
+                      <span className="text-[10px] text-[#94A3B8] uppercase block">Success Rate</span>
                       <span
                         className={`text-base font-extrabold ${
-                          bucket.winRatePct >= 65 ? 'text-emerald-400' : 'text-cyan-300'
+                          bucket.winRatePct >= 65 ? 'text-[#10B981]' : 'text-[#38BDF8]'
                         }`}
                       >
                         {bucket.winRatePct.toFixed(1)}% ({bucket.wins}W / {bucket.losses}L)
@@ -2236,43 +2325,43 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                   </div>
 
                   {/* Win Rate Progress Bar */}
-                  <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden my-2 border border-slate-800">
+                  <div className="w-full h-2 bg-[#060B14] rounded-full overflow-hidden my-2 border border-[#23324B]">
                     <div
                       className={`h-full transition-all duration-500 ${
                         isCredit
-                          ? 'bg-gradient-to-r from-amber-500 to-emerald-400'
-                          : 'bg-gradient-to-r from-cyan-500 to-emerald-400'
+                          ? 'bg-[#10B981]'
+                          : 'bg-[#38BDF8]'
                       }`}
                       style={{ width: `${Math.min(100, Math.max(5, bucket.winRatePct))}%` }}
                     />
                   </div>
 
-                  <div className="grid grid-cols-4 gap-2 text-[11px] pt-1">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] pt-1">
                     <div>
-                      <span className="text-[9px] text-slate-400 uppercase block">Profit Factor</span>
-                      <span className="font-bold text-amber-300">{bucket.profitFactor}x</span>
+                      <span className="text-[9px] text-[#94A3B8] uppercase block">Profit Factor</span>
+                      <span className="font-bold text-[#F59E0B]">{bucket.profitFactor}x</span>
                     </div>
                     <div>
-                      <span className="text-[9px] text-slate-400 uppercase block">Expectancy</span>
+                      <span className="text-[9px] text-[#94A3B8] uppercase block">Expectancy</span>
                       <span
                         className={`font-bold ${
-                          bucket.expectancyUsd > 0 ? 'text-emerald-400' : bucket.expectancyUsd < 0 ? 'text-rose-400' : 'text-slate-300'
+                          bucket.expectancyUsd > 0 ? 'text-[#10B981]' : bucket.expectancyUsd < 0 ? 'text-[#F87171]' : 'text-[#94A3B8]'
                         }`}
                       >
                         {bucket.expectancyUsd > 0 ? '+' : bucket.expectancyUsd < 0 ? '-' : ''}${Math.abs(bucket.expectancyUsd).toFixed(2)}
                       </span>
                     </div>
                     <div>
-                      <span className="text-[9px] text-slate-400 uppercase block">Avg Win / Loss</span>
-                      <span className="font-bold text-slate-200">
+                      <span className="text-[9px] text-[#94A3B8] uppercase block">Avg Win / Loss</span>
+                      <span className="font-bold text-[#E2E8F0]">
                         +${bucket.avgWinUsd.toFixed(0)} / -${bucket.avgLossUsd.toFixed(0)}
                       </span>
                     </div>
                     <div className="text-right">
-                      <span className="text-[9px] text-slate-400 uppercase block">Net Realized</span>
+                      <span className="text-[9px] text-[#94A3B8] uppercase block">Net Realized</span>
                       <span
                         className={`font-extrabold ${
-                          bucket.netPnlUsd > 0 ? 'text-emerald-400' : bucket.netPnlUsd < 0 ? 'text-rose-400' : 'text-slate-300'
+                          bucket.netPnlUsd > 0 ? 'text-[#10B981]' : bucket.netPnlUsd < 0 ? 'text-[#F87171]' : 'text-[#94A3B8]'
                         }`}
                       >
                         {bucket.netPnlUsd > 0 ? '+' : bucket.netPnlUsd < 0 ? '-' : ''}
@@ -2290,14 +2379,15 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           )}
         </div>
       </div>
+      </div>
 
       {/* ═══════════════════════════════════════════════════════════════════════════
           2. INTERACTIVE VISUALIZATION TABS (Recharts Integration + Heatmap)
           ═══════════════════════════════════════════════════════════════════════════ */}
-      <div className="panel-delta p-3 sm:p-4 space-y-4">
+      <div className="panel-delta p-5 space-y-4 min-w-0">
         {/* Sub-Tab Navigation Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
-          <div className="flex flex-wrap items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-lg p-1 text-xs font-mono-numbers">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#23324B] pb-2.5">
+          <div className="flex flex-wrap items-center gap-1.5 bg-[#060B14] border border-[#23324B] rounded-md p-1 text-xs font-mono-numbers">
             <button
               onClick={() => setActiveMetricTab('EQUITY')}
               className={`btn-delta ${
@@ -2376,6 +2466,17 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               <span>Trade Journal</span>
             </button>
             <button
+              onClick={() => setActiveMetricTab('LADDER_INSIGHTS')}
+              className={`btn-delta ${
+                activeMetricTab === 'LADDER_INSIGHTS'
+                  ? 'btn-primary'
+                  : 'btn-secondary'
+              }`}
+            >
+              <Target className="w-3.5 h-3.5" />
+              <span>Ladder &amp; Runner</span>
+            </button>
+            <button
               onClick={() => setActiveMetricTab('LIVE_SYNC')}
               className={`btn-delta ${
                 activeMetricTab === 'LIVE_SYNC'
@@ -2388,13 +2489,13 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             </button>
           </div>
 
-          <div className="text-[11px] text-slate-400 font-mono-numbers flex items-center gap-3">
+          <div className="text-[11px] text-[#94A3B8] font-mono-numbers flex items-center gap-3">
             <span className="flex items-center gap-1">
-              <span className="w-2 h-2 rounded-full bg-emerald-400" />
+              <span className="w-2 h-2 rounded-full bg-[#10B981]" />
               <span>Baseline: ${portfolio.initialCapital?.toLocaleString()}</span>
             </span>
             <span className="flex items-center gap-1">
-              <span className="w-2 h-2 rounded-full bg-cyan-400" />
+              <span className="w-2 h-2 rounded-full bg-[#38BDF8]" />
               <span>Peak: ${Math.max(portfolio.initialCapital || 1000, ...equityCurveData.map((p) => p.equityUsd)).toLocaleString()}</span>
             </span>
           </div>
@@ -2403,8 +2504,8 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         {/* ─── TAB 1: REAL-TIME EQUITY GROWTH CURVE (Recharts AreaChart) ─── */}
         {activeMetricTab === 'EQUITY' && (
           <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs text-slate-400 font-mono-numbers">
-              <span className="font-semibold text-slate-300">
+            <div className="flex items-center justify-between text-xs text-[#94A3B8] font-mono-numbers">
+              <span className="font-semibold text-[#E2E8F0]">
                 Cumulative Equity Over Time (USD / INR Synchronized)
               </span>
               <span>Showing {equityCurveData.length} sequential tracking points</span>
@@ -2415,36 +2516,35 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                 <AreaChart data={equityCurveData} margin={{ top: 10, right: 20, left: 10, bottom: 0 }}>
                   <defs>
                     <linearGradient id="equityGradient" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#10b981" stopOpacity={0.4} />
-                      <stop offset="95%" stopColor="#06b6d4" stopOpacity={0.0} />
+                      <stop offset="5%" stopColor="#10B981" stopOpacity={0.35} />
+                      <stop offset="95%" stopColor="#38BDF8" stopOpacity={0.0} />
                     </linearGradient>
                     <linearGradient id="hwmGradient" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#38bdf8" stopOpacity={0.15} />
-                      <stop offset="95%" stopColor="#38bdf8" stopOpacity={0.0} />
+                      <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.14} />
+                      <stop offset="95%" stopColor="#38BDF8" stopOpacity={0.0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" opacity={0.6} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#23324B" opacity={0.6} />
                   <XAxis
                     dataKey="label"
-                    stroke="#64748b"
+                    stroke="#64748B"
                     fontSize={10}
                     tickLine={false}
                     interval="preserveStartEnd"
                   />
                   <YAxis
-                    stroke="#64748b"
+                    stroke="#64748B"
                     fontSize={10}
                     domain={['auto', 'auto']}
                     tickFormatter={(val) => `$${val.toLocaleString()}`}
                   />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: '#090d16',
-                      borderColor: '#334155',
-                      borderRadius: '8px',
+                      backgroundColor: '#0E1626',
+                      borderColor: '#23324B',
+                      borderRadius: '6px',
                       fontSize: '11px',
-                      color: '#f8fafc',
-                      boxShadow: '0 10px 25px -5px rgba(0,0,0,0.5)',
+                      color: '#E2E8F0',
                     }}
                     formatter={(value: any, name: any) => {
                       const num = Number(value) || 0;
@@ -2465,18 +2565,18 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                     verticalAlign="top"
                     height={32}
                     formatter={(value) => (
-                      <span className="text-xs text-slate-300 font-mono-numbers">
+                      <span className="text-xs text-[#94A3B8] font-mono-numbers">
                         {value === 'equityUsd' ? 'Portfolio Equity' : value === 'highWaterMarkUsd' ? 'High-Water Mark' : value}
                       </span>
                     )}
                   />
                   <ReferenceLine
                     y={portfolio.initialCapital || 1000}
-                    stroke="#475569"
+                    stroke="#64748B"
                     strokeDasharray="4 4"
                     label={{
                       value: `Baseline $${portfolio.initialCapital || 1000}`,
-                      fill: '#94a3b8',
+                      fill: '#94A3B8',
                       fontSize: 10,
                       position: 'insideBottomRight',
                     }}
@@ -2484,7 +2584,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                   <Area
                     type="monotone"
                     dataKey="highWaterMarkUsd"
-                    stroke="#38bdf8"
+                    stroke="#38BDF8"
                     strokeWidth={1}
                     strokeDasharray="3 3"
                     fillOpacity={1}
@@ -2494,7 +2594,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                   <Area
                     type="monotone"
                     dataKey="equityUsd"
-                    stroke="#10b981"
+                    stroke="#10B981"
                     strokeWidth={2.5}
                     fillOpacity={1}
                     fill="url(#equityGradient)"
@@ -2509,11 +2609,11 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         {/* ─── TAB 2: UNDERWATER DRAWDOWN TRACKING (Recharts AreaChart) ─── */}
         {activeMetricTab === 'DRAWDOWN' && (
           <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs text-slate-400 font-mono-numbers">
-              <span className="font-semibold text-slate-300">
+            <div className="flex items-center justify-between text-xs text-[#94A3B8] font-mono-numbers">
+              <span className="font-semibold text-[#E2E8F0]">
                 Peak-to-Trough Drawdown (%) & Capital at Risk
               </span>
-              <span className={stats.maxDrawdownPct <= 3 ? 'text-emerald-400' : 'text-amber-400'}>
+              <span className={stats.maxDrawdownPct <= 3 ? 'text-[#10B981]' : 'text-[#F59E0B]'}>
                 Max Drawdown Limit: 5.0% · Current Peak Dip: {stats.maxDrawdownPct}%
               </span>
             </div>
@@ -2523,31 +2623,31 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                 <AreaChart data={equityCurveData} margin={{ top: 10, right: 20, left: 10, bottom: 0 }}>
                   <defs>
                     <linearGradient id="drawdownGradient" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#f43f5e" stopOpacity={0.5} />
-                      <stop offset="95%" stopColor="#f43f5e" stopOpacity={0.0} />
+                      <stop offset="5%" stopColor="#F87171" stopOpacity={0.45} />
+                      <stop offset="95%" stopColor="#F87171" stopOpacity={0.0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" opacity={0.6} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#23324B" opacity={0.6} />
                   <XAxis
                     dataKey="label"
-                    stroke="#64748b"
+                    stroke="#64748B"
                     fontSize={10}
                     tickLine={false}
                     interval="preserveStartEnd"
                   />
                   <YAxis
-                    stroke="#64748b"
+                    stroke="#64748B"
                     fontSize={10}
                     domain={[-10, 0]}
                     tickFormatter={(val) => `${val}%`}
                   />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: '#090d16',
-                      borderColor: '#475569',
-                      borderRadius: '8px',
+                      backgroundColor: '#0E1626',
+                      borderColor: '#23324B',
+                      borderRadius: '6px',
                       fontSize: '11px',
-                      color: '#f8fafc',
+                      color: '#E2E8F0',
                     }}
                     formatter={(value: any, name: any) => {
                       const num = Number(value) || 0;
@@ -2556,20 +2656,20 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                   />
                   <ReferenceLine
                     y={-2.5}
-                    stroke="#fbbf24"
+                    stroke="#F59E0B"
                     strokeDasharray="3 3"
-                    label={{ value: 'Amber Alert (-2.5%)', fill: '#fbbf24', fontSize: 10, position: 'insideTopLeft' }}
+                    label={{ value: 'Amber Alert (-2.5%)', fill: '#F59E0B', fontSize: 10, position: 'insideTopLeft' }}
                   />
                   <ReferenceLine
                     y={-5.0}
-                    stroke="#f43f5e"
+                    stroke="#F87171"
                     strokeDasharray="3 3"
-                    label={{ value: 'Danger Cutoff (-5.0%)', fill: '#f43f5e', fontSize: 10, position: 'insideBottomLeft' }}
+                    label={{ value: 'Danger Cutoff (-5.0%)', fill: '#F87171', fontSize: 10, position: 'insideBottomLeft' }}
                   />
                   <Area
                     type="monotone"
                     dataKey={(d) => -d.drawdownPct}
-                    stroke="#f43f5e"
+                    stroke="#F87171"
                     strokeWidth={2}
                     fillOpacity={1}
                     fill="url(#drawdownGradient)"
@@ -2585,28 +2685,28 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         {activeMetricTab === 'CORRELATION' && (
           <div className="space-y-4">
             {/* Concentration & Beta Overlap Radar Diagnostic Strip */}
-            <div className={`p-3 rounded-lg border flex flex-wrap items-center justify-between gap-3 text-xs font-mono-numbers ${
+            <div className={`p-3 rounded-md border flex flex-wrap items-center justify-between gap-3 text-xs font-mono-numbers ${
               portfolioClusterAnalysis.hasHighCluster
-                ? 'bg-amber-950/40 border-amber-600/70 text-amber-200'
-                : 'bg-emerald-950/40 border-emerald-600/70 text-emerald-200'
+                ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                : 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
             }`}>
               <div className="flex items-center gap-2.5">
                 {portfolioClusterAnalysis.hasHighCluster ? (
-                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                  <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0" />
                 ) : (
-                  <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <ShieldCheck className="w-4 h-4 text-[#10B981] shrink-0" />
                 )}
                 <div>
-                  <span className="font-bold uppercase tracking-wider text-white">
+                  <span className="font-bold uppercase tracking-wider text-[#E2E8F0]">
                     {portfolioClusterAnalysis.label}:
                   </span>{' '}
-                  <span className="text-slate-300">{portfolioClusterAnalysis.details}</span>
+                  <span className="text-[#E2E8F0]">{portfolioClusterAnalysis.details}</span>
                 </div>
               </div>
 
               {/* Timeframe window buttons for correlation */}
-              <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-lg p-1">
-                <span className="text-[10px] text-slate-400 px-1.5 uppercase font-bold">Window:</span>
+              <div className="flex items-center gap-1 bg-[#0E1626] border border-[#23324B] rounded-md p-1">
+                <span className="text-[10px] text-[#94A3B8] px-1.5 uppercase font-bold">Window:</span>
                 <button
                   onClick={() => setCorrelationWindow('1D')}
                   className={`btn-delta-sm ${
@@ -2643,26 +2743,26 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             {/* Main Correlation Heatmap Grid and Pair Inspector */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-w-0 max-w-full">
               {/* Heatmap Matrix Table (8 cols on desktop) */}
-              <div className="lg:col-span-8 min-w-0 max-w-full bg-slate-950 rounded-lg border border-slate-800 p-3 sm:p-4 space-y-3 font-mono-numbers">
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800 min-w-0">
+              <div className="lg:col-span-8 min-w-0 max-w-full bg-[#060B14] rounded-md border border-[#23324B] p-3 sm:p-4 space-y-3 font-mono-numbers">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#23324B] min-w-0">
                   <div className="flex items-center gap-2 min-w-0">
-                    <Grid3X3 className="w-4 h-4 text-cyan-400 shrink-0" />
-                    <span className="text-xs font-bold text-white uppercase tracking-wider truncate" title="Pearson Correlation Coefficient Matrix (r ∈ [-1.00, +1.00])">
+                    <Grid3X3 className="w-4 h-4 text-[#38BDF8] shrink-0" />
+                    <span className="text-xs font-bold text-[#E2E8F0] uppercase tracking-wider truncate" title="Pearson Correlation Coefficient Matrix (r ∈ [-1.00, +1.00])">
                       Pearson Correlation Coefficient Matrix (r ∈ [-1.00, +1.00])
                     </span>
                   </div>
-                  <span className="text-[10px] text-slate-400">Click any pair tile to inspect risk dynamics</span>
+                  <span className="text-[10px] text-[#94A3B8]">Click any pair tile to inspect risk dynamics</span>
                 </div>
 
                 <div className="overflow-x-auto">
                   <table className="w-full text-center border-collapse">
                     <thead>
                       <tr>
-                        <th className="p-2 text-left text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+                        <th className="sticky left-0 z-10 bg-[#0E1626] p-2 text-left text-[11px] font-bold text-[#94A3B8] uppercase tracking-wider border-r border-[#23324B] sm:border-r-0">
                           Asset
                         </th>
                         {HEATMAP_ASSETS.map((asset) => (
-                          <th key={asset.ticker} className="p-2 text-xs font-bold text-slate-300">
+                          <th key={asset.ticker} className="p-2 text-xs font-bold text-[#E2E8F0]">
                             {asset.ticker}
                           </th>
                         ))}
@@ -2670,11 +2770,11 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                     </thead>
                     <tbody>
                       {HEATMAP_ASSETS.map((rowAsset) => (
-                        <tr key={rowAsset.ticker} className="border-t border-slate-850">
-                          <td className="p-2 text-left text-xs font-bold text-slate-200 flex items-center gap-1.5 whitespace-nowrap">
-                            <span className="w-1.5 h-1.5 rounded-full bg-cyan-400" />
+                        <tr key={rowAsset.ticker} className="border-t border-[#23324B]">
+                          <td className="sticky left-0 z-10 bg-[#0E1626] p-2 text-left text-xs font-bold text-[#E2E8F0] flex items-center gap-1.5 whitespace-nowrap border-r border-[#23324B] sm:border-r-0">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#38BDF8]" />
                             <span>{rowAsset.ticker}</span>
-                            <span className="text-[10px] text-slate-400 font-normal hidden sm:inline">
+                            <span className="text-[10px] text-[#94A3B8] font-normal hidden sm:inline">
                               ({rowAsset.name})
                             </span>
                           </td>
@@ -2692,7 +2792,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                                   className={`w-full py-2 sm:py-2.5 px-1 rounded border text-xs sm:text-[13px] transition cursor-pointer flex flex-col items-center justify-center gap-0.5 ${getCellColor(
                                     val,
                                     isDiagonal
-                                  )} ${isSelected ? 'ring-2 ring-cyan-400 scale-[1.03] z-10' : ''}`}
+                                  )} ${isSelected ? 'ring-2 ring-[#38BDF8] scale-[1.03] z-10' : ''}`}
                                   title={`${rowAsset.ticker} vs ${colAsset.ticker}: r = ${val >= 0 ? '+' : ''}${val.toFixed(2)}`}
                                 >
                                   <span>{val >= 0 ? '+' : ''}{val.toFixed(2)}</span>
@@ -2707,23 +2807,23 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                 </div>
 
                 {/* Heatmap Legend Bar */}
-                <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
-                  <span className="font-bold uppercase tracking-wider text-slate-300">Heatmap Scale:</span>
+                <div className="pt-2 border-t border-[#23324B] flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#94A3B8]">
+                  <span className="font-bold uppercase tracking-wider text-[#E2E8F0]">Heatmap Scale:</span>
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="flex items-center gap-1">
-                      <span className="w-2.5 h-2.5 rounded bg-emerald-500" />
+                      <span className="w-2.5 h-2.5 rounded bg-[#10B981]" />
                       <span>Strong Co-Movement (&gt;0.80)</span>
                     </span>
                     <span className="flex items-center gap-1">
-                      <span className="w-2.5 h-2.5 rounded bg-teal-500" />
+                      <span className="w-2.5 h-2.5 rounded bg-[#38BDF8]" />
                       <span>Moderate (0.50–0.79)</span>
                     </span>
                     <span className="flex items-center gap-1">
-                      <span className="w-2.5 h-2.5 rounded bg-slate-700" />
+                      <span className="w-2.5 h-2.5 rounded bg-[#1B283E] border border-[#23324B]" />
                       <span>Low / Unbound (0.00–0.49)</span>
                     </span>
                     <span className="flex items-center gap-1">
-                      <span className="w-2.5 h-2.5 rounded bg-rose-600" />
+                      <span className="w-2.5 h-2.5 rounded bg-[#F87171]" />
                       <span>Negative / Hedge (&lt;0.00)</span>
                     </span>
                   </div>
@@ -2731,11 +2831,11 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               </div>
 
               {/* Pair Inspection Detail Card (4 cols on desktop) */}
-              <div className="lg:col-span-4 min-w-0 max-w-full bg-slate-950 rounded-lg border border-slate-800 p-4 flex flex-col justify-between space-y-3 font-mono-numbers">
+              <div className="lg:col-span-4 min-w-0 max-w-full bg-[#060B14] rounded-md border border-[#23324B] p-4 flex flex-col justify-between space-y-3 font-mono-numbers">
                 <div className="min-w-0">
-                  <div className="flex flex-wrap items-center justify-between gap-1.5 pb-2 border-b border-slate-800">
-                    <span className="text-xs font-bold text-white flex items-center gap-1.5 uppercase min-w-0 truncate">
-                      <Scale className="w-4 h-4 text-cyan-400 shrink-0" />
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 pb-2 border-b border-[#23324B]">
+                    <span className="text-xs font-bold text-[#E2E8F0] flex items-center gap-1.5 uppercase min-w-0 truncate">
+                      <Scale className="w-4 h-4 text-[#38BDF8] shrink-0" />
                       <span className="truncate">Pair Risk Inspector</span>
                     </span>
                     <span className="badge-delta badge-delta-armed">
@@ -2745,81 +2845,81 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
 
                   {/* Core Metrics Ribbon */}
                   <div className="grid grid-cols-2 gap-2 mt-3">
-                    <div className="p-2.5 rounded bg-slate-900 border border-slate-800">
-                      <span className="text-[10px] text-slate-400 block uppercase">Correlation (r)</span>
+                    <div className="p-2.5 rounded bg-[#0E1626] border border-[#23324B]">
+                      <span className="text-[10px] text-[#94A3B8] block uppercase">Correlation (r)</span>
                       <span className={`text-lg font-extrabold mt-0.5 block ${
                         activePairDetails.corr >= 0.75
-                          ? 'text-emerald-400'
+                          ? 'text-[#10B981]'
                           : activePairDetails.corr < 0
-                          ? 'text-rose-400'
-                          : 'text-cyan-300'
+                          ? 'text-[#F87171]'
+                          : 'text-[#38BDF8]'
                       }`}>
                         {activePairDetails.corr >= 0 ? '+' : ''}{activePairDetails.corr.toFixed(2)}
                       </span>
-                      <span className="text-[9px] text-slate-400">{activePairDetails.strength}</span>
+                      <span className="text-[9px] text-[#94A3B8]">{activePairDetails.strength}</span>
                     </div>
 
-                    <div className="p-2.5 rounded bg-slate-900 border border-slate-800">
-                      <span className="text-[10px] text-slate-400 block uppercase">Relative Beta (β)</span>
-                      <span className="text-lg font-extrabold text-amber-300 mt-0.5 block">
+                    <div className="p-2.5 rounded bg-[#0E1626] border border-[#23324B]">
+                      <span className="text-[10px] text-[#94A3B8] block uppercase">Relative Beta (β)</span>
+                      <span className="text-lg font-extrabold text-[#F59E0B] mt-0.5 block">
                         {activePairDetails.beta.toFixed(2)}x
                       </span>
-                      <span className="text-[9px] text-slate-400">
+                      <span className="text-[9px] text-[#94A3B8]">
                         {activePairDetails.beta > 1.2 ? 'Amplified Volatility' : 'Defensive / Stable'}
                       </span>
                     </div>
                   </div>
 
                   {/* 24h Live Spread and Prices */}
-                  <div className="mt-3 p-2.5 rounded bg-slate-900/60 border border-slate-800 space-y-1.5 text-xs">
+                  <div className="mt-3 p-2.5 rounded bg-[#0E1626] border border-[#23324B] space-y-1.5 text-xs">
                     <div className="flex items-center justify-between">
-                      <span className="text-slate-400">{activePairDetails.asset1} 24h Return:</span>
-                      <span className={`font-bold ${activePairDetails.m1Change >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      <span className="text-[#94A3B8]">{activePairDetails.asset1} 24h Return:</span>
+                      <span className={`font-bold ${activePairDetails.m1Change >= 0 ? 'text-[#10B981]' : 'text-[#F87171]'}`}>
                         {activePairDetails.m1Change >= 0 ? '+ ▲ ' : '- ▼ '}
                         {activePairDetails.m1Change.toFixed(2)}%
                       </span>
                     </div>
                     <div className="flex items-center justify-between">
-                      <span className="text-slate-400">{activePairDetails.asset2} 24h Return:</span>
-                      <span className={`font-bold ${activePairDetails.m2Change >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      <span className="text-[#94A3B8]">{activePairDetails.asset2} 24h Return:</span>
+                      <span className={`font-bold ${activePairDetails.m2Change >= 0 ? 'text-[#10B981]' : 'text-[#F87171]'}`}>
                         {activePairDetails.m2Change >= 0 ? '+ ▲ ' : '- ▼ '}
                         {activePairDetails.m2Change.toFixed(2)}%
                       </span>
                     </div>
-                    <div className="flex items-center justify-between pt-1 border-t border-slate-800/80 text-[11px]">
-                      <span className="text-slate-400">24h Return Divergence:</span>
-                      <span className="font-bold text-white">
+                    <div className="flex items-center justify-between pt-1 border-t border-[#23324B] text-[11px]">
+                      <span className="text-[#94A3B8]">24h Return Divergence:</span>
+                      <span className="font-bold text-[#E2E8F0]">
                         {Math.abs(activePairDetails.m1Change - activePairDetails.m2Change).toFixed(2)}% Spread
                       </span>
                     </div>
                   </div>
 
                   {/* Portfolio Guidance */}
-                  <div className="mt-3 p-3 rounded bg-slate-900 border border-cyan-900/60 text-xs space-y-1">
-                    <span className="text-[10px] font-bold text-cyan-400 uppercase tracking-wider block">
+                  <div className="mt-3 p-3 rounded bg-[#141E30] border border-[#38BDF8]/35 text-xs space-y-1">
+                    <span className="text-[10px] font-bold text-[#38BDF8] uppercase tracking-wider block">
                       Portfolio Risk & Sizing Guidance:
                     </span>
-                    <p className="text-slate-300 text-[11px] leading-relaxed">
+                    <p className="text-[#E2E8F0] text-[11px] leading-relaxed">
                       {activePairDetails.guidance}
                     </p>
                   </div>
                 </div>
 
-                <div className="p-2 rounded bg-slate-900/80 border border-slate-800 text-[10px] text-slate-400 flex items-center gap-1.5">
-                  <Info className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                <div className="p-2 rounded bg-[#0E1626] border border-[#23324B] text-[10px] text-[#94A3B8] flex items-center gap-1.5">
+                  <Info className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
                   <span>Calculated from Delta Exchange India rolling OHLCV returns.</span>
                 </div>
               </div>
             </div>
 
             {/* Sub-Chart: Asset Beta to Bitcoin Benchmark Bar Chart */}
-            <div className="bg-slate-950 rounded-lg border border-slate-800 p-3 sm:p-4 space-y-2 font-mono-numbers">
+            <div className="bg-[#060B14] rounded-md border border-[#23324B] p-3 sm:p-4 space-y-2 font-mono-numbers">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                  <BarChart3 className="w-4 h-4 text-amber-400" />
+                <span className="text-xs font-bold text-[#E2E8F0] uppercase tracking-wider flex items-center gap-2">
+                  <BarChart3 className="w-4 h-4 text-[#F59E0B]" />
                   <span>Asset Beta Relative to Bitcoin (BTC Parity = 1.00x)</span>
                 </span>
-                <span className="text-[11px] text-slate-400">
+                <span className="text-[11px] text-[#94A3B8]">
                   Higher Beta (&gt;1.2x) implies higher volatility displacement during market expansions and contractions
                 </span>
               </div>
@@ -2827,16 +2927,16 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               <div className="h-[220px] w-full pt-2">
                 <ResponsiveContainer width="100%" height={212} minWidth={1} minHeight={1} initialDimension={{ width: 640, height: 212 }}>
                   <BarChart data={btcBetaBarData} margin={{ top: 15, right: 20, left: 0, bottom: 5 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" opacity={0.6} />
-                    <XAxis dataKey="ticker" stroke="#64748b" fontSize={11} tickLine={false} />
-                    <YAxis stroke="#64748b" fontSize={10} domain={[0, 2.0]} tickFormatter={(val) => `${val}x`} />
+                    <CartesianGrid strokeDasharray="3 3" stroke="#23324B" opacity={0.6} />
+                    <XAxis dataKey="ticker" stroke="#64748B" fontSize={11} tickLine={false} />
+                    <YAxis stroke="#64748B" fontSize={10} domain={[0, 2.0]} tickFormatter={(val) => `${val}x`} />
                     <Tooltip
                       contentStyle={{
-                        backgroundColor: '#090d16',
-                        borderColor: '#334155',
-                        borderRadius: '8px',
+                        backgroundColor: '#0E1626',
+                        borderColor: '#23324B',
+                        borderRadius: '6px',
                         fontSize: '11px',
-                        color: '#f8fafc',
+                        color: '#E2E8F0',
                       }}
                       formatter={(val: any, name: any, item: any) => [
                         `${Number(val).toFixed(2)}x Beta vs BTC (r = +${item.payload.correlation.toFixed(2)})`,
@@ -2845,9 +2945,9 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                     />
                     <ReferenceLine
                       y={1.0}
-                      stroke="#38bdf8"
+                      stroke="#38BDF8"
                       strokeDasharray="3 3"
-                      label={{ value: 'BTC Parity (1.0x)', fill: '#38bdf8', fontSize: 10, position: 'insideTopLeft' }}
+                      label={{ value: 'BTC Parity (1.0x)', fill: '#38BDF8', fontSize: 10, position: 'insideTopLeft' }}
                     />
                     <Bar dataKey="beta" radius={[4, 4, 0, 0]}>
                       {btcBetaBarData.map((entry, index) => (
@@ -2864,8 +2964,8 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         {/* ─── TAB 4: TRADE WIN / LOSS DISTRIBUTION (Recharts BarChart) ─── */}
         {activeMetricTab === 'DISTRIBUTION' && (
           <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs text-slate-400 font-mono-numbers">
-              <span className="font-semibold text-slate-300">
+            <div className="flex items-center justify-between text-xs text-[#94A3B8] font-mono-numbers">
+              <span className="font-semibold text-[#E2E8F0]">
                 PnL Histogram: Trade Frequency by Profit/Loss Bucket
               </span>
               <span>Total Logged Trades: {stats.totalTrades}</span>
@@ -2874,16 +2974,16 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             <div className="h-[360px] w-full pt-2">
               <ResponsiveContainer width="100%" height={352} minWidth={1} minHeight={1} initialDimension={{ width: 640, height: 352 }}>
                 <BarChart data={pnlBucketsData} margin={{ top: 20, right: 20, left: 10, bottom: 5 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" opacity={0.6} />
-                  <XAxis dataKey="name" stroke="#64748b" fontSize={10} tickLine={false} />
-                  <YAxis stroke="#64748b" fontSize={10} allowDecimals={false} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#23324B" opacity={0.6} />
+                  <XAxis dataKey="name" stroke="#64748B" fontSize={10} tickLine={false} />
+                  <YAxis stroke="#64748B" fontSize={10} allowDecimals={false} />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: '#090d16',
-                      borderColor: '#334155',
-                      borderRadius: '8px',
+                      backgroundColor: '#0E1626',
+                      borderColor: '#23324B',
+                      borderRadius: '6px',
                       fontSize: '11px',
-                      color: '#f8fafc',
+                      color: '#E2E8F0',
                     }}
                     formatter={(value: any, name: any, item: any) => [
                       `${value} Trades (${item.payload.range})`,
@@ -2908,16 +3008,16 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               {engineBreakdownData.map((eng) => (
                 <div
                   key={eng.shortName}
-                  className="p-3.5 rounded bg-slate-950 border border-slate-800 flex flex-col justify-between space-y-2"
+                  className="p-3.5 rounded-md bg-[#060B14] border border-[#23324B] flex flex-col justify-between space-y-2"
                 >
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white flex items-center gap-2">
+                    <span className="text-xs font-bold text-[#E2E8F0] flex items-center gap-2">
                       <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: eng.color }} />
                       <span>{eng.name}</span>
                     </span>
-                    <span className="text-[10px] text-slate-400">Attribution</span>
+                    <span className="text-[10px] text-[#94A3B8]">Attribution</span>
                   </div>
-                  <div className={`text-xl font-extrabold ${eng.pnlUsd > 0 ? 'text-emerald-400' : eng.pnlUsd < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+                  <div className={`text-xl font-extrabold ${eng.pnlUsd > 0 ? 'text-[#10B981]' : eng.pnlUsd < 0 ? 'text-[#F87171]' : 'text-[#94A3B8]'}`}>
                     {eng.pnlUsd > 0 ? '+ ▲ ' : eng.pnlUsd < 0 ? '- ▼ ' : ''}
                     {isCurrencyInr ? '₹' : '$'}
                     {Math.abs(isCurrencyInr ? eng.pnlInr : eng.pnlUsd).toLocaleString(undefined, {
@@ -2925,7 +3025,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                       maximumFractionDigits: 2,
                     })}
                   </div>
-                  <div className="text-[10px] text-slate-400 flex justify-between">
+                  <div className="text-[10px] text-[#94A3B8] flex justify-between">
                     <span>Currency Native:</span>
                     <span>${eng.pnlUsd.toFixed(2)} USD</span>
                   </div>
@@ -2936,20 +3036,20 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             <div className="h-[280px] w-full pt-2">
               <ResponsiveContainer width="100%" height={272} minWidth={1} minHeight={1} initialDimension={{ width: 640, height: 272 }}>
                 <BarChart data={engineBreakdownData} margin={{ top: 20, right: 30, left: 10, bottom: 5 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" opacity={0.6} />
-                  <XAxis dataKey="shortName" stroke="#64748b" fontSize={11} tickLine={false} />
-                  <YAxis stroke="#64748b" fontSize={10} tickFormatter={(val) => `$${val}`} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#23324B" opacity={0.6} />
+                  <XAxis dataKey="shortName" stroke="#64748B" fontSize={11} tickLine={false} />
+                  <YAxis stroke="#64748B" fontSize={10} tickFormatter={(val) => `$${val}`} />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: '#090d16',
-                      borderColor: '#334155',
-                      borderRadius: '8px',
+                      backgroundColor: '#0E1626',
+                      borderColor: '#23324B',
+                      borderRadius: '6px',
                       fontSize: '11px',
-                      color: '#f8fafc',
+                      color: '#E2E8F0',
                     }}
                     formatter={(val: any) => [`$${Number(val).toLocaleString()}`, 'Net Sub-Engine P&L']}
                   />
-                  <ReferenceLine y={0} stroke="#64748b" />
+                  <ReferenceLine y={0} stroke="#64748B" />
                   <Bar dataKey="pnlUsd" radius={[4, 4, 0, 0]}>
                     {engineBreakdownData.map((entry, index) => (
                       <Cell key={`cell-${index}`} fill={entry.color} />
@@ -2966,9 +3066,9 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           <div className="space-y-4 font-mono-numbers">
             {/* Visualized Toast Alert */}
             {chartVisualizedNotice && (
-              <div className="p-3 rounded-lg bg-cyan-950/90 border border-cyan-500 text-cyan-200 text-xs flex items-center justify-between shadow-lg animate-fade-in">
+              <div className="p-3 rounded-md bg-[#141E30] border border-[#38BDF8] text-[#E2E8F0] text-xs flex items-center justify-between animate-fade-in">
                 <div className="flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-cyan-400 shrink-0" />
+                  <CheckCircle2 className="w-4 h-4 text-[#38BDF8] shrink-0" />
                   <span className="font-bold">{chartVisualizedNotice}</span>
                 </div>
                 <button
@@ -2981,15 +3081,15 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             )}
 
             {/* Backtester Strategy Config Bar */}
-            <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-3 pb-2.5 border-b border-slate-800">
+            <div className="p-3.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-2.5 border-b border-[#23324B]">
                 <div className="flex items-center gap-2">
-                  <PlayCircle className="w-4 h-4 text-emerald-400" />
+                  <PlayCircle className="w-4 h-4 text-[#10B981]" />
                   <span className="panel-delta-title">
                     Institutional Strategy Simulation Parameters
                   </span>
                 </div>
-                <div className="text-[11px] text-slate-400 flex items-center gap-2">
+                <div className="text-[11px] text-[#94A3B8] flex items-center gap-2">
                   <span>Risk Budget:</span>
                   <span className="badge-delta badge-delta-live">
                     0.50% / Trade ($5.00 Cap)
@@ -2998,10 +3098,10 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               </div>
 
               {/* Data Source Selection Bar */}
-              <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-slate-900 border border-slate-800 text-xs font-mono-numbers">
+              <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-md bg-[#0E1626] border border-[#23324B] text-xs font-mono-numbers">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-[10px] text-slate-400 uppercase font-bold">Data Mode:</span>
-                  <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800">
+                  <span className="text-[10px] text-[#94A3B8] uppercase font-bold">Data Mode:</span>
+                  <div className="flex items-center gap-1 bg-[#060B14] p-1 rounded-md border border-[#23324B]">
                     <button
                       onClick={() => setBacktestDataSource('HISTORICAL_TRADES')}
                       className={`btn-delta-sm ${
@@ -3025,7 +3125,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                   </div>
                 </div>
 
-                <span className="text-[10px] text-slate-400 hidden sm:inline">
+                <span className="text-[10px] text-[#94A3B8] hidden sm:inline">
                   {backtestDataSource === 'HISTORICAL_TRADES'
                     ? 'Replaying authentic trade entries, stop losses, and execution fills'
                     : 'Simulating 3-Stage Dynamic Cushion Ladder (+1.5R 30%, +2.5R 30%, ATR Trail)'}
@@ -3035,11 +3135,11 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
                 {/* Selector 1: Strategy Engine */}
                 <div className="space-y-1">
-                  <label className="text-[10px] text-slate-400 uppercase font-bold">Strategy Engine</label>
+                  <label className="text-[10px] text-[#94A3B8] uppercase font-bold">Strategy Engine</label>
                   <select
                     value={backtestStrategy}
                     onChange={(e) => setBacktestStrategy(e.target.value as any)}
-                    className="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-white text-xs focus:outline-none focus:border-emerald-500 cursor-pointer"
+                    className="w-full bg-[#0E1626] border border-[#23324B] rounded px-2.5 py-1.5 text-[#E2E8F0] text-xs focus:outline-none focus:border-[#38BDF8] cursor-pointer"
                   >
                     <option value="AI_AUTO_REGIME_ROUTER">AI Auto-Regime Router (All 3 Strategies)</option>
                     <option value="UNIFIED_MTF_PULLBACK">$50 Target · 15m MTF Pullback</option>
@@ -3051,7 +3151,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
 
                 {/* Selector 2: Target Symbol */}
                 <div className="space-y-1">
-                  <label className="text-[10px] text-slate-400 uppercase font-bold">Derivative Pair</label>
+                  <label className="text-[10px] text-[#94A3B8] uppercase font-bold">Derivative Pair</label>
                   <div className="flex items-center gap-1">
                     {['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT'].map((sym) => (
                       <button
@@ -3071,7 +3171,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
 
                 {/* Selector 3: Sample Horizon */}
                 <div className="space-y-1">
-                  <label className="text-[10px] text-slate-400 uppercase font-bold">Historical Window</label>
+                  <label className="text-[10px] text-[#94A3B8] uppercase font-bold">Historical Window</label>
                   <div className="flex items-center gap-1">
                     {(['30D', '60D', '90D'] as const).map((period) => (
                       <button
@@ -3093,62 +3193,62 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
 
             {/* Backtest KPI Performance Summary Strip */}
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 font-mono-numbers">
-              <div className="p-3 rounded bg-slate-950 border border-slate-800/80">
-                <span className="text-[10px] text-slate-400 uppercase font-bold">Simulated Trades</span>
-                <div className="text-lg font-extrabold text-white mt-1">
+              <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B]">
+                <span className="text-[10px] text-[#94A3B8] uppercase font-bold">Simulated Trades</span>
+                <div className="text-lg font-extrabold text-[#E2E8F0] mt-1">
                   {backtestEngineData.totalTrades}
                 </div>
-                <div className="text-[10px] text-slate-400 mt-0.5">
+                <div className="text-[10px] text-[#94A3B8] mt-0.5">
                   Wins: {backtestEngineData.wins} · Losses: {backtestEngineData.losses}
                 </div>
               </div>
 
-              <div className="p-3 rounded bg-slate-950 border border-slate-800/80">
-                <span className="text-[10px] text-slate-400 uppercase font-bold">Win Rate</span>
-                <div className="text-lg font-extrabold text-emerald-400 mt-1">
+              <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B]">
+                <span className="text-[10px] text-[#94A3B8] uppercase font-bold">Win Rate</span>
+                <div className="text-lg font-extrabold text-[#10B981] mt-1">
                   {backtestEngineData.winRate}%
                 </div>
-                <div className="text-[10px] text-slate-400 mt-0.5">
+                <div className="text-[10px] text-[#94A3B8] mt-0.5">
                   Profit Factor: {backtestEngineData.profitFactor}x
                 </div>
               </div>
 
-              <div className="p-3 rounded bg-slate-950 border border-slate-800/80">
-                <span className="text-[10px] text-slate-400 uppercase font-bold">Net Simulated P&L</span>
-                <div className={`text-lg font-extrabold mt-1 ${backtestEngineData.netPnlUsd > 0 ? 'text-emerald-400' : backtestEngineData.netPnlUsd < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+              <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B]">
+                <span className="text-[10px] text-[#94A3B8] uppercase font-bold">Net Simulated P&L</span>
+                <div className={`text-lg font-extrabold mt-1 ${backtestEngineData.netPnlUsd > 0 ? 'text-[#10B981]' : backtestEngineData.netPnlUsd < 0 ? 'text-[#F87171]' : 'text-[#94A3B8]'}`}>
                   {backtestEngineData.netPnlUsd > 0 ? `+$${backtestEngineData.netPnlUsd}` : backtestEngineData.netPnlUsd < 0 ? `-$${Math.abs(backtestEngineData.netPnlUsd)}` : `$${Math.abs(backtestEngineData.netPnlUsd)}`}
                 </div>
-                <div className={`text-[10px] mt-0.5 ${backtestEngineData.netReturnPct > 0 ? 'text-emerald-400' : backtestEngineData.netReturnPct < 0 ? 'text-rose-400' : 'text-slate-300'}`}>
+                <div className={`text-[10px] mt-0.5 ${backtestEngineData.netReturnPct > 0 ? 'text-[#10B981]' : backtestEngineData.netReturnPct < 0 ? 'text-[#F87171]' : 'text-[#94A3B8]'}`}>
                   {backtestEngineData.netReturnPct > 0 ? '+' : backtestEngineData.netReturnPct < 0 ? '-' : ''}{Math.abs(backtestEngineData.netReturnPct)}% on Capital
                 </div>
               </div>
 
-              <div className="p-3 rounded bg-slate-950 border border-slate-800/80">
-                <span className="text-[10px] text-slate-400 uppercase font-bold">Trade Expectancy</span>
-                <div className="text-lg font-extrabold text-cyan-300 mt-1">
+              <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B]">
+                <span className="text-[10px] text-[#94A3B8] uppercase font-bold">Trade Expectancy</span>
+                <div className="text-lg font-extrabold text-[#38BDF8] mt-1">
                   +${backtestEngineData.avgExpectancyUsd}
                 </div>
-                <div className="text-[10px] text-slate-400 mt-0.5">
+                <div className="text-[10px] text-[#94A3B8] mt-0.5">
                   +{backtestEngineData.avgExpectancyR}R per Trade
                 </div>
               </div>
 
-              <div className="p-3 rounded bg-slate-950 border border-slate-800/80">
-                <span className="text-[10px] text-slate-400 uppercase font-bold">Max Drawdown</span>
-                <div className="text-lg font-extrabold text-amber-400 mt-1">
+              <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B]">
+                <span className="text-[10px] text-[#94A3B8] uppercase font-bold">Max Drawdown</span>
+                <div className="text-lg font-extrabold text-[#F59E0B] mt-1">
                   -{backtestEngineData.maxDrawdownPct}%
                 </div>
-                <div className="text-[10px] text-slate-400 mt-0.5">
+                <div className="text-[10px] text-[#94A3B8] mt-0.5">
                   Well under 1.5% daily limit
                 </div>
               </div>
 
-              <div className="p-3 rounded bg-slate-950 border border-slate-800/80">
-                <span className="text-[10px] text-slate-400 uppercase font-bold">Cushion Insulated</span>
-                <div className="text-lg font-extrabold text-emerald-400 mt-1">
+              <div className="p-3 rounded-md bg-[#060B14] border border-[#23324B]">
+                <span className="text-[10px] text-[#94A3B8] uppercase font-bold">Cushion Insulated</span>
+                <div className="text-lg font-extrabold text-[#10B981] mt-1">
                   {backtestEngineData.cushionSavedCount} Trades
                 </div>
-                <div className="text-[10px] text-slate-400 mt-0.5 truncate" title="Exited net-positive (+0.10R) on retest instead of flat scratch">
+                <div className="text-[10px] text-[#94A3B8] mt-0.5 truncate" title="Exited net-positive (+0.10R) on retest instead of flat scratch">
                   Saved from scratch-out
                 </div>
               </div>
@@ -3156,12 +3256,12 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
 
             {/* Interactive Trade Price Trajectory Chart & Visualizer */}
             {activeSimTrade && (
-              <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-3 pb-2.5 border-b border-slate-800">
+              <div className="p-3.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3 pb-2.5 border-b border-[#23324B]">
                   <div className="flex items-center gap-3">
-                    <span className="text-xs font-bold text-white flex items-center gap-2">
+                    <span className="text-xs font-bold text-[#E2E8F0] flex items-center gap-2">
                       <span>Simulated Trade Lifecycle:</span>
-                      <span className="text-cyan-400">{activeSimTrade.id}</span>
+                      <span className="text-[#38BDF8]">{activeSimTrade.id}</span>
                       <span className={`badge-delta ${
                         activeSimTrade.side === 'LONG'
                           ? 'badge-delta-live'
@@ -3170,8 +3270,8 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                         {activeSimTrade.side === 'LONG' ? '▲ LONG' : '▼ SHORT'}
                       </span>
                     </span>
-                    <span className="text-[11px] text-slate-400">
-                      Entry: <strong className="text-white">${activeSimTrade.entryPrice.toLocaleString()}</strong> · Exit: <strong className="text-white">${activeSimTrade.exitPrice.toLocaleString()}</strong> · PnL: <strong className={activeSimTrade.realisedPnlUsd > 0 ? 'text-emerald-400' : activeSimTrade.realisedPnlUsd < 0 ? 'text-rose-400' : 'text-slate-300'}>{activeSimTrade.realisedPnlUsd > 0 ? `+$${activeSimTrade.realisedPnlUsd}` : activeSimTrade.realisedPnlUsd < 0 ? `-$${Math.abs(activeSimTrade.realisedPnlUsd)}` : `$0.00`} ({activeSimTrade.realisedR > 0 ? `+${activeSimTrade.realisedR}R` : activeSimTrade.realisedR < 0 ? `${activeSimTrade.realisedR}R` : `0R`})</strong>
+                    <span className="text-[11px] text-[#94A3B8]">
+                      Entry: <strong className="text-[#E2E8F0]">${activeSimTrade.entryPrice.toLocaleString()}</strong> · Exit: <strong className="text-[#E2E8F0]">${activeSimTrade.exitPrice.toLocaleString()}</strong> · PnL: <strong className={activeSimTrade.realisedPnlUsd > 0 ? 'text-[#10B981]' : activeSimTrade.realisedPnlUsd < 0 ? 'text-[#F87171]' : 'text-[#94A3B8]'}>{activeSimTrade.realisedPnlUsd > 0 ? `+$${activeSimTrade.realisedPnlUsd}` : activeSimTrade.realisedPnlUsd < 0 ? `-$${Math.abs(activeSimTrade.realisedPnlUsd)}` : `$0.00`} ({activeSimTrade.realisedR > 0 ? `+${activeSimTrade.realisedR}R` : activeSimTrade.realisedR < 0 ? `${activeSimTrade.realisedR}R` : `0R`})</strong>
                     </span>
                   </div>
 
@@ -3180,7 +3280,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                     className="btn-delta-sm btn-toggle-active"
                     title="Transmit simulated entry, cushion stop, and ladder targets to Main Chart HUD"
                   >
-                    <Target className="w-3.5 h-3.5 text-cyan-400" />
+                    <Target className="w-3.5 h-3.5 text-[#38BDF8]" />
                     <span>Visualize on Main Chart</span>
                   </button>
                 </div>
@@ -3189,21 +3289,21 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                 <div className="h-[280px] w-full pt-1">
                   <ResponsiveContainer width="100%" height={276} minWidth={1} minHeight={1} initialDimension={{ width: 640, height: 276 }}>
                     <LineChart data={activeSimTrade.priceTrajectory} margin={{ top: 15, right: 25, left: 15, bottom: 5 }}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" opacity={0.6} />
-                      <XAxis dataKey="label" stroke="#64748b" fontSize={10} tickLine={false} />
+                      <CartesianGrid strokeDasharray="3 3" stroke="#23324B" opacity={0.6} />
+                      <XAxis dataKey="label" stroke="#64748B" fontSize={10} tickLine={false} />
                       <YAxis
-                        stroke="#64748b"
+                        stroke="#64748B"
                         fontSize={10}
                         domain={['auto', 'auto']}
                         tickFormatter={(v) => `$${Number(v).toLocaleString()}`}
                       />
                       <Tooltip
                         contentStyle={{
-                          backgroundColor: '#090d16',
-                          borderColor: '#334155',
-                          borderRadius: '8px',
+                          backgroundColor: '#0E1626',
+                          borderColor: '#23324B',
+                          borderRadius: '6px',
                           fontSize: '11px',
-                          color: '#f8fafc',
+                          color: '#E2E8F0',
                         }}
                         formatter={(val: any, name: any, item: any) => [
                           `$${Number(val).toLocaleString()}${item.payload.event ? ` · ${item.payload.event}` : ''}`,
@@ -3213,53 +3313,53 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                       {/* Key Price Levels */}
                       <ReferenceLine
                         y={activeSimTrade.entryPrice}
-                        stroke="#38bdf8"
+                        stroke="#38BDF8"
                         strokeDasharray="4 4"
-                        label={{ value: `Entry ($${activeSimTrade.entryPrice.toLocaleString()})`, fill: '#38bdf8', fontSize: 10, position: 'insideTopLeft' }}
+                        label={{ value: `Entry ($${activeSimTrade.entryPrice.toLocaleString()})`, fill: '#38BDF8', fontSize: 10, position: 'insideTopLeft' }}
                       />
                       <ReferenceLine
                         y={activeSimTrade.initialStop}
-                        stroke="#f43f5e"
+                        stroke="#F87171"
                         strokeDasharray="4 4"
-                        label={{ value: `Initial SL (-1.0R)`, fill: '#f43f5e', fontSize: 10, position: 'insideBottomLeft' }}
+                        label={{ value: `Initial SL (-1.0R)`, fill: '#F87171', fontSize: 10, position: 'insideBottomLeft' }}
                       />
                       {activeSimTrade.stage1Executed && (
                         <ReferenceLine
                           y={activeSimTrade.cushionStop}
-                          stroke="#fbbf24"
+                          stroke="#F59E0B"
                           strokeDasharray="3 3"
-                          label={{ value: `Half-Risk Cushion (-0.5R)`, fill: '#fbbf24', fontSize: 10, position: 'insideBottomRight' }}
+                          label={{ value: `Half-Risk Cushion (-0.5R)`, fill: '#F59E0B', fontSize: 10, position: 'insideBottomRight' }}
                         />
                       )}
                       {activeSimTrade.stage2Executed && (
                         <ReferenceLine
                           y={activeSimTrade.profitStop}
-                          stroke="#10b981"
+                          stroke="#10B981"
                           strokeDasharray="3 3"
-                          label={{ value: `Profit-Lock (+0.5R)`, fill: '#10b981', fontSize: 10, position: 'insideTopRight' }}
+                          label={{ value: `Profit-Lock (+0.5R)`, fill: '#10B981', fontSize: 10, position: 'insideTopRight' }}
                         />
                       )}
                       <Line
                         type="monotone"
                         dataKey="price"
-                        stroke={activeSimTrade.realisedPnlUsd > 0 ? '#10b981' : activeSimTrade.realisedPnlUsd < 0 ? '#f43f5e' : '#94a3b8'}
+                        stroke={activeSimTrade.realisedPnlUsd > 0 ? '#10B981' : activeSimTrade.realisedPnlUsd < 0 ? '#F87171' : '#94A3B8'}
                         strokeWidth={2.5}
-                        dot={{ r: 4, fill: '#06b6d4' }}
-                        activeDot={{ r: 6, fill: '#38bdf8' }}
+                        dot={{ r: 4, fill: '#38BDF8' }}
+                        activeDot={{ r: 6, fill: '#38BDF8' }}
                       />
                     </LineChart>
                   </ResponsiveContainer>
                 </div>
 
                 {/* Cushion Explanation Bar */}
-                <div className="p-2.5 rounded bg-slate-900 border border-slate-800 text-[11px] flex flex-wrap items-center justify-between gap-2 text-slate-300">
+                <div className="p-2.5 rounded bg-[#0E1626] border border-[#23324B] text-[11px] flex flex-wrap items-center justify-between gap-2 text-[#E2E8F0]">
                   <div className="flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <ShieldCheck className="w-4 h-4 text-[#10B981] shrink-0" />
                     <span>
-                      <strong className="text-white">Hybrid Dynamic Ladder Diagnostic:</strong> {activeSimTrade.exitReason}
+                      <strong className="text-[#E2E8F0]">Hybrid Dynamic Ladder Diagnostic:</strong> {activeSimTrade.exitReason}
                     </span>
                   </div>
-                  <span className="text-[10px] text-slate-400">
+                  <span className="text-[10px] text-[#94A3B8]">
                     Harvest: 30% @ +1.5R · 30% @ +2.5R · 40% ATR(14) Trail
                   </span>
                 </div>
@@ -3267,21 +3367,111 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             )}
 
             {/* Simulated Trades Table */}
-            <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-                <span className="text-xs font-bold text-white uppercase tracking-wider">
+            <div className="p-3.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-2">
+              <div className="flex items-center justify-between pb-2 border-b border-[#23324B]">
+                <span className="text-xs font-bold text-[#E2E8F0] uppercase tracking-wider">
                   Simulated Strategy Trade Log ({backtestEngineData.simulatedTrades.length} Trades)
                 </span>
-                <span className="text-[10px] text-slate-400">
+                <span className="text-[10px] text-[#94A3B8]">
                   Click any trade row to simulate price trajectory &amp; send coordinates to chart
                 </span>
               </div>
 
-              <div className="overflow-x-auto max-h-[300px]">
+              {/* Mobile Stacked Cards (< 768px) */}
+              <div className="md:hidden grid grid-cols-1 gap-2.5 max-h-[420px] overflow-y-auto">
+                {backtestEngineData.simulatedTrades.map((t) => {
+                  const isSelected = selectedSimTradeId === t.id;
+                  const isWin = t.realisedPnlUsd > 0;
+                  const isLoss = t.realisedPnlUsd < 0;
+                  const stratLabel = (t as any).executedStrategyLabel || '$50 Target · 15m MTF';
+                  const stratBadgeStyle = stratLabel.includes('$50')
+                    ? 'bg-[#0E1626] text-[#10B981] border-[#23324B]'
+                    : stratLabel.includes('$25')
+                    ? 'bg-[#1B283E] text-[#38BDF8] border-[#38BDF8]/40'
+                    : stratLabel.includes('$15')
+                    ? 'bg-[#0E1626] text-[#F59E0B] border-[#23324B]'
+                    : 'bg-[#141E30] text-[#E2E8F0] border-[#23324B]';
+
+                  return (
+                    <div
+                      key={`mob-sim-${t.id}`}
+                      onClick={() => setSelectedSimTradeId(t.id)}
+                      className={`rounded-lg border p-3 space-y-2 text-xs font-mono-numbers cursor-pointer ${
+                        isSelected
+                          ? 'bg-[#141E30] border-[#38BDF8]/60'
+                          : 'bg-[#0E1626] border-[#23324B]'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="font-bold text-[#E2E8F0]">{t.id}</span>
+                          <span className={`badge-delta ${t.side === 'LONG' ? 'badge-delta-live' : 'badge-delta-danger'}`}>
+                            {t.side === 'LONG' ? '▲ LONG' : '▼ SHORT'}
+                          </span>
+                        </div>
+                        <span className={`font-bold shrink-0 ${isWin ? 'text-[#10B981]' : isLoss ? 'text-[#F87171]' : 'text-[#94A3B8]'}`}>
+                          {isWin ? `+$${t.realisedPnlUsd}` : isLoss ? `-$${Math.abs(t.realisedPnlUsd)}` : `$${Math.abs(t.realisedPnlUsd)}`} ({t.realisedR > 0 ? `+${t.realisedR}R` : t.realisedR < 0 ? `${t.realisedR}R` : `0R`})
+                        </span>
+                      </div>
+
+                      <div>
+                        <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold border ${stratBadgeStyle}`}>
+                          {stratLabel}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 pt-2 border-t border-[#23324B] text-[11px]">
+                        <div>
+                          <span className="text-[10px] text-[#94A3B8] block font-sans">Entry → Exit</span>
+                          <span className="text-[#E2E8F0] font-semibold">
+                            ${t.entryPrice.toLocaleString()} → ${t.exitPrice.toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-[10px] text-[#94A3B8] block font-sans">Initial SL / Stage 1</span>
+                          <span>
+                            <span className="text-[#F87171]">${t.initialStop.toLocaleString()}</span>
+                            <span className="text-[#64748B] mx-1">/</span>
+                            <span className="text-[#38BDF8]">${t.stage1Price.toLocaleString()}</span>
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 pt-2 border-t border-[#23324B]">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedSimTradeId(t.id);
+                          }}
+                          className="btn-delta-sm btn-secondary min-h-[44px] w-full justify-center"
+                        >
+                          Focus
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedSimTradeId(t.id);
+                            handleVisualizeOnChart(t);
+                          }}
+                          className="btn-delta-sm btn-toggle-active min-h-[44px] w-full justify-center"
+                        >
+                          <span>Main Chart</span>
+                          <span>↗</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Multi-Column Table (>= 768px) */}
+              <div className="hidden md:block overflow-x-auto max-h-[300px]">
                 <table className="w-full text-left text-xs font-mono-numbers">
                   <thead>
-                    <tr className="border-b border-slate-800/80 text-slate-400 text-[10px] uppercase">
-                      <th className="py-2 px-2.5">Trade ID</th>
+                    <tr className="border-b border-[#23324B] text-[#94A3B8] text-[10px] uppercase">
+                      <th className="sticky left-0 z-10 bg-[#0E1626] py-2 px-2.5 border-r border-[#23324B] sm:border-r-0 whitespace-nowrap">Trade ID</th>
                       <th className="py-2 px-2.5">Strategy</th>
                       <th className="py-2 px-2.5">Side</th>
                       <th className="py-2 px-2.5">Entry</th>
@@ -3293,30 +3483,30 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                       <th className="py-2 px-2.5">Action</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-800/40">
+                  <tbody className="divide-y divide-[#23324B]">
                     {backtestEngineData.simulatedTrades.map((t) => {
                       const isSelected = selectedSimTradeId === t.id;
                       const isWin = t.realisedPnlUsd > 0;
                       const isLoss = t.realisedPnlUsd < 0;
                       const stratLabel = (t as any).executedStrategyLabel || '$50 Target · 15m MTF';
                       const stratBadgeStyle = stratLabel.includes('$50')
-                        ? 'bg-cyan-950/80 text-cyan-300 border-cyan-500/50'
+                        ? 'bg-[#0E1626] text-[#10B981] border-[#23324B]'
                         : stratLabel.includes('$25')
-                        ? 'bg-violet-950/80 text-violet-300 border-violet-500/50'
+                        ? 'bg-[#1B283E] text-[#38BDF8] border-[#38BDF8]/40'
                         : stratLabel.includes('$15')
-                        ? 'bg-amber-950/80 text-amber-300 border-amber-500/50'
-                        : 'bg-slate-800 text-slate-300 border-slate-700';
+                        ? 'bg-[#0E1626] text-[#F59E0B] border-[#23324B]'
+                        : 'bg-[#141E30] text-[#E2E8F0] border-[#23324B]';
 
                       return (
                         <tr
                           key={t.id}
                           onClick={() => setSelectedSimTradeId(t.id)}
-                          className={`transition cursor-pointer ${
-                            isSelected ? 'bg-cyan-950/40 border-l-2 border-cyan-400' : 'hover:bg-slate-900/60'
+                          className={`cursor-pointer ${
+                            isSelected ? 'bg-[#1B283E]' : ''
                           }`}
                         >
-                          <td className="py-2 px-2.5 font-bold text-white flex items-center gap-1.5">
-                            {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-cyan-400" />}
+                          <td className="sticky left-0 z-10 bg-[#0E1626] py-2 px-2.5 font-bold text-[#E2E8F0] flex items-center gap-1.5 border-r border-[#23324B] sm:border-r-0 whitespace-nowrap">
+                            {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-[#38BDF8]" />}
                             <span>{t.id}</span>
                           </td>
                           <td className="py-2 px-2.5 whitespace-nowrap">
@@ -3333,13 +3523,13 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                               {t.side === 'LONG' ? '▲ LONG' : '▼ SHORT'}
                             </span>
                           </td>
-                          <td className="py-2 px-2.5 text-slate-300">${t.entryPrice.toLocaleString()}</td>
-                          <td className="py-2 px-2.5 text-rose-300">${t.initialStop.toLocaleString()}</td>
-                          <td className="py-2 px-2.5 text-cyan-300">${t.stage1Price.toLocaleString()}</td>
-                          <td className="py-2 px-2.5 text-amber-300">${t.cushionStop.toLocaleString()}</td>
-                          <td className="py-2 px-2.5 text-white font-bold">${t.exitPrice.toLocaleString()}</td>
+                          <td className="py-2 px-2.5 text-[#E2E8F0]">${t.entryPrice.toLocaleString()}</td>
+                          <td className="py-2 px-2.5 text-[#F87171]">${t.initialStop.toLocaleString()}</td>
+                          <td className="py-2 px-2.5 text-[#38BDF8]">${t.stage1Price.toLocaleString()}</td>
+                          <td className="py-2 px-2.5 text-[#F59E0B]">${t.cushionStop.toLocaleString()}</td>
+                          <td className="py-2 px-2.5 text-[#E2E8F0] font-bold">${t.exitPrice.toLocaleString()}</td>
                           <td className={`py-2 px-2.5 text-right font-bold ${
-                            isWin ? 'text-emerald-400' : isLoss ? 'text-rose-400' : 'text-slate-300'
+                            isWin ? 'text-[#10B981]' : isLoss ? 'text-[#F87171]' : 'text-[#94A3B8]'
                           }`}>
                             {isWin ? `+$${t.realisedPnlUsd}` : isLoss ? `-$${Math.abs(t.realisedPnlUsd)}` : `$${Math.abs(t.realisedPnlUsd)}`} ({t.realisedR > 0 ? `+${t.realisedR}R` : t.realisedR < 0 ? `${t.realisedR}R` : `0R`})
                           </td>
@@ -3388,24 +3578,32 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           />
         )}
 
-        {/* ─── TAB 8: LIVE ACCOUNT SYNC & DIAGNOSTICS ─── */}
+        {/* ─── TAB 8: PROFIT LADDER REACH & RUNNER GIVEBACK ─── */}
+        {activeMetricTab === 'LADDER_INSIGHTS' && (
+          <ProfitLadderInsightsPanel
+            history={filteredHistory}
+            currencyPrefix={currencyPrefix}
+            exchangeRate={displayScaleRate}
+            tradingMode={tradingMode}
+          />
+        )}
+
+        {/* ─── TAB 9: LIVE ACCOUNT SYNC & DIAGNOSTICS ─── */}
         {activeMetricTab === 'LIVE_SYNC' && (
           <LiveAccountSyncDiagnosticsPanel />
         )}
       </div>
 
-      {/* ═══════════════════════════════════════════════════════════════════════════
-          2B. STRATEGY ATTRIBUTION & PNL COMPARISON
-          ═══════════════════════════════════════════════════════════════════════════ */}
-      <div className="panel-delta p-3 sm:p-4 space-y-3" data-testid="strategy-attribution-pnl-comparison">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+      {/* 2B. STRATEGY ATTRIBUTION & PNL COMPARISON (Full Width) */}
+      <div className="panel-delta p-5 space-y-4" data-testid="strategy-attribution-pnl-comparison">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#23324B]">
           <div className="flex items-center gap-2">
-            <Layers className="w-4 h-4 text-cyan-400" />
+            <Layers className="w-4 h-4 text-[#38BDF8]" />
             <h2 className="panel-delta-title">
               Strategy Attribution &amp; PnL Comparison ($50 MTF vs $25 Camarilla vs $15 EMA)
             </h2>
           </div>
-          <span className="text-[11px] text-slate-400 font-mono-numbers">
+          <span className="text-[11px] text-[#94A3B8] font-mono-numbers">
             100% Attributed to Active Strategy Tiers · Click any card to filter Execution Log
           </span>
         </div>
@@ -3415,31 +3613,31 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             const isSelected = strategyFilter === card.code;
             const pnlColorClass =
               card.netPnlUsd > 0
-                ? 'text-emerald-400'
+                ? 'text-[#10B981]'
                 : card.netPnlUsd < 0
-                ? 'text-rose-400'
-                : 'text-slate-300';
+                ? 'text-[#F87171]'
+                : 'text-[#94A3B8]';
             const expColorClass =
               card.avgExpectancyUsd > 0
-                ? 'text-emerald-400'
+                ? 'text-[#10B981]'
                 : card.avgExpectancyUsd < 0
-                ? 'text-rose-400'
-                : 'text-slate-300';
+                ? 'text-[#F87171]'
+                : 'text-[#94A3B8]';
 
             return (
               <div
                 key={card.code}
                 onClick={() => setStrategyFilter((prev) => (prev === card.code ? 'ALL' : card.code))}
-                className={`p-3.5 rounded-xl bg-slate-950/90 border transition cursor-pointer flex flex-col justify-between space-y-2.5 ${
+                className={`p-3.5 rounded-md bg-[#060B14] border transition cursor-pointer flex flex-col justify-between space-y-2.5 ${
                   card.accentBorder
-                } ${isSelected ? 'ring-2 ring-cyan-400/70 bg-slate-900/90' : ''}`}
+                } ${isSelected ? 'ring-2 ring-[#38BDF8]/60 bg-[#1B283E]' : ''}`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <div className="text-xs font-extrabold text-white tracking-wide">
+                    <div className="text-xs font-extrabold text-[#E2E8F0] tracking-wide">
                       {card.title}
                     </div>
-                    <div className="text-[10px] text-slate-400 mt-0.5">
+                    <div className="text-[10px] text-[#94A3B8] mt-0.5">
                       {card.subtitle}
                     </div>
                   </div>
@@ -3449,9 +3647,9 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                 </div>
 
                 {/* Net PnL Readout in INR & USD with strict zero-crossing coloring */}
-                <div className="p-2.5 rounded-lg bg-slate-900/80 border border-slate-800/80 flex items-baseline justify-between gap-2">
+                <div className="p-2.5 rounded-md bg-[#0E1626] border border-[#23324B] flex items-baseline justify-between gap-2">
                   <div>
-                    <span className="text-[9.5px] text-slate-400 uppercase font-bold block">
+                    <span className="text-[9.5px] text-[#94A3B8] uppercase font-bold block">
                       Net Realized PnL (INR / USD)
                     </span>
                     <div className={`text-lg font-extrabold mt-0.5 tabular-nums ${pnlColorClass}`}>
@@ -3469,21 +3667,21 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                 </div>
 
                 {/* Win Rate %, Trades Count, Avg Expectancy */}
-                <div className="grid grid-cols-3 gap-2 pt-1 text-[10.5px]">
-                  <div className="p-2 rounded bg-slate-900/60 border border-slate-800/70">
-                    <span className="text-[9px] text-slate-400 uppercase block">Win Rate %</span>
-                    <span className="text-xs font-extrabold text-cyan-300 mt-0.5 block tabular-nums">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 text-[10.5px]">
+                  <div className="p-2 rounded bg-[#0E1626] border border-[#23324B]">
+                    <span className="text-[9px] text-[#94A3B8] uppercase block">Win Rate %</span>
+                    <span className="text-xs font-extrabold text-[#38BDF8] mt-0.5 block tabular-nums">
                       {card.winRate.toFixed(1)}%
                     </span>
                   </div>
-                  <div className="p-2 rounded bg-slate-900/60 border border-slate-800/70">
-                    <span className="text-[9px] text-slate-400 uppercase block">Trades Count</span>
-                    <span className="text-xs font-extrabold text-white mt-0.5 block tabular-nums">
-                      {card.tradesCount} <span className="text-[9px] text-slate-400 font-normal">({card.winCount}W/{card.lossCount}L)</span>
+                  <div className="p-2 rounded bg-[#0E1626] border border-[#23324B]">
+                    <span className="text-[9px] text-[#94A3B8] uppercase block">Trades Count</span>
+                    <span className="text-xs font-extrabold text-[#E2E8F0] mt-0.5 block tabular-nums">
+                      {card.tradesCount} <span className="text-[9px] text-[#94A3B8] font-normal">({card.winCount}W/{card.lossCount}L)</span>
                     </span>
                   </div>
-                  <div className="p-2 rounded bg-slate-900/60 border border-slate-800/70">
-                    <span className="text-[9px] text-slate-400 uppercase block">Avg Expectancy</span>
+                  <div className="p-2 rounded bg-[#0E1626] border border-[#23324B]">
+                    <span className="text-[9px] text-[#94A3B8] uppercase block">Avg Expectancy</span>
                     <span className={`text-xs font-extrabold mt-0.5 block tabular-nums ${expColorClass}`}>
                       {card.avgExpectancyInr > 0 ? '+₹' : card.avgExpectancyInr < 0 ? '-₹' : '₹'}
                       {Math.abs(card.avgExpectancyInr).toFixed(0)}{' '}
@@ -3501,19 +3699,19 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
       </div>
 
       {/* ═══════════════════════════════════════════════════════════════════════════
-          3. COMPACT RECENT CLOSED TRADES LOG & AUDIT STRIP
+          3. RECENT CLOSED TRADES LOG & AUDIT LEDGER (Full Width)
           ═══════════════════════════════════════════════════════════════════════════ */}
-      <div className="panel-delta p-3 sm:p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 mb-2.5 border-b border-slate-800">
+      <div className="panel-delta p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 mb-2.5 border-b border-[#23324B]">
           <div className="flex items-center gap-2">
-            <Clock className="w-4 h-4 text-cyan-400" />
+            <Clock className="w-4 h-4 text-[#38BDF8]" />
             <h2 className="panel-delta-title">
               Completed Trades &amp; Execution Log ({strategyFilteredHistory.length})
             </h2>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
             {historySyncStatus && (
-              <span className="text-[10.5px] font-mono px-2 py-0.5 rounded bg-cyan-950/80 border border-cyan-800 text-cyan-300">
+              <span className="text-[10.5px] font-mono px-2 py-0.5 rounded bg-[#141E30] border border-[#38BDF8]/40 text-[#38BDF8]">
                 {historySyncStatus}
               </span>
             )}
@@ -3522,21 +3720,21 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               onClick={handleManualRefreshHistory}
               disabled={isSyncingHistory}
               className="btn-delta btn-secondary text-[11px] py-1 px-2.5 flex items-center gap-1.5 transition-all"
-              title="Query Delta Exchange India /v2/fills ledger and reconcile local trade history"
+              title="Sync executed fills ledger and reconcile trade history"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isSyncingHistory ? 'animate-spin text-cyan-400' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncingHistory ? 'animate-spin text-[#38BDF8]' : ''}`} />
               <span>{isSyncingHistory ? 'Syncing...' : 'Refresh History'}</span>
             </button>
-            <span className="text-[11px] text-slate-400 font-mono-numbers">
+            <span className="text-[11px] text-[#94A3B8] font-mono-numbers">
               INR/USD Exchange: ₹{effectiveRate}/$
             </span>
           </div>
         </div>
 
         {/* Strategy Filter Bar above Completed Trades & Execution Log */}
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-3 p-1.5 rounded-lg bg-slate-950/90 border border-slate-800/80 text-xs font-mono-numbers">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3 p-1.5 rounded-md bg-[#060B14] border border-[#23324B] text-xs font-mono-numbers">
           <div className="flex flex-wrap items-center gap-1">
-            <span className="text-[10px] text-slate-400 uppercase font-bold px-2">Strategy Filter:</span>
+            <span className="text-[10px] text-[#94A3B8] uppercase font-bold px-2">Strategy Filter:</span>
             {(
               [
                 { id: 'ALL', label: `All Strategies (${sortedHistory.length})` },
@@ -3552,39 +3750,193 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => setStrategyFilter(tab.id)}
-                className={`px-2.5 py-1 rounded text-[11px] font-bold transition cursor-pointer ${
+                className={`min-h-[44px] sm:min-h-0 px-2.5 py-1 rounded text-[11px] transition cursor-pointer ${
                   strategyFilter === tab.id
-                    ? 'bg-cyan-600 text-white border border-cyan-400 shadow-[0_0_8px_rgba(6,182,212,0.3)]'
-                    : 'bg-slate-900 text-slate-400 border border-slate-800 hover:text-white'
+                    ? 'bg-[#38BDF8] text-[#082F49] font-semibold border border-[#38BDF8]'
+                    : 'bg-[#141E30] text-[#94A3B8] font-bold border border-[#23324B] hover:text-[#E2E8F0]'
                 }`}
               >
                 {tab.label}
               </button>
             ))}
           </div>
-          <span className="text-[10px] text-slate-500 px-2">
+          <span className="text-[10px] text-[#64748B] px-2">
             Showing {Math.min(20, strategyFilteredHistory.length)} of {strategyFilteredHistory.length} matching trades
           </span>
         </div>
 
         {strategyFilteredHistory.length === 0 ? (
-          <div className="py-8 text-center text-slate-500 text-xs font-mono-numbers">
+          <div className="py-8 text-center text-[#64748B] text-xs font-mono-numbers">
             No closed trades logged for the selected strategy filter yet. Execute trades from the Dashboard or Sniper Engine to populate live performance analytics.
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs font-mono-numbers">
-              <thead>
-                <tr className="border-b border-slate-800/80 text-slate-400 text-[10px] uppercase select-none">
+          <>
+            {/* Mobile Stacked Closed Trade Cards (< 768px) */}
+            <div className="md:hidden grid grid-cols-1 gap-2.5">
+              {strategyFilteredHistory.slice(0, 20).map((trade) => {
+                const isMultiLegGroup = Boolean(
+                  trade.isStrategyGroupSummary && trade.childLegs && trade.childLegs.length > 0
+                );
+                const isExpanded = isMultiLegGroup && Boolean(expandedStrategyGroups[trade.id]);
+                const tradeNetUsd = isMultiLegGroup
+                  ? Number(trade.netStrategyPnlUsd ?? trade.realisedPnl ?? 0)
+                  : Number(trade.realisedPnl || 0);
+                const pnlInr = isMultiLegGroup
+                  ? Number(trade.netStrategyPnlInr ?? +(tradeNetUsd * OPTIONS_USD_TO_INR_RATE).toFixed(2))
+                  : +(tradeNetUsd * effectiveRate).toFixed(2);
+                const stratMeta = classifyTradeStrategyMode(trade);
+                const statusBadge = resolveTradeOutcomeStatusBadge(trade);
+
+                return (
+                  <div
+                    key={`mob-hist-${trade.id}`}
+                    onClick={isMultiLegGroup ? () => toggleStrategyGroup(trade.id) : undefined}
+                    className={`rounded-lg border p-3 space-y-2 text-xs font-mono-numbers ${
+                      isMultiLegGroup
+                        ? 'bg-[#141E30] border-[#38BDF8]/40 cursor-pointer'
+                        : 'bg-[#0E1626] border-[#23324B]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {isMultiLegGroup && (
+                            <span className="text-[#38BDF8] shrink-0">
+                              {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                            </span>
+                          )}
+                          <span className="font-bold text-[#F8FAFC] break-words">
+                            {isMultiLegGroup
+                              ? `${trade.strategyDisplayLabel || trade.strategyGroupName} (${trade.underlyingSymbol || 'OPT'})`
+                              : trade.symbol}
+                          </span>
+                          {isMultiLegGroup ? (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-[#060B14] text-[#38BDF8] border border-[#38BDF8]/40">
+                              {trade.strategyLegCount || trade.childLegs?.length} LEGS
+                            </span>
+                          ) : (
+                            <span className={`badge-delta ${trade.side === 'LONG' ? 'badge-delta-live' : 'badge-delta-danger'}`}>
+                              {trade.side === 'LONG' ? '▲ LONG' : '▼ SHORT'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-[#94A3B8] tabular-nums">
+                          {formatIstDateTime(trade.closedAt || trade.openedAt)}
+                        </div>
+                      </div>
+
+                      <div className={`text-right font-bold shrink-0 ${getValueSentimentClass(tradeNetUsd)}`}>
+                        {isMultiLegGroup ? (
+                          <div className="leading-tight">
+                            <div>
+                              {tradeNetUsd > 0 ? '+$' : tradeNetUsd < 0 ? '-$' : '$'}
+                              {Math.abs(tradeNetUsd).toFixed(2)}
+                            </div>
+                            <div className="text-[10px] opacity-85 font-semibold">
+                              {pnlInr > 0 ? '+₹' : pnlInr < 0 ? '-₹' : '₹'}
+                              {Math.abs(pnlInr).toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                            </div>
+                          </div>
+                        ) : (
+                          <div>
+                            {tradeNetUsd > 0 ? '+ ▲ ' : tradeNetUsd < 0 ? '- ▼ ' : ''}
+                            {isCurrencyInr ? '₹' : '$'}
+                            {Math.abs(isCurrencyInr ? pnlInr : tradeNetUsd).toFixed(2)}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${stratMeta.badgeClass}`}>
+                        {stratMeta.badgeLabel}
+                      </span>
+                      <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${statusBadge.badgeClass}`}>
+                        <span className={`w-1.5 h-1.5 rounded-full ${statusBadge.dotClass}`} />
+                        <span>{statusBadge.label}</span>
+                      </span>
+                      {statusBadge.secondaryLabel && (
+                        <span className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[9.5px] font-semibold ${statusBadge.secondaryBadgeClass}`}>
+                          {statusBadge.secondaryLabel}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 pt-2 border-t border-[#23324B] text-[11px]">
+                      <div>
+                        <span className="text-[10px] text-[#94A3B8] block font-sans">
+                          {isMultiLegGroup ? 'Expiry / Size' : 'Entry → Exit'}
+                        </span>
+                        <span className="text-[#E2E8F0]">
+                          {isMultiLegGroup
+                            ? `${trade.expiryDdMmYy || 'Expiry'} · ${trade.size} cts`
+                            : `$${trade.entryPrice.toLocaleString()} → $${trade.exitPrice.toLocaleString()}`}
+                        </span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-[10px] text-[#94A3B8] block font-sans">
+                          {isMultiLegGroup ? 'Total Fees' : 'Size'}
+                        </span>
+                        <span className="text-[#E2E8F0]">
+                          {isMultiLegGroup
+                            ? `$${Number(trade.totalGroupFeesWithGstUsd ?? trade.commission ?? 0).toFixed(2)}`
+                            : trade.size}
+                        </span>
+                      </div>
+                    </div>
+
+                    {trade.reason && (
+                      <div className="text-[11px] text-[#94A3B8] font-sans break-words pt-1.5 border-t border-[#23324B]/70">
+                        {trade.reason}
+                      </div>
+                    )}
+
+                    {isMultiLegGroup && isExpanded && trade.childLegs && (
+                      <div className="space-y-1.5 pt-2 border-t border-[#23324B]">
+                        {trade.childLegs.map((leg, lIdx) => {
+                          const legPnlUsd = Number(leg.realisedPnl || 0);
+                          const legPnlInr = +(legPnlUsd * OPTIONS_USD_TO_INR_RATE).toFixed(2);
+                          return (
+                            <div
+                              key={`mob-pa-leg-${trade.id}-${leg.id || lIdx}`}
+                              className="rounded-md bg-[#060B14] border border-[#23324B] p-2 flex items-center justify-between gap-2 text-[10.5px]"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-semibold text-[#E2E8F0] truncate">└ {leg.symbol}</div>
+                                <div className="text-[#94A3B8]">
+                                  {leg.side} · {leg.size} cts · ${Number(leg.entryPrice || 0).toLocaleString()} → ${Number(leg.exitPrice || 0).toLocaleString()}
+                                </div>
+                              </div>
+                              <div className={`text-right font-semibold shrink-0 ${getValueSentimentClass(legPnlUsd)}`}>
+                                <div>{legPnlUsd >= 0 ? '+$' : '-$'}{Math.abs(legPnlUsd).toFixed(2)}</div>
+                                <div className="text-[9.5px] opacity-75">
+                                  {legPnlInr >= 0 ? '+₹' : '-₹'}{Math.abs(legPnlInr).toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Desktop Multi-Column Table (>= 768px) */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left text-xs font-mono-numbers">
+                <thead>
+                  <tr className="border-b border-[#23324B] text-[#94A3B8] text-[10px] uppercase select-none">
                   <th
                     onClick={() => toggleSort('closedAt')}
-                    className="py-2 px-2.5 cursor-pointer hover:text-cyan-300 transition-colors"
+                    className="sticky left-0 z-10 bg-[#0E1626] py-2 px-2.5 cursor-pointer hover:text-[#38BDF8] transition-colors border-r border-[#23324B] sm:border-r-0 whitespace-nowrap"
                     title="Sort by Trade Close Date/Time"
                   >
                     <span className="flex items-center gap-1">
                       Time
                       {historySortField === 'closedAt' && (
-                        <span className="text-cyan-400 text-[11px]">
+                        <span className="text-[#38BDF8] text-[11px]">
                           {historySortDir === 'asc' ? '▲' : '▼'}
                         </span>
                       )}
@@ -3592,13 +3944,13 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                   </th>
                   <th
                     onClick={() => toggleSort('symbol')}
-                    className="py-2 px-2.5 cursor-pointer hover:text-cyan-300 transition-colors"
+                    className="py-2 px-2.5 cursor-pointer hover:text-[#38BDF8] transition-colors"
                     title="Sort alphabetically by Contract Symbol"
                   >
                     <span className="flex items-center gap-1">
                       Symbol
                       {historySortField === 'symbol' && (
-                        <span className="text-cyan-400 text-[11px]">
+                        <span className="text-[#38BDF8] text-[11px]">
                           {historySortDir === 'asc' ? '▲' : '▼'}
                         </span>
                       )}
@@ -3611,13 +3963,13 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                   <th className="py-2 px-2.5">Exit</th>
                   <th
                     onClick={() => toggleSort('realisedPnl')}
-                    className="py-2 px-2.5 text-right cursor-pointer hover:text-cyan-300 transition-colors"
+                    className="py-2 px-2.5 text-right cursor-pointer hover:text-[#38BDF8] transition-colors"
                     title="Sort by Realised PnL"
                   >
                     <span className="flex items-center justify-end gap-1">
                       Realised PnL
                       {historySortField === 'realisedPnl' && (
-                        <span className="text-cyan-400 text-[11px]">
+                        <span className="text-[#38BDF8] text-[11px]">
                           {historySortDir === 'asc' ? '▲' : '▼'}
                         </span>
                       )}
@@ -3627,9 +3979,18 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                   <th className="py-2 px-2.5">Exit Reason / Strategy</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/40">
+              <tbody className="divide-y divide-[#23324B]">
                 {strategyFilteredHistory.slice(0, 20).map((trade) => {
-                  const pnlInr = +(trade.realisedPnl * effectiveRate).toFixed(2);
+                  const isMultiLegGroup = Boolean(
+                    trade.isStrategyGroupSummary && trade.childLegs && trade.childLegs.length > 0
+                  );
+                  const isExpanded = isMultiLegGroup && Boolean(expandedStrategyGroups[trade.id]);
+                  const tradeNetUsd = isMultiLegGroup
+                    ? Number(trade.netStrategyPnlUsd ?? trade.realisedPnl ?? 0)
+                    : Number(trade.realisedPnl || 0);
+                  const pnlInr = isMultiLegGroup
+                    ? Number(trade.netStrategyPnlInr ?? +(tradeNetUsd * OPTIONS_USD_TO_INR_RATE).toFixed(2))
+                    : +(tradeNetUsd * effectiveRate).toFixed(2);
                   const stratMeta = classifyTradeStrategyMode(trade);
                   const stratBadgeStyle = stratMeta.badgeClass;
                   const statusBadge = resolveTradeOutcomeStatusBadge(trade);
@@ -3637,13 +3998,21 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                   // Fee, GST, Slippage & Strategy Tag calculation for interactive tooltip
                   const contractVal = trade.symbol.includes('BTC') ? 0.001 : trade.symbol.includes('ETH') ? 0.01 : 1;
                   const notional = Math.abs(trade.size || 0) * (trade.exitPrice || trade.entryPrice || 0) * contractVal;
-                  const estTakerFeeUsd = +(notional * 0.0005).toFixed(3);
-                  const estGstUsd = +(estTakerFeeUsd * 0.18).toFixed(3);
-                  const estTotalFeeUsd = +(estTakerFeeUsd + estGstUsd).toFixed(3);
+                  const estTakerFeeUsd = isMultiLegGroup
+                    ? Number(trade.totalGroupFeesUsd || 0)
+                    : +(notional * 0.0005).toFixed(3);
+                  const estGstUsd = isMultiLegGroup
+                    ? +(Number(trade.totalGroupFeesWithGstUsd || 0) - Number(trade.totalGroupFeesUsd || 0)).toFixed(3)
+                    : +(estTakerFeeUsd * 0.18).toFixed(3);
+                  const estTotalFeeUsd = isMultiLegGroup
+                    ? Number(trade.totalGroupFeesWithGstUsd || trade.commission || 0)
+                    : +(estTakerFeeUsd + estGstUsd).toFixed(3);
                   const estSlippageUsd = +(notional * 0.0002).toFixed(3);
 
                   const reasonLow = String(trade.reason || '').toLowerCase();
-                  const strategyTag = reasonLow.includes('sniper')
+                  const strategyTag = isMultiLegGroup
+                    ? `${trade.strategyDisplayLabel || trade.strategyGroupName} · 1 Strategy Trade`
+                    : reasonLow.includes('sniper')
                     ? 'Sniper Momentum'
                     : reasonLow.includes('option') || trade.symbol.startsWith('C-') || trade.symbol.startsWith('P-')
                     ? 'Options CPR Strategy'
@@ -3658,122 +4027,235 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                     : stratMeta.name;
 
                   return (
-                    <tr
-                      key={trade.id}
-                      className="group relative hover:bg-slate-900/60 transition cursor-pointer"
-                    >
-                      <td className="py-2 px-2.5 text-slate-400 whitespace-nowrap tabular-nums">
-                        {formatIstDateTime(trade.closedAt || trade.openedAt)}
-                      </td>
-                      <td className="py-2 px-2.5 font-bold text-white relative">
-                        <span className="flex items-center gap-1.5">
-                          {trade.symbol}
-                          <Info className="w-3 h-3 text-slate-500 group-hover:text-cyan-400 opacity-60 group-hover:opacity-100 transition-opacity" />
-                        </span>
-
-                        {/* Interactive Tooltip on Hover */}
-                        <div className="absolute left-6 top-8 z-50 hidden group-hover:block w-72 p-3 bg-slate-950/95 border border-cyan-800/80 rounded-lg shadow-2xl backdrop-blur-md pointer-events-none text-left">
-                          <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-slate-800">
-                            <span className="font-bold text-cyan-300 text-[11px]">{trade.symbol} Execution Breakdown</span>
-                            <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-cyan-900/40 text-cyan-200 border border-cyan-700/50">
-                              {stratMeta.badgeLabel}
+                    <React.Fragment key={trade.id}>
+                      <tr
+                        onClick={isMultiLegGroup ? () => toggleStrategyGroup(trade.id) : undefined}
+                        className={`relative ${
+                          isMultiLegGroup ? 'bg-[#141E30] cursor-pointer' : ''
+                        }`}
+                        title={isMultiLegGroup ? 'Click to expand individual multi-leg option fills' : undefined}
+                      >
+                        <td className="sticky left-0 z-10 bg-[#0E1626] py-2 px-2.5 text-[#94A3B8] whitespace-nowrap tabular-nums border-r border-[#23324B] sm:border-r-0">
+                          {formatIstDateTime(trade.closedAt || trade.openedAt)}
+                        </td>
+                        <td className="py-2 px-2.5 font-bold text-[#E2E8F0] relative">
+                          <span className="flex items-center gap-1.5">
+                            {isMultiLegGroup && (
+                              <span className="text-[#38BDF8] shrink-0">
+                                {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                              </span>
+                            )}
+                            <span>
+                              {isMultiLegGroup
+                                ? `${trade.strategyDisplayLabel || trade.strategyGroupName} (${trade.underlyingSymbol || 'OPT'})`
+                                : trade.symbol}
                             </span>
-                          </div>
-                          <div className="space-y-1 text-[10.5px] text-slate-300">
-                            <div className="flex justify-between">
-                              <span className="text-slate-400">Position Notional:</span>
-                              <span className="font-mono text-white">${notional.toFixed(2)}</span>
-                            </div>
-                            <div className="flex justify-between">
-                              <span className="text-slate-400">Exchange Fee (0.05%):</span>
-                              <span className="font-mono text-slate-200">${estTakerFeeUsd} (₹{(estTakerFeeUsd * effectiveRate).toFixed(2)})</span>
-                            </div>
-                            <div className="flex justify-between">
-                              <span className="text-slate-400">GST on Brokerage (18%):</span>
-                              <span className="font-mono text-amber-300">${estGstUsd} (₹{(estGstUsd * effectiveRate).toFixed(2)})</span>
-                            </div>
-                            <div className="flex justify-between pt-1 border-t border-slate-800/80 font-bold">
-                              <span className="text-slate-300">Total Exchange Friction:</span>
-                              <span className="font-mono text-rose-300">${estTotalFeeUsd} (₹{(estTotalFeeUsd * effectiveRate).toFixed(2)})</span>
-                            </div>
-                            <div className="flex justify-between pt-1">
-                              <span className="text-slate-400">Estimated Slippage:</span>
-                              <span className="font-mono text-cyan-300">~0.02% (~${estSlippageUsd})</span>
-                            </div>
-                            <div className="flex justify-between text-[10px] text-slate-400 pt-1 border-t border-slate-800/60">
-                              <span>Close Reason:</span>
-                              <span className="text-slate-300 truncate max-w-[150px]">{trade.reason || 'Completed'}</span>
-                            </div>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="py-2 px-2.5 whitespace-nowrap">
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${stratBadgeStyle}`}>
-                          {stratMeta.badgeLabel}
-                        </span>
-                      </td>
-                      <td className="py-2 px-2.5">
-                        <span className={`badge-delta ${
-                          trade.side === 'LONG'
-                            ? 'badge-delta-live'
-                            : 'badge-delta-danger'
-                        }`}>
-                          {trade.side === 'LONG' ? '▲ LONG' : '▼ SHORT'}
-                        </span>
-                      </td>
-                      <td className="py-2 px-2.5 text-slate-300">{trade.size}</td>
-                      <td className="py-2 px-2.5 text-slate-400">${trade.entryPrice.toLocaleString()}</td>
-                      <td className="py-2 px-2.5 text-slate-300">${trade.exitPrice.toLocaleString()}</td>
-                      <td className={`py-2 px-2.5 text-right font-bold ${getValueSentimentClass(trade.realisedPnl)}`}>
-                        {trade.realisedPnl > 0 ? '+ ▲ ' : trade.realisedPnl < 0 ? '- ▼ ' : ''}
-                        {isCurrencyInr ? '₹' : '$'}
-                        {Math.abs(isCurrencyInr ? pnlInr : trade.realisedPnl).toFixed(2)}
-                      </td>
-                      <td className="py-2 px-2.5 whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
-                          <span
-                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${statusBadge.badgeClass}`}
-                          >
-                            <span className={`w-1.5 h-1.5 rounded-full ${statusBadge.dotClass}`} />
-                            <span>{statusBadge.label}</span>
+                            <Info className="w-3 h-3 text-[#64748B] opacity-75" />
                           </span>
-                          {statusBadge.secondaryLabel && (
-                            <span
-                              className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[9.5px] font-semibold ${statusBadge.secondaryBadgeClass}`}
-                            >
-                              {statusBadge.secondaryLabel}
+
+                          {/* Interactive Tooltip on Hover */}
+                          <div className="hidden">
+                            <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-[#23324B]">
+                              <span className="font-bold text-[#38BDF8] text-[11px]">
+                                {isMultiLegGroup ? (trade.strategyDisplayLabel || trade.symbol) : trade.symbol} Execution Breakdown
+                              </span>
+                              <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-[#141E30] text-[#38BDF8] border border-[#38BDF8]/40">
+                                {stratMeta.badgeLabel}
+                              </span>
+                            </div>
+                            <div className="space-y-1 text-[10.5px] text-[#E2E8F0]">
+                              {isMultiLegGroup ? (
+                                <div className="flex justify-between">
+                                  <span className="text-[#94A3B8]">Grouped Legs / Contracts:</span>
+                                  <span className="font-mono text-[#E2E8F0]">
+                                    {trade.strategyLegCount || trade.childLegs?.length} legs · {trade.size} cts
+                                  </span>
+                                </div>
+                              ) : (
+                                <div className="flex justify-between">
+                                  <span className="text-[#94A3B8]">Position Notional:</span>
+                                  <span className="font-mono text-[#E2E8F0]">${notional.toFixed(2)}</span>
+                                </div>
+                              )}
+                              <div className="flex justify-between">
+                                <span className="text-[#94A3B8]">Exchange Fee:</span>
+                                <span className="font-mono text-[#E2E8F0]">${estTakerFeeUsd.toFixed(3)} (₹{(estTakerFeeUsd * OPTIONS_USD_TO_INR_RATE).toFixed(2)})</span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span className="text-[#94A3B8]">GST on Brokerage (18%):</span>
+                                <span className="font-mono text-[#F59E0B]">${estGstUsd.toFixed(3)} (₹{(estGstUsd * OPTIONS_USD_TO_INR_RATE).toFixed(2)})</span>
+                              </div>
+                              <div className="flex justify-between pt-1 border-t border-[#23324B] font-bold">
+                                <span className="text-[#E2E8F0]">Total Exchange Friction:</span>
+                                <span className="font-mono text-[#F87171]">${estTotalFeeUsd.toFixed(3)} (₹{(estTotalFeeUsd * OPTIONS_USD_TO_INR_RATE).toFixed(2)})</span>
+                              </div>
+                              {!isMultiLegGroup && (
+                                <div className="flex justify-between pt-1">
+                                  <span className="text-[#94A3B8]">Estimated Slippage:</span>
+                                  <span className="font-mono text-[#38BDF8]">~0.02% (~${estSlippageUsd})</span>
+                                </div>
+                              )}
+                              <div className="flex justify-between text-[10px] text-[#94A3B8] pt-1 border-t border-[#23324B]">
+                                <span>Close Reason:</span>
+                                <span className="text-[#E2E8F0] truncate max-w-[150px]">{trade.reason || 'Completed'}</span>
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-2 px-2.5 whitespace-nowrap">
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${stratBadgeStyle}`}>
+                            {stratMeta.badgeLabel}
+                          </span>
+                        </td>
+                        <td className="py-2 px-2.5">
+                          {isMultiLegGroup ? (
+                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-[#141E30] text-[#38BDF8] border border-[#38BDF8]/40 whitespace-nowrap">
+                              {trade.strategyLegCount || trade.childLegs?.length} LEGS
+                            </span>
+                          ) : (
+                            <span className={`badge-delta ${
+                              trade.side === 'LONG'
+                                ? 'badge-delta-live'
+                                : 'badge-delta-danger'
+                            }`}>
+                              {trade.side === 'LONG' ? '▲ LONG' : '▼ SHORT'}
                             </span>
                           )}
-                        </div>
-                      </td>
-                      <td className="py-2 px-2.5 text-slate-400 truncate max-w-[200px]" title={trade.reason}>
-                        <div className="truncate text-slate-300">{trade.reason}</div>
-                        <div className="text-[9px] text-cyan-400/80">{strategyTag}</div>
-                      </td>
-                    </tr>
+                        </td>
+                        <td className="py-2 px-2.5 text-[#E2E8F0]">{trade.size}</td>
+                        <td className="py-2 px-2.5 text-[#94A3B8]">
+                          {isMultiLegGroup
+                            ? `${trade.expiryDdMmYy || 'Expiry'}`
+                            : `$${trade.entryPrice.toLocaleString()}`}
+                        </td>
+                        <td className="py-2 px-2.5 text-[#E2E8F0]">
+                          {isMultiLegGroup
+                            ? `Fee $${Number(trade.totalGroupFeesWithGstUsd ?? trade.commission ?? 0).toFixed(2)}`
+                            : `$${trade.exitPrice.toLocaleString()}`}
+                        </td>
+                        <td className={`py-2 px-2.5 text-right font-bold ${getValueSentimentClass(tradeNetUsd)}`}>
+                          {isMultiLegGroup ? (
+                            <div className="leading-tight whitespace-nowrap">
+                              <div>
+                                {tradeNetUsd > 0 ? '+$' : tradeNetUsd < 0 ? '-$' : '$'}
+                                {Math.abs(tradeNetUsd).toFixed(2)}
+                              </div>
+                              <div className="text-[10px] opacity-85 font-semibold">
+                                {pnlInr > 0 ? '+₹' : pnlInr < 0 ? '-₹' : '₹'}
+                                {Math.abs(pnlInr).toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              {tradeNetUsd > 0 ? '+ ▲ ' : tradeNetUsd < 0 ? '- ▼ ' : ''}
+                              {isCurrencyInr ? '₹' : '$'}
+                              {Math.abs(isCurrencyInr ? pnlInr : tradeNetUsd).toFixed(2)}
+                            </>
+                          )}
+                        </td>
+                        <td className="py-2 px-2.5 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <span
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${statusBadge.badgeClass}`}
+                            >
+                              <span className={`w-1.5 h-1.5 rounded-full ${statusBadge.dotClass}`} />
+                              <span>{statusBadge.label}</span>
+                            </span>
+                            {statusBadge.secondaryLabel && (
+                              <span
+                                className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[9.5px] font-semibold ${statusBadge.secondaryBadgeClass}`}
+                              >
+                                {statusBadge.secondaryLabel}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-2 px-2.5 text-[#94A3B8] truncate max-w-[200px]" title={trade.reason}>
+                          <div className="truncate text-[#E2E8F0]">{trade.reason}</div>
+                          <div className="text-[9px] text-[#38BDF8]/80">{strategyTag}</div>
+                        </td>
+                      </tr>
+                      {isMultiLegGroup && isExpanded && trade.childLegs?.map((leg, lIdx) => {
+                        const legPnlUsd = Number(leg.realisedPnl || 0);
+                        const legPnlInr = +(legPnlUsd * OPTIONS_USD_TO_INR_RATE).toFixed(2);
+                        return (
+                          <tr
+                            key={`pa-leg-${trade.id}-${leg.id || lIdx}`}
+                            className="bg-[#060B14] text-[11px]"
+                          >
+                            <td className="sticky left-0 z-10 bg-[#060B14] py-1.5 px-2.5 text-[#64748B] whitespace-nowrap tabular-nums">
+                              {formatIstDateTime(leg.closedAt || leg.openedAt || trade.closedAt)}
+                            </td>
+                            <td className="py-1.5 pl-6 pr-2.5 font-semibold text-[#E2E8F0] whitespace-nowrap">
+                              <span className="text-[#64748B] mr-1.5">└</span>
+                              {leg.symbol}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-[10px] text-[#64748B] whitespace-nowrap">
+                              Leg #{lIdx + 1}
+                            </td>
+                            <td className="py-1.5 px-2.5">
+                              <span className={`badge-delta ${leg.side === 'LONG' ? 'badge-delta-live' : 'badge-delta-danger'}`}>
+                                {leg.side === 'LONG' ? '▲ LONG' : '▼ SHORT'}
+                              </span>
+                            </td>
+                            <td className="py-1.5 px-2.5 text-[#E2E8F0]">{leg.size}</td>
+                            <td className="py-1.5 px-2.5 text-[#94A3B8]">${Number(leg.entryPrice || 0).toLocaleString()}</td>
+                            <td className="py-1.5 px-2.5 text-[#E2E8F0]">${Number(leg.exitPrice || 0).toLocaleString()}</td>
+                            <td className={`py-1.5 px-2.5 text-right font-semibold whitespace-nowrap ${getValueSentimentClass(legPnlUsd)}`}>
+                              <div>{legPnlUsd >= 0 ? '+$' : '-$'}{Math.abs(legPnlUsd).toFixed(2)}</div>
+                              <div className="text-[9.5px] opacity-75">
+                                {legPnlInr >= 0 ? '+₹' : '-₹'}{Math.abs(legPnlInr).toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                              </div>
+                            </td>
+                            <td className="py-1.5 px-2.5 text-[10px] text-[#F59E0B] whitespace-nowrap">
+                              Fee ${Math.abs(Number(leg.commission || 0)).toFixed(2)}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-[#64748B] truncate max-w-[200px]">
+                              {leg.reason || 'Option Leg Fill'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </React.Fragment>
                   );
                 })}
               </tbody>
             </table>
           </div>
+          </>
         )}
-      </div>
+        </div>
+        </>
+      )}
 
-      {/* ═══════════════════════════════════════════════════════════════════════════
-          4. DELTA EXCHANGE INDIA HISTORICAL OHLCV BACKTESTER & WAREHOUSE REPLAY
-          ═══════════════════════════════════════════════════════════════════════════ */}
-      <DeltaHistoricalBacktester
-        currencyPrefix={currencyPrefix}
-        exchangeRate={displayScaleRate}
-      />
+      {analyticsSection === 'TELEMETRY' && (
+        <div className="space-y-4">
+          {/* 4 & 5. HISTORICAL BACKTESTER + TELEMETRY WAREHOUSE (Balanced 2-Column) */}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+            <div className="min-w-0">
+              <DeltaHistoricalBacktester
+                currencyPrefix={currencyPrefix}
+                exchangeRate={displayScaleRate}
+              />
+            </div>
+            <div className="min-w-0">
+              <TelemetryWarehousePanel
+                currencyPrefix={currencyPrefix}
+                exchangeRate={displayScaleRate}
+              />
+            </div>
+          </div>
 
-      {/* ═══════════════════════════════════════════════════════════════════════════
-          5. PERMANENT CLOUD SIGNAL & TRADE TELEMETRY WAREHOUSE INSPECTOR & EXPORT
-          ═══════════════════════════════════════════════════════════════════════════ */}
-      <TelemetryWarehousePanel
-        currencyPrefix={currencyPrefix}
-        exchangeRate={displayScaleRate}
-      />
+          {/* 6. STRATEGY ANALYTICS, AUDIT TRADE JOURNAL, WATCHDOG & CONFIG VERSIONING (Full Width) */}
+          <ReliabilityMonitoringHub
+            defaultSection="analytics"
+            closedTrades={history}
+            startingEquityUsd={portfolio?.totalEquity || 1000}
+            tradingMode={tradingMode}
+            embedded
+          />
+        </div>
+      )}
     </div>
   );
 };

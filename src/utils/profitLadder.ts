@@ -1,4 +1,9 @@
-import type { OptionStrategyPosition } from '../types';
+import type {
+  NetProfitBreakdown,
+  OptionStrategyPosition,
+  StrategyTargetsConfig,
+  TargetProfitMilestone,
+} from '../types';
 import {
   PAIR_SPECS,
   getPairSpec,
@@ -6,7 +11,75 @@ import {
   formatPairPrice,
   computePairCoinQty,
   getTickDecimals,
+  computeRoundTripFeePerUnit,
+  computeAntiWhipsawMinSlDistance,
+  DELTA_MAKER_FEE_RATE,
+  DELTA_TAKER_FEE_RATE,
+  DELTA_GST_RATE,
 } from './pairSpecs';
+import { evaluateMarketRegime, type UnifiedMarketRegime } from './regimeGates';
+import {
+  DEFAULT_ESTIMATED_SLIPPAGE_PCT,
+  clamp,
+  isSlStrictlyBeyondEntry,
+  isExchangeSlConfirmedForTarget,
+  getPriceDecimals,
+  resolveEffectiveTickSize,
+  roundPriceToTickSize,
+  roundPriceUpToTick,
+  roundPriceDownToTick,
+  roundPrice,
+  formatLadderPriceValue,
+  formatSignedUsd,
+  formatSignedInr,
+  computeCanonicalCprWidthPct,
+} from './profitLadderMath';
+import {
+  type Closed5mEmaAtrSnapshot,
+  type Closed5mEmaCrossoverSnapshot,
+  type Closed15mMtfTrendResult,
+  type AntiExhaustionPullbackZoneResult,
+  computeClosed5mEmaAtr,
+  computeClosed5mEmaCrossover,
+  evaluateConsecutiveSameDirection5mBars,
+  computeClosed15mEmaAlignment,
+  computeClosed15mMtfTrend,
+  evaluateAntiExhaustionPullbackZone,
+  computeClosed1hEma20Slope,
+  computeClosed1hEma50Trend,
+  computeClosed5mVolumeRatio,
+  computeClosedAdx14,
+} from './profitLadderIndicators';
+
+export {
+  DEFAULT_ESTIMATED_SLIPPAGE_PCT,
+  isSlStrictlyBeyondEntry,
+  isExchangeSlConfirmedForTarget,
+  getPriceDecimals,
+  resolveEffectiveTickSize,
+  roundPriceToTickSize,
+  roundPriceUpToTick,
+  roundPriceDownToTick,
+  roundPrice,
+  formatLadderPriceValue,
+  formatSignedUsd,
+  formatSignedInr,
+  computeCanonicalCprWidthPct,
+  type Closed5mEmaAtrSnapshot,
+  type Closed5mEmaCrossoverSnapshot,
+  type Closed15mMtfTrendResult,
+  type AntiExhaustionPullbackZoneResult,
+  computeClosed5mEmaAtr,
+  computeClosed5mEmaCrossover,
+  evaluateConsecutiveSameDirection5mBars,
+  computeClosed15mEmaAlignment,
+  computeClosed15mMtfTrend,
+  evaluateAntiExhaustionPullbackZone,
+  computeClosed1hEma20Slope,
+  computeClosed1hEma50Trend,
+  computeClosed5mVolumeRatio,
+  computeClosedAdx14,
+};
 
 export { PAIR_SPECS, getPairSpec, roundPriceToPairTick, formatPairPrice, computePairCoinQty };
 
@@ -16,6 +89,7 @@ export type ProfitLadderStrategyType =
   | 'PERP_MICRO_15'
   | 'PERP_CAMARILLA_25'
   | 'PERP_STANDARD_50'
+  | 'PERP_SMC_FVG_SWEEP'
   | 'OPTIONS'
   | 'MANUAL';
 
@@ -38,14 +112,6 @@ export interface ProfitLadderPalette {
   glow: string;
 }
 
-export interface Closed5mEmaAtrSnapshot {
-  ema9: number;
-  ema21: number;
-  atr5m: number;
-  closedCandleTime: number;
-  closedClose: number;
-  isValid: boolean;
-}
 
 export interface HybridRunnerEvalInput {
   side: ProfitLadderSide;
@@ -59,6 +125,8 @@ export interface HybridRunnerEvalInput {
   ema21_5m?: number;
   atr5m?: number;
   isNewClosed5mBar?: boolean;
+  /** When true, locks the runner minimum floor at tp3 (STEP 03 100% net target price) instead of tp2 */
+  lockFloorAtTp3?: boolean;
 }
 
 export interface HybridRunnerEvalResult {
@@ -98,25 +166,127 @@ export interface ProfitLadderStep {
   isReversing: boolean;         // True ONLY on Step 01 during drawdown (anticlockwise rose ring)
   displayLabel: string;         // "COMPLETED" | "42%" | "-18%" | "RUN" | "0%"
   palette: ProfitLadderPalette;
-  // Hybrid Runner metadata (populated on Step 04 for Perpetuals & Manual)
+  // Extended Runner metadata (populated on Step 04 for Perpetuals & Manual)
   isRunnerStep?: boolean;
-  runnerTitle?: string;         // "STEP 04 · TREND RUNNER (25% QTY)" | "STEP 04 · TREND RUNNER (100% RUNNER)"
-  runnerModeLabel?: string;     // "9 EMA TRAIL · OPPOSITE CROSS EXIT"
+  runnerTitle?: string;         // "STEP 04 · EXTENDED RUNNER (100% POSITION)"
+  runnerModeLabel?: string;     // "5M EMA9+ATR TRAIL · NO MANDATORY TP EXIT"
+  /** Reference milestone floor displayed on Step 04 (actual TP3 price, NOT TP2; stop execution remains subject to slippage) */
+  referenceFloorPrice?: number;
+  /** Backward-compatible alias equal to referenceFloorPrice (TP3) */
   guaranteedFloorPrice?: number;
   activeRunnerTrailSl?: number;
   currentRMultiple?: number;
+  extendedRunnerEnabled?: boolean;
+}
+
+export type ProfitLadderStageCode =
+  | 'INITIAL'
+  | 'BE_1R'
+  | 'TP1_LOCK_075R'
+  | 'TP1_BE'
+  | 'TP2_LOCK'
+  | 'TP3_LOCK'
+  | 'RUNNER_9EMA';
+
+export type StopLossSyncStatus =
+  | 'SYNCED'
+  | 'SYNCING'
+  | 'RETRYING'
+  | 'FAILED'
+  | 'RECONCILING';
+
+export interface DynamicBreakevenInput {
+  entryPrice: number;
+  side: ProfitLadderSide;
+  symbol?: string;
+  tickSize?: number;
+  coinQty?: number;
+  contracts?: number;
+  /** Actual commission paid on entry in USD (takes priority over entryFeeRate when > 0 and coinQty > 0) */
+  actualEntryFeeUsd?: number;
+  /** Set true if actualEntryFeeUsd already includes GST so GST is not double-counted on entry */
+  actualEntryFeeIncludesGst?: boolean;
+  /** Whether entry filled as Maker (default true = 0.02% on Delta Exchange India) or Taker (0.059%) */
+  isMakerEntry?: boolean;
+  /** Explicit entry fee rate override (e.g. 0.0002) */
+  entryFeeRate?: number;
+  /** Estimated exit fee rate (default Delta Taker 0.00059 for stop-market exits) */
+  exitFeeRate?: number;
+  /** Tax/GST rate on exchange fees (default 0.18 = 18% GST on Delta Exchange India) */
+  gstRate?: number;
+  /** Estimated stop-exit slippage fraction (default 0.0002 = 2 bps / 0.02%) */
+  estimatedSlippagePct?: number;
+  /** Net accrued funding cost in USD (positive = paid by trader; negative = received) */
+  accruedFundingUsd?: number;
+  /** Estimated per-interval funding rate when accruedFundingUsd is unavailable (default 0) */
+  estimatedFundingRate?: number;
+  /** Expected number of funding intervals held (default 0 for intraday) */
+  expectedFundingIntervals?: number;
+  /** Extra protective ticks beyond exact fee coverage (default 0; conservative directional tick rounding already guarantees >= exact cost) */
+  extraSafetyTicks?: number;
+}
+
+export interface DynamicBreakevenBreakdown {
+  breakevenPrice: number;
+  entryPrice: number;
+  side: ProfitLadderSide;
+  tickSize: number;
+  entryFeePerUnit: number;
+  exitFeePerUnit: number;
+  gstPerUnit: number;
+  slippagePerUnit: number;
+  fundingPerUnit: number;
+  totalBufferPerUnit: number;
+  totalBufferPct: number;
+}
+
+export interface InitialRiskSnapshot {
+  side: ProfitLadderSide;
+  symbol?: string;
+  tickSize: number;
+  entryPrice: number;
+  initialStopLoss: number;
+  initialRiskDistance: number; // Immutable 1R = |entryPrice - initialStopLoss|
+  step1LockPrice: number;      // +0.75R protective stop lock upon reaching TP1 (+1.5R)
+  oneRPrice: number;           // +1.0R milestone price (STEP 00: dynamic BE+Fees)
+  tp1: number;                 // 1.5R milestone (STEP 01: lock +0.75R)
+  tp2: number;                 // 2.5R milestone (STEP 02: lock +1.5R + activate 5m EMA9 trail)
+  tp3: number;                 // 3.5R milestone (STEP 03: lock +2.5R + full-position trail; STEP 04 reference floor)
+  tp4: number;                 // 4.5R extended projection
 }
 
 export interface ProfitLadderInput {
   side: ProfitLadderSide;
   entryPrice: number;
-  stopLoss: number;             // Initial stop loss (anchors 1R riskDistance)
-  activeStopLoss?: number;      // Live ratcheted stop loss (optional; defaults to stopLoss)
+  /** Immutable Initial Stop Loss set at entry (takes strict precedence over stopLoss for 1R anchoring) */
+  initialStopLoss?: number;
+  /** Optional pre-stored immutable 1R distance captured at entry */
+  initialRiskDistance?: number;
+  stopLoss: number;             // Initial stop loss (backward-compatible anchor when initialStopLoss is omitted)
+  activeStopLoss?: number;      // Live ratcheted/trailed stop loss (strictly separated from initialStopLoss)
+  /** Separate intended protective stop price (while exchange sync is pending/retrying/reconciling) */
+  intendedStopLoss?: number | null;
+  liveExchangeStopLoss?: number | null; // Verified live exchange stop_loss_price from Delta Exchange India
+  stopLossSyncStatus?: StopLossSyncStatus;
+  stopLossSyncError?: string | null;
+  requireExchangeSlConfirmation?: boolean; // When true (LIVE mode), steps NEVER mark COMPLETED without confirmed live exchange SL
   size: number;
   contracts?: number;
   markPrice: number;
   strategyType: ProfitLadderStrategyType;
   symbol?: string;
+  /** Explicit exchange tick-size override (defaults to getPairSpec(symbol).tickSize when symbol is provided) */
+  tickSize?: number;
+  /** Optional dynamic breakeven cost inputs (actual entry fees, exit fees, slippage, funding) */
+  breakevenOptions?: Omit<DynamicBreakevenInput, 'entryPrice' | 'side'>;
+  /** Optional explicit dollar target override ($15 / $25 / $50 or configured value) */
+  strategyTargetUsd?: number;
+  /** Strategy-level configurable target profiles */
+  strategyTargetsConfig?: Partial<StrategyTargetsConfig>;
+  /** Optional Extended Runner mode (OFF by default: STEP 03 exits 100%) */
+  extendedRunnerEnabled?: boolean;
+  /** Realized P&L USD already booked if any */
+  realizedPnlUsd?: number;
   isTradeActive?: boolean;
   unrealizedPnlUsd?: number;
   optionPosition?: OptionStrategyPosition | null;
@@ -132,6 +302,8 @@ export interface ProfitLadderInput {
   ema21_5m?: number;
   atr5m?: number;
   earlyBeArmed?: boolean;
+  /** Optional percentage trailing stop offset behind favorable price (0 = disabled, 0.10–5.00%) */
+  trailingStopOffsetPct?: number;
   autoHedgeArmed?: boolean;
   autoHedgeTriggerR?: number;
   hedgeStatusOverride?: string;
@@ -147,21 +319,56 @@ export interface ProfitLadderResult {
   lots: number;
   entryPrice: number;
   markPrice: number;
+  /** Immutable initial stop loss recorded at entry (NEVER overwritten by trailed SL) */
+  initialStopLoss: number;
+  /** Backward-compatible alias equal to initialStopLoss */
   stopLoss: number;
+  /** Current live/trailed stop loss (strictly separate from initialStopLoss) */
   activeStopLoss: number;
+  /** Intended protective stop target calculated by ratchet model (separate from exchange-confirmed stop) */
+  intendedStopLoss: number;
+  liveExchangeStopLoss: number | null;
+  /** Exchange-confirmed stop price (immediately equals intendedStopLoss in Paper mode) */
+  exchangeConfirmedSl: number | null;
+  stopLossSyncStatus: StopLossSyncStatus;
+  stopLossSyncError: string | null;
+  isBePlusFeesProtected: boolean;
+  /** Immutable 1R distance = |entryPrice - initialStopLoss| */
+  initialRiskDistance: number;
+  /** Backward-compatible alias equal to initialRiskDistance */
   riskDistance: number;
+  /** +0.75R protective stop lock level upon reaching TP1 (+1.5R) */
+  step1LockPrice: number;
+  /** Exact +1.0R milestone price */
+  oneRPrice: number;
   tp1: number;
   tp2: number;
   tp3: number;
-  tp4: number;                  // Reference 3.00R projection (Step 04 is uncapped Runner)
+  tp4: number;                  // Reference 4.5R projection (Step 04 is uncapped Runner)
+  /** Current lifecycle stage code & human-readable label */
+  currentStage: ProfitLadderStageCode;
+  currentStageLabel: string;
+  /** Protective stop reference level (= activeStopLoss) and estimated USD / R outcome if filled at stop (subject to slippage) */
+  protectedProfitFloorPrice: number;
+  protectedProfitFloorUsd: number;
+  protectedProfitFloorR: number;
+  /** Dynamic fee-buffered breakeven calculation breakdown (entry fee + exit fee + GST + slippage + funding) */
+  breakevenBreakdown: DynamicBreakevenBreakdown;
   livePnlUsd: number;
   livePnlInr: number;
   overallProgressPct: number;   // 0..100 positive progress across Entry -> TP3/Runner
-  drawdownPct: number;          // 0..100 adverse distance Entry -> StopLoss
+  drawdownPct: number;          // 0..100 adverse distance Entry -> Initial StopLoss
   continuumPositionPct: number; // 0 (SL) .. 25 (Entry) .. 100 (Runner)
   activeStepIndex: 1 | 2 | 3 | 4;
   highestStageReached: 0 | 1 | 2 | 3 | 4;
+  /** Highest milestone genuinely achieved by live mark price (never frozen by unconfirmed exchange SL) */
+  highestAchievedStep: 0 | 1 | 2 | 3 | 4;
   earlyBeArmed?: boolean;
+  earlyBeTriggerPrice: number;
+  feeBufferedBePrice: number;
+  earlyBeProgressPct: number;
+  earlyBeStatus: 'LOCKED' | 'ACTIVE' | 'SYNCING_SL' | 'COMPLETED';
+  earlyBeVerifiedCompleted: boolean;
   protectedSlLabel: string;
   allCompleted: boolean;
   directionBadgeText: string;   // e.g. "SHORT · IN PROFIT (+38%)" or "SHORT · DRAWDOWN (-22%)"
@@ -173,6 +380,10 @@ export interface ProfitLadderResult {
   runnerFloorPrice: number;
   activeRunnerTrailSl: number;
   runnerModeLabel: string;
+  // Trailing Stop Offset % synchronized with Ladder
+  trailingStopOffsetPct?: number;
+  pctTrailCandidate?: number | null;
+  pctTrailActive?: boolean;
   // Options-specific summary fields when strategyType === 'OPTIONS'
   maxProfitUsd?: number;
   maxRiskUsd?: number;
@@ -186,135 +397,367 @@ export interface ProfitLadderResult {
   hedgeTriggerPrice?: number;
   hedgeStatus?: string;
   hedgeSymbol?: string;
+  // Unified Net Profit Engine ($15 / $25 / $50)
+  selectedTargetUsd?: number;
+  targetExitPrice?: number;
+  netProfitBreakdown?: NetProfitBreakdown;
+  targetMilestones?: TargetProfitMilestone[];
+  extendedRunnerEnabled?: boolean;
+  shouldTriggerFullTargetExit?: boolean;
 }
 
-export const HYBRID_RUNNER_MODE_FULL = 'MODE: RUNNER (9 EMA TRAIL + OPPOSITE CROSS)';
-export const HYBRID_RUNNER_MODE_SHORT = '100% Runner · 9 EMA Trail + Opposite Cross Exit';
+export const HYBRID_RUNNER_MODE_FULL = 'MODE: FULL-POSITION RATCHET (5M EMA9+ATR TRAIL · NO MANDATORY EXIT)';
+export const HYBRID_RUNNER_MODE_SHORT = '100% Position · 5m EMA9+ATR Trail · No Mandatory TP Exit';
 export const HYBRID_RUNNER_ATR_MULTIPLIER = 0.15;
+export const DEFAULT_TRAILING_STOP_OFFSET_PCT = 0;
+export const TRAILING_STOP_OFFSET_PRESETS = [0, 0.25, 0.5, 1.0, 1.5] as const;
+
+export function clampTrailingStopOffsetPct(raw: unknown): number {
+  if (raw === null || raw === undefined || raw === '') return 0;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return +Math.max(0.1, Math.min(5.0, num)).toFixed(2);
+}
+
+/**
+ * Computes a Ladder-synchronized percentage trailing stop candidate from live mark price.
+ * Only activates once either:
+ *   1. The offset trail already locks strictly above/below fee-buffered breakeven, OR
+ *   2. Step 00 (+1.0R BE) is reached AND the trail price meets/beats fee-buffered breakeven.
+ * Never loosens below fee-buffered breakeven or Ladder profit floors.
+ */
+export function computePctTrailCandidate(params: {
+  side: ProfitLadderSide;
+  markPrice: number;
+  feeBufferedBePrice: number;
+  trailingStopOffsetPct?: number;
+  step00BeReached?: boolean;
+  tickSize: number;
+}): number | null {
+  const offsetPct = clampTrailingStopOffsetPct(params.trailingStopOffsetPct);
+  if (offsetPct <= 0) return null;
+  const mark = params.markPrice;
+  if (!Number.isFinite(mark) || mark <= 0) return null;
+
+  const isShort = params.side === 'SHORT';
+  const tick = Math.max(1e-8, Number.isFinite(params.tickSize) && params.tickSize > 0 ? params.tickSize : 0.5);
+  const rawTrail = isShort ? mark * (1 + offsetPct / 100) : mark * (1 - offsetPct / 100);
+  const snapped = isShort
+    ? roundPriceUpToTick(rawTrail, tick)
+    : roundPriceDownToTick(Math.max(tick, rawTrail), tick);
+
+  // Must always remain on the protective side of live mark price
+  if (isShort ? snapped <= mark : snapped >= mark) return null;
+
+  // Synchronize with Ladder: never place trailing SL on the loss side of fee-buffered breakeven
+  const beFloor = params.feeBufferedBePrice;
+  if (Number.isFinite(beFloor) && beFloor > 0) {
+    const clearsFeeBufferedBe = isShort ? snapped <= beFloor + 1e-9 : snapped >= beFloor - 1e-9;
+    if (!clearsFeeBufferedBe) return null;
+  } else if (!params.step00BeReached) {
+    return null;
+  }
+
+  return snapped;
+}
 
 const PERP_R_MULTIPLES: readonly [number, number, number, number] = [1.5, 2.5, 3.5, 4.5];
 const OPTIONS_MILESTONE_PCTS: readonly [number, number, number, number] = [25, 50, 70, 85];
-const LARGE_LOT_PCTS: readonly [number, number, number, number] = [25, 25, 25, 25];
+const LARGE_LOT_PCTS: readonly [number, number, number, number] = [0, 0, 0, 0];
 
 const PALETTE_CYAN: ProfitLadderPalette = {
   solid: '#38BDF8',
   stroke: '#38BDF8',
   track: 'rgba(56, 189, 248, 0.14)',
-  text: '#7DD3FC',
+  text: '#38BDF8',
   profitText: '#38BDF8',
   barGradient: 'linear-gradient(90deg, #0284C7 0%, #38BDF8 100%)',
-  glow: 'rgba(56, 189, 248, 0.24)',
+  glow: 'none',
 };
 
 const PALETTE_TEAL: ProfitLadderPalette = {
-  solid: '#14B8A6',
-  stroke: '#14B8A6',
-  track: 'rgba(20, 184, 166, 0.14)',
-  text: '#5EEAD4',
-  profitText: '#2DD4BF',
-  barGradient: 'linear-gradient(90deg, #38BDF8 0%, #14B8A6 100%)',
-  glow: 'rgba(20, 184, 166, 0.24)',
+  solid: '#10B981',
+  stroke: '#10B981',
+  track: 'rgba(16, 185, 129, 0.14)',
+  text: '#34D399',
+  profitText: '#34D399',
+  barGradient: 'linear-gradient(90deg, #38BDF8 0%, #10B981 100%)',
+  glow: 'none',
 };
 
 const PALETTE_EMERALD: ProfitLadderPalette = {
   solid: '#10B981',
   stroke: '#10B981',
   track: 'rgba(16, 185, 129, 0.14)',
-  text: '#6EE7B7',
-  profitText: '#34D399',
-  barGradient: 'linear-gradient(90deg, #14B8A6 0%, #10B981 100%)',
-  glow: 'rgba(16, 185, 129, 0.26)',
+  text: '#A7F3D0',
+  profitText: '#10B981',
+  barGradient: 'linear-gradient(90deg, #059669 0%, #10B981 100%)',
+  glow: 'none',
 };
 
 const PALETTE_DRAWDOWN: ProfitLadderPalette = {
-  solid: '#F43F5E',
-  stroke: '#F43F5E',
-  track: 'rgba(244, 63, 94, 0.16)',
-  text: '#FDA4AF',
-  profitText: '#FB7185',
-  barGradient: 'linear-gradient(90deg, #FB7185 0%, #F43F5E 55%, #BE123C 100%)',
-  glow: 'rgba(244, 63, 94, 0.28)',
+  solid: '#F87171',
+  stroke: '#F87171',
+  track: 'rgba(248, 113, 113, 0.16)',
+  text: '#FECACA',
+  profitText: '#F87171',
+  barGradient: 'linear-gradient(90deg, #FECACA 0%, #F87171 55%, #991B1B 100%)',
+  glow: 'none',
 };
 
 const PALETTE_LOCKED: ProfitLadderPalette = {
-  solid: '#475569',
-  stroke: '#475569',
+  solid: '#64748B',
+  stroke: '#64748B',
   track: 'rgba(148, 163, 184, 0.10)',
   text: '#94A3B8',
   profitText: '#94A3B8',
-  barGradient: 'linear-gradient(90deg, #334155 0%, #475569 100%)',
-  glow: 'rgba(148, 163, 184, 0.08)',
+  barGradient: 'linear-gradient(90deg, #1B283E 0%, #64748B 100%)',
+  glow: 'none',
 };
 
-function clamp(val: number, min: number, max: number): number {
-  if (!Number.isFinite(val)) return min;
-  return Math.max(min, Math.min(max, val));
-}
 
-export function getPriceDecimals(price: number, symbol?: string): number {
-  if (symbol) {
-    const spec = getPairSpec(symbol);
-    return Math.max(2, spec.decimals, getTickDecimals(spec.tickSize));
+/**
+ * Computes and freezes the immutable initial risk snapshot at entry:
+ * - Entry price (tick-rounded)
+ * - Immutable Initial Stop Loss (tick-rounded, strictly on the risk side of entry)
+ * - Initial Risk Distance (1R = |entryPrice - initialStopLoss|)
+ * - +1R price = Entry ± 1.0R
+ * - TP1 = Entry ± 1.5R
+ * - TP2 = Entry ± 2.5R
+ * - TP3 = Entry ± 3.5R
+ * - TP4 = Entry ± 4.5R (reference projection)
+ * All levels use exchange tick-size rounding and strictly enforce LONG/SHORT monotonicity.
+ */
+export function computeInitialRiskSnapshot(params: {
+  side: ProfitLadderSide;
+  entryPrice: number;
+  initialStopLoss: number;
+  symbol?: string;
+  tickSize?: number;
+  initialRiskDistance?: number;
+}): InitialRiskSnapshot {
+  const isShort = params.side === 'SHORT';
+  const rawEntry = Number.isFinite(params.entryPrice) && params.entryPrice > 0 ? params.entryPrice : 1;
+  const tickSize = resolveEffectiveTickSize(params.symbol, params.tickSize, rawEntry);
+  const entryPrice = roundPriceToTickSize(rawEntry, tickSize);
+
+  const rawSl = Number.isFinite(params.initialStopLoss) && params.initialStopLoss > 0 ? params.initialStopLoss : 0;
+  const slIsOnRiskSide = rawSl > 0 && (isShort ? rawSl > entryPrice : rawSl < entryPrice);
+
+  let initialRiskDistance: number;
+  let initialStopLoss: number;
+
+  if (typeof params.initialRiskDistance === 'number' && Number.isFinite(params.initialRiskDistance) && params.initialRiskDistance >= tickSize) {
+    initialRiskDistance = roundPriceToTickSize(params.initialRiskDistance, tickSize);
+    initialStopLoss = slIsOnRiskSide
+      ? roundPriceToTickSize(rawSl, tickSize)
+      : roundPriceToTickSize(
+          Math.max(tickSize, isShort ? entryPrice + initialRiskDistance : entryPrice - initialRiskDistance),
+          tickSize
+        );
+  } else if (slIsOnRiskSide) {
+    initialStopLoss = roundPriceToTickSize(rawSl, tickSize);
+    initialRiskDistance = Math.max(tickSize, roundPriceToTickSize(Math.abs(entryPrice - initialStopLoss), tickSize));
+  } else {
+    const fallbackDist = Math.max(tickSize, entryPrice * 0.0045);
+    initialRiskDistance = roundPriceToTickSize(fallbackDist, tickSize);
+    initialStopLoss = roundPriceToTickSize(
+      Math.max(tickSize, isShort ? entryPrice + initialRiskDistance : entryPrice - initialRiskDistance),
+      tickSize
+    );
   }
-  const abs = Math.abs(price || 0);
-  if (abs >= 1000) return 2;
-  if (abs >= 10) return 2;
-  if (abs >= 1) return 3;
-  if (abs >= 0.1) return 4;
-  return 5;
-}
 
-export function roundPrice(price: number, referencePrice?: number, symbol?: string): number {
-  if (symbol) {
-    return roundPriceToPairTick(price, symbol);
+  const computeLevel = (mult: number): number => {
+    const raw = isShort
+      ? entryPrice - mult * initialRiskDistance
+      : entryPrice + mult * initialRiskDistance;
+    return roundPriceToTickSize(Math.max(tickSize, raw), tickSize);
+  };
+
+  const step1LockPrice = computeLevel(0.75);
+  const oneRPrice = computeLevel(1.0);
+  const tp1 = computeLevel(1.5);
+  let tp2 = computeLevel(2.5);
+  if (isShort ? tp2 >= tp1 : tp2 <= tp1) {
+    tp2 = roundPriceToTickSize(Math.max(tickSize, isShort ? tp1 - tickSize : tp1 + tickSize), tickSize);
   }
-  const decimals = getPriceDecimals(referencePrice ?? price);
-  const factor = 10 ** decimals;
-  return Math.round(price * factor) / factor;
-}
-
-export function formatLadderPriceValue(price: number, symbol?: string): string {
-  if (!Number.isFinite(price)) return '0.00';
-  if (symbol) {
-    return formatPairPrice(price, symbol);
+  let tp3 = computeLevel(3.5);
+  if (isShort ? tp3 >= tp2 : tp3 <= tp2) {
+    tp3 = roundPriceToTickSize(Math.max(tickSize, isShort ? tp2 - tickSize : tp2 + tickSize), tickSize);
   }
-  const decimals = getPriceDecimals(price);
-  return price.toLocaleString('en-US', {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
-  });
-}
+  let tp4 = computeLevel(4.5);
+  if (isShort ? tp4 >= tp3 : tp4 <= tp3) {
+    tp4 = roundPriceToTickSize(Math.max(tickSize, isShort ? tp3 - tickSize : tp3 + tickSize), tickSize);
+  }
 
-export function formatSignedUsd(amount: number, currencyPrefix = '$'): string {
-  const safe = Number.isFinite(amount) ? amount : 0;
-  if (safe === 0 || Object.is(safe, -0)) return `${currencyPrefix}0.00`;
-  const sign = safe > 0 ? '+' : '-';
-  return `${sign}${currencyPrefix}${Math.abs(safe).toLocaleString(undefined, {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
-}
-
-export function formatSignedInr(amount: number): string {
-  const safe = Number.isFinite(amount) ? amount : 0;
-  if (safe === 0 || Object.is(safe, -0)) return '₹0.00';
-  const sign = safe > 0 ? '+' : '-';
-  return `${sign}₹${Math.abs(safe).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return {
+    side: params.side,
+    symbol: params.symbol,
+    tickSize,
+    entryPrice,
+    initialStopLoss,
+    initialRiskDistance,
+    step1LockPrice,
+    oneRPrice,
+    tp1,
+    tp2,
+    tp3,
+    tp4,
+  };
 }
 
 /**
- * Computes fee-adjusted breakeven price covering Delta Exchange India taker/maker
- * round-trip fees + 18% GST (~0.12% buffer).
+ * Calculates true fee-buffered breakeven price dynamically from:
+ * - Actual entry fee (USD commission when provided, else maker/taker fee rate)
+ * - Estimated exit fee (default Delta Taker 0.059% for stop-market exits)
+ * - Exchange GST on trading fees (default 18% GST on Delta Exchange India)
+ * - Estimated stop-exit slippage (default 0.02% / 2 bps)
+ * - Accrued or estimated funding cost where applicable
+ * Always rounds conservatively into profit using exchange tickSize (ceil for LONG, floor for SHORT)
+ * so a breakeven stop never scratches negative after fees. NEVER uses a hardcoded 0.28% constant.
+ */
+export function computeDynamicFeeBufferedBreakeven(
+  input: DynamicBreakevenInput
+): DynamicBreakevenBreakdown {
+  const safeEntry = Number.isFinite(input.entryPrice) && input.entryPrice > 0 ? input.entryPrice : 0;
+  const tickSize = resolveEffectiveTickSize(input.symbol, input.tickSize, safeEntry);
+  if (safeEntry <= 0) {
+    return {
+      breakevenPrice: 0,
+      entryPrice: 0,
+      side: input.side,
+      tickSize,
+      entryFeePerUnit: 0,
+      exitFeePerUnit: 0,
+      gstPerUnit: 0,
+      slippagePerUnit: 0,
+      fundingPerUnit: 0,
+      totalBufferPerUnit: 0,
+      totalBufferPct: 0,
+    };
+  }
+
+  const effectiveCoinQty =
+    typeof input.coinQty === 'number' && Number.isFinite(input.coinQty) && input.coinQty > 0
+      ? input.coinQty
+      : typeof input.contracts === 'number' && Number.isFinite(input.contracts) && input.contracts > 0 && input.symbol
+      ? computePairCoinQty(input.contracts, input.symbol)
+      : 0;
+
+  const isMakerEntry = input.isMakerEntry !== false;
+  const entryRate =
+    typeof input.entryFeeRate === 'number' && Number.isFinite(input.entryFeeRate) && input.entryFeeRate >= 0
+      ? input.entryFeeRate
+      : isMakerEntry
+      ? DELTA_MAKER_FEE_RATE
+      : DELTA_TAKER_FEE_RATE;
+  const exitRate =
+    typeof input.exitFeeRate === 'number' && Number.isFinite(input.exitFeeRate) && input.exitFeeRate >= 0
+      ? input.exitFeeRate
+      : DELTA_TAKER_FEE_RATE;
+  const gstRate =
+    typeof input.gstRate === 'number' && Number.isFinite(input.gstRate) && input.gstRate >= 0
+      ? input.gstRate
+      : DELTA_GST_RATE;
+  const slippagePct =
+    typeof input.estimatedSlippagePct === 'number' && Number.isFinite(input.estimatedSlippagePct) && input.estimatedSlippagePct >= 0
+      ? input.estimatedSlippagePct
+      : DEFAULT_ESTIMATED_SLIPPAGE_PCT;
+
+  const hasActualEntryFee =
+    typeof input.actualEntryFeeUsd === 'number' &&
+    Number.isFinite(input.actualEntryFeeUsd) &&
+    input.actualEntryFeeUsd > 0 &&
+    effectiveCoinQty > 0;
+
+  const entryFeePerUnit = hasActualEntryFee
+    ? input.actualEntryFeeUsd! / effectiveCoinQty
+    : safeEntry * entryRate;
+
+  const exitFeePerUnit = safeEntry * exitRate;
+
+  const gstPerUnit =
+    hasActualEntryFee && input.actualEntryFeeIncludesGst
+      ? exitFeePerUnit * gstRate
+      : (entryFeePerUnit + exitFeePerUnit) * gstRate;
+
+  const slippagePerUnit = safeEntry * slippagePct;
+
+  let fundingPerUnit = 0;
+  if (typeof input.accruedFundingUsd === 'number' && Number.isFinite(input.accruedFundingUsd) && effectiveCoinQty > 0) {
+    // Only widen breakeven for net funding paid (never place breakeven on the loss side of entry)
+    fundingPerUnit = Math.max(0, input.accruedFundingUsd) / effectiveCoinQty;
+  } else if (
+    typeof input.estimatedFundingRate === 'number' &&
+    Number.isFinite(input.estimatedFundingRate) &&
+    typeof input.expectedFundingIntervals === 'number' &&
+    Number.isFinite(input.expectedFundingIntervals) &&
+    input.expectedFundingIntervals > 0
+  ) {
+    fundingPerUnit = Math.max(0, safeEntry * input.estimatedFundingRate * input.expectedFundingIntervals);
+  }
+
+  const extraTicks = Math.max(0, Math.floor(Number(input.extraSafetyTicks ?? 0)));
+  const rawBufferPerUnit = entryFeePerUnit + exitFeePerUnit + gstPerUnit + slippagePerUnit + fundingPerUnit;
+  const rawTarget =
+    input.side === 'SHORT'
+      ? safeEntry - rawBufferPerUnit - extraTicks * tickSize
+      : safeEntry + rawBufferPerUnit + extraTicks * tickSize;
+
+  let breakevenPrice =
+    input.side === 'SHORT'
+      ? roundPriceDownToTick(rawTarget, tickSize)
+      : roundPriceUpToTick(rawTarget, tickSize);
+
+  // Ensure breakeven is strictly on the profit side of entry by at least 1 exchange tick
+  if (input.side === 'SHORT' && breakevenPrice >= safeEntry) {
+    breakevenPrice = roundPriceToTickSize(Math.max(tickSize, safeEntry - tickSize), tickSize);
+  } else if (input.side === 'LONG' && breakevenPrice <= safeEntry) {
+    breakevenPrice = roundPriceToTickSize(safeEntry + tickSize, tickSize);
+  }
+
+  const effectiveBufferPerUnit = Math.abs(breakevenPrice - safeEntry);
+  return {
+    breakevenPrice,
+    entryPrice: roundPriceToTickSize(safeEntry, tickSize),
+    side: input.side,
+    tickSize,
+    entryFeePerUnit: +entryFeePerUnit.toFixed(6),
+    exitFeePerUnit: +exitFeePerUnit.toFixed(6),
+    gstPerUnit: +gstPerUnit.toFixed(6),
+    slippagePerUnit: +slippagePerUnit.toFixed(6),
+    fundingPerUnit: +fundingPerUnit.toFixed(6),
+    totalBufferPerUnit: +effectiveBufferPerUnit.toFixed(6),
+    totalBufferPct: safeEntry > 0 ? +((effectiveBufferPerUnit / safeEntry) * 100).toFixed(4) : 0,
+  };
+}
+
+/**
+ * Computes Fee-Buffered Breakeven price dynamically from actual/estimated entry fee, exit fee,
+ * 18% GST, slippage, and funding (NO hardcoded 0.28%).
+ * Backward-compatible signature: accepts either an explicit `DynamicBreakevenInput` options object
+ * or an optional custom buffer fraction override.
  */
 export function computeFeeAdjustedBreakeven(
   entryPrice: number,
   side: ProfitLadderSide,
-  feeBufferPct = 0.0012
+  optionsOrBufferPct?: number | Omit<DynamicBreakevenInput, 'entryPrice' | 'side'>
 ): number {
   const safeEntry = Number.isFinite(entryPrice) && entryPrice > 0 ? entryPrice : 0;
   if (safeEntry <= 0) return 0;
-  const raw = side === 'SHORT' ? safeEntry * (1 - feeBufferPct) : safeEntry * (1 + feeBufferPct);
-  return roundPrice(raw, safeEntry);
+
+  if (typeof optionsOrBufferPct === 'number' && Number.isFinite(optionsOrBufferPct) && optionsOrBufferPct > 0) {
+    const tickSize = resolveEffectiveTickSize(undefined, undefined, safeEntry);
+    const raw = side === 'SHORT' ? safeEntry * (1 - optionsOrBufferPct) : safeEntry * (1 + optionsOrBufferPct);
+    return side === 'SHORT' ? roundPriceDownToTick(raw, tickSize) : roundPriceUpToTick(raw, tickSize);
+  }
+
+  const opts = typeof optionsOrBufferPct === 'object' && optionsOrBufferPct !== null ? optionsOrBufferPct : {};
+  return computeDynamicFeeBufferedBreakeven({
+    ...opts,
+    entryPrice: safeEntry,
+    side,
+  }).breakevenPrice;
 }
 
 /**
@@ -343,25 +786,22 @@ export function computeStep1CushionedStopLoss(
 /**
  * Strictly monotonic forward-only Stop-Loss Ratchet calculator:
  * - Step 0: Initial SL
- * - Step 1 locked: Breakeven + fee buffer (entry + feeBuffer for LONG, entry - feeBuffer for SHORT)
+ * - Step 1 locked: Dynamic Fee-Buffered Breakeven (actual entry fee + exit fee + GST + slippage + funding)
  * - Step 2 locked: Lock TP1 price
  * - Step 3 / Step 4 locked: Lock TP2 floor or tighter 9-EMA trail
  *   (Math.max(prevLockedSl, candidateSl) for LONG; Math.min(prevLockedSl, candidateSl) for SHORT)
  * NEVER reverts to a looser or previous stop-loss level.
  */
-function snapToDeltaTickSize(price: number, referencePrice?: number, symbol?: string): number {
+function snapToDeltaTickSize(price: number, referencePrice?: number, symbol?: string, explicitTickSize?: number): number {
   if (!Number.isFinite(price) || price <= 0) return 0;
+  if (typeof explicitTickSize === 'number' && Number.isFinite(explicitTickSize) && explicitTickSize > 0) {
+    return roundPriceToTickSize(price, explicitTickSize);
+  }
   if (symbol) {
     return roundPriceToPairTick(price, symbol);
   }
-  const ref = Math.abs(referencePrice ?? price);
-  if (ref >= 1000) {
-    return Number((Math.round(price * 2) / 2).toFixed(1));
-  }
-  if (ref >= 10) {
-    return Number((Math.round(price * 20) / 20).toFixed(2));
-  }
-  return roundPrice(price, ref);
+  const tickSize = resolveEffectiveTickSize(undefined, undefined, referencePrice ?? price);
+  return roundPriceToTickSize(price, tickSize);
 }
 
 export function computeMonotonicLockedStopLoss(params: {
@@ -370,351 +810,466 @@ export function computeMonotonicLockedStopLoss(params: {
   initialSl: number;
   tp1: number;
   tp2: number;
+  tp3?: number;
+  lockStep3AtTp3?: boolean;
   highestStepReached: 0 | 1 | 2 | 3 | 4;
+  step00BeReached?: boolean;
+  step1LockPrice?: number;
   prevLockedSl?: number;
+  markPrice?: number;
   ema9_5m?: number;
   atr5m?: number;
+  atrMultiplier?: number;
+  isNewClosed5mBar?: boolean;
   symbol?: string;
+  tickSize?: number;
+  feeBufferedBePrice?: number;
+  trailingStopOffsetPct?: number;
+  breakevenOptions?: Omit<DynamicBreakevenInput, 'entryPrice' | 'side'>;
 }): number {
-  const { side, entryPrice, initialSl, tp1, tp2, highestStepReached, prevLockedSl, ema9_5m, atr5m, symbol } = params;
+  const {
+    side,
+    entryPrice,
+    initialSl,
+    tp1,
+    tp2,
+    tp3,
+    lockStep3AtTp3 = false,
+    highestStepReached,
+    step00BeReached = false,
+    step1LockPrice,
+    prevLockedSl,
+    markPrice,
+    ema9_5m,
+    atr5m,
+    atrMultiplier = HYBRID_RUNNER_ATR_MULTIPLIER,
+    isNewClosed5mBar = true,
+    symbol,
+    tickSize,
+    feeBufferedBePrice,
+    trailingStopOffsetPct,
+    breakevenOptions,
+  } = params;
   const isShort = side === 'SHORT';
   const safeRef = entryPrice > 0 ? entryPrice : initialSl > 0 ? initialSl : 1;
-  const step1CushionedSl = snapToDeltaTickSize(
-    computeStep1CushionedStopLoss(entryPrice, side, symbol),
-    safeRef,
-    symbol
-  );
-  const beWithFees = snapToDeltaTickSize(computeFeeAdjustedBreakeven(entryPrice, side), safeRef, symbol);
+  const effTick = resolveEffectiveTickSize(symbol, tickSize, safeRef);
+  const beWithFees =
+    typeof feeBufferedBePrice === 'number' && Number.isFinite(feeBufferedBePrice) && feeBufferedBePrice > 0
+      ? snapToDeltaTickSize(feeBufferedBePrice, safeRef, symbol, tickSize)
+      : computeDynamicFeeBufferedBreakeven({
+          ...breakevenOptions,
+          entryPrice: safeRef,
+          side,
+          symbol: breakevenOptions?.symbol ?? symbol,
+          tickSize: breakevenOptions?.tickSize ?? tickSize,
+        }).breakevenPrice;
+
+  const riskDist = Math.abs(safeRef - initialSl);
+  const resolvedStep1Lock =
+    typeof step1LockPrice === 'number' && Number.isFinite(step1LockPrice) && step1LockPrice > 0
+      ? snapToDeltaTickSize(step1LockPrice, safeRef, symbol, tickSize)
+      : snapToDeltaTickSize(
+          Math.max(effTick, isShort ? safeRef - 0.75 * riskDist : safeRef + 0.75 * riskDist),
+          safeRef,
+          symbol,
+          tickSize
+        );
+  // STEP 01 (+1.5R) floor = tightest of +0.75R and dynamic BE+Fees
+  const step1Floor = isShort
+    ? Math.min(resolvedStep1Lock, beWithFees)
+    : Math.max(resolvedStep1Lock, beWithFees);
+
+  const computeProtectiveEmaStop = (): number | null => {
+    if (!isNewClosed5mBar) return null;
+    if (typeof ema9_5m !== 'number' || !Number.isFinite(ema9_5m) || ema9_5m <= 0) return null;
+    const safeAtr = typeof atr5m === 'number' && Number.isFinite(atr5m) && atr5m > 0 ? atr5m : 0;
+    const rawEmaStop = isShort
+      ? ema9_5m + atrMultiplier * safeAtr
+      : ema9_5m - atrMultiplier * safeAtr;
+    const snapped = isShort
+      ? roundPriceUpToTick(rawEmaStop, effTick)
+      : roundPriceDownToTick(Math.max(effTick, rawEmaStop), effTick);
+    // Protective-side guard: LONG stop must stay strictly below live markPrice; SHORT stop strictly above live markPrice
+    if (typeof markPrice === 'number' && Number.isFinite(markPrice) && markPrice > 0) {
+      if (isShort && snapped <= markPrice) return null;
+      if (!isShort && snapped >= markPrice) return null;
+    }
+    return snapped;
+  };
 
   let stepTargetSl = initialSl;
   if (highestStepReached >= 3) {
-    // Step 3 / Step 4 locked: TP2 floor or tighter 9-EMA trail
-    let candidate = tp2;
-    if (typeof ema9_5m === 'number' && Number.isFinite(ema9_5m) && ema9_5m > 0) {
-      const safeAtr = typeof atr5m === 'number' && Number.isFinite(atr5m) && atr5m > 0 ? atr5m : 0;
-      const emaStop = isShort
-        ? ema9_5m + HYBRID_RUNNER_ATR_MULTIPLIER * safeAtr
-        : ema9_5m - HYBRID_RUNNER_ATR_MULTIPLIER * safeAtr;
-      candidate = isShort ? Math.min(tp2, emaStop) : Math.max(tp2, emaStop);
+    // STEP 03 / STEP 04 (Extended Runner): Lock STEP 03 net profit target floor (tp3) when enabled;
+    // otherwise preserve legacy +2.5R (tp2) floor. Trail strictly tighten-only with 5m EMA9+ATR.
+    const hasTp3Floor =
+      lockStep3AtTp3 && typeof tp3 === 'number' && Number.isFinite(tp3) && tp3 > 0;
+    let candidate = hasTp3Floor
+      ? isShort
+        ? Math.min(tp3!, tp2, tp1, step1Floor)
+        : Math.max(tp3!, tp2, tp1, step1Floor)
+      : isShort
+      ? Math.min(tp2, tp1, step1Floor)
+      : Math.max(tp2, tp1, step1Floor);
+    const validEmaStop = computeProtectiveEmaStop();
+    if (validEmaStop !== null) {
+      candidate = isShort ? Math.min(candidate, validEmaStop) : Math.max(candidate, validEmaStop);
     }
-    stepTargetSl = snapToDeltaTickSize(candidate, safeRef, symbol);
+    stepTargetSl = snapToDeltaTickSize(candidate, safeRef, symbol, tickSize);
   } else if (highestStepReached === 2) {
-    // Step 2 locked: Lock exact Breakeven+Fees / TP1 profit floor
-    const step2Target = isShort ? Math.min(tp1, beWithFees) : Math.max(tp1, beWithFees);
-    stepTargetSl = snapToDeltaTickSize(step2Target, safeRef, symbol);
+    // STEP 02 (+2.5R): Lock +1.5R (TP1) floor & activate 5m EMA9+ATR trailing
+    let candidate = isShort ? Math.min(tp1, step1Floor) : Math.max(tp1, step1Floor);
+    const validEmaStop = computeProtectiveEmaStop();
+    if (validEmaStop !== null) {
+      candidate = isShort ? Math.min(candidate, validEmaStop) : Math.max(candidate, validEmaStop);
+    }
+    stepTargetSl = snapToDeltaTickSize(candidate, safeRef, symbol, tickSize);
   } else if (highestStepReached === 1) {
-    // Step 1 locked: Entry ± (Fees + 0.10% cushion) so minor 5m wicks don't scratch out remaining 75%
-    stepTargetSl = step1CushionedSl;
+    // STEP 01 (+1.5R): Lock +0.75R (at least as protective as dynamic BE+Fees)
+    stepTargetSl = snapToDeltaTickSize(step1Floor, safeRef, symbol, tickSize);
+  } else if (step00BeReached) {
+    // STEP 00 (+1.0R): Move stop to dynamically calculated fee-buffered breakeven
+    stepTargetSl = beWithFees;
   } else {
-    stepTargetSl = snapToDeltaTickSize(initialSl, safeRef, symbol);
+    // Before +1.0R: preserve immutable initial SL
+    stepTargetSl = snapToDeltaTickSize(initialSl, safeRef, symbol, tickSize);
+  }
+
+  // Synchronize with Trailing Stop Offset %: automatically lock extra favorable gains without ever violating Ladder floors
+  const pctTrailCandidate =
+    typeof markPrice === 'number' && Number.isFinite(markPrice) && markPrice > 0
+      ? computePctTrailCandidate({
+          side,
+          markPrice,
+          feeBufferedBePrice: beWithFees,
+          trailingStopOffsetPct,
+          step00BeReached,
+          tickSize: effTick,
+        })
+      : null;
+  if (pctTrailCandidate !== null) {
+    stepTargetSl = snapToDeltaTickSize(
+      isShort ? Math.min(stepTargetSl, pctTrailCandidate) : Math.max(stepTargetSl, pctTrailCandidate),
+      safeRef,
+      symbol,
+      tickSize
+    );
   }
 
   if (typeof prevLockedSl === 'number' && Number.isFinite(prevLockedSl) && prevLockedSl > 0) {
     const tightened = isShort
       ? Math.min(prevLockedSl, stepTargetSl)
       : Math.max(prevLockedSl, stepTargetSl);
-    return snapToDeltaTickSize(tightened, safeRef, symbol);
+    return snapToDeltaTickSize(tightened, safeRef, symbol, tickSize);
   }
 
-  return snapToDeltaTickSize(stepTargetSl, safeRef, symbol);
+  return snapToDeltaTickSize(stepTargetSl, safeRef, symbol, tickSize);
+}
+
+export type FullPositionRatchetStageId = 'STEP_00' | 'STEP_01' | 'STEP_02' | 'STEP_03' | 'STEP_04';
+
+export interface FullPositionRatchetInput {
+  side: ProfitLadderSide;
+  entryPrice: number;
+  initialStopLoss: number;
+  initialRiskDistance?: number;
+  currentActiveStopLoss: number;
+  markPrice: number;
+  symbol?: string;
+  tickSize?: number;
+  contracts?: number;
+  coinQty?: number;
+  breakevenOptions?: Omit<DynamicBreakevenInput, 'entryPrice' | 'side'>;
+  prevCompletedStages?: {
+    step00Be?: boolean;
+    step01Tp1?: boolean;
+    step02Tp2?: boolean;
+    step03Tp3?: boolean;
+    step04Runner?: boolean;
+  };
+  /** Confirmed closed 5-minute candle EMA9 & ATR14 */
+  closed5mEma9?: number;
+  closed5mAtr?: number;
+  atrMultiplier?: number;
+  isNewClosed5mBar?: boolean;
+  /** Currently protected stop order quantity on the exchange (triggers reconciliation when != contracts) */
+  protectedStopContracts?: number;
+  /** When false, STEP 04 Extended Runner is disabled and STEP 03 acts as terminal target exit (default: true) */
+  extendedRunnerEnabled?: boolean;
+  /** Optional strategy-specific STEP 03 fee-adjusted net profit price ($15/$25/$50) to lock as floor & trigger STEP 04 */
+  step3FloorPrice?: number;
+  /** Optional percentage trailing stop offset behind favorable price (0 = disabled, 0.10–5.00%) */
+  trailingStopOffsetPct?: number;
+}
+
+export interface FullPositionRatchetResult {
+  side: ProfitLadderSide;
+  snapshot: InitialRiskSnapshot;
+  breakevenBreakdown: DynamicBreakevenBreakdown;
+  feeBufferedBePrice: number;
+  /** All stages achieved (including caught-up multi-stage jumps) */
+  completedStages: {
+    step00Be: boolean;
+    step01Tp1: boolean;
+    step02Tp2: boolean;
+    step03Tp3: boolean;
+    step04Runner: boolean;
+  };
+  crossedStages: FullPositionRatchetStageId[];
+  newlyCrossedStages: FullPositionRatchetStageId[];
+  highestStepReached: 0 | 1 | 2 | 3 | 4;
+  /** Current protective floor imposed by achieved milestones (never violated by EMA trailing) */
+  profitFloorPrice: number;
+  /** Validated protective-side 5m EMA9+ATR stop candidate (null if inactive, unclosed bar, or invalid side) */
+  emaTrailCandidate: number | null;
+  emaTrailActive: boolean;
+  /** Normalized percentage trailing offset (0 = disabled) */
+  trailingStopOffsetPct: number;
+  /** Validated percentage trailing stop candidate synchronized with Ladder floors (null if disabled/not yet in profit) */
+  pctTrailCandidate: number | null;
+  pctTrailActive: boolean;
+  /** Single consolidated tightest valid protective stop across all caught-up stages, EMA trail, % trail, and prior stop */
+  intendedStopLoss: number;
+  /** True when intendedStopLoss tightened vs currentActiveStopLoss or protected quantity mismatches position size */
+  shouldUpdateExchangeStop: boolean;
+  stopTightened: boolean;
+  quantityReconciliationNeeded: boolean;
+  targetProtectedContracts: number;
+  /** Actual TP3 price displayed as Step 04 reference milestone floor */
+  step4ReferenceFloorPrice: number;
+  /** Automatic partial exit contracts — strictly 0 under the Full-Position Ratchet Model */
+  autoCloseContracts: 0;
 }
 
 /**
- * Computes exact closed-bar 5m EMA(9), EMA(21), and ATR(14) from raw 5m candle arrays.
- * Strictly drops the latest still-forming candle so trailing stops and 9/21 crossovers
- * only evaluate confirmed 5m bar closes.
+ * Authoritative Full-Position Ratchet Evaluator with multi-stage catch-up & confirmed 5m EMA9+ATR trailing.
+ * - ZERO automatic partial exits (100% of remaining contracts stay open through TP1, TP2, TP3, and Extended Runner).
+ * - STEP 00 (+1.0R): Dynamic fee-buffered breakeven.
+ * - STEP 01 (+1.5R): Lock +0.75R.
+ * - STEP 02 (+2.5R): Lock +1.5R (TP1) + activate 5m EMA9+ATR trailing.
+ * - STEP 03 (+3.5R): Lock +2.5R (TP2) + trail full position.
+ * - STEP 04 (Extended Runner): Continue dynamic trailing (no mandatory TP exit; reference floor display = TP3).
+ * - Catch-up: detects ALL crossed milestones in one pass and computes ONE consolidated tightest valid stop.
  */
-export function computeClosed5mEmaAtr(rawCandles5m: any[]): Closed5mEmaAtrSnapshot {
-  if (!Array.isArray(rawCandles5m) || rawCandles5m.length < 3) {
-    return {
-      ema9: 0,
-      ema21: 0,
-      atr5m: 0,
-      closedCandleTime: 0,
-      closedClose: 0,
-      isValid: false,
-    };
-  }
+export function evaluateFullPositionRatchet(
+  input: FullPositionRatchetInput
+): FullPositionRatchetResult {
+  const isShort = input.side === 'SHORT';
+  const snapshot = computeInitialRiskSnapshot({
+    side: input.side,
+    entryPrice: input.entryPrice,
+    initialStopLoss: input.initialStopLoss,
+    initialRiskDistance: input.initialRiskDistance,
+    symbol: input.symbol,
+    tickSize: input.tickSize,
+  });
+  const tickSize = snapshot.tickSize;
+  const safeContracts = Math.max(1, Math.floor(Number(input.contracts || 1)));
+  const coinQty =
+    typeof input.coinQty === 'number' && Number.isFinite(input.coinQty) && input.coinQty > 0
+      ? input.coinQty
+      : input.symbol
+      ? computePairCoinQty(safeContracts, input.symbol)
+      : undefined;
 
-  const normalized: Array<{ time: number; high: number; low: number; close: number }> = [];
-  for (const c of rawCandles5m) {
-    if (!c) continue;
-    const rawTime = Number(c.time ?? c.timestamp ?? c.t ?? 0);
-    const timeSec = rawTime > 1e12 ? Math.floor(rawTime / 1000) : Math.floor(rawTime);
-    const high = Number(c.high ?? c.h ?? 0);
-    const low = Number(c.low ?? c.l ?? 0);
-    const close = Number(c.close ?? c.c ?? 0);
-    if (timeSec > 0 && Number.isFinite(high) && Number.isFinite(low) && Number.isFinite(close) && close > 0) {
-      normalized.push({ time: timeSec, high, low, close });
-    }
-  }
+  const breakevenBreakdown = computeDynamicFeeBufferedBreakeven({
+    ...input.breakevenOptions,
+    entryPrice: snapshot.entryPrice,
+    side: input.side,
+    symbol: input.breakevenOptions?.symbol ?? input.symbol,
+    tickSize: input.breakevenOptions?.tickSize ?? tickSize,
+    coinQty: input.breakevenOptions?.coinQty ?? coinQty,
+    contracts: input.breakevenOptions?.contracts ?? safeContracts,
+  });
+  const feeBufferedBePrice = breakevenBreakdown.breakevenPrice;
 
-  if (normalized.length < 3) {
-    return {
-      ema9: 0,
-      ema21: 0,
-      atr5m: 0,
-      closedCandleTime: 0,
-      closedClose: 0,
-      isValid: false,
-    };
-  }
+  const prev = input.prevCompletedStages || {};
+  const mark = Number.isFinite(input.markPrice) && input.markPrice > 0 ? input.markPrice : snapshot.entryPrice;
 
-  // Sort ascending by time and deduplicate timestamps
-  normalized.sort((a, b) => a.time - b.time);
-  const deduped: typeof normalized = [];
-  for (const bar of normalized) {
-    if (deduped.length > 0 && deduped[deduped.length - 1].time === bar.time) {
-      deduped[deduped.length - 1] = bar;
-    } else {
-      deduped.push(bar);
-    }
-  }
+  const reached = (target: number): boolean =>
+    isShort ? mark <= target + 1e-9 : mark >= target - 1e-9;
 
-  // Exclude the latest forming candle; evaluate strictly on closed 5m bars
-  const closedBars = deduped.length >= 2 ? deduped.slice(0, -1) : deduped;
-  if (closedBars.length < 2) {
-    return {
-      ema9: 0,
-      ema21: 0,
-      atr5m: 0,
-      closedCandleTime: 0,
-      closedClose: 0,
-      isValid: false,
-    };
-  }
+  const hasStep3Floor =
+    typeof input.step3FloorPrice === 'number' &&
+    Number.isFinite(input.step3FloorPrice) &&
+    input.step3FloorPrice > 0;
+  const resolvedStep3Trigger = hasStep3Floor
+    ? roundPriceToTickSize(input.step3FloorPrice!, tickSize)
+    : snapshot.tp3;
 
-  const calcEma = (values: number[], period: number): number => {
-    if (values.length === 0) return 0;
-    const seedLen = Math.min(period, values.length);
-    let ema = 0;
-    for (let i = 0; i < seedLen; i++) ema += values[i];
-    ema /= seedLen;
-    const k = 2 / (period + 1);
-    for (let i = seedLen; i < values.length; i++) {
-      ema = values[i] * k + ema * (1 - k);
-    }
-    return ema;
+  // Catch-up: evaluate all milestones monotonically (higher stage automatically completes lower stages)
+  const rawStep03 = Boolean(prev.step03Tp3) || reached(resolvedStep3Trigger);
+  const rawStep02 = Boolean(prev.step02Tp2) || rawStep03 || reached(snapshot.tp2);
+  const rawStep01 = Boolean(prev.step01Tp1) || rawStep02 || reached(snapshot.tp1);
+  const rawStep00 = Boolean(prev.step00Be) || rawStep01 || reached(snapshot.oneRPrice);
+  const extendedBeyondTp3 = isShort
+    ? mark < resolvedStep3Trigger - tickSize * 0.5
+    : mark > resolvedStep3Trigger + tickSize * 0.5;
+  const allowRunner = input.extendedRunnerEnabled !== false;
+  // When strategy STEP 03 floor price is active and runner is ON (default), STEP 04 auto-activates right at STEP 03!
+  const rawStep04 =
+    allowRunner &&
+    (Boolean(prev.step04Runner) || (rawStep03 && (hasStep3Floor ? true : extendedBeyondTp3)));
+
+  const completedStages = {
+    step00Be: rawStep00,
+    step01Tp1: rawStep01,
+    step02Tp2: rawStep02,
+    step03Tp3: rawStep03,
+    step04Runner: rawStep04,
   };
 
-  const closes = closedBars.map((b) => b.close);
-  const ema9 = calcEma(closes, 9);
-  const ema21 = calcEma(closes, 21);
-
-  // Wilder / SMA ATR(14) on closed 5m candles
-  const trueRanges: number[] = [];
-  for (let i = 1; i < closedBars.length; i++) {
-    const curr = closedBars[i];
-    const prev = closedBars[i - 1];
-    const tr = Math.max(
-      curr.high - curr.low,
-      Math.abs(curr.high - prev.close),
-      Math.abs(curr.low - prev.close)
-    );
-    if (Number.isFinite(tr) && tr >= 0) {
-      trueRanges.push(tr);
-    }
+  const crossedStages: FullPositionRatchetStageId[] = [];
+  const newlyCrossedStages: FullPositionRatchetStageId[] = [];
+  if (completedStages.step00Be) {
+    crossedStages.push('STEP_00');
+    if (!prev.step00Be) newlyCrossedStages.push('STEP_00');
   }
-  const atrPeriod = 14;
-  let atr5m = 0;
-  if (trueRanges.length > 0) {
-    const slice = trueRanges.slice(-atrPeriod);
-    atr5m = slice.reduce((acc, v) => acc + v, 0) / slice.length;
+  if (completedStages.step01Tp1) {
+    crossedStages.push('STEP_01');
+    if (!prev.step01Tp1) newlyCrossedStages.push('STEP_01');
+  }
+  if (completedStages.step02Tp2) {
+    crossedStages.push('STEP_02');
+    if (!prev.step02Tp2) newlyCrossedStages.push('STEP_02');
+  }
+  if (completedStages.step03Tp3) {
+    crossedStages.push('STEP_03');
+    if (!prev.step03Tp3) newlyCrossedStages.push('STEP_03');
+  }
+  if (completedStages.step04Runner) {
+    crossedStages.push('STEP_04');
+    if (!prev.step04Runner) newlyCrossedStages.push('STEP_04');
   }
 
-  const lastClosed = closedBars[closedBars.length - 1];
-  return {
-    ema9: roundPrice(ema9, lastClosed.close),
-    ema21: roundPrice(ema21, lastClosed.close),
-    atr5m: roundPrice(atr5m, lastClosed.close),
-    closedCandleTime: lastClosed.time,
-    closedClose: lastClosed.close,
-    isValid: ema9 > 0 && ema21 > 0,
-  };
-}
+  const highestStepReached: 0 | 1 | 2 | 3 | 4 = completedStages.step04Runner
+    ? 4
+    : completedStages.step03Tp3
+    ? 3
+    : completedStages.step02Tp2
+    ? 2
+    : completedStages.step01Tp1
+    ? 1
+    : 0;
 
-export interface Closed5mEmaCrossoverSnapshot {
-  prevEma9: number;
-  prevEma21: number;
-  closedEma9: number;
-  closedEma21: number;
-  closedClose: number;
-  closedVwap: number;
-  closedCandleTime: number;
-  atr5m: number;
-  longCross: boolean;
-  shortCross: boolean;
-  oppositeLongCrossExit: boolean;
-  oppositeShortCrossExit: boolean;
-  isValid: boolean;
-}
+  const tighten = (a: number, b: number): number => (isShort ? Math.min(a, b) : Math.max(a, b));
 
-export function computeClosed5mEmaCrossover(rawCandles5m: any[]): Closed5mEmaCrossoverSnapshot {
-  if (!Array.isArray(rawCandles5m) || rawCandles5m.length < 5) {
-    return {
-      prevEma9: 0,
-      prevEma21: 0,
-      closedEma9: 0,
-      closedEma21: 0,
-      closedClose: 0,
-      closedVwap: 0,
-      closedCandleTime: 0,
-      atr5m: 0,
-      longCross: false,
-      shortCross: false,
-      oppositeLongCrossExit: false,
-      oppositeShortCrossExit: false,
-      isValid: false,
-    };
+  // Consolidated profit floor across all completed stages
+  let profitFloorPrice = snapshot.initialStopLoss;
+  if (completedStages.step00Be) {
+    profitFloorPrice = tighten(profitFloorPrice, feeBufferedBePrice);
   }
-
-  const normalized: Array<{ time: number; high: number; low: number; close: number; volume?: number }> = [];
-  for (const c of rawCandles5m) {
-    if (!c) continue;
-    const rawTime = Number(c.time ?? c.timestamp ?? c.t ?? 0);
-    const timeSec = rawTime > 1e12 ? Math.floor(rawTime / 1000) : Math.floor(rawTime);
-    const high = Number(c.high ?? c.h ?? 0);
-    const low = Number(c.low ?? c.l ?? 0);
-    const close = Number(c.close ?? c.c ?? 0);
-    const volume = Number(c.volume ?? c.v ?? 1);
-    if (timeSec > 0 && Number.isFinite(high) && Number.isFinite(low) && Number.isFinite(close) && close > 0) {
-      normalized.push({ time: timeSec, high, low, close, volume });
-    }
+  if (completedStages.step01Tp1) {
+    profitFloorPrice = tighten(profitFloorPrice, snapshot.step1LockPrice);
   }
-
-  if (normalized.length < 5) {
-    return {
-      prevEma9: 0,
-      prevEma21: 0,
-      closedEma9: 0,
-      closedEma21: 0,
-      closedClose: 0,
-      closedVwap: 0,
-      closedCandleTime: 0,
-      atr5m: 0,
-      longCross: false,
-      shortCross: false,
-      oppositeLongCrossExit: false,
-      oppositeShortCrossExit: false,
-      isValid: false,
-    };
+  if (completedStages.step02Tp2) {
+    profitFloorPrice = tighten(profitFloorPrice, snapshot.tp1);
   }
+  if (completedStages.step03Tp3) {
+    profitFloorPrice = tighten(profitFloorPrice, hasStep3Floor ? resolvedStep3Trigger : snapshot.tp2);
+  }
+  profitFloorPrice = roundPriceToTickSize(profitFloorPrice, tickSize);
 
-  normalized.sort((a, b) => a.time - b.time);
-  const deduped: typeof normalized = [];
-  for (const bar of normalized) {
-    if (deduped.length > 0 && deduped[deduped.length - 1].time === bar.time) {
-      deduped[deduped.length - 1] = bar;
-    } else {
-      deduped.push(bar);
+  // 5m EMA9 + ATR trailing activates at STEP 02 (+2.5R) and continues through STEP 03 (& STEP 04 when runner enabled)
+  const emaTrailActive =
+    completedStages.step02Tp2 ||
+    completedStages.step03Tp3 ||
+    (allowRunner && completedStages.step04Runner);
+  const isNewClosed5mBar = input.isNewClosed5mBar !== false;
+  const mult =
+    typeof input.atrMultiplier === 'number' && Number.isFinite(input.atrMultiplier) && input.atrMultiplier >= 0
+      ? input.atrMultiplier
+      : HYBRID_RUNNER_ATR_MULTIPLIER;
+
+  let emaTrailCandidate: number | null = null;
+  if (
+    emaTrailActive &&
+    isNewClosed5mBar &&
+    typeof input.closed5mEma9 === 'number' &&
+    Number.isFinite(input.closed5mEma9) &&
+    input.closed5mEma9 > 0
+  ) {
+    const safeAtr =
+      typeof input.closed5mAtr === 'number' && Number.isFinite(input.closed5mAtr) && input.closed5mAtr > 0
+        ? input.closed5mAtr
+        : 0;
+    const rawEma = isShort
+      ? input.closed5mEma9 + mult * safeAtr
+      : input.closed5mEma9 - mult * safeAtr;
+    const snappedEma = isShort
+      ? roundPriceUpToTick(rawEma, tickSize)
+      : roundPriceDownToTick(Math.max(tickSize, rawEma), tickSize);
+    // Accept ONLY valid protective-side stops (LONG: < markPrice; SHORT: > markPrice)
+    const isProtectiveSide = isShort ? snappedEma > mark : snappedEma < mark;
+    if (isProtectiveSide) {
+      emaTrailCandidate = snappedEma;
     }
   }
 
-  const closedBars = deduped.length >= 2 ? deduped.slice(0, -1) : deduped;
-  if (closedBars.length < 3) {
-    return {
-      prevEma9: 0,
-      prevEma21: 0,
-      closedEma9: 0,
-      closedEma21: 0,
-      closedClose: 0,
-      closedVwap: 0,
-      closedCandleTime: 0,
-      atr5m: 0,
-      longCross: false,
-      shortCross: false,
-      oppositeLongCrossExit: false,
-      oppositeShortCrossExit: false,
-      isValid: false,
-    };
+  const normalizedOffsetPct = clampTrailingStopOffsetPct(input.trailingStopOffsetPct);
+  const pctTrailCandidate = computePctTrailCandidate({
+    side: input.side,
+    markPrice: mark,
+    feeBufferedBePrice,
+    trailingStopOffsetPct: normalizedOffsetPct,
+    step00BeReached: completedStages.step00Be,
+    tickSize,
+  });
+  const pctTrailActive = pctTrailCandidate !== null;
+
+  // Combine profit floor with validated EMA9+ATR trail and Ladder-synchronized % trail (NEVER violates profitFloorPrice)
+  let candidateStop = profitFloorPrice;
+  if (emaTrailCandidate !== null) {
+    candidateStop = tighten(candidateStop, emaTrailCandidate);
+  }
+  if (pctTrailCandidate !== null) {
+    candidateStop = tighten(candidateStop, pctTrailCandidate);
   }
 
-  const calcEmaSeries = (values: number[], period: number): number[] => {
-    if (values.length === 0) return [];
-    const series: number[] = new Array(values.length).fill(0);
-    const seedLen = Math.min(period, values.length);
-    let ema = 0;
-    for (let i = 0; i < seedLen; i++) ema += values[i];
-    ema /= seedLen;
-    series[seedLen - 1] = ema;
-    const k = 2 / (period + 1);
-    for (let i = seedLen; i < values.length; i++) {
-      ema = values[i] * k + ema * (1 - k);
-      series[i] = ema;
-    }
-    for (let i = 0; i < seedLen - 1; i++) series[i] = series[seedLen - 1];
-    return series;
-  };
+  // Strictly monotonic vs existing active stop (LONG only moves upward; SHORT only moves downward; NEVER loosen)
+  const prevActiveValid =
+    Number.isFinite(input.currentActiveStopLoss) && input.currentActiveStopLoss > 0
+      ? roundPriceToTickSize(input.currentActiveStopLoss, tickSize)
+      : 0;
+  const intendedStopLoss = roundPriceToTickSize(
+    prevActiveValid > 0 ? tighten(prevActiveValid, candidateStop) : candidateStop,
+    tickSize
+  );
 
-  const closes = closedBars.map((b) => b.close);
-  const ema9Series = calcEmaSeries(closes, 9);
-  const ema21Series = calcEmaSeries(closes, 21);
+  const stopTightened =
+    prevActiveValid <= 0 ||
+    (isShort ? intendedStopLoss < prevActiveValid - 1e-6 : intendedStopLoss > prevActiveValid + 1e-6);
 
-  const n = closedBars.length;
-  const closedBar = closedBars[n - 1];
-  const closedEma9 = ema9Series[n - 1];
-  const closedEma21 = ema21Series[n - 1];
-  const prevEma9 = ema9Series[n - 2];
-  const prevEma21 = ema21Series[n - 2];
-
-  let cumTpVol = 0;
-  let cumVol = 0;
-  for (const b of closedBars.slice(-288)) {
-    const tp = (b.high + b.low + b.close) / 3;
-    const vol = b.volume || 1;
-    cumTpVol += tp * vol;
-    cumVol += vol;
-  }
-  const closedVwap = cumVol > 0 ? cumTpVol / cumVol : closedBar.close;
-
-  const trueRanges: number[] = [];
-  for (let i = 1; i < closedBars.length; i++) {
-    const curr = closedBars[i];
-    const prev = closedBars[i - 1];
-    const tr = Math.max(
-      curr.high - curr.low,
-      Math.abs(curr.high - prev.close),
-      Math.abs(curr.low - prev.close)
-    );
-    if (Number.isFinite(tr) && tr >= 0) trueRanges.push(tr);
-  }
-  let atr5m = 0;
-  if (trueRanges.length > 0) {
-    const slice = trueRanges.slice(-14);
-    atr5m = slice.reduce((acc, v) => acc + v, 0) / slice.length;
-  }
-
-  const longCross =
-    prevEma9 <= prevEma21 &&
-    closedEma9 > closedEma21 &&
-    closedBar.close > closedEma9 &&
-    closedBar.close > closedVwap;
-
-  const shortCross =
-    prevEma9 >= prevEma21 &&
-    closedEma9 < closedEma21 &&
-    closedBar.close < closedEma9 &&
-    closedBar.close < closedVwap;
-
-  const oppositeLongCrossExit = prevEma9 >= prevEma21 && closedEma9 < closedEma21;
-  const oppositeShortCrossExit = prevEma9 <= prevEma21 && closedEma9 > closedEma21;
+  const quantityReconciliationNeeded =
+    typeof input.protectedStopContracts === 'number' &&
+    Number.isFinite(input.protectedStopContracts) &&
+    input.protectedStopContracts >= 0 &&
+    Math.floor(input.protectedStopContracts) !== safeContracts;
 
   return {
-    prevEma9: roundPrice(prevEma9, closedBar.close),
-    prevEma21: roundPrice(prevEma21, closedBar.close),
-    closedEma9: roundPrice(closedEma9, closedBar.close),
-    closedEma21: roundPrice(closedEma21, closedBar.close),
-    closedClose: closedBar.close,
-    closedVwap: roundPrice(closedVwap, closedBar.close),
-    closedCandleTime: closedBar.time,
-    atr5m: roundPrice(atr5m, closedBar.close),
-    longCross,
-    shortCross,
-    oppositeLongCrossExit,
-    oppositeShortCrossExit,
-    isValid: closedEma9 > 0 && closedEma21 > 0,
+    side: input.side,
+    snapshot,
+    breakevenBreakdown,
+    feeBufferedBePrice,
+    completedStages,
+    crossedStages,
+    newlyCrossedStages,
+    highestStepReached,
+    profitFloorPrice,
+    emaTrailCandidate,
+    emaTrailActive,
+    trailingStopOffsetPct: normalizedOffsetPct,
+    pctTrailCandidate,
+    pctTrailActive,
+    intendedStopLoss,
+    shouldUpdateExchangeStop: stopTightened || quantityReconciliationNeeded,
+    stopTightened,
+    quantityReconciliationNeeded,
+    targetProtectedContracts: safeContracts,
+    step4ReferenceFloorPrice: resolvedStep3Trigger,
+    autoCloseContracts: 0,
   };
 }
+
 
 /**
  * Resolves Delta Exchange India contract unit value per 1 perpetual contract.
@@ -736,6 +1291,8 @@ export function computeDynamicAtrSlAndContracts(params: {
   atr5m?: number;
   symbol?: string;
   riskBudgetUsd?: number;
+  walletBalanceUsd?: number;
+  leverage?: number;
   maxContracts?: number;
 }): {
   slDistance: number;
@@ -744,19 +1301,42 @@ export function computeDynamicAtrSlAndContracts(params: {
   coinSize: number;
   contractValue: number;
 } {
-  const { entryPrice, side, atr5m = 0, symbol = 'BTCUSD', riskBudgetUsd = 15, maxContracts } = params;
+  const { entryPrice, side, atr5m = 0, symbol = 'BTCUSD', riskBudgetUsd = 15, walletBalanceUsd = 1000, leverage = 10, maxContracts } = params;
   const spec = getPairSpec(symbol);
   const refEntry = Number.isFinite(entryPrice) && entryPrice > 0 ? entryPrice : 80000;
   const safeAtr5m = Number.isFinite(atr5m) && atr5m > 0 ? atr5m : refEntry * 0.003;
-  const rawMinDist = Math.max(1.5 * safeAtr5m, refEntry * 0.0045, spec.tickSize);
-  const slDistance = roundPriceToPairTick(rawMinDist, spec.pair);
+
+  // 1. Hard Anti-Whipsaw Minimum SL Floor (NO sub-0.45% wick stops):
+  //    - BTCUSD / ETHUSD: Math.max(1.5 * atr14, entryPrice * 0.0045)
+  //    - Altcoins:        Math.max(1.8 * atr14, entryPrice * 0.008)
+  const floorRes = computeAntiWhipsawMinSlDistance({
+    symbol: spec.pair,
+    entryPrice: refEntry,
+    atr14: safeAtr5m,
+  });
+  const slDistance = floorRes.minSlDistance;
   const stopLoss = roundPriceToPairTick(
     Math.max(spec.tickSize, side === 'LONG' ? refEntry - slDistance : refEntry + slDistance),
     spec.pair
   );
+
   const contractValue = spec.contractSize;
-  const perContractRiskUsd = Math.max(1e-6, slDistance * contractValue);
-  let contracts = Math.max(1, Math.floor(Math.max(1, riskBudgetUsd) / perContractRiskUsd));
+  const roundTripFeePerUnit = computeRoundTripFeePerUnit(refEntry, {
+    isMakerEntry: true,
+    isTakerStopExit: true,
+  });
+  const maxRiskCapUsd = Math.max(0.5, walletBalanceUsd * 0.01); // Hard 1.0% wallet equity 1R cap
+  const effectiveRiskUSD = Math.max(0.5, Math.min(riskBudgetUsd, maxRiskCapUsd));
+
+  // Scale contracts inversely with slDistance so 1R loss NEVER exceeds 1.0% of wallet equity even when SL widens
+  const perContractRiskUsd = Math.max(1e-6, (slDistance + roundTripFeePerUnit) * contractValue);
+  let contracts = Math.max(1, Math.floor(effectiveRiskUSD / perContractRiskUsd));
+
+  // Margin cap: initial margin cannot exceed 50% of available wallet balance
+  const maxAllowedNotionalUsd = walletBalanceUsd * 0.5 * Math.max(1, leverage);
+  const maxMarginContracts = Math.floor(maxAllowedNotionalUsd / Math.max(1e-6, refEntry * contractValue));
+  contracts = Math.max(1, Math.min(contracts, Math.max(1, maxMarginContracts)));
+
   if (typeof maxContracts === 'number' && Number.isFinite(maxContracts) && maxContracts >= 1) {
     contracts = Math.min(contracts, Math.floor(maxContracts));
   }
@@ -764,305 +1344,6 @@ export function computeDynamicAtrSlAndContracts(params: {
   return { slDistance, stopLoss, contracts, coinSize, contractValue };
 }
 
-/**
- * Counts consecutive closed same-direction 5m candles (anti-exhaustion streak check >= 8).
- */
-export function evaluateConsecutiveSameDirection5mBars(rawCandles5m: any[]): {
-  direction: 'LONG' | 'SHORT' | 'NEUTRAL';
-  consecutiveCount: number;
-  isExhausted: boolean;
-} {
-  if (!Array.isArray(rawCandles5m) || rawCandles5m.length < 3) {
-    return { direction: 'NEUTRAL', consecutiveCount: 0, isExhausted: false };
-  }
-  const normalized = rawCandles5m
-    .map((c) => ({
-      time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
-      open: Number(c?.open ?? c?.o ?? 0),
-      close: Number(c?.close ?? c?.c ?? 0),
-    }))
-    .filter((c) => c.time > 0 && c.open > 0 && c.close > 0)
-    .sort((a, b) => a.time - b.time);
-
-  const closedBars = normalized.length >= 2 ? normalized.slice(0, -1) : normalized;
-  if (closedBars.length === 0) {
-    return { direction: 'NEUTRAL', consecutiveCount: 0, isExhausted: false };
-  }
-
-  const last = closedBars[closedBars.length - 1];
-  if (last.close === last.open) {
-    return { direction: 'NEUTRAL', consecutiveCount: 0, isExhausted: false };
-  }
-  const dir: 'LONG' | 'SHORT' = last.close > last.open ? 'LONG' : 'SHORT';
-  let count = 0;
-  for (let i = closedBars.length - 1; i >= 0; i--) {
-    const b = closedBars[i];
-    if (dir === 'LONG' && b.close > b.open) count++;
-    else if (dir === 'SHORT' && b.close < b.open) count++;
-    else break;
-  }
-  return {
-    direction: dir,
-    consecutiveCount: count,
-    isExhausted: count >= 8,
-  };
-}
-
-/**
- * Computes closed 15m EMA(9) and EMA(21) alignment so 5m entries never fight 15m trend.
- */
-export function computeClosed15mEmaAlignment(rawCandles15m: any[]): {
-  isValid: boolean;
-  ema9: number;
-  ema21: number;
-  direction: 'LONG' | 'SHORT' | 'NEUTRAL';
-} {
-  if (!Array.isArray(rawCandles15m) || rawCandles15m.length < 22) {
-    return { isValid: false, ema9: 0, ema21: 0, direction: 'NEUTRAL' };
-  }
-  const normalized = rawCandles15m
-    .map((c) => ({
-      time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
-      close: Number(c?.close ?? c?.c ?? 0),
-    }))
-    .filter((c) => c.time > 0 && c.close > 0)
-    .sort((a, b) => a.time - b.time);
-  const closed = normalized.length >= 2 ? normalized.slice(0, -1) : normalized;
-  if (closed.length < 21) {
-    return { isValid: false, ema9: 0, ema21: 0, direction: 'NEUTRAL' };
-  }
-  const calcEma = (vals: number[], period: number): number => {
-    const seedLen = Math.min(period, vals.length);
-    let ema = 0;
-    for (let i = 0; i < seedLen; i++) ema += vals[i];
-    ema /= seedLen;
-    const k = 2 / (period + 1);
-    for (let i = seedLen; i < vals.length; i++) {
-      ema = vals[i] * k + ema * (1 - k);
-    }
-    return ema;
-  };
-  const closes = closed.map((b) => b.close);
-  const ema9 = calcEma(closes, 9);
-  const ema21 = calcEma(closes, 21);
-  return {
-    isValid: ema9 > 0 && ema21 > 0,
-    ema9: roundPrice(ema9, closes[closes.length - 1]),
-    ema21: roundPrice(ema21, closes[closes.length - 1]),
-    direction: ema9 > ema21 ? 'LONG' : ema9 < ema21 ? 'SHORT' : 'NEUTRAL',
-  };
-}
-
-/**
- * Computes closed 1H EMA(20) slope alignment for HTF trend confluence.
- * - LONG requires positive 1H EMA-20 slope (ema20Curr > ema20Prev) and price not deeply below EMA-20.
- * - SHORT requires negative 1H EMA-20 slope (ema20Curr < ema20Prev) and price not deeply above EMA-20.
- */
-export function computeClosed1hEma20Slope(rawCandles1h: any[]): {
-  isValid: boolean;
-  ema20Curr: number;
-  ema20Prev: number;
-  slopePct: number;
-  close1h: number;
-  direction: 'LONG' | 'SHORT' | 'NEUTRAL';
-} {
-  if (!Array.isArray(rawCandles1h) || rawCandles1h.length < 22) {
-    return { isValid: false, ema20Curr: 0, ema20Prev: 0, slopePct: 0, close1h: 0, direction: 'NEUTRAL' };
-  }
-  const normalized = rawCandles1h
-    .map((c) => ({
-      time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
-      close: Number(c?.close ?? c?.c ?? 0),
-    }))
-    .filter((c) => c.time > 0 && Number.isFinite(c.close) && c.close > 0)
-    .sort((a, b) => a.time - b.time);
-
-  const closed = normalized.length >= 2 ? normalized.slice(0, -1) : normalized;
-  if (closed.length < 21) {
-    return { isValid: false, ema20Curr: 0, ema20Prev: 0, slopePct: 0, close1h: 0, direction: 'NEUTRAL' };
-  }
-
-  const closes = closed.map((b) => b.close);
-  const period = 20;
-  let ema = 0;
-  for (let i = 0; i < period; i++) ema += closes[i];
-  ema /= period;
-  const k = 2 / (period + 1);
-  let prevEma = ema;
-  for (let i = period; i < closes.length; i++) {
-    prevEma = ema;
-    ema = closes[i] * k + ema * (1 - k);
-  }
-
-  const close1h = closes[closes.length - 1];
-  const slopePct = prevEma > 0 ? +(((ema - prevEma) / prevEma) * 100).toFixed(4) : 0;
-  let direction: 'LONG' | 'SHORT' | 'NEUTRAL' = 'NEUTRAL';
-  if (ema > prevEma && close1h >= ema * 0.9985) {
-    direction = 'LONG';
-  } else if (ema < prevEma && close1h <= ema * 1.0015) {
-    direction = 'SHORT';
-  }
-
-  return {
-    isValid: ema > 0 && prevEma > 0,
-    ema20Curr: roundPrice(ema, close1h),
-    ema20Prev: roundPrice(prevEma, close1h),
-    slopePct,
-    close1h,
-    direction,
-  };
-}
-
-/**
- * Computes closed 5m Volume vs 20-bar Volume SMA ratio.
- * Trend-following entries require latest closed 5m volume >= 1.2x SMA(20).
- */
-export function computeClosed5mVolumeRatio(rawCandles5m: any[]): {
-  isValid: boolean;
-  latestVolume: number;
-  sma20Volume: number;
-  ratio: number;
-  passed: boolean;
-} {
-  if (!Array.isArray(rawCandles5m) || rawCandles5m.length < 22) {
-    return { isValid: false, latestVolume: 0, sma20Volume: 0, ratio: 0, passed: true };
-  }
-  const normalized = rawCandles5m
-    .map((c) => ({
-      time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
-      volume: Number(c?.volume ?? c?.v ?? 0),
-    }))
-    .filter((c) => c.time > 0 && Number.isFinite(c.volume) && c.volume >= 0)
-    .sort((a, b) => a.time - b.time);
-
-  const closed = normalized.length >= 2 ? normalized.slice(0, -1) : normalized;
-  if (closed.length < 21) {
-    return { isValid: false, latestVolume: 0, sma20Volume: 0, ratio: 0, passed: true };
-  }
-
-  const latestVolume = closed[closed.length - 1].volume;
-  const baseline20 = closed.slice(-21, -1);
-  const sma20Volume = baseline20.reduce((sum, b) => sum + b.volume, 0) / baseline20.length;
-  if (sma20Volume <= 0) {
-    return { isValid: false, latestVolume, sma20Volume: 0, ratio: 1, passed: true };
-  }
-  const ratio = +(latestVolume / sma20Volume).toFixed(2);
-  return {
-    isValid: true,
-    latestVolume: +latestVolume.toFixed(2),
-    sma20Volume: +sma20Volume.toFixed(2),
-    ratio,
-    passed: ratio >= 1.2,
-  };
-}
-
-/**
- * Computes Wilder ADX(14) on closed candles and classifies the market regime:
- * - ADX(14) >= 22 -> TREND_FOLLOWING (allow breakout/momentum trend entries)
- * - ADX(14) < 20  -> CAMARILLA_MEAN_REVERSION (Auto-Regime switches to Camarilla H3/L3 snapback)
- * - 20 <= ADX < 22 -> TRANSITION
- */
-export function computeClosedAdx14(rawCandles: any[]): {
-  isValid: boolean;
-  adx14: number;
-  plusDi: number;
-  minusDi: number;
-  regime: 'TREND_FOLLOWING' | 'CAMARILLA_MEAN_REVERSION' | 'TRANSITION';
-} {
-  if (!Array.isArray(rawCandles) || rawCandles.length < 20) {
-    return { isValid: false, adx14: 0, plusDi: 0, minusDi: 0, regime: 'TRANSITION' };
-  }
-  const normalized = rawCandles
-    .map((c) => ({
-      time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
-      high: Number(c?.high ?? c?.h ?? 0),
-      low: Number(c?.low ?? c?.l ?? 0),
-      close: Number(c?.close ?? c?.c ?? 0),
-    }))
-    .filter((c) => c.time > 0 && c.high > 0 && c.low > 0 && c.close > 0)
-    .sort((a, b) => a.time - b.time);
-
-  const closed = normalized.length >= 2 ? normalized.slice(0, -1) : normalized;
-  if (closed.length < 18) {
-    return { isValid: false, adx14: 0, plusDi: 0, minusDi: 0, regime: 'TRANSITION' };
-  }
-
-  const period = 14;
-  const trList: number[] = [];
-  const plusDmList: number[] = [];
-  const minusDmList: number[] = [];
-
-  for (let i = 1; i < closed.length; i++) {
-    const curr = closed[i];
-    const prev = closed[i - 1];
-    const tr = Math.max(
-      curr.high - curr.low,
-      Math.abs(curr.high - prev.close),
-      Math.abs(curr.low - prev.close)
-    );
-    const upMove = curr.high - prev.high;
-    const downMove = prev.low - curr.low;
-    trList.push(tr);
-    plusDmList.push(upMove > downMove && upMove > 0 ? upMove : 0);
-    minusDmList.push(downMove > upMove && downMove > 0 ? downMove : 0);
-  }
-
-  if (trList.length < period) {
-    return { isValid: false, adx14: 0, plusDi: 0, minusDi: 0, regime: 'TRANSITION' };
-  }
-
-  let smoothTr = 0;
-  let smoothPlusDm = 0;
-  let smoothMinusDm = 0;
-  for (let i = 0; i < period; i++) {
-    smoothTr += trList[i];
-    smoothPlusDm += plusDmList[i];
-    smoothMinusDm += minusDmList[i];
-  }
-
-  const dxList: number[] = [];
-  let lastPlusDi = 0;
-  let lastMinusDi = 0;
-
-  for (let i = period; i < trList.length; i++) {
-    smoothTr = smoothTr - smoothTr / period + trList[i];
-    smoothPlusDm = smoothPlusDm - smoothPlusDm / period + plusDmList[i];
-    smoothMinusDm = smoothMinusDm - smoothMinusDm / period + minusDmList[i];
-    const plusDi = smoothTr > 0 ? (smoothPlusDm / smoothTr) * 100 : 0;
-    const minusDi = smoothTr > 0 ? (smoothMinusDm / smoothTr) * 100 : 0;
-    const diSum = plusDi + minusDi;
-    const dx = diSum > 0 ? (Math.abs(plusDi - minusDi) / diSum) * 100 : 0;
-    dxList.push(dx);
-    lastPlusDi = plusDi;
-    lastMinusDi = minusDi;
-  }
-
-  let adx14 = 0;
-  if (dxList.length >= period) {
-    let adx = dxList.slice(0, period).reduce((a, b) => a + b, 0) / period;
-    for (let i = period; i < dxList.length; i++) {
-      adx = (adx * (period - 1) + dxList[i]) / period;
-    }
-    adx14 = +adx.toFixed(1);
-  } else if (dxList.length > 0) {
-    adx14 = +(dxList.reduce((a, b) => a + b, 0) / dxList.length).toFixed(1);
-  }
-
-  const regime =
-    adx14 >= 22
-      ? 'TREND_FOLLOWING'
-      : adx14 < 20
-      ? 'CAMARILLA_MEAN_REVERSION'
-      : 'TRANSITION';
-
-  return {
-    isValid: adx14 > 0,
-    adx14,
-    plusDi: +lastPlusDi.toFixed(1),
-    minusDi: +lastMinusDi.toFixed(1),
-    regime,
-  };
-}
 
 /**
  * Deterministic Hybrid Runner Evaluator for Step 04 (after TP3 / 2.25R is reached).
@@ -1081,25 +1362,27 @@ export function evaluateHybridRunnerStep4(input: HybridRunnerEvalInput): HybridR
     side,
     entryPrice,
     tp2,
+    tp3,
     currentActiveSl,
     markPrice,
     tp3Hit,
     ema9_5m,
-    ema21_5m,
     atr5m,
     isNewClosed5mBar = true,
+    lockFloorAtTp3 = false,
   } = input;
 
   const isLong = side === 'LONG';
   const safeRef = entryPrice > 0 ? entryPrice : markPrice > 0 ? markPrice : 1;
-  const slFloor = roundPrice(tp2, safeRef);
+  const resolvedFloor =
+    lockFloorAtTp3 && typeof tp3 === 'number' && Number.isFinite(tp3) && tp3 > 0 ? tp3 : tp2;
+  const slFloor = roundPrice(resolvedFloor, safeRef);
   const runnerActive = Boolean(tp3Hit);
 
   const hasValidEma9 = typeof ema9_5m === 'number' && Number.isFinite(ema9_5m) && ema9_5m > 0;
-  const hasValidEma21 = typeof ema21_5m === 'number' && Number.isFinite(ema21_5m) && ema21_5m > 0;
   const safeAtr5m = typeof atr5m === 'number' && Number.isFinite(atr5m) && atr5m > 0 ? atr5m : 0;
 
-  const emaStop = hasValidEma9
+  const rawEmaStop = hasValidEma9
     ? roundPrice(
         isLong
           ? ema9_5m! - HYBRID_RUNNER_ATR_MULTIPLIER * safeAtr5m
@@ -1107,6 +1390,16 @@ export function evaluateHybridRunnerStep4(input: HybridRunnerEvalInput): HybridR
         safeRef
       )
     : null;
+  // Protective-side validity guard: reject EMA stop if not on protective side of live markPrice
+  const emaStop =
+    rawEmaStop !== null &&
+    Number.isFinite(markPrice) &&
+    markPrice > 0 &&
+    (isLong ? rawEmaStop < markPrice : rawEmaStop > markPrice)
+      ? rawEmaStop
+      : rawEmaStop !== null && (!Number.isFinite(markPrice) || markPrice <= 0)
+      ? rawEmaStop
+      : null;
 
   const prevSl = Number.isFinite(currentActiveSl) && currentActiveSl > 0 ? currentActiveSl : 0;
   let nextActiveSl = prevSl > 0 ? roundPrice(prevSl, safeRef) : slFloor;
@@ -1114,7 +1407,7 @@ export function evaluateHybridRunnerStep4(input: HybridRunnerEvalInput): HybridR
 
   if (runnerActive) {
     if (isLong) {
-      // Strictly monotonic upward ratchet; never drops below TP2 floor or prior SL
+      // Strictly monotonic upward ratchet; never drops below profit floor or prior SL
       const floorProtected = prevSl > 0 ? Math.max(prevSl, slFloor) : slFloor;
       const candidate =
         emaStop !== null && isNewClosed5mBar
@@ -1123,7 +1416,7 @@ export function evaluateHybridRunnerStep4(input: HybridRunnerEvalInput): HybridR
       nextActiveSl = roundPrice(candidate, safeRef);
       shouldRatchetSl = prevSl <= 0 || nextActiveSl > prevSl + 1e-6;
     } else {
-      // Strictly monotonic downward ratchet; never rises above TP2 floor or prior SL
+      // Strictly monotonic downward ratchet; never rises above profit floor or prior SL
       const floorProtected = prevSl > 0 ? Math.min(prevSl, slFloor) : slFloor;
       const candidate =
         emaStop !== null && isNewClosed5mBar
@@ -1134,13 +1427,8 @@ export function evaluateHybridRunnerStep4(input: HybridRunnerEvalInput): HybridR
     }
   }
 
-  const oppositeEmaCrossExit =
-    runnerActive &&
-    isNewClosed5mBar &&
-    hasValidEma9 &&
-    hasValidEma21 &&
-    (isLong ? ema9_5m! < ema21_5m! : ema9_5m! > ema21_5m!);
-
+  // Full-Position Ratchet Model: NO mandatory TP or opposite-cross auto exit; exchange protective stop handles exit
+  const oppositeEmaCrossExit = false;
   const trailSlBreachedExit =
     runnerActive &&
     Number.isFinite(markPrice) &&
@@ -1148,12 +1436,8 @@ export function evaluateHybridRunnerStep4(input: HybridRunnerEvalInput): HybridR
     nextActiveSl > 0 &&
     (isLong ? markPrice <= nextActiveSl : markPrice >= nextActiveSl);
 
-  const shouldExitRunner = oppositeEmaCrossExit || trailSlBreachedExit;
-  const exitReason: HybridRunnerExitReason = oppositeEmaCrossExit
-    ? 'HYBRID_RUNNER_OPPOSITE_9_21_EMA_CROSS'
-    : trailSlBreachedExit
-    ? 'HYBRID_RUNNER_TRAIL_SL_HIT'
-    : null;
+  const shouldExitRunner = false;
+  const exitReason: HybridRunnerExitReason = trailSlBreachedExit ? 'HYBRID_RUNNER_TRAIL_SL_HIT' : null;
 
   return {
     runnerActive,
@@ -1220,99 +1504,52 @@ export interface StageSizingPlan {
 }
 
 /**
- * Computes exact per-stage contract exit quantities and SL trail rules for the
- * Hybrid Runner Strategy:
- * - lots >= 4: 25% / 25% / 25% / 25% across Steps 01–04 with exact integer counts summing to `lots`.
- *   Early BE (+0.65R): Ratchet SL → Breakeven+Fees ahead of TP1
- *   Step 01 (1.00R): Close 25%, SL → Breakeven+Fees
- *   Step 02 (1.50R): Close 25%, SL → TP1
- *   Step 03 (2.25R): Close 25%, SL Floor → TP2 & Activate Runner
- *   Step 04 (Runner): Hold 25% uncapped Trend Runner (9 EMA Trail + Opposite Cross Exit)
- * - lots < 4 (1–3 cts): Keep 100% open through Steps 01–03 while automatically ratcheting SL
- *   (SL → Breakeven+Fees, SL → TP1, SL → TP2), then transition into 100% uncapped Trend Runner in Step 04.
+ * Full-Position Ratchet Model sizing plans:
+ * - ZERO automatic partial exits (closePct = 0, closeContracts = 0 across all stages).
+ * - Works identically for 1, 2, 3, 5, 10, or any supported contract quantity.
+ * - TP1, TP2, and TP3 are milestone/reference prices that ratchet the protective stop on 100% of remaining contracts.
+ *   STEP 00 (+1.0R): Stop -> Dynamic Fee-Buffered Breakeven
+ *   STEP 01 (+1.5R): Lock +0.75R Stop · Hold 100%
+ *   STEP 02 (+2.5R): Lock +1.5R (TP1) + Activate 5m EMA9 Trailing · Hold 100%
+ *   STEP 03 (+3.5R): Lock +2.5R (TP2) + Trail Full Position
+ *   STEP 04 (Extended Runner): Continue 5m EMA9+ATR Trailing · No Mandatory TP Exit
  */
 export function buildStageSizingPlans(
   lots: number
 ): [StageSizingPlan, StageSizingPlan, StageSizingPlan, StageSizingPlan] {
   const safeLots = Math.max(1, Math.round(lots));
-  const unit = (n: number) => (n === 1 ? 'ct' : 'cts');
+  const qtyLabel = `${safeLots} ${safeLots === 1 ? 'ct' : 'cts'}`;
 
-  if (safeLots < 4) {
-    const holdText = `Hold ${safeLots} ${unit(safeLots)}`;
-    return [
-      {
-        closePct: 0,
-        closeContracts: 0,
-        trailInstruction: 'SL → Entry ± (Fees+0.10%)',
-        actionLabel: 'Auto-Ratchet SL → Cushioned BE (Fees+0.10%)',
-        lotBadge: `SL Ratchet · ${holdText}`,
-      },
-      {
-        closePct: 0,
-        closeContracts: 0,
-        trailInstruction: 'SL → TP1 / Exact BE+',
-        actionLabel: 'Auto-Ratchet SL → Exact BE+ / TP1 Lock',
-        lotBadge: `SL Ratchet · ${holdText}`,
-      },
-      {
-        closePct: 0,
-        closeContracts: 0,
-        trailInstruction: 'SL → TP2 Floor',
-        actionLabel: 'Lock Floor TP2 · Activate Runner',
-        lotBadge: `Floor TP2 · ${holdText}`,
-      },
-      {
-        closePct: 100,
-        closeContracts: safeLots,
-        trailInstruction: '9 EMA Trail + Opposite Cross',
-        actionLabel: `100% Runner (${safeLots} ${unit(safeLots)}) · 9 EMA Trail`,
-        lotBadge: `100% RUNNER (${safeLots} ${unit(safeLots)})`,
-      },
-    ];
-  }
-
-  // lots >= 4: 25% / 25% / 25% / 25% exact integer allocation summing strictly to safeLots
-  const base = Math.floor(safeLots / 4);
-  const rem = safeLots % 4;
-  const q1 = base + (rem >= 2 ? 1 : 0);
-  const q2 = base + (rem >= 3 ? 1 : 0);
-  const q3 = base;
-  const q4 = safeLots - q1 - q2 - q3; // Runner keeps any remaining odd lot (>= base >= 1)
-
-  const quantities: [number, number, number, number] = [q1, q2, q3, q4];
-  const trails: [string, string, string, string] = [
-    'SL → Entry ± (Fees+0.10%)',
-    'SL → TP1 / Exact BE+',
-    'SL → TP2 Floor',
-    '9 EMA Trail + Opposite Cross',
+  return [
+    {
+      closePct: 0,
+      closeContracts: 0,
+      trailInstruction: 'Lock +0.75R Stop · Hold 100%',
+      actionLabel: `TP1 1.5R · Lock +0.75R Stop · Hold 100% (${qtyLabel})`,
+      lotBadge: `100% OPEN (${qtyLabel}) · Lock +0.75R`,
+    },
+    {
+      closePct: 0,
+      closeContracts: 0,
+      trailInstruction: 'Lock +1.5R (TP1) + 5m EMA9 Trail',
+      actionLabel: `TP2 2.5R · Lock +1.5R (TP1) + 5m EMA9 Trail (${qtyLabel})`,
+      lotBadge: `100% OPEN (${qtyLabel}) · 5m EMA9 Active`,
+    },
+    {
+      closePct: 0,
+      closeContracts: 0,
+      trailInstruction: 'Lock +2.5R (TP2) + Trail Full Position',
+      actionLabel: `TP3 3.5R · Lock +2.5R (TP2) + Trail Full Position (${qtyLabel})`,
+      lotBadge: `100% OPEN (${qtyLabel}) · Lock +2.5R`,
+    },
+    {
+      closePct: 0,
+      closeContracts: 0,
+      trailInstruction: 'Dynamic 5m EMA9+ATR Trail · No Mandatory Exit',
+      actionLabel: `Extended Runner · Full-Position 5m EMA9+ATR Trail (${qtyLabel})`,
+      lotBadge: `100% RUNNER (${qtyLabel}) · No Mandatory TP`,
+    },
   ];
-
-  const plans: StageSizingPlan[] = [0, 1, 2, 3].map((idx) => {
-    const pct = LARGE_LOT_PCTS[idx];
-    const qty = quantities[idx];
-    const trail = trails[idx];
-    const qtyLabel = `${qty} ${unit(qty)}`;
-
-    if (idx === 3) {
-      return {
-        closePct: pct,
-        closeContracts: qty,
-        trailInstruction: trail,
-        actionLabel: `Hold 25% Runner (${qtyLabel}) · 9 EMA Trail`,
-        lotBadge: `25% QTY (${qtyLabel})`,
-      };
-    }
-
-    return {
-      closePct: pct,
-      closeContracts: qty,
-      trailInstruction: trail,
-      actionLabel: `Close 25% (${qtyLabel}) · ${trail}`,
-      lotBadge: `Close 25% (${qtyLabel})`,
-    };
-  });
-
-  return plans as [StageSizingPlan, StageSizingPlan, StageSizingPlan, StageSizingPlan];
 }
 
 function getProfitPaletteForProgress(
@@ -1336,6 +1573,8 @@ function getStrategyDisplayLabel(
       return '$25 Target · Camarilla Snapback';
     case 'PERP_STANDARD_50':
       return '$50 Target · 15m MTF Pullback';
+    case 'PERP_SMC_FVG_SWEEP':
+      return 'SMC FVG Sweep · Liquidity Sweep + CE Retest';
     case 'OPTIONS':
       return optionPosition?.strategyName || 'Options Lab';
     case 'MANUAL':
@@ -1343,14 +1582,40 @@ function getStrategyDisplayLabel(
   }
 }
 
+export const DEFAULT_STRATEGY_TARGETS: StrategyTargetsConfig = {
+  micro15Usd: 15,
+  snapback25Usd: 25,
+  swing50Usd: 50,
+  fvgSweepUsd: 25,
+  extendedRunnerEnabled: true,
+};
+
 export function resolveStrategyTargetUsd(
   strategyType?: ProfitLadderStrategyType | string,
-  explicitTargetUsd?: number
-): 15 | 25 | 50 {
-  if (explicitTargetUsd === 15 || explicitTargetUsd === 25 || explicitTargetUsd === 50) {
-    return explicitTargetUsd;
+  explicitTargetUsd?: number,
+  targetsConfig?: Partial<StrategyTargetsConfig>
+): number {
+  if (
+    typeof explicitTargetUsd === 'number' &&
+    Number.isFinite(explicitTargetUsd) &&
+    explicitTargetUsd >= 5 &&
+    explicitTargetUsd <= 1000
+  ) {
+    return +explicitTargetUsd.toFixed(2);
   }
   const mode = String(strategyType || '').toUpperCase();
+  if (
+    mode.includes('SMC') ||
+    mode.includes('FVG') ||
+    mode === 'PERP_SMC_FVG_SWEEP' ||
+    mode === 'SMC_FVG_SWEEP'
+  ) {
+    const fvgTarget = Number(targetsConfig?.fvgSweepUsd);
+    if (Number.isFinite(fvgTarget) && fvgTarget >= 5 && fvgTarget <= 1000) {
+      return +fvgTarget.toFixed(2);
+    }
+    return DEFAULT_STRATEGY_TARGETS.fvgSweepUsd;
+  }
   if (
     mode.includes('25') ||
     mode === 'PERP_CAMARILLA_25' ||
@@ -1358,7 +1623,10 @@ export function resolveStrategyTargetUsd(
     mode === 'TIER_25' ||
     mode === 'MICRO_25'
   ) {
-    return 25;
+    const camTarget = Number(targetsConfig?.snapback25Usd);
+    return Number.isFinite(camTarget) && camTarget >= 5 && camTarget <= 1000
+      ? +camTarget.toFixed(2)
+      : DEFAULT_STRATEGY_TARGETS.snapback25Usd;
   }
   if (
     mode.includes('50') ||
@@ -1368,19 +1636,330 @@ export function resolveStrategyTargetUsd(
     mode === 'MICRO_50' ||
     mode === 'STANDARD_50'
   ) {
-    return 50;
+    const swingTarget = Number(targetsConfig?.swing50Usd);
+    return Number.isFinite(swingTarget) && swingTarget >= 5 && swingTarget <= 1000
+      ? +swingTarget.toFixed(2)
+      : DEFAULT_STRATEGY_TARGETS.swing50Usd;
   }
-  return 15;
+  const microTarget = Number(targetsConfig?.micro15Usd);
+  return Number.isFinite(microTarget) && microTarget >= 5 && microTarget <= 1000
+    ? +microTarget.toFixed(2)
+    : DEFAULT_STRATEGY_TARGETS.micro15Usd;
+}
+
+export interface NetProfitTargetPriceInput {
+  side: ProfitLadderSide;
+  entryPrice: number;
+  contracts: number;
+  coinQty?: number;
+  symbol?: string;
+  tickSize?: number;
+  desiredNetProfitUsd: number;
+  isMakerEntry?: boolean;
+  entryFeeRate?: number;
+  exitFeeRate?: number;
+  gstRate?: number;
+  actualEntryFeeUsd?: number;
+  actualEntryFeeIncludesGst?: boolean;
+  estimatedSlippagePct?: number;
+  accruedFundingUsd?: number;
+  estimatedFundingRate?: number;
+  expectedFundingIntervals?: number;
+}
+
+export function computeTargetPriceForNetProfit(params: NetProfitTargetPriceInput): {
+  targetExitPrice: number;
+  coinQty: number;
+  entryFeeUsd: number;
+  estimatedExitFeeUsd: number;
+  gstUsd: number;
+  fundingUsd: number;
+  slippageUsd: number;
+  expectedGrossAtTargetUsd: number;
+  expectedNetAtTargetUsd: number;
+} {
+  const isShort = params.side === 'SHORT';
+  const entry = Number.isFinite(params.entryPrice) && params.entryPrice > 0 ? params.entryPrice : 1;
+  const tickSize = resolveEffectiveTickSize(params.symbol, params.tickSize, entry);
+  const spec = getPairSpec(params.symbol);
+  const contracts = Math.max(1, Math.round(Number(params.contracts) || 1));
+  const coinQty =
+    typeof params.coinQty === 'number' && Number.isFinite(params.coinQty) && params.coinQty > 0
+      ? params.coinQty
+      : computePairCoinQty(contracts, spec.pair);
+
+  const desiredNet = Math.max(0, Number(params.desiredNetProfitUsd || 0));
+  const entryFeeRate =
+    typeof params.entryFeeRate === 'number' && params.entryFeeRate >= 0
+      ? params.entryFeeRate
+      : params.isMakerEntry === false
+      ? DELTA_TAKER_FEE_RATE
+      : DELTA_MAKER_FEE_RATE;
+  const exitFeeRate =
+    typeof params.exitFeeRate === 'number' && params.exitFeeRate >= 0
+      ? params.exitFeeRate
+      : DELTA_TAKER_FEE_RATE;
+  const gstRate =
+    typeof params.gstRate === 'number' && params.gstRate >= 0 ? params.gstRate : DELTA_GST_RATE;
+  const slippageRate =
+    typeof params.estimatedSlippagePct === 'number' && params.estimatedSlippagePct >= 0
+      ? params.estimatedSlippagePct
+      : DEFAULT_ESTIMATED_SLIPPAGE_PCT;
+
+  const entryFeeBase =
+    typeof params.actualEntryFeeUsd === 'number' && params.actualEntryFeeUsd > 0
+      ? params.actualEntryFeeUsd
+      : entry * coinQty * entryFeeRate;
+  const entryGst = params.actualEntryFeeIncludesGst ? 0 : entryFeeBase * gstRate;
+
+  const fundingUsd =
+    typeof params.accruedFundingUsd === 'number' && Number.isFinite(params.accruedFundingUsd)
+      ? params.accruedFundingUsd
+      : entry *
+        coinQty *
+        (params.estimatedFundingRate ?? 0) *
+        (params.expectedFundingIntervals ?? 0);
+
+  const exitCostRate = exitFeeRate * (1 + gstRate) + slippageRate;
+  const fixedEntryAndFunding = entryFeeBase + entryGst + fundingUsd;
+
+  let rawTargetPrice: number;
+  if (!isShort) {
+    const denom = Math.max(1e-9, coinQty * Math.max(0.05, 1 - exitCostRate));
+    rawTargetPrice = (desiredNet + entry * coinQty + fixedEntryAndFunding) / denom;
+  } else {
+    const denom = Math.max(1e-9, coinQty * (1 + exitCostRate));
+    rawTargetPrice = Math.max(tickSize, (entry * coinQty - fixedEntryAndFunding - desiredNet) / denom);
+  }
+
+  const targetExitPrice = isShort
+    ? roundPriceDownToTick(rawTargetPrice, tickSize)
+    : roundPriceUpToTick(rawTargetPrice, tickSize);
+
+  const exitFeeBase = targetExitPrice * coinQty * exitFeeRate;
+  const totalGst = entryGst + exitFeeBase * gstRate;
+  const exitSlippageUsd = targetExitPrice * coinQty * slippageRate;
+  const grossAtTarget = isShort
+    ? (entry - targetExitPrice) * coinQty
+    : (targetExitPrice - entry) * coinQty;
+  const netAtTarget = grossAtTarget - entryFeeBase - exitFeeBase - totalGst - fundingUsd - exitSlippageUsd;
+
+  return {
+    targetExitPrice,
+    coinQty: +coinQty.toFixed(6),
+    entryFeeUsd: +entryFeeBase.toFixed(4),
+    estimatedExitFeeUsd: +exitFeeBase.toFixed(4),
+    gstUsd: +totalGst.toFixed(4),
+    fundingUsd: +fundingUsd.toFixed(4),
+    slippageUsd: +exitSlippageUsd.toFixed(4),
+    expectedGrossAtTargetUsd: +grossAtTarget.toFixed(2),
+    expectedNetAtTargetUsd: +netAtTarget.toFixed(2),
+  };
+}
+
+export function computeNetProfitEngineEvaluation(params: {
+  side: ProfitLadderSide;
+  strategyType?: ProfitLadderStrategyType | string;
+  symbol?: string;
+  tickSize?: number;
+  entryPrice: number;
+  markPrice: number;
+  contracts: number;
+  coinQty?: number;
+  desiredNetProfitUsd?: number;
+  strategyTargetsConfig?: Partial<StrategyTargetsConfig>;
+  extendedRunnerEnabled?: boolean;
+  isTradeActive?: boolean;
+  realizedPnlUsd?: number;
+  breakevenOptions?: Omit<DynamicBreakevenInput, 'entryPrice' | 'side'>;
+}): {
+  selectedTargetUsd: number;
+  targetExitPrice: number;
+  netProfitBreakdown: NetProfitBreakdown;
+  targetMilestones: TargetProfitMilestone[];
+  extendedRunnerEnabled: boolean;
+  shouldTriggerFullTargetExit: boolean;
+} {
+  const isShort = params.side === 'SHORT';
+  const entry = Number.isFinite(params.entryPrice) && params.entryPrice > 0 ? params.entryPrice : 1;
+  const mark = Number.isFinite(params.markPrice) && params.markPrice > 0 ? params.markPrice : entry;
+  const spec = getPairSpec(params.symbol);
+  const contracts = Math.max(1, Math.round(Number(params.contracts) || 1));
+  const coinQty =
+    typeof params.coinQty === 'number' && Number.isFinite(params.coinQty) && params.coinQty > 0
+      ? params.coinQty
+      : computePairCoinQty(contracts, spec.pair);
+
+  const selectedTargetUsd = resolveStrategyTargetUsd(
+    params.strategyType,
+    params.desiredNetProfitUsd,
+    params.strategyTargetsConfig
+  );
+  const extendedRunnerEnabled = Boolean(
+    params.extendedRunnerEnabled ?? params.strategyTargetsConfig?.extendedRunnerEnabled ?? true
+  );
+
+  const targetCalc = computeTargetPriceForNetProfit({
+    side: params.side,
+    entryPrice: entry,
+    contracts,
+    coinQty,
+    symbol: params.symbol,
+    tickSize: params.tickSize,
+    desiredNetProfitUsd: selectedTargetUsd,
+    isMakerEntry: params.breakevenOptions?.isMakerEntry,
+    entryFeeRate: params.breakevenOptions?.entryFeeRate,
+    exitFeeRate: params.breakevenOptions?.exitFeeRate,
+    gstRate: params.breakevenOptions?.gstRate,
+    actualEntryFeeUsd: params.breakevenOptions?.actualEntryFeeUsd,
+    actualEntryFeeIncludesGst: params.breakevenOptions?.actualEntryFeeIncludesGst,
+    estimatedSlippagePct: params.breakevenOptions?.estimatedSlippagePct,
+    accruedFundingUsd: params.breakevenOptions?.accruedFundingUsd,
+    estimatedFundingRate: params.breakevenOptions?.estimatedFundingRate,
+    expectedFundingIntervals: params.breakevenOptions?.expectedFundingIntervals,
+  });
+
+  const isTradeActive = Boolean(params.isTradeActive);
+  const grossPnlUsd = isTradeActive
+    ? +((isShort ? entry - mark : mark - entry) * coinQty).toFixed(2)
+    : 0;
+
+  const exitFeeRate =
+    typeof params.breakevenOptions?.exitFeeRate === 'number'
+      ? params.breakevenOptions.exitFeeRate
+      : DELTA_TAKER_FEE_RATE;
+  const gstRate =
+    typeof params.breakevenOptions?.gstRate === 'number'
+      ? params.breakevenOptions.gstRate
+      : DELTA_GST_RATE;
+  const slippageRate =
+    typeof params.breakevenOptions?.estimatedSlippagePct === 'number'
+      ? params.breakevenOptions.estimatedSlippagePct
+      : DEFAULT_ESTIMATED_SLIPPAGE_PCT;
+
+  const liveExitFeeUsd = +(mark * coinQty * exitFeeRate).toFixed(4);
+  const entryGstUsd = params.breakevenOptions?.actualEntryFeeIncludesGst
+    ? 0
+    : +(targetCalc.entryFeeUsd * gstRate).toFixed(4);
+  const liveGstUsd = +(entryGstUsd + liveExitFeeUsd * gstRate).toFixed(4);
+  const liveSlippageUsd = +(mark * coinQty * slippageRate).toFixed(4);
+  const fundingUsd = +targetCalc.fundingUsd.toFixed(4);
+  const totalCostsUsd = +(
+    targetCalc.entryFeeUsd +
+    liveExitFeeUsd +
+    liveGstUsd +
+    fundingUsd +
+    liveSlippageUsd
+  ).toFixed(2);
+  const estimatedNetPnlUsd = isTradeActive
+    ? +(grossPnlUsd - totalCostsUsd).toFixed(2)
+    : 0;
+  const realizedNetPnlUsd =
+    typeof params.realizedPnlUsd === 'number' && Number.isFinite(params.realizedPnlUsd)
+      ? +params.realizedPnlUsd.toFixed(2)
+      : 0;
+  const targetProgressPct =
+    selectedTargetUsd > 0 && isTradeActive
+      ? clamp(Math.round((estimatedNetPnlUsd / selectedTargetUsd) * 100), -100, 300)
+      : 0;
+
+  const milestones: TargetProfitMilestone[] = [
+    {
+      stepNumber: 0,
+      code: 'STEP_00',
+      label: 'STEP 01 — FEE-BUFFERED BE / ARM (25%)',
+      targetPctOfGoal: 25,
+      targetNetPnlUsd: +(selectedTargetUsd * 0.25).toFixed(2),
+      protectedFloorNetUsd: 0,
+      action: 'Move Active SL to Fee+GST+Funding Breakeven ($0.00 net floor)',
+      completed: isTradeActive && estimatedNetPnlUsd >= selectedTargetUsd * 0.25,
+    },
+    {
+      stepNumber: 1,
+      code: 'STEP_01',
+      label: 'STEP 02 — FIRST PROFIT LOCK (50%)',
+      targetPctOfGoal: 50,
+      targetNetPnlUsd: +(selectedTargetUsd * 0.5).toFixed(2),
+      protectedFloorNetUsd: +(selectedTargetUsd * 0.25).toFixed(2),
+      action: 'Lock 25% net target stop trigger floor via exchange-side stop update',
+      completed: isTradeActive && estimatedNetPnlUsd >= selectedTargetUsd * 0.5,
+    },
+    {
+      stepNumber: 2,
+      code: 'STEP_02',
+      label: 'STEP 03 — MID PROFIT RATCHET (75%)',
+      targetPctOfGoal: 75,
+      targetNetPnlUsd: +(selectedTargetUsd * 0.75).toFixed(2),
+      protectedFloorNetUsd: +(selectedTargetUsd * 0.5).toFixed(2),
+      action: 'Lock 50% net target stop trigger floor for full remaining position',
+      completed: isTradeActive && estimatedNetPnlUsd >= selectedTargetUsd * 0.75,
+    },
+    {
+      stepNumber: 3,
+      code: 'STEP_03',
+      label: extendedRunnerEnabled
+        ? 'STEP 04 — FULL NET TARGET FLOOR (100%)'
+        : 'STEP 04 — TARGET EXIT (100%)',
+      targetPctOfGoal: 100,
+      targetNetPnlUsd: selectedTargetUsd,
+      protectedFloorNetUsd: extendedRunnerEnabled
+        ? selectedTargetUsd
+        : +(selectedTargetUsd * 0.75).toFixed(2),
+      action: extendedRunnerEnabled
+        ? 'Keep 100% open -> Lock STEP 04 net target floor & activate RUNNER'
+        : 'Close 100% of remaining position at target (no partial auto-exits)',
+      completed: isTradeActive && estimatedNetPnlUsd >= selectedTargetUsd,
+    },
+  ];
+
+  if (extendedRunnerEnabled) {
+    milestones.push({
+      stepNumber: 4,
+      code: 'STEP_04',
+      label: 'RUNNER — EXTENDED RUNNER (100% Trail)',
+      targetPctOfGoal: 125,
+      targetNetPnlUsd: +(selectedTargetUsd * 1.25).toFixed(2),
+      protectedFloorNetUsd: selectedTargetUsd,
+      action: 'Trail 100% position via 5m EMA9+ATR tighten-only (floor = STEP 04 net target)',
+      completed: isTradeActive && estimatedNetPnlUsd >= selectedTargetUsd * 1.25,
+    });
+  }
+
+  const shouldTriggerFullTargetExit = Boolean(
+    isTradeActive && !extendedRunnerEnabled && estimatedNetPnlUsd >= selectedTargetUsd
+  );
+
+  return {
+    selectedTargetUsd,
+    targetExitPrice: targetCalc.targetExitPrice,
+    netProfitBreakdown: {
+      selectedTargetUsd,
+      grossPnlUsd,
+      entryFeeUsd: +targetCalc.entryFeeUsd.toFixed(2),
+      estimatedExitFeeUsd: +liveExitFeeUsd.toFixed(2),
+      gstUsd: +liveGstUsd.toFixed(2),
+      fundingUsd: +fundingUsd.toFixed(2),
+      slippageUsd: +liveSlippageUsd.toFixed(2),
+      totalCostsUsd,
+      estimatedNetPnlUsd,
+      realizedNetPnlUsd,
+      targetExitPrice: targetCalc.targetExitPrice,
+      targetProgressPct,
+    },
+    targetMilestones: milestones,
+    extendedRunnerEnabled,
+    shouldTriggerFullTargetExit,
+  };
 }
 
 /**
- * R-Multiple & ATR Ladder Target Formula (1.5R / 2.5R / 3.5R):
- * - Replaces unrealistic fixed-$50 division by small contract counts.
- * - slDistance = Math.max(1.5 * atr5m, entryPrice * 0.0045) (tick-rounded per pair)
- * - STEP 01 (TP1 · 1.5R): Entry ± 1.5 * slDistance -> Lock SL to Entry ± (Fees + 0.10%)
- * - STEP 02 (TP2 · 2.5R): Entry ± 2.5 * slDistance -> Lock SL to TP1 / Exact BE+
- * - STEP 03 (TP3 · 3.5R): Entry ± 3.5 * slDistance -> Lock SL to TP2 Floor
- * - STEP 04 (Runner · 25% Qty Trail): Uncapped 9-EMA trail above TP3
+ * Authoritative R-Multiple Profit Ladder Levels (1.5R / 2.5R / 3.5R):
+ * Anchored strictly to immutable Initial Stop Loss (`1R = |Entry - Initial SL|`) with exchange tick-size rounding:
+ * - +1.0R: Entry ± 1.0 * 1R (Breakeven Lock trigger)
+ * - TP1:   Entry ± 1.5 * 1R
+ * - TP2:   Entry ± 2.5 * 1R
+ * - TP3:   Entry ± 3.5 * 1R
+ * - TP4:   Entry ± 4.5 * 1R (Uncapped Runner reference)
  */
 export function computeStrategyTargetLadderLevels(params: {
   side: ProfitLadderSide;
@@ -1390,14 +1969,18 @@ export function computeStrategyTargetLadderLevels(params: {
   strategyTargetUsd?: number;
   usdInrRate?: number;
   symbol?: string;
+  tickSize?: number;
+  initialStopLoss?: number;
   stopLoss?: number;
   slDistance?: number;
   atr5m?: number;
+  breakevenOptions?: Omit<DynamicBreakevenInput, 'entryPrice' | 'side'>;
 }) {
   const isShort = params.side === 'SHORT';
   const spec = getPairSpec(params.symbol);
   const rawEntry = Number.isFinite(params.entryPrice) && params.entryPrice > 0 ? params.entryPrice : 1;
-  const safeEntry = roundPriceToPairTick(rawEntry, spec.pair);
+  const tickSize = resolveEffectiveTickSize(params.symbol, params.tickSize, rawEntry);
+  const safeEntry = roundPriceToTickSize(rawEntry, tickSize);
   const safeContracts = Math.max(1, Math.round(Number(params.contracts) || 1));
   const strategyTargetUsd = resolveStrategyTargetUsd(
     params.strategyType,
@@ -1405,66 +1988,129 @@ export function computeStrategyTargetLadderLevels(params: {
   );
   const coinQty = computePairCoinQty(safeContracts, spec.pair);
 
-  // Authoritative ATR + 0.45% anti-noise SL distance (never dividing fixed $50 by tiny contract counts)
-  const rawSl = Number.isFinite(params.stopLoss) && (params.stopLoss || 0) > 0 ? Number(params.stopLoss) : 0;
-  const slScaleValid = rawSl > 0 && rawSl / safeEntry >= 0.4 && rawSl / safeEntry <= 2.5;
-  const explicitSlDist =
-    Number.isFinite(params.slDistance) && (params.slDistance || 0) > 0
-      ? Number(params.slDistance)
-      : slScaleValid
-      ? Math.abs(safeEntry - rawSl)
+  const candidateInitialSl =
+    Number.isFinite(params.initialStopLoss) && (params.initialStopLoss || 0) > 0
+      ? Number(params.initialStopLoss)
+      : Number.isFinite(params.stopLoss) && (params.stopLoss || 0) > 0
+      ? Number(params.stopLoss)
       : 0;
+  const slIsOnRiskSide =
+    candidateInitialSl > 0 &&
+    candidateInitialSl / safeEntry >= 0.4 &&
+    candidateInitialSl / safeEntry <= 2.5 &&
+    (isShort ? candidateInitialSl > safeEntry : candidateInitialSl < safeEntry);
+
   const safeAtr5m = Number.isFinite(params.atr5m) && (params.atr5m || 0) > 0 ? Number(params.atr5m) : 0;
-  const atrFloorDist = Math.max(1.5 * safeAtr5m, safeEntry * 0.0045, spec.tickSize);
-  const effectiveSlDist = roundPriceToPairTick(
-    Math.max(explicitSlDist, atrFloorDist),
-    spec.pair
-  );
+  const atrFloorDist = Math.max(1.5 * safeAtr5m, safeEntry * 0.0045, tickSize);
 
-  const tp1Move = 1.5 * effectiveSlDist;
-  const tp2Move = 2.5 * effectiveSlDist;
-  const tp3Move = 3.5 * effectiveSlDist;
-  const tp4Move = 4.5 * effectiveSlDist;
+  const explicitSlDist =
+    Number.isFinite(params.slDistance) && (params.slDistance || 0) >= tickSize
+      ? Number(params.slDistance)
+      : slIsOnRiskSide
+      ? Math.abs(safeEntry - candidateInitialSl)
+      : atrFloorDist;
 
-  const tp1 = roundPriceToPairTick(
-    Math.max(spec.tickSize, isShort ? safeEntry - tp1Move : safeEntry + tp1Move),
-    spec.pair
-  );
-  const tp2 = roundPriceToPairTick(
-    Math.max(spec.tickSize, isShort ? safeEntry - tp2Move : safeEntry + tp2Move),
-    spec.pair
-  );
-  const tp3 = roundPriceToPairTick(
-    Math.max(spec.tickSize, isShort ? safeEntry - tp3Move : safeEntry + tp3Move),
-    spec.pair
-  );
-  const tp4 = roundPriceToPairTick(
-    Math.max(spec.tickSize, isShort ? safeEntry - tp4Move : safeEntry + tp4Move),
-    spec.pair
-  );
+  const initialStopLoss = slIsOnRiskSide
+    ? roundPriceToTickSize(candidateInitialSl, tickSize)
+    : roundPriceToTickSize(
+        Math.max(tickSize, isShort ? safeEntry + explicitSlDist : safeEntry - explicitSlDist),
+        tickSize
+      );
+
+  const net0 = 0.25 * strategyTargetUsd;
+  const net1 = 0.50 * strategyTargetUsd;
+  const net2 = 0.75 * strategyTargetUsd;
+  const net3 = 1.00 * strategyTargetUsd;
+  const net4 = 1.25 * strategyTargetUsd;
+
+  const t0 = computeTargetPriceForNetProfit({
+    side: params.side,
+    entryPrice: safeEntry,
+    contracts: safeContracts,
+    coinQty,
+    symbol: spec.pair,
+    tickSize,
+    desiredNetProfitUsd: net0,
+    ...params.breakevenOptions,
+  });
+  const t1 = computeTargetPriceForNetProfit({
+    side: params.side,
+    entryPrice: safeEntry,
+    contracts: safeContracts,
+    coinQty,
+    symbol: spec.pair,
+    tickSize,
+    desiredNetProfitUsd: net1,
+    ...params.breakevenOptions,
+  });
+  const t2 = computeTargetPriceForNetProfit({
+    side: params.side,
+    entryPrice: safeEntry,
+    contracts: safeContracts,
+    coinQty,
+    symbol: spec.pair,
+    tickSize,
+    desiredNetProfitUsd: net2,
+    ...params.breakevenOptions,
+  });
+  const t3 = computeTargetPriceForNetProfit({
+    side: params.side,
+    entryPrice: safeEntry,
+    contracts: safeContracts,
+    coinQty,
+    symbol: spec.pair,
+    tickSize,
+    desiredNetProfitUsd: net3,
+    ...params.breakevenOptions,
+  });
+  const t4 = computeTargetPriceForNetProfit({
+    side: params.side,
+    entryPrice: safeEntry,
+    contracts: safeContracts,
+    coinQty,
+    symbol: spec.pair,
+    tickSize,
+    desiredNetProfitUsd: net4,
+    ...params.breakevenOptions,
+  });
+
+  const oneRPrice = t0.targetExitPrice;
+  const step1LockPrice = t0.targetExitPrice;
+  const tp1 = t1.targetExitPrice;
+  const tp2 = t2.targetExitPrice;
+  const tp3 = t3.targetExitPrice;
+  const tp4 = t4.targetExitPrice;
+
+  const tp1Move = roundPriceToTickSize(Math.abs(tp1 - safeEntry), tickSize);
+  const tp2Move = roundPriceToTickSize(Math.abs(tp2 - safeEntry), tickSize);
+  const tp3Move = roundPriceToTickSize(Math.abs(tp3 - safeEntry), tickSize);
+  const tp4Move = roundPriceToTickSize(Math.abs(tp4 - safeEntry), tickSize);
 
   const safeFx =
     Number.isFinite(params.usdInrRate) && (params.usdInrRate || 0) > 0
       ? Number(params.usdInrRate)
       : 85.0;
-  const tp1Usd = +(Math.abs(tp1 - safeEntry) * coinQty).toFixed(2);
-  const tp2Usd = +(Math.abs(tp2 - safeEntry) * coinQty).toFixed(2);
-  const tp3Usd = +(Math.abs(tp3 - safeEntry) * coinQty).toFixed(2);
-  const tp4Usd = +(Math.abs(tp4 - safeEntry) * coinQty).toFixed(2);
+  const tp1Usd = +t1.expectedNetAtTargetUsd.toFixed(2);
+  const tp2Usd = +t2.expectedNetAtTargetUsd.toFixed(2);
+  const tp3Usd = +t3.expectedNetAtTargetUsd.toFixed(2);
+  const tp4Usd = +t4.expectedNetAtTargetUsd.toFixed(2);
 
   return {
     strategyTargetUsd,
     contracts: safeContracts,
     contractSize: spec.contractSize,
-    tickSize: spec.tickSize,
+    tickSize,
     coinQty,
     btcQty: coinQty,
-    slDistance: effectiveSlDist,
-    fullTargetMove: roundPriceToPairTick(tp3Move, spec.pair),
-    tp1Move: roundPriceToPairTick(tp1Move, spec.pair),
-    tp2Move: roundPriceToPairTick(tp2Move, spec.pair),
-    tp3Move: roundPriceToPairTick(tp3Move, spec.pair),
-    tp4Move: roundPriceToPairTick(tp4Move, spec.pair),
+    initialStopLoss,
+    slDistance: explicitSlDist,
+    step1LockPrice,
+    oneRPrice,
+    fullTargetMove: tp3Move,
+    tp1Move,
+    tp2Move,
+    tp3Move,
+    tp4Move,
     tp1,
     tp2,
     tp3,
@@ -1648,6 +2294,33 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
       }
     })();
 
+    const optStageCode: ProfitLadderStageCode =
+      highestStageReached >= 4
+        ? 'RUNNER_9EMA'
+        : highestStageReached === 3
+        ? 'TP3_LOCK'
+        : highestStageReached === 2
+        ? 'TP2_LOCK'
+        : highestStageReached === 1
+        ? 'TP1_BE'
+        : 'INITIAL';
+    const optStageLabel =
+      optStageCode === 'RUNNER_9EMA'
+        ? 'Stage 4 · Completed'
+        : optStageCode === 'TP3_LOCK'
+        ? 'Stage 3 · 70% Max Profit'
+        : optStageCode === 'TP2_LOCK'
+        ? 'Stage 2 · 50% Max Profit'
+        : optStageCode === 'TP1_BE'
+        ? 'Stage 1 · 25% Max Profit'
+        : 'Initial Risk';
+    const optBeBreakdown = computeDynamicFeeBufferedBreakeven({
+      entryPrice: safeEntry,
+      side,
+      symbol,
+      tickSize: input.tickSize,
+    });
+
     return {
       side,
       strategyType,
@@ -1658,13 +2331,29 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
       lots,
       entryPrice: roundPrice(safeEntry, safeEntry),
       markPrice: roundPrice(safeMark, safeEntry),
+      initialStopLoss: effectiveSl,
       stopLoss: effectiveSl,
       activeStopLoss: activeSl,
+      intendedStopLoss: activeSl,
+      liveExchangeStopLoss: null,
+      exchangeConfirmedSl: input.requireExchangeSlConfirmation ? null : activeSl,
+      stopLossSyncStatus: input.stopLossSyncStatus ?? 'SYNCED',
+      stopLossSyncError: input.stopLossSyncError ?? null,
+      isBePlusFeesProtected: false,
+      initialRiskDistance: roundPrice(riskDistance, safeEntry),
       riskDistance: roundPrice(riskDistance, safeEntry),
+      step1LockPrice: roundPrice(isShort ? safeEntry - 0.75 * riskDistance : safeEntry + 0.75 * riskDistance, safeEntry),
+      oneRPrice: roundPrice(isShort ? safeEntry - riskDistance : safeEntry + riskDistance, safeEntry),
       tp1: optTargetPrices[0],
       tp2: optTargetPrices[1],
       tp3: optTargetPrices[2],
       tp4: optTargetPrices[3],
+      currentStage: optStageCode,
+      currentStageLabel: optStageLabel,
+      protectedProfitFloorPrice: activeSl,
+      protectedProfitFloorUsd: 0,
+      protectedProfitFloorR: 0,
+      breakevenBreakdown: optBeBreakdown,
       livePnlUsd,
       livePnlInr,
       overallProgressPct,
@@ -1672,6 +2361,12 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
       continuumPositionPct,
       activeStepIndex: activeStepIdx,
       highestStageReached,
+      highestAchievedStep: highestStageReached,
+      earlyBeTriggerPrice: safeEntry,
+      feeBufferedBePrice: safeEntry,
+      earlyBeProgressPct: 0,
+      earlyBeStatus: 'LOCKED',
+      earlyBeVerifiedCompleted: false,
       protectedSlLabel,
       allCompleted,
       directionBadgeText,
@@ -1679,9 +2374,12 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
       overallPalette,
       steps,
       isRunnerActive: false,
-      runnerFloorPrice: optTargetPrices[1],
+      runnerFloorPrice: optTargetPrices[2],
       activeRunnerTrailSl: activeSl,
       runnerModeLabel: HYBRID_RUNNER_MODE_FULL,
+      trailingStopOffsetPct: clampTrailingStopOffsetPct(input.trailingStopOffsetPct),
+      pctTrailCandidate: null,
+      pctTrailActive: false,
       maxProfitUsd: safeMaxProfitUsd,
       maxRiskUsd: safeMaxRiskUsd,
     };
@@ -1689,7 +2387,7 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
 
   // ═════════════════════════════════════════════════════════════════
   // BRANCH B: PERPETUALS ($15 / $25 / $50 Strategy Targets) & MANUAL
-  //           UNIFIED STRATEGY-TARGET LADDER FORMULA
+  //           AUTHORITATIVE IMMUTABLE-1R LADDER ENGINE
   // ═════════════════════════════════════════════════════════════════
   const pairSpec = getPairSpec(symbol);
   const rawSafeMark =
@@ -1698,47 +2396,74 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
       : Number.isFinite(input.entryPrice) && input.entryPrice > 0
       ? input.entryPrice
       : 1;
-  const safeMark = roundPriceToPairTick(rawSafeMark, pairSpec.pair);
+  const tickSize = resolveEffectiveTickSize(symbol, input.tickSize, rawSafeMark);
+  const safeMark = roundPriceToTickSize(rawSafeMark, tickSize);
 
   // Guard against cross-pair stale entry prices (e.g. BTC $44k entry vs PAXG $3.7k or AVAX $5.5 mark)
   const rawEntryIn = Number.isFinite(input.entryPrice) && input.entryPrice > 0 ? input.entryPrice : safeMark;
   const entryMatchesMarkScale =
     safeMark > 0 && rawEntryIn > 0 && rawEntryIn / safeMark >= 0.4 && rawEntryIn / safeMark <= 2.5;
-  const safeEntry = roundPriceToPairTick(
+  const safeEntry = roundPriceToTickSize(
     !isTradeActive && !entryMatchesMarkScale ? safeMark : rawEntryIn,
-    pairSpec.pair
+    tickSize
   );
 
-  const rawSlIn = Number.isFinite(input.stopLoss) && input.stopLoss > 0 ? input.stopLoss : 0;
-  const rawRiskDist = rawSlIn > 0 ? Math.abs(safeEntry - rawSlIn) : 0;
+  // CRITICAL: Anchor 1R strictly to immutable initialStopLoss (NEVER recalculate 1R from activeStopLoss / trailed SL!)
+  const explicitInitSl =
+    typeof input.initialStopLoss === 'number' && Number.isFinite(input.initialStopLoss) && input.initialStopLoss > 0
+      ? input.initialStopLoss
+      : 0;
+  const fallbackStopLoss =
+    Number.isFinite(input.stopLoss) && input.stopLoss > 0 ? input.stopLoss : 0;
 
-  // Authoritative risk distance: locked to exact |entry - SL| when stopLoss is provided
+  const isValidRiskSideSl = (sl: number): boolean =>
+    sl > 0 &&
+    sl / safeEntry >= 0.4 &&
+    sl / safeEntry <= 2.5 &&
+    (isShort ? sl > safeEntry : sl < safeEntry);
+
   const safeAtrFloor = typeof atr5m === 'number' && Number.isFinite(atr5m) && atr5m > 0 ? 1.5 * atr5m : 0;
-  const riskDistance = roundPriceToPairTick(
-    rawRiskDist > 0 ? rawRiskDist : Math.max(safeAtrFloor, safeEntry * 0.0045, pairSpec.tickSize),
-    pairSpec.pair
-  );
-  const effectiveSl = rawSlIn > 0 ? roundPriceToPairTick(rawSlIn, pairSpec.pair) : roundPriceToPairTick(
-    Math.max(pairSpec.tickSize, isShort ? safeEntry + riskDistance : safeEntry - riskDistance),
-    pairSpec.pair
+  const defaultRiskDist = roundPriceToTickSize(
+    Math.max(safeAtrFloor, safeEntry * 0.0045, tickSize),
+    tickSize
   );
 
-  // R-Multiple & ATR Ladder Targets (1.5R / 2.5R / 3.5R):
-  // TP1 = Entry ± 1.5 * riskDistance
-  // TP2 = Entry ± 2.5 * riskDistance
-  // TP3 = Entry ± 3.5 * riskDistance
+  const chosenInitialSl = isValidRiskSideSl(explicitInitSl)
+    ? roundPriceToTickSize(explicitInitSl, tickSize)
+    : isValidRiskSideSl(fallbackStopLoss)
+    ? roundPriceToTickSize(fallbackStopLoss, tickSize)
+    : roundPriceToTickSize(
+        Math.max(tickSize, isShort ? safeEntry + defaultRiskDist : safeEntry - defaultRiskDist),
+        tickSize
+      );
+
+  const explicitInitRiskDist =
+    typeof input.initialRiskDistance === 'number' &&
+    Number.isFinite(input.initialRiskDistance) &&
+    input.initialRiskDistance >= tickSize
+      ? roundPriceToTickSize(input.initialRiskDistance, tickSize)
+      : undefined;
+
+  // Authoritative Immutable Initial Risk Snapshot:
+  // 1R = |Entry - Initial SL|, +1R = Entry ± 1.0R, TP1 = 1.5R, TP2 = 2.5R, TP3 = 3.5R
   const strategyLevels = computeStrategyTargetLadderLevels({
     side,
     entryPrice: safeEntry,
     contracts: lots,
     strategyType,
     usdInrRate: safeUsdInr,
-    symbol: pairSpec.pair,
-    stopLoss: effectiveSl,
-    slDistance: riskDistance,
+    symbol,
+    tickSize,
+    initialStopLoss: chosenInitialSl,
+    stopLoss: chosenInitialSl,
+    slDistance: explicitInitRiskDist,
     atr5m,
   });
 
+  const effectiveInitialSl = strategyLevels.initialStopLoss;
+  const riskDistance = strategyLevels.slDistance;
+  const step1LockPrice = strategyLevels.step1LockPrice;
+  const oneRPrice = strategyLevels.oneRPrice;
   const { tp1, tp2, tp3, tp4, targetProfitUsds, coinQty } = strategyLevels;
 
   const targetPrices: [number, number, number, number] = [tp1, tp2, tp3, tp3];
@@ -1766,7 +2491,7 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
   const livePnlInr = +(computedLivePnlUsd * safeUsdInr).toFixed(2);
 
   // Drawdown / Profit check strictly governed by live PnL zero-crossing (> 0 green, < 0 red, === 0 neutral)
-  const slDistance = Math.max(1e-9, Math.abs(effectiveSl - safeEntry));
+  const slDistance = Math.max(1e-9, riskDistance);
   const isPriceAdverse = favorableMove < 0;
   const isPnlNegative = computedLivePnlUsd < 0;
   const isDrawdown = isTradeActive && isPnlNegative;
@@ -1781,85 +2506,365 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
     ? clamp(Math.round(pnlDrawdownPct > 0 ? pnlDrawdownPct : isPriceAdverse ? priceDrawdownPct : 1), 1, 100)
     : 0;
 
-  // Evaluate price-based milestone hits for BOTH LONG & SHORT (independent of temporary pullbacks)
-  const hitTp1Now = isTradeActive && (Boolean(hitFlags?.[0]) || (isShort ? safeMark <= tp1 + 1e-9 : safeMark >= tp1 - 1e-9));
-  const hitTp2Now = isTradeActive && (Boolean(hitFlags?.[1]) || (isShort ? safeMark <= tp2 + 1e-9 : safeMark >= tp2 - 1e-9));
-  const hitTp3Now = isTradeActive && (Boolean(hitFlags?.[2]) || (isShort ? safeMark <= tp3 + 1e-9 : safeMark >= tp3 - 1e-9));
+  // Resolve verified live exchange stop_loss_price (when provided in LIVE mode)
+  const rawLiveExchangeSl =
+    typeof input.liveExchangeStopLoss === 'number' &&
+    Number.isFinite(input.liveExchangeStopLoss) &&
+    input.liveExchangeStopLoss > 0 &&
+    safeEntry > 0 &&
+    input.liveExchangeStopLoss / safeEntry >= 0.4 &&
+    input.liveExchangeStopLoss / safeEntry <= 2.5
+      ? roundPriceToTickSize(input.liveExchangeStopLoss, tickSize)
+      : null;
 
-  // Monotonic step progression: Step 4 (Runner) is achieved & locked once Step 3 (TP3) is reached
-  const computedStage: 0 | 1 | 2 | 3 | 4 =
-    Boolean(hitFlags?.[3]) || hitTp3Now
-      ? 4
-      : hitTp2Now
-      ? 2
-      : hitTp1Now
-      ? 1
-      : 0;
-  const highestStageReached = Math.max(
-    0,
-    Math.min(4, Math.max(input.highestStageReached ?? 0, computedStage))
-  ) as 0 | 1 | 2 | 3 | 4;
+  const requireExchangeSlConfirmation = Boolean(input.requireExchangeSlConfirmation);
+  // STEP 04 — EXTENDED RUNNER is ON by default: reaching STEP 03 locks 100% net profit floor & activates trailing runner
+  const extendedRunnerOn = Boolean(
+    input.extendedRunnerEnabled ?? input.strategyTargetsConfig?.extendedRunnerEnabled ?? true
+  );
 
-  const tp3ReachedNow = isTradeActive && (highestStageReached >= 3 || hitTp3Now);
-  const runnerExited = Boolean(hitFlags?.[3]);
-  const isRunnerActive = isTradeActive && tp3ReachedNow && !runnerExited;
+  // Dynamic Fee-Buffered Breakeven (actual entry fee + estimated exit fee + GST + slippage + funding)
+  const breakevenBreakdown = computeDynamicFeeBufferedBreakeven({
+    ...input.breakevenOptions,
+    entryPrice: safeEntry,
+    side,
+    symbol: input.breakevenOptions?.symbol ?? symbol,
+    tickSize: input.breakevenOptions?.tickSize ?? tickSize,
+    coinQty: input.breakevenOptions?.coinQty ?? effectiveCoinSize,
+    contracts: input.breakevenOptions?.contracts ?? lots,
+  });
+  const feeAdjustedBe = breakevenBreakdown.breakevenPrice;
+  const earlyBeTriggerPrice = oneRPrice;
+  const earlyBeProgressPct = isTradeActive
+    ? isDrawdown
+      ? 0
+      : clamp(Math.round((Math.max(0, favorableMove) / Math.max(1e-9, riskDistance)) * 100), 0, 100)
+    : 0;
 
+  // Condition 1: Live mark price has genuinely crossed each rung's target price (catch-up aware)
+  const priceCrossedEarlyBe =
+    isTradeActive &&
+    (isShort ? safeMark <= earlyBeTriggerPrice + 1e-9 : safeMark >= earlyBeTriggerPrice - 1e-9);
+  const priceCrossedTp1 = isTradeActive && (isShort ? safeMark <= tp1 + 1e-9 : safeMark >= tp1 - 1e-9);
+  const priceCrossedTp2 = isTradeActive && (isShort ? safeMark <= tp2 + 1e-9 : safeMark >= tp2 - 1e-9);
+  const priceCrossedTp3 = isTradeActive && (isShort ? safeMark <= tp3 + 1e-9 : safeMark >= tp3 - 1e-9);
+  // Automatically activate STEP 04 — EXTENDED RUNNER upon reaching STEP 03 when runner is enabled (default)
+  const priceCrossedTp4Runner = isTradeActive && extendedRunnerOn && priceCrossedTp3;
+
+  // Always compute highestAchievedStep from live mark price (NEVER frozen by unconfirmed/obsolete exchange SL!)
+  const rawAchievedFromFlags: 0 | 1 | 2 | 3 | 4 = !isTradeActive
+    ? 0
+    : extendedRunnerOn && Boolean(hitFlags?.[3])
+    ? 4
+    : Boolean(hitFlags?.[2])
+    ? 3
+    : Boolean(hitFlags?.[1])
+    ? 2
+    : Boolean(hitFlags?.[0])
+    ? 1
+    : 0;
+  const rawAchievedFromMark: 0 | 1 | 2 | 3 | 4 = !isTradeActive
+    ? 0
+    : priceCrossedTp4Runner
+    ? 4
+    : priceCrossedTp3
+    ? 3
+    : priceCrossedTp2
+    ? 2
+    : priceCrossedTp1
+    ? 1
+    : 0;
+  const rawHighestAchieved = Math.max(
+    rawAchievedFromMark,
+    rawAchievedFromFlags,
+    Math.min(extendedRunnerOn ? 4 : 3, input.highestStageReached ?? 0)
+  );
+  const highestAchievedStep = Math.min(extendedRunnerOn ? 4 : 3, Math.max(0, rawHighestAchieved)) as
+    | 0
+    | 1
+    | 2
+    | 3
+    | 4;
+
+  const earlyBeCrossed =
+    priceCrossedEarlyBe || Boolean(input.earlyBeArmed) || highestAchievedStep >= 1;
+
+  // Resolve existing active SL (never let stale/looser stop overwrite a tightened stop)
   const rawProvidedSl =
     typeof input.activeStopLoss === 'number' && Number.isFinite(input.activeStopLoss) && input.activeStopLoss > 0
       ? input.activeStopLoss
       : 0;
   const providedSlMatchesScale =
     safeEntry > 0 && rawProvidedSl > 0 && rawProvidedSl / safeEntry >= 0.4 && rawProvidedSl / safeEntry <= 2.5;
-  const providedActiveSl = providedSlMatchesScale
-    ? roundPriceToPairTick(rawProvidedSl, pairSpec.pair)
-    : effectiveSl;
+  const providedActiveSl =
+    rawLiveExchangeSl && rawLiveExchangeSl > 0
+      ? rawLiveExchangeSl
+      : providedSlMatchesScale
+      ? roundPriceToTickSize(rawProvidedSl, tickSize)
+      : effectiveInitialSl;
 
-  // Evaluate Hybrid Runner Step 04 trailing SL
+  const normalizedTrailingOffsetPct = clampTrailingStopOffsetPct(input.trailingStopOffsetPct);
+  const pctTrailCandidate = isTradeActive
+    ? computePctTrailCandidate({
+        side,
+        markPrice: safeMark,
+        feeBufferedBePrice: feeAdjustedBe,
+        trailingStopOffsetPct: normalizedTrailingOffsetPct,
+        step00BeReached: earlyBeCrossed,
+        tickSize,
+      })
+    : null;
+  const pctTrailActive = pctTrailCandidate !== null;
+
+  // ALWAYS compute fresh catch-up intended stop from highestAchievedStep (NOT exchange-clamped highestStageReached!)
+  // so intendedStopLoss can NEVER freeze on Initial SL or STEP 00 when mark has jumped past STEP 01–04.
+  const freshCatchUpIntendedSl = !isTradeActive
+    ? effectiveInitialSl
+    : computeMonotonicLockedStopLoss({
+        side,
+        entryPrice: safeEntry,
+        initialSl: effectiveInitialSl,
+        tp1,
+        tp2,
+        tp3,
+        lockStep3AtTp3: extendedRunnerOn,
+        highestStepReached: highestAchievedStep,
+        step00BeReached: earlyBeCrossed,
+        step1LockPrice,
+        prevLockedSl: providedActiveSl,
+        markPrice: safeMark,
+        ema9_5m,
+        atr5m,
+        symbol,
+        tickSize,
+        feeBufferedBePrice: feeAdjustedBe,
+        trailingStopOffsetPct: normalizedTrailingOffsetPct,
+        breakevenOptions: input.breakevenOptions,
+      });
+
+  const incomingServerIntendedValid =
+    isTradeActive &&
+    typeof input.intendedStopLoss === 'number' &&
+    Number.isFinite(input.intendedStopLoss) &&
+    input.intendedStopLoss > 0 &&
+    safeEntry > 0 &&
+    input.intendedStopLoss / safeEntry >= 0.4 &&
+    input.intendedStopLoss / safeEntry <= 2.5
+      ? roundPriceToTickSize(input.intendedStopLoss, tickSize)
+      : 0;
+
+  // Take the tightest valid tighten-only stop between live catch-up calculation and server intended SL
+  // (guards against stale server intendedStopLoss frozen on STEP 00)
+  const computedIntendedSl = !isTradeActive
+    ? effectiveInitialSl
+    : incomingServerIntendedValid > 0
+    ? roundPriceToTickSize(
+        isShort
+          ? Math.min(freshCatchUpIntendedSl, incomingServerIntendedValid)
+          : Math.max(freshCatchUpIntendedSl, incomingServerIntendedValid),
+        tickSize
+      )
+    : freshCatchUpIntendedSl;
+
+  // In Paper mode (simulated execution), immediately confirm exchangeConfirmedSl = intendedStopLoss
+  // so STEP 00–03 NEVER get stuck in SYNCING EXCH SL / Unconfirmed!
+  const effectiveConfirmedSl: number | null = !isTradeActive
+    ? null
+    : !requireExchangeSlConfirmation
+    ? computedIntendedSl
+    : rawLiveExchangeSl;
+
+  const earlyBeSlConfirmed = !requireExchangeSlConfirmation
+    ? earlyBeCrossed
+    : isExchangeSlConfirmedForTarget({
+        side,
+        exchangeSl: rawLiveExchangeSl,
+        targetSl: feeAdjustedBe,
+        entryPrice: safeEntry,
+        tickSize,
+        requireBeyondEntry: true,
+      });
+  const earlyBeVerifiedCompleted = Boolean(isTradeActive && earlyBeCrossed && earlyBeSlConfirmed);
+  const earlyBeStatus: 'LOCKED' | 'ACTIVE' | 'SYNCING_SL' | 'COMPLETED' = !isTradeActive
+    ? 'LOCKED'
+    : earlyBeVerifiedCompleted
+    ? 'COMPLETED'
+    : requireExchangeSlConfirmation && earlyBeCrossed && !earlyBeSlConfirmed
+    ? 'SYNCING_SL'
+    : 'ACTIVE';
+
+  const isBePlusFeesProtected = Boolean(
+    isTradeActive && isSlStrictlyBeyondEntry(side, effectiveConfirmedSl ?? providedActiveSl, safeEntry)
+  );
+
+  // Condition 2 (LIVE mode): Delta Exchange India's live stop_loss_price confirms updated ratchet floor
+  // STEP 00 (+1.0R) -> feeBufferedBePrice; STEP 01 (+1.5R) -> +0.75R; STEP 02 (+2.5R) -> +1.5R (TP1); STEP 03 (+3.5R) -> +2.5R (TP2)
+  const step1ExpectedFloor = isShort
+    ? Math.min(step1LockPrice, feeAdjustedBe)
+    : Math.max(step1LockPrice, feeAdjustedBe);
+  const step1SlConfirmed = !requireExchangeSlConfirmation
+    ? true
+    : isExchangeSlConfirmedForTarget({
+        side,
+        exchangeSl: rawLiveExchangeSl,
+        targetSl: step1ExpectedFloor,
+        entryPrice: safeEntry,
+        tickSize,
+        requireBeyondEntry: true,
+      });
+  const step2ExpectedFloor = isShort
+    ? Math.min(tp1, step1ExpectedFloor)
+    : Math.max(tp1, step1ExpectedFloor);
+  const step2SlConfirmed = !requireExchangeSlConfirmation
+    ? true
+    : step1SlConfirmed &&
+      isExchangeSlConfirmedForTarget({
+        side,
+        exchangeSl: rawLiveExchangeSl,
+        targetSl: step2ExpectedFloor,
+        entryPrice: safeEntry,
+        tickSize,
+        requireBeyondEntry: true,
+      });
+  const step3SlConfirmed = !requireExchangeSlConfirmation
+    ? true
+    : step2SlConfirmed &&
+      isExchangeSlConfirmedForTarget({
+        side,
+        exchangeSl: rawLiveExchangeSl,
+        targetSl: extendedRunnerOn ? tp3 : tp2,
+        entryPrice: safeEntry,
+        tickSize,
+        requireBeyondEntry: true,
+      });
+
+  const hitTp1Now = isTradeActive && (Boolean(hitFlags?.[0]) || highestAchievedStep >= 1) && step1SlConfirmed;
+  const hitTp2Now = isTradeActive && hitTp1Now && (Boolean(hitFlags?.[1]) || highestAchievedStep >= 2) && step2SlConfirmed;
+  const hitTp3Now = isTradeActive && hitTp2Now && (Boolean(hitFlags?.[2]) || highestAchievedStep >= 3) && step3SlConfirmed;
+
+  // In LIVE mode, a step is marked COMPLETED only when BOTH target cross AND live exchange SL confirmation hold.
+  // When STEP 04 Extended Runner is OFF (default), cap highestStageReached at 3 so STEP 03 cleanly closes 100%.
+  const verifiedStage: 0 | 1 | 2 | 3 | 4 = !isTradeActive
+    ? 0
+    : extendedRunnerOn && hitTp3Now && (Boolean(hitFlags?.[3]) || priceCrossedTp4Runner)
+    ? 4
+    : hitTp3Now
+    ? 3
+    : hitTp2Now
+    ? 2
+    : hitTp1Now
+    ? 1
+    : 0;
+
+  const maxAllowedStageByExchangeSl: 0 | 1 | 2 | 3 | 4 = !requireExchangeSlConfirmation
+    ? (extendedRunnerOn ? 4 : 3)
+    : step3SlConfirmed
+    ? (extendedRunnerOn ? 4 : 3)
+    : step2SlConfirmed
+    ? 2
+    : step1SlConfirmed
+    ? 1
+    : 0;
+
+  const highestStageReached = (
+    requireExchangeSlConfirmation
+      ? Math.min(
+          maxAllowedStageByExchangeSl,
+          Math.max(
+            verifiedStage,
+            Math.min(maxAllowedStageByExchangeSl, input.highestStageReached ?? 0)
+          )
+        )
+      : Math.min(
+          extendedRunnerOn ? 4 : 3,
+          Math.max(0, Math.max(input.highestStageReached ?? 0, verifiedStage))
+        )
+  ) as 0 | 1 | 2 | 3 | 4;
+
+  // In LIVE mode, point awaitingSlSyncStep directly to the highest unconfirmed achieved milestone
+  // (catch-up behavior — never deadlock waiting on an obsolete earlier step!)
+  const awaitingSlSyncStep: 1 | 2 | 3 | null =
+    isTradeActive && requireExchangeSlConfirmation && highestAchievedStep > highestStageReached
+      ? (Math.min(3, highestAchievedStep) as 1 | 2 | 3)
+      : null;
+
+  const tp3ReachedNow = isTradeActive && (highestStageReached >= 3 || hitTp3Now);
+  const runnerExited = Boolean(hitFlags?.[3]) && (!requireExchangeSlConfirmation || step3SlConfirmed);
+  // STEP 04 Extended Runner is strictly OFF by default unless extendedRunnerOn is true
+  const isRunnerActive = Boolean(isTradeActive && extendedRunnerOn && tp3ReachedNow && !runnerExited);
+
+  // Evaluate Extended Runner Step 04 trailing SL (strictly protective-side validated, never violates STEP 03 floor when runner is ON)
   const runnerEval = evaluateHybridRunnerStep4({
     side,
     entryPrice: safeEntry,
     tp2,
     tp3,
-    currentActiveSl: providedActiveSl,
+    currentActiveSl: requireExchangeSlConfirmation ? providedActiveSl : computedIntendedSl,
     markPrice: safeMark,
-    tp3Hit: tp3ReachedNow,
+    tp3Hit: extendedRunnerOn && highestAchievedStep >= 3,
     ema9_5m,
     ema21_5m,
     atr5m,
     isNewClosed5mBar: true,
+    lockFloorAtTp3: extendedRunnerOn,
   });
 
-  const activeRunnerTrailSl = roundPriceToPairTick(
-    tp3ReachedNow
+  const runnerFloorBase = extendedRunnerOn ? tp3 : tp2;
+  const activeRunnerTrailSl = roundPriceToTickSize(
+    extendedRunnerOn && highestAchievedStep >= 3
       ? runnerEval.nextActiveSl
       : runnerEval.emaStop !== null
       ? isShort
-        ? Math.min(tp3, runnerEval.emaStop)
-        : Math.max(tp3, runnerEval.emaStop)
-      : tp3,
-    pairSpec.pair
+        ? Math.min(runnerFloorBase, runnerEval.emaStop)
+        : Math.max(runnerFloorBase, runnerEval.emaStop)
+      : runnerFloorBase,
+    tickSize
   );
 
-  // Strictly monotonic locked Stop-Loss derived from highestStageReached (NEVER reverts looser)
-  const displayActiveStopLoss = isTradeActive
-    ? computeMonotonicLockedStopLoss({
-        side,
-        entryPrice: safeEntry,
-        initialSl: effectiveSl,
-        tp1,
-        tp2,
-        highestStepReached: highestStageReached,
-        prevLockedSl: providedActiveSl,
-        ema9_5m,
-        atr5m,
-        symbol: pairSpec.pair,
-      })
-    : effectiveSl;
+  // In Paper mode, activeStopLoss IMMEDIATELY tracks computedIntendedSl (= exchangeConfirmedSl).
+  // In Live mode, activeStopLoss shows confirmed exchange SL (while intendedStopLoss holds the caught-up target).
+  const displayActiveStopLoss = !isTradeActive
+    ? effectiveInitialSl
+    : !requireExchangeSlConfirmation
+    ? computedIntendedSl
+    : rawLiveExchangeSl && rawLiveExchangeSl > 0
+    ? rawLiveExchangeSl
+    : providedActiveSl;
+
+  const resolvedSyncStatus: StopLossSyncStatus = !isTradeActive
+    ? 'SYNCED'
+    : !requireExchangeSlConfirmation
+    ? 'SYNCED'
+    : input.stopLossSyncStatus ??
+      (awaitingSlSyncStep !== null || earlyBeStatus === 'SYNCING_SL'
+        ? 'SYNCING'
+        : rawLiveExchangeSl && rawLiveExchangeSl > 0
+        ? 'SYNCED'
+        : 'RECONCILING');
+  const resolvedSyncError = !requireExchangeSlConfirmation ? null : (input.stopLossSyncError ?? null);
+
+  // Protective stop reference level & estimated net outcome if filled at stop (subject to market slippage; NOT guaranteed realized profit)
+  const protectedProfitFloorPrice = displayActiveStopLoss;
+  const floorRawDelta = isShort
+    ? safeEntry - protectedProfitFloorPrice
+    : protectedProfitFloorPrice - safeEntry;
+  const rawFrictionPerUnit =
+    breakevenBreakdown.entryFeePerUnit +
+    breakevenBreakdown.exitFeePerUnit +
+    breakevenBreakdown.gstPerUnit +
+    breakevenBreakdown.slippagePerUnit +
+    breakevenBreakdown.fundingPerUnit;
+  const floorNetPerUnit = floorRawDelta - rawFrictionPerUnit;
+  const protectedProfitFloorUsd = +(floorNetPerUnit * effectiveCoinSize).toFixed(2);
+  const protectedProfitFloorR =
+    riskDistance > 0 ? +(floorRawDelta / riskDistance).toFixed(2) : 0;
 
   const overallProgressPct =
     isTradeActive && !isDrawdown
       ? clamp(Math.round((Math.max(0, favorableMove) / fullTargetDist) * 100), 0, 100)
       : 0;
+
+  const stepRMultiples: [number, number, number, number] = [1.5, 2.5, 3.5, 4.5];
 
   const steps = buildSequentialSteps({
     isTradeActive,
@@ -1875,17 +2880,19 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
     safeMark,
     isShort,
     sizingPlans,
-    rMultiples: [1.5, 2.5, 3.5, 4.5],
+    rMultiples: stepRMultiples,
     milestonePcts: [150, 250, 350, 450],
     shortTitles: [
-      'TP1 · 1.5R Target',
-      'TP2 · 2.5R Target',
-      'TP3 · 3.5R Target',
-      'Runner · 25% Qty Trail',
+      'PROFIT LOCK (+1.5R → Lock +0.75R · 100% Open)',
+      'PROFIT EXPANSION (+2.5R → Lock +1.5R + 5m EMA9 Trail)',
+      'RUNNER PROTECTION (+3.5R → Lock +2.5R · Full Trail)',
+      'EXTENDED RUNNER (5m EMA9+ATR Trail · No Mandatory Exit)',
     ],
     hitFlags,
     highestStageReached,
+    awaitingSlSyncStep,
     isHybridRunnerStrategy: true,
+    extendedRunnerEnabled: extendedRunnerOn,
     lots,
     runnerFloorPrice: tp3,
     activeRunnerTrailSl,
@@ -1927,28 +2934,71 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
     ? clamp(Math.round(25 - (drawdownPct / 100) * 25), 0, 25)
     : clamp(Math.round(25 + (overallProgressPct / 100) * 75), 25, 100);
 
-  const feeAdjustedBe = computeFeeAdjustedBreakeven(safeEntry, side);
-  const earlyBeArmed =
-    Boolean(input.earlyBeArmed) ||
-    (isTradeActive && !isDrawdown && favorableMove >= 0.35 * fullTargetDist) ||
-    (isTradeActive &&
-      providedActiveSl > 0 &&
-      Math.abs(providedActiveSl - effectiveSl) > 1e-6 &&
-      (isShort ? providedActiveSl <= feeAdjustedBe + 1e-6 : providedActiveSl >= feeAdjustedBe - 1e-6));
+  // Early BE (+1.0R) is verified ONLY when price crossed +1.0R AND live exchange SL confirms Fee-Buffered Breakeven
+  const earlyBeArmed = earlyBeVerifiedCompleted;
+
+  const currentStage: ProfitLadderStageCode = !isTradeActive
+    ? 'INITIAL'
+    : isRunnerActive || highestStageReached >= 4
+    ? 'RUNNER_9EMA'
+    : highestStageReached === 3
+    ? 'TP3_LOCK'
+    : highestStageReached === 2
+    ? 'TP2_LOCK'
+    : highestStageReached === 1
+    ? 'TP1_LOCK_075R'
+    : earlyBeVerifiedCompleted || isBePlusFeesProtected
+    ? 'BE_1R'
+    : 'INITIAL';
+
+  const currentStageLabel =
+    currentStage === 'RUNNER_9EMA'
+      ? 'Step 04 · Extended Runner (5m EMA9+ATR)'
+      : currentStage === 'TP3_LOCK'
+      ? 'Step 03 · TP3 (+3.5R · +2.5R Lock)'
+      : currentStage === 'TP2_LOCK'
+      ? 'Step 02 · TP2 (+2.5R · +1.5R + EMA9)'
+      : currentStage === 'TP1_LOCK_075R'
+      ? 'Step 01 · TP1 (+1.5R · +0.75R Lock)'
+      : currentStage === 'BE_1R'
+      ? 'Step 00 · +1.0R Breakeven+Fees'
+      : 'Initial Risk (0R)';
 
   const protectedSlLabel = (() => {
-    const slVal = displayActiveStopLoss || effectiveSl;
-    if (highestStageReached >= 3) {
-      return `PROTECTED BY 9-EMA TRAIL SL: $${formatLadderPriceValue(slVal, pairSpec.pair)}`;
-    } else if (highestStageReached === 2) {
-      return `PROTECTED BY STAGE 2 SL (TP1): $${formatLadderPriceValue(slVal, pairSpec.pair)}`;
-    } else if (highestStageReached === 1) {
-      return `PROTECTED BY BREAKEVEN+FEES SL: $${formatLadderPriceValue(slVal, pairSpec.pair)}`;
-    } else if (earlyBeArmed) {
-      return `EARLY BE+FEES LOCKED: $${formatLadderPriceValue(slVal, pairSpec.pair)}`;
-    } else {
-      return `PROTECTED BY INITIAL SL: $${formatLadderPriceValue(slVal, pairSpec.pair)}`;
+    const slVal = displayActiveStopLoss || effectiveInitialSl;
+    const formattedSl = `$${formatLadderPriceValue(slVal, symbol)}`;
+    if (!isTradeActive) {
+      return `PLANNED INITIAL SL: ${formattedSl}`;
     }
+    if (resolvedSyncStatus === 'FAILED') {
+      return `EXCHANGE SL SYNC FAILED · INTENDED $${formatLadderPriceValue(computedIntendedSl, symbol)} · LIVE ${formattedSl}`;
+    }
+    if (resolvedSyncStatus === 'RETRYING' || resolvedSyncStatus === 'RECONCILING') {
+      return `${resolvedSyncStatus} EXCHANGE SL · INTENDED $${formatLadderPriceValue(computedIntendedSl, symbol)} · LIVE ${formattedSl}`;
+    }
+    if (requireExchangeSlConfirmation && (!rawLiveExchangeSl || rawLiveExchangeSl <= 0)) {
+      return `AWAITING EXCHANGE SL SYNC (INTENDED $${formatLadderPriceValue(computedIntendedSl, symbol)})`;
+    }
+    const pctTag =
+      pctTrailActive && normalizedTrailingOffsetPct > 0
+        ? `${normalizedTrailingOffsetPct.toFixed(2)}% TRAIL · `
+        : '';
+    if (isBePlusFeesProtected && highestStageReached >= 2) {
+      const floorLabel = highestStageReached >= 3 ? (extendedRunnerOn ? 'STEP 04' : '+2.5R') : '+1.5R';
+      return `ACTIVE ${pctTag}5m EMA9+ATR STOP (FLOOR ${floorLabel}): ${formattedSl}`;
+    }
+    if (isBePlusFeesProtected && highestStageReached === 1) {
+      return `ACTIVE ${pctTag}+0.75R RATCHET STOP: ${formattedSl}`;
+    }
+    if (isBePlusFeesProtected) {
+      return pctTrailActive && normalizedTrailingOffsetPct > 0
+        ? `ACTIVE ${normalizedTrailingOffsetPct.toFixed(2)}% TRAIL STOP: ${formattedSl}`
+        : `ACTIVE BE+FEES STOP: ${formattedSl}`;
+    }
+    if (earlyBeStatus === 'SYNCING_SL' || awaitingSlSyncStep) {
+      return `SYNCING RATCHET STOP · LIVE SL: ${formattedSl}`;
+    }
+    return `EXCHANGE INITIAL SL: ${formattedSl}`;
   })();
 
   const rawTriggerR = typeof input.autoHedgeTriggerR === 'number' && Number.isFinite(input.autoHedgeTriggerR)
@@ -1960,12 +3010,12 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
     isTradeActive && riskDistance > 0
       ? +((isShort ? safeEntry - safeMark : safeMark - safeEntry) / riskDistance).toFixed(2)
       : 0;
-  const hedgeTriggerPrice = roundPriceToPairTick(
+  const hedgeTriggerPrice = roundPriceToTickSize(
     Math.max(
-      pairSpec.tickSize,
+      tickSize,
       isShort ? safeEntry + triggerMag * riskDistance : safeEntry - triggerMag * riskDistance
     ),
-    pairSpec.pair
+    tickSize
   );
   const hedgeSymbol = pairSpec.pair === 'BTCUSD' ? 'BTCUSDT' : pairSpec.pair;
   const autoHedgeArmed = Boolean(input.autoHedgeArmed);
@@ -1975,23 +3025,56 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
     : 'OFF';
   const hedgeStatus = input.hedgeStatusOverride || defaultHedgeStatus;
 
+  const netProfitEval = computeNetProfitEngineEvaluation({
+    side,
+    strategyType,
+    symbol,
+    tickSize,
+    entryPrice: safeEntry,
+    markPrice: safeMark,
+    contracts: lots,
+    coinQty: effectiveCoinSize,
+    desiredNetProfitUsd: input.strategyTargetUsd,
+    strategyTargetsConfig: input.strategyTargetsConfig,
+    extendedRunnerEnabled: input.extendedRunnerEnabled,
+    isTradeActive,
+    realizedPnlUsd: input.realizedPnlUsd,
+    breakevenOptions: input.breakevenOptions,
+  });
+
   return {
     side,
     strategyType,
     strategyLabel,
     isTradeActive,
     isDrawdown,
-    isSmallLotTrailMode: lots < 4,
+    isSmallLotTrailMode: false,
     lots,
     entryPrice: safeEntry,
     markPrice: safeMark,
-    stopLoss: effectiveSl,
+    initialStopLoss: effectiveInitialSl,
+    stopLoss: effectiveInitialSl,
     activeStopLoss: displayActiveStopLoss,
+    intendedStopLoss: computedIntendedSl,
+    liveExchangeStopLoss: effectiveConfirmedSl,
+    exchangeConfirmedSl: effectiveConfirmedSl,
+    stopLossSyncStatus: resolvedSyncStatus,
+    stopLossSyncError: resolvedSyncError,
+    isBePlusFeesProtected,
+    initialRiskDistance: riskDistance,
     riskDistance,
+    step1LockPrice,
+    oneRPrice,
     tp1,
     tp2,
     tp3,
     tp4,
+    currentStage,
+    currentStageLabel,
+    protectedProfitFloorPrice,
+    protectedProfitFloorUsd,
+    protectedProfitFloorR,
+    breakevenBreakdown,
     livePnlUsd: computedLivePnlUsd,
     livePnlInr,
     overallProgressPct,
@@ -1999,7 +3082,13 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
     continuumPositionPct,
     activeStepIndex: activeStepIdx,
     highestStageReached,
+    highestAchievedStep,
     earlyBeArmed,
+    earlyBeTriggerPrice,
+    feeBufferedBePrice: feeAdjustedBe,
+    earlyBeProgressPct,
+    earlyBeStatus,
+    earlyBeVerifiedCompleted,
     protectedSlLabel,
     allCompleted,
     directionBadgeText,
@@ -2010,6 +3099,9 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
     runnerFloorPrice: tp3,
     activeRunnerTrailSl,
     runnerModeLabel: HYBRID_RUNNER_MODE_FULL,
+    trailingStopOffsetPct: normalizedTrailingOffsetPct,
+    pctTrailCandidate,
+    pctTrailActive,
     autoHedgeArmed,
     autoHedgeTriggerR,
     currentDrawdownR,
@@ -2017,6 +3109,14 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
     hedgeTriggerPrice,
     hedgeStatus,
     hedgeSymbol,
+    selectedTargetUsd: netProfitEval.selectedTargetUsd,
+    targetExitPrice: netProfitEval.targetExitPrice,
+    netProfitBreakdown: netProfitEval.netProfitBreakdown,
+    targetMilestones: netProfitEval.targetMilestones,
+    extendedRunnerEnabled: extendedRunnerOn,
+    shouldTriggerFullTargetExit: Boolean(
+      isTradeActive && !extendedRunnerOn && (priceCrossedTp3 || netProfitEval.shouldTriggerFullTargetExit)
+    ),
   };
 }
 
@@ -2039,7 +3139,9 @@ interface BuildStepsParams {
   shortTitles: [string, string, string, string];
   hitFlags?: [boolean, boolean, boolean, boolean];
   highestStageReached: 0 | 1 | 2 | 3 | 4;
+  awaitingSlSyncStep?: 1 | 2 | 3 | null;
   isHybridRunnerStrategy: boolean;
+  extendedRunnerEnabled?: boolean;
   lots: number;
   runnerFloorPrice?: number;
   activeRunnerTrailSl?: number;
@@ -2069,7 +3171,9 @@ function buildSequentialSteps(
     shortTitles,
     hitFlags,
     highestStageReached,
+    awaitingSlSyncStep = null,
     isHybridRunnerStrategy,
+    extendedRunnerEnabled = true,
     lots,
     runnerFloorPrice,
     activeRunnerTrailSl,
@@ -2104,20 +3208,51 @@ function buildSequentialSteps(
     let palette = PALETTE_LOCKED;
     let stepCurrentProfitUsd = 0;
 
-    if (!isTradeActive) {
+    if (isStep4Runner && !extendedRunnerEnabled) {
+      status = 'LOCKED';
+      progressPct = 0;
+      isReversing = false;
+      displayLabel = 'OFF';
+      palette = PALETTE_LOCKED;
+      stepCurrentProfitUsd = 0;
+    } else if (!isTradeActive) {
       status = 'LOCKED';
       progressPct = 0;
       isReversing = false;
       displayLabel = isStep4Runner ? 'RUN' : '0%';
       palette = PALETTE_LOCKED;
       stepCurrentProfitUsd = 0;
+    } else if (isStep4Runner && extendedRunnerEnabled && highestStageReached >= 3 && !hitFlags?.[3]) {
+      // Automatically ACTIVE (TRAILING LIVE) once STEP 03 profit floor is locked
+      status = 'ACTIVE';
+      progressPct = 100;
+      isReversing = false;
+      displayLabel = currentRMultiple >= 2 ? `${currentRMultiple.toFixed(1)}R` : 'TRAIL';
+      palette = PALETTE_EMERALD;
+      stepCurrentProfitUsd = +Math.max(targetProfitUsds[2], livePnlUsd).toFixed(2);
     } else if (stepNum <= highestStageReached) {
       // Permanently locked / achieved: NEVER unlocks or reverts backward on temporary pullbacks
       status = 'COMPLETED';
       progressPct = 100;
       isReversing = false;
-      displayLabel = isStep4Runner ? 'LOCKED' : 'ACHIEVED';
+      displayLabel = isStep4Runner ? 'LOCKED' : stepNum === 3 && extendedRunnerEnabled ? 'FLOOR' : 'ACHIEVED';
       palette = PALETTE_EMERALD;
+      stepCurrentProfitUsd = targetProfitUsd;
+    } else if (awaitingSlSyncStep !== null && stepNum === awaitingSlSyncStep) {
+      // Live catch-up: show SYNC SL strictly on the highest achieved unconfirmed milestone
+      status = 'ACTIVE';
+      progressPct = 99;
+      isReversing = false;
+      displayLabel = 'SYNC SL';
+      palette = PALETTE_CYAN;
+      stepCurrentProfitUsd = +Math.max(0, Math.min(targetProfitUsd, livePnlUsd)).toFixed(2);
+    } else if (awaitingSlSyncStep !== null && stepNum > highestStageReached && stepNum < awaitingSlSyncStep) {
+      // Obsolete earlier step already bypassed by price — don't block on it
+      status = 'COMPLETED';
+      progressPct = 100;
+      isReversing = false;
+      displayLabel = 'PASSED';
+      palette = PALETTE_TEAL;
       stepCurrentProfitUsd = targetProfitUsd;
     } else if (isDrawdown && i === 0 && highestStageReached === 0) {
       status = 'ACTIVE';
@@ -2126,12 +3261,15 @@ function buildSequentialSteps(
       displayLabel = `-${drawdownPct}%`;
       palette = PALETTE_DRAWDOWN;
       stepCurrentProfitUsd = livePnlUsd;
-    } else if (stepNum === highestStageReached + 1) {
+    } else if (awaitingSlSyncStep === null && stepNum === highestStageReached + 1) {
       status = 'ACTIVE';
       const rawSegPct = ((currentValue - prevThreshold) / span) * 100;
       progressPct = clamp(Math.round(rawSegPct), 0, 99);
       isReversing = false;
-      displayLabel = isStep4Runner && currentRMultiple >= 2 ? `${currentRMultiple.toFixed(1)}R` : `${progressPct}%`;
+      displayLabel =
+        isStep4Runner && currentRMultiple >= 2
+          ? `${currentRMultiple.toFixed(1)}R`
+          : `${progressPct}%`;
       palette = getProfitPaletteForProgress(progressPct, false, livePnlUsd);
       stepCurrentProfitUsd = isDrawdown
         ? livePnlUsd
@@ -2147,7 +3285,7 @@ function buildSequentialSteps(
 
     built.push({
       stepNumber: stepNum,
-      stepLabel: `STEP 0${stepNum}`,
+      stepLabel: isStep4Runner ? 'RUNNER' : `STEP 0${stepNum + 1}`,
       shortTitle: shortTitles[i],
       rMultiple: rMultiples[i],
       milestonePct: milestonePcts[i],
@@ -2172,14 +3310,15 @@ function buildSequentialSteps(
       ...(isStep4Runner
         ? {
             isRunnerStep: true,
-            runnerTitle:
-              lots < 4
-                ? 'STEP 04 · TREND RUNNER (100% RUNNER)'
-                : 'STEP 04 · TREND RUNNER (25% QTY)',
-            runnerModeLabel: HYBRID_RUNNER_MODE_SHORT,
-            guaranteedFloorPrice: runnerFloorPrice ?? targetPrices[1],
-            activeRunnerTrailSl: activeRunnerTrailSl ?? runnerFloorPrice ?? targetPrices[1],
+            runnerTitle: 'RUNNER — EXTENDED RUNNER',
+            runnerModeLabel: extendedRunnerEnabled
+              ? HYBRID_RUNNER_MODE_SHORT
+              : 'OFF by default · STEP 04 closes 100% of position',
+            referenceFloorPrice: runnerFloorPrice ?? targetPrices[2],
+            guaranteedFloorPrice: runnerFloorPrice ?? targetPrices[2],
+            activeRunnerTrailSl: activeRunnerTrailSl ?? runnerFloorPrice ?? targetPrices[2],
             currentRMultiple,
+            extendedRunnerEnabled,
           }
         : {}),
     });
@@ -2197,7 +3336,3 @@ function resolveActiveStepIndex(
   return 1;
 }
 
-export function computeCanonicalCprWidthPct(tc: number, bc: number, pivot: number): number {
-  if (!pivot || pivot <= 0) return 0;
-  return +((Math.abs(tc - bc) / pivot) * 100).toFixed(3);
-}

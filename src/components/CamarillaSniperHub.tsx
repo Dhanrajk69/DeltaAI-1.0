@@ -81,6 +81,11 @@ export interface CamarillaSniperHubProps {
   onCancelPendingLimitOrder?: () => void;
   sniperStrategyMode?: SniperStrategyMode;
   setSniperStrategyMode?: (mode: SniperStrategyMode) => void;
+  candles5m?: any[];
+  candles15m?: any[];
+  candles1h?: any[];
+  serverGateEvaluation?: any;
+  activeSymbolGap?: number;
 }
 
 export const CamarillaSniperHub: React.FC<CamarillaSniperHubProps> = React.memo((props) => {

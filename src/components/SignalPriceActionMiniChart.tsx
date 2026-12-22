@@ -350,7 +350,7 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
       priceSeries.length >= 2
         ? priceSeries[priceSeries.length - 1].close >= priceSeries[0].close
         : true;
-    const lineStroke = priceChangePositive ? '#38bdf8' : '#94a3b8';
+    const lineStroke = priceChangePositive ? '#38BDF8' : '#94A3B8';
 
     const avgPnlClasses = getPnlColorClasses(efficacyStats.avgMovePct ?? 0);
 
@@ -361,18 +361,18 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
 
     return (
       <div
-        className="px-2 py-2 mb-1.5 rounded-lg bg-slate-950/90 border border-slate-800/90"
+        className="px-2 py-2 mb-1.5 rounded-md bg-[#060B14] border border-[#23324B]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Row: Title + Efficacy Readout + Horizon Switcher */}
         <div className="flex items-center justify-between gap-2 mb-1.5">
           <div className="min-w-0 flex items-center gap-1.5 text-[10px] truncate">
-            <span className="font-semibold text-slate-200">{canonicalSymbol}</span>
-            <span className="text-slate-600" aria-hidden="true">·</span>
-            <span className="text-slate-400">Entries vs Live</span>
+            <span className="font-semibold text-[#E2E8F0]">{canonicalSymbol}</span>
+            <span className="text-[#64748B]" aria-hidden="true">·</span>
+            <span className="text-[#94A3B8]">Entries vs Live</span>
             {efficacyStats.total > 0 && (
               <>
-                <span className="text-slate-600" aria-hidden="true">·</span>
+                <span className="text-[#64748B]" aria-hidden="true">·</span>
                 <span className={`font-mono-numbers tabular-nums font-bold ${avgPnlClasses.text}`}>
                   {efficacyStats.favorable}/{efficacyStats.total} hit
                 </span>
@@ -381,7 +381,7 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
           </div>
 
           <div
-            className="inline-flex items-center gap-0.5 p-0.5 rounded bg-slate-900 border border-slate-800 shrink-0"
+            className="inline-flex items-center gap-0.5 p-0.5 rounded bg-[#0E1626] border border-[#23324B] shrink-0"
             role="group"
             aria-label="Price action timeframe window"
           >
@@ -392,8 +392,8 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
                 onClick={() => setHorizon(h)}
                 className={`px-1.5 py-0.5 rounded text-[9px] font-mono-numbers font-semibold transition-colors cursor-pointer ${
                   horizon === h
-                    ? 'bg-slate-800 text-cyan-300'
-                    : 'text-slate-500 hover:text-slate-200'
+                    ? 'bg-[#1B283E] text-[#38BDF8]'
+                    : 'text-[#64748B] hover:text-[#E2E8F0]'
                 }`}
               >
                 {h}
@@ -405,11 +405,11 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
         {/* SVG Live Price Action + Signal Entry Mapping Chart */}
         <div className="relative w-full">
           {isFetchingCandles && priceSeries.length < 2 ? (
-            <div className="h-[92px] flex items-center justify-center text-[10px] font-mono-numbers text-slate-500">
+            <div className="h-[92px] flex items-center justify-center text-[10px] font-mono-numbers text-[#64748B]">
               Loading {canonicalSymbol} 5m price action...
             </div>
           ) : priceSeries.length < 2 ? (
-            <div className="h-[92px] flex items-center justify-center text-[10px] font-mono-numbers text-slate-500">
+            <div className="h-[92px] flex items-center justify-center text-[10px] font-mono-numbers text-[#64748B]">
               Awaiting live {canonicalSymbol} market ticks...
             </div>
           ) : (
@@ -421,7 +421,7 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
             >
               <defs>
                 <linearGradient id={`sig-price-area-${canonicalSymbol}`} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="rgba(56, 189, 248, 0.18)" />
+                  <stop offset="0%" stopColor="rgba(56, 189, 248, 0.16)" />
                   <stop offset="100%" stopColor="rgba(56, 189, 248, 0.0)" />
                 </linearGradient>
               </defs>
@@ -437,14 +437,14 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
                       y1={y}
                       x2={liveX}
                       y2={y}
-                      stroke="rgba(148, 163, 184, 0.1)"
+                      stroke="rgba(35, 50, 75, 0.7)"
                       strokeWidth="0.75"
                     />
                     {frac !== 0.5 && (
                       <text
                         x={liveX + 4}
                         y={y + 3}
-                        fill="#64748b"
+                        fill="#64748B"
                         fontSize="7.5"
                         fontFamily="JetBrains Mono, monospace"
                       >
@@ -472,7 +472,7 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
               {plottedSignals.map((pt) => {
                 const isSelected = activeInspected?.sig.id === pt.sig.id;
                 const isLong = pt.sig.direction === 'LONG';
-                const strokeColor = isLong ? '#34d399' : '#fb7185';
+                const strokeColor = isLong ? '#10B981' : '#F87171';
                 return (
                   <line
                     key={`ray-${pt.sig.id}`}
@@ -495,7 +495,7 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
                   y1={activeInspected.y}
                   x2={liveX}
                   y2={liveY}
-                  stroke={activeInspected.isFavorable ? '#34d399' : '#fb7185'}
+                  stroke={activeInspected.isFavorable ? '#10B981' : '#F87171'}
                   strokeWidth="2.25"
                   strokeLinecap="round"
                 />
@@ -517,8 +517,8 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
                     cx={liveX}
                     cy={liveY}
                     r="2.6"
-                    fill="#38bdf8"
-                    stroke="#080d1a"
+                    fill="#38BDF8"
+                    stroke="#060B14"
                     strokeWidth="1"
                   />
                   <rect
@@ -527,13 +527,14 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
                     width={padRight - 3}
                     height={12}
                     rx="2.5"
-                    fill="#0e7490"
-                    fillOpacity="0.88"
+                    fill="#1B283E"
+                    stroke="#38BDF8"
+                    strokeWidth="0.6"
                   />
                   <text
                     x={liveX + 5}
                     y={Math.max(10, Math.min(svgHeight - 4, liveY + 2.5))}
-                    fill="#ecfeff"
+                    fill="#E2E8F0"
                     fontSize="7.5"
                     fontWeight="700"
                     fontFamily="JetBrains Mono, monospace"
@@ -547,8 +548,8 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
               {plottedSignals.map((pt) => {
                 const isLong = pt.sig.direction === 'LONG';
                 const isHovered = activeInspected?.sig.id === pt.sig.id;
-                const fill = isLong ? '#10b981' : '#f43f5e';
-                const stroke = isHovered ? '#ffffff' : '#080d1a';
+                const fill = isLong ? '#10B981' : '#F87171';
+                const stroke = isHovered ? '#E2E8F0' : '#060B14';
                 const r = isHovered ? 4.8 : 3.6;
 
                 // Upward triangle for LONG, downward triangle for SHORT
@@ -587,7 +588,7 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
         </div>
 
         {/* Bottom Inspection Bar (Active/Hovered Signal Efficacy Readout) */}
-        <div className="flex items-center justify-between gap-2 pt-1 mt-1 border-t border-slate-800/80 text-[9.5px] font-mono-numbers tabular-nums">
+        <div className="flex items-center justify-between gap-2 pt-1 mt-1 border-t border-[#23324B] text-[9.5px] font-mono-numbers tabular-nums">
           {activeInspected ? (
             <>
               <div className="flex items-center gap-1.5 min-w-0 truncate">
@@ -596,12 +597,12 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
                 >
                   {activeInspected.sig.direction === 'LONG' ? '▲ LONG' : '▼ SHORT'}
                 </span>
-                <span className="text-slate-500">G-{activeInspected.gradeCode}</span>
-                <span className="text-slate-300">
+                <span className="text-[#64748B]">G-{activeInspected.gradeCode}</span>
+                <span className="text-[#E2E8F0]">
                   {formatCompactPrice(activeInspected.sig.entryPrice)}
                 </span>
-                <span className="text-slate-600">→</span>
-                <span className="text-cyan-300">{formatCompactPrice(effectiveLivePrice)}</span>
+                <span className="text-[#64748B]">→</span>
+                <span className="text-[#38BDF8]">{formatCompactPrice(effectiveLivePrice)}</span>
               </div>
               {activeInspected.movePct !== null && (
                 <span
@@ -617,11 +618,11 @@ export const SignalPriceActionMiniChart: React.FC<SignalPriceActionMiniChartProp
             </>
           ) : (
             <>
-              <span className="text-slate-500">
+              <span className="text-[#64748B]">
                 No {canonicalSymbol} signals in current filter
               </span>
-              <span className="text-slate-400">
-                Live: <strong className="text-cyan-300">{formatCompactPrice(effectiveLivePrice)}</strong>
+              <span className="text-[#94A3B8]">
+                Live: <strong className="text-[#38BDF8]">{formatCompactPrice(effectiveLivePrice)}</strong>
               </span>
             </>
           )}
