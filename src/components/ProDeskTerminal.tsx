@@ -660,7 +660,7 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     const sl24h = Number(srvGate?.sl24hCount ?? rc?.sl24hCount ?? 0);
     const isCooldownClear = !rc?.daily3SlHalted && postSlRem <= 0 && postTpRem <= 0;
 
-    const isFeedHealthy = activeSymbolGap <= 2500;
+    const isFeedHealthy = wsStatus !== 'DISCONNECTED' && activeSymbolGap <= 15_000;
     const isAuthReady = tradingMode === 'PAPER' || !isLiveUnverified;
 
     return [
@@ -735,6 +735,7 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     effectiveStopLoss,
     currentSignal,
     activeSymbolGap,
+    wsStatus,
     tradingMode,
     isLiveUnverified,
     cpr5mRegime,
@@ -858,7 +859,7 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
             </div>
 
             {/* Right Strip Controls: 3 Strategy Pills + Auto-Regime + Auto-Pilot Toggle + Split View Toggle */}
-            <div className="flex flex-wrap items-center gap-1.5 shrink-0 max-w-full">
+            <div className="flex flex-1 flex-wrap items-center justify-end gap-1.5 min-w-0 max-w-full">
               {/* 3 Strategy Pills ($50 Target | $25 Target | $15 Target) + [Auto-Regime: ON / OFF] */}
               <div className="inline-flex flex-wrap items-center gap-1 bg-[#060B14] border border-slate-800 rounded-lg p-0.5 text-[10px] font-mono-numbers">
                 <span className="text-slate-400 px-1.5 font-bold uppercase">Mode:</span>
@@ -1392,7 +1393,9 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
                         className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold border text-center tracking-wide ${
                           sniperEngine.autoPilotSubStatus === 'ARMED · MANAGING OPEN LEG'
                             ? 'bg-cyan-950/70 border-cyan-500/50 text-cyan-300'
-                            : sniperEngine.autoPilotSubStatus === 'ARMED · WAITING FOR GATE 7/7'
+                            : sniperEngine.autoPilotSubStatus === 'AUTO-PILOT: STANDBY (GATE_BLOCKED)' ||
+                              sniperEngine.autoPilotSubStatus === 'ARMED · WAITING FOR GATE' ||
+                              sniperEngine.autoPilotSubStatus === 'ARMED · WAITING FOR GATE 7/7'
                             ? 'bg-amber-950/60 border-amber-500/50 text-amber-300'
                             : 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
                         }`}
