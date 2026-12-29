@@ -32,6 +32,7 @@ import {
   type ModeDailyGuardSummary,
 } from '../utils/pairExecutionDiagnostics';
 import type { CombinedExchangeSyncHealth } from '../utils/unifiedAuditTimeline';
+import { authFetch } from '../services/firebaseClient';
 
 interface DashboardPairMatrixRow {
   symbol: string;
@@ -242,15 +243,15 @@ export const ExecutionStatusDashboard: React.FC<ExecutionStatusDashboardProps> =
     try {
       const ts = Date.now();
       const [safetyRes, relRes, engineRes] = await Promise.all([
-        fetch(`/api/reliability/order-safety?_t=${ts}`, {
+        authFetch(`/api/reliability/order-safety?_t=${ts}`, {
           cache: 'no-store',
           headers: { 'Cache-Control': 'no-store' },
         }).catch(() => null),
-        fetch(`/api/reliability/status?mode=${tradingMode}&_t=${ts}`, {
+        authFetch(`/api/reliability/status?mode=${tradingMode}&_t=${ts}`, {
           cache: 'no-store',
           headers: { 'Cache-Control': 'no-store' },
         }).catch(() => null),
-        fetch(`/api/server-auto-engine/status?mode=${tradingMode}&_t=${ts}`, {
+        authFetch(`/api/server-auto-engine/status?mode=${tradingMode}&_t=${ts}`, {
           cache: 'no-store',
           headers: { 'Cache-Control': 'no-store' },
         }).catch(() => null),
@@ -351,7 +352,7 @@ export const ExecutionStatusDashboard: React.FC<ExecutionStatusDashboardProps> =
       if (onReconcileNow) {
         await onReconcileNow();
       }
-      const res = await fetch('/api/reliability/reconcile-now', {
+      const res = await authFetch('/api/reliability/reconcile-now', {
         method: 'POST',
         cache: 'no-store',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
@@ -384,7 +385,7 @@ export const ExecutionStatusDashboard: React.FC<ExecutionStatusDashboardProps> =
     setIsRecoveringOptions(true);
     setLastReconcileMsg(null);
     try {
-      const res = await fetch('/api/delta/options/recover-exit', {
+      const res = await authFetch('/api/delta/options/recover-exit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

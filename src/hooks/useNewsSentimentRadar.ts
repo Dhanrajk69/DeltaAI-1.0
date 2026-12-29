@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { NewsSentimentRadarData } from '../types';
+import { authFetch } from '../services/firebaseClient';
 
 export function useNewsSentimentRadar() {
   const [radarData, setRadarData] = useState<NewsSentimentRadarData | null>(null);
@@ -18,7 +19,7 @@ export function useNewsSentimentRadar() {
 
     try {
       const url = `/api/ai/news-sentiment${force ? '?refresh=true' : ''}`;
-      const res = await fetch(url);
+      const res = await authFetch(url);
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}: Failed to fetch sentiment radar`);
       }

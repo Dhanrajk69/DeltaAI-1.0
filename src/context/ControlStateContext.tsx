@@ -5,6 +5,7 @@ import {
   type AutoRegimeState,
   type RegimeTimeframe,
 } from '../utils/regimeGates';
+import { authFetch, openAuthEventStream } from '../services/firebaseClient';
 
 export interface AuthoritativeOpenPositionSync {
   key: string;
@@ -406,7 +407,7 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
   const refreshControlState = useCallback(async () => {
     try {
-      const res = await fetch('/api/cloud-sync/state', { cache: 'no-store' });
+      const res = await authFetch('/api/cloud-sync/state', { cache: 'no-store' });
       if (res.ok) {
         const json = await res.json();
         if (json.success && json.controlState) {
@@ -418,7 +419,7 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return;
       }
       // Fallback to /api/control-state
-      const fallbackRes = await fetch('/api/control-state', { cache: 'no-store' });
+      const fallbackRes = await authFetch('/api/control-state', { cache: 'no-store' });
       if (fallbackRes.ok) {
         const json = await fallbackRes.json();
         if (json.success && json.state) {
@@ -436,7 +437,7 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const reconcileWithExchange = useCallback(async () => {
     setIsReconcilingExchange(true);
     try {
-      const res = await fetch('/api/cloud-sync/reconcile', {
+      const res = await authFetch('/api/cloud-sync/reconcile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({ clientLabel: getClientPlatformLabel() }),
@@ -465,26 +466,25 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
     return () => clearInterval(timer);
   }, [refreshControlState]);
 
-  // Server-Sent Events stream connection (shared across Mac Desktop & Android PWA)
+  // Authenticated Server-Sent Events stream connection (Bearer header via authFetch, never URL query params)
   useEffect(() => {
-    let eventSource: EventSource | null = null;
-    try {
-      eventSource = new EventSource('/api/control-state/stream');
-      eventSource.onmessage = (event) => {
+    const closeStream = openAuthEventStream('/api/control-state/stream', {
+      onEvent: (eventName, data) => {
+        if (eventName !== 'message') return;
         try {
-          const s = JSON.parse(event.data);
+          const s = JSON.parse(data);
           if (s && typeof s.version === 'number') {
             applyServerState(s);
           }
         } catch {}
-      };
-      eventSource.onerror = () => {
-        eventSource?.close();
-      };
-    } catch {}
+      },
+      onError: () => {
+        // Polling fallback above keeps control state synchronized
+      },
+    });
 
     return () => {
-      eventSource?.close();
+      closeStream();
     };
   }, [applyServerState]);
 
@@ -531,7 +531,7 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
       try {
         const payload: any = { clientLabel: getClientPlatformLabel() };
         payload[mode] = enabled;
-        const res = await fetch('/api/control-state/toggle-auto', {
+        const res = await authFetch('/api/control-state/toggle-auto', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
           body: JSON.stringify(payload),
@@ -572,7 +572,7 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
       } catch {}
       setState((prev) => ({ ...prev, regimeTimeframe: normalized }));
       try {
-        const res = await fetch('/api/control-state/regime-timeframe', {
+        const res = await authFetch('/api/control-state/regime-timeframe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
           body: JSON.stringify({ regimeTimeframe: normalized, clientLabel: getClientPlatformLabel() }),
@@ -632,7 +632,7 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
       });
 
       try {
-        const res = await fetch('/api/control-state/sniper-mode', {
+        const res = await authFetch('/api/control-state/sniper-mode', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
           body: JSON.stringify({
@@ -677,7 +677,7 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
       setState((prev) => ({ ...prev, strategyTargets: mergedTargets }));
 
       try {
-        const res = await fetch('/api/control-state/strategy-targets', {
+        const res = await authFetch('/api/control-state/strategy-targets', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
           body: JSON.stringify({
@@ -708,7 +708,7 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
       setState((prev) => ({ ...prev, allowCounterTrendScalps: nextVal }));
 
       try {
-        const res = await fetch('/api/control-state/counter-trend', {
+        const res = await authFetch('/api/control-state/counter-trend', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
           body: JSON.stringify({
@@ -738,7 +738,7 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
       }
       const targetMode = modeOverride || state.tradingMode || 'LIVE';
       try {
-        const res = await fetch('/api/control-state/kill-switch', {
+        const res = await authFetch('/api/control-state/kill-switch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
           body: JSON.stringify({
@@ -768,7 +768,7 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
     try {
       if (targetMode === 'LIVE') {
         try {
-          await fetch('/api/settings', {
+          await authFetch('/api/settings', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
             body: JSON.stringify({
@@ -781,7 +781,7 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
         } catch {}
       }
 
-      const res = await fetch('/api/control-state/reset-kill-switch', {
+      const res = await authFetch('/api/control-state/reset-kill-switch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({
@@ -812,7 +812,7 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return false;
       }
       try {
-        const res = await fetch('/api/control-state/reset-3sl', {
+        const res = await authFetch('/api/control-state/reset-3sl', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
           body: JSON.stringify({ acknowledge, clientLabel: getClientPlatformLabel() }),

@@ -3,7 +3,9 @@ import {
   auth,
   googleProvider,
   getAuthToken,
+  getActiveSessionToken,
   authFetch,
+  openAuthEventStream,
   exchangeFirebaseTokenForSession,
   revokeServerSession,
 } from './services/firebaseClient';
@@ -3997,6 +3999,10 @@ function AppContent() {
     const handleExpired = () => {
       if (!active) return;
       setAuthError('Session expired. Please sign in again to continue.');
+      setSessionToken('');
+      setServerAuthConfirmed(false);
+      setServerLiveGateEnabled(false);
+      setLiveTradingReady(false);
       setAuthUser(null);
     };
     window.addEventListener('deltaai:auth-expired', handleExpired);
@@ -4023,20 +4029,39 @@ function AppContent() {
           if (!active) return;
           if (!exchanged.ok) {
             setAuthError(exchanged.error || 'Server rejected authentication token.');
+            setSessionToken('');
+            setServerAuthConfirmed(false);
+            setServerLiveGateEnabled(false);
+            setLiveTradingReady(false);
             await signOut(auth).catch(() => {});
             setAuthUser(null);
           } else {
             setAuthError('');
+            setSessionToken(exchanged.token || '');
+            setServerAuthConfirmed(true);
+            setServerLiveGateEnabled(Boolean(exchanged.liveGate?.serverLiveGateEnabled));
+            setLiveTradingReady(Boolean(exchanged.liveGate?.liveTradingReady));
+            if (typeof exchanged.liveGate?.policyNotice === 'string') {
+              setTradingPolicyNotice(exchanged.liveGate.policyNotice);
+            }
             setAuthUser(user);
           }
         } catch (err: any) {
           if (active) {
             setAuthError(err?.message || 'Unable to verify authentication session.');
+            setSessionToken('');
+            setServerAuthConfirmed(false);
+            setServerLiveGateEnabled(false);
+            setLiveTradingReady(false);
             setAuthUser(null);
           }
         }
       } else {
         await revokeServerSession();
+        setSessionToken('');
+        setServerAuthConfirmed(false);
+        setServerLiveGateEnabled(false);
+        setLiveTradingReady(false);
         setAuthUser(null);
       }
       setIsAuthLoading(false);
@@ -4273,22 +4298,21 @@ function AppContent() {
     }, 2000);
   }, []);
 
-  // Initial Session Authentication Token, Live Gate Policy & Outbound IPv4/IPv6 Retrieval
+  // Initial Session Status & Live Gate Policy Check (never unlocks UI or calls protected routes unauthenticated)
   useEffect(() => {
     let isMounted = true;
     async function initSession() {
       try {
+        const activeToken = getActiveSessionToken() || sessionToken || '';
         const [sessionRes, statusRes, authStatusRes] = await Promise.all([
-          fetch('/api/auth/session').catch(() => null),
+          activeToken ? authFetch('/api/auth/session').catch(() => null) : Promise.resolve(null),
           fetch('/api/delta/status').catch(() => null),
-          fetch('/api/delta/auth-status').catch(() => null),
+          authFetch('/api/delta/auth-status').catch(() => null),
         ]);
-        let resolvedToken = sessionToken;
+        const resolvedToken = activeToken;
         if (sessionRes && sessionRes.ok) {
           const data = await sessionRes.json();
-          if (isMounted && data.token) {
-            resolvedToken = data.token;
-            setSessionToken(data.token);
+          if (isMounted) {
             setServerLiveGateEnabled(Boolean(data.serverLiveGateEnabled));
             setLiveTradingReady(Boolean(data.liveTradingReady));
             setTradingPolicyNotice(data.policyNotice || '');
@@ -4306,12 +4330,14 @@ function AppContent() {
         if (authStatusRes && authStatusRes.ok) {
           const authData = await authStatusRes.json();
           if (isMounted) {
-            setServerAuthConfirmed(true);
+            setServerAuthConfirmed(Boolean(authData?.authenticated));
+            setServerLiveGateEnabled(Boolean(authData?.liveGateUnlocked));
+            setLiveTradingReady(Boolean(authData?.liveGateUnlocked && (authData?.hasCredentials || authData?.hasSavedApiKeys)));
           }
-          if (isMounted && authData?.globalLeverageConfig) {
+          if (isMounted && authData?.authenticated && authData?.globalLeverageConfig) {
             applyGlobalLeverageConfig(authData.globalLeverageConfig);
           }
-          if (isMounted && authData.success && (authData.hasCredentials || authData.hasSavedApiKeys)) {
+          if (isMounted && authData.success && authData.authenticated && (authData.hasCredentials || authData.hasSavedApiKeys)) {
             setServerHasCredentials(true);
             setLivePortfolio((prev) =>
               prev.walletDiagnosticError?.code === 'MISSING_API_CREDENTIALS'
@@ -4319,11 +4345,11 @@ function AppContent() {
                 : prev
             );
             const currentStored = getStoredDeltaCredentials();
-            let effectiveHydratedCreds: DeltaApiCredentials =
+            const effectiveHydratedCreds: DeltaApiCredentials =
               currentStored && currentStored.apiKey && currentStored.apiKey.length >= 8
                 ? currentStored
                 : {
-                    apiKey: authData.maskedKey || '****JQLX',
+                    apiKey: authData.maskedKey || '****',
                     apiSecret: '********',
                     environment: 'PROD',
                     isVerified: true,
@@ -4332,9 +4358,7 @@ function AppContent() {
               setApiCredentials(effectiveHydratedCreds);
               saveStoredDeltaCredentials(effectiveHydratedCreds);
             }
-            setServerLiveGateEnabled(true);
-            setLiveTradingReady(true);
-            if (authData.tradingMode === 'LIVE') {
+            if (authData.tradingMode === 'LIVE' && authData.liveGateUnlocked) {
               let hasSavedPref = false;
               try {
                 const storedMode = typeof window !== 'undefined' ? window.localStorage.getItem('deltaai_trading_mode') : null;
@@ -4346,7 +4370,7 @@ function AppContent() {
             }
             syncLiveAccountWallet(effectiveHydratedCreds, { serverHasCreds: true });
             refreshPositions(effectiveHydratedCreds);
-          } else if (isMounted && authData.success) {
+          } else if (isMounted && authData.success && authData.authenticated) {
             setServerHasCredentials(false);
             const currentStored = getStoredDeltaCredentials();
             if (
@@ -4364,22 +4388,20 @@ function AppContent() {
             }
           }
         }
-        try {
-          const cfgRes = await authFetch('/api/delta/server-config', {
-            headers: {
-              ...(resolvedToken ? { Authorization: `Bearer ${resolvedToken}` } : {}),
-            },
-          });
-          if (cfgRes.ok && isMounted) {
-            const cfgData = await cfgRes.json();
-            if (cfgData?.globalLeverageConfig) {
-              applyGlobalLeverageConfig(cfgData.globalLeverageConfig);
+        if (resolvedToken) {
+          try {
+            const cfgRes = await authFetch('/api/delta/server-config');
+            if (cfgRes.ok && isMounted) {
+              const cfgData = await cfgRes.json();
+              if (cfgData?.globalLeverageConfig) {
+                applyGlobalLeverageConfig(cfgData.globalLeverageConfig);
+              }
+              if (cfgData?.riskSettings) {
+                hydrateFromServerConfig(cfgData.riskSettings);
+              }
             }
-            if (cfgData?.riskSettings) {
-              hydrateFromServerConfig(cfgData.riskSettings);
-            }
-          }
-        } catch {}
+          } catch {}
+        }
       } catch {
         // Non-blocking session init fallback
       } finally {
@@ -4392,7 +4414,7 @@ function AppContent() {
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [sessionToken]);
 
   const serverUsdInrRateRef = useRef<number>(0);
 
@@ -4509,7 +4531,7 @@ function AppContent() {
       ) {
         toastActionLabel = 'Reconcile Exchange';
         toastOnAction = () => {
-          void fetch('/api/reliability/reconcile-now', {
+          void authFetch('/api/reliability/reconcile-now', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ mode: tradingModeRef.current || 'LIVE' }),
@@ -4572,11 +4594,10 @@ function AppContent() {
 
   useEffect(() => {
     let active = true;
-    let eventSource: EventSource | null = null;
 
     const hydrateFromRest = async (treatNewAsLive: boolean) => {
       try {
-        const res = await fetch('/api/notifications', { cache: 'no-store' });
+        const res = await authFetch('/api/notifications', { cache: 'no-store' });
         if (!res.ok || !active) return;
         const data = await res.json();
         if (!active || !data?.success) return;
@@ -4615,13 +4636,12 @@ function AppContent() {
 
     void hydrateFromRest(false);
 
-    if (typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
-      try {
-        eventSource = new EventSource('/api/notifications/stream');
-        eventSource.addEventListener('snapshot', (ev: MessageEvent) => {
-          if (!active) return;
-          try {
-            const payload = JSON.parse(ev.data);
+    const closeStream = openAuthEventStream('/api/notifications/stream', {
+      onEvent: (eventName, rawData) => {
+        if (!active) return;
+        try {
+          const payload = JSON.parse(rawData);
+          if (eventName === 'snapshot') {
             if ('upcomingHighImpactEvent' in payload) {
               setUpcomingHighImpactEvent(payload.upcomingHighImpactEvent || null);
             }
@@ -4640,36 +4660,18 @@ function AppContent() {
                   .slice(0, MAX_BELL_NOTIFICATIONS);
               });
             }
-          } catch {}
-        });
-
-        eventSource.addEventListener('notification', (ev: MessageEvent) => {
-          if (!active) return;
-          try {
-            const payload = JSON.parse(ev.data);
+          } else if (eventName === 'notification') {
             if ('upcomingHighImpactEvent' in payload) {
               setUpcomingHighImpactEvent(payload.upcomingHighImpactEvent || null);
             }
             if (payload?.notification) {
               handleIncomingLiveServerNotification(payload.notification);
             }
-          } catch {}
-        });
-
-        eventSource.addEventListener('macro', (ev: MessageEvent) => {
-          if (!active) return;
-          try {
-            const payload = JSON.parse(ev.data);
+          } else if (eventName === 'macro') {
             if ('upcomingHighImpactEvent' in payload) {
               setUpcomingHighImpactEvent(payload.upcomingHighImpactEvent || null);
             }
-          } catch {}
-        });
-
-        eventSource.addEventListener('sync', (ev: MessageEvent) => {
-          if (!active) return;
-          try {
-            const payload = JSON.parse(ev.data);
+          } else if (eventName === 'sync') {
             if ('upcomingHighImpactEvent' in payload) {
               setUpcomingHighImpactEvent(payload.upcomingHighImpactEvent || null);
             }
@@ -4678,12 +4680,13 @@ function AppContent() {
               mappedList.forEach((item: AppNotification) => seenServerNotifIdsRef.current.add(item.id));
               setNotifications(mappedList);
             }
-          } catch {}
-        });
-      } catch {
+          }
+        } catch {}
+      },
+      onError: () => {
         // Fallback polling below handles disconnected SSE
-      }
-    }
+      },
+    });
 
     const fallbackInterval = setInterval(() => {
       void hydrateFromRest(true);
@@ -4692,9 +4695,7 @@ function AppContent() {
     return () => {
       active = false;
       clearInterval(fallbackInterval);
-      if (eventSource) {
-        eventSource.close();
-      }
+      closeStream();
     };
   }, [mapServerNotification, handleIncomingLiveServerNotification]);
 
@@ -5206,7 +5207,7 @@ function AppContent() {
   );
 
   const syncTradingModeToBackend = useCallback((modeToSync: TradingMode) => {
-    fetch('/api/control-state', {
+    authFetch('/api/control-state', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -5298,7 +5299,7 @@ function AppContent() {
   const handleResetPaperData = useCallback(async () => {
     let resetPayload: { dailyGuardResetAt?: number; dailyGuard?: unknown } | null = null;
     try {
-      const resp = await fetch('/api/paper/reset', {
+      const resp = await authFetch('/api/paper/reset', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
       });
@@ -5477,13 +5478,18 @@ function AppContent() {
               setServerAuthConfirmed(true);
               setIsCheckingAuth(false);
               if (snapshotAuthed) {
-                setServerLiveGateEnabled(true);
-                setLiveTradingReady(true);
                 setLivePortfolio((prev) =>
                   prev.walletDiagnosticError?.code === 'MISSING_API_CREDENTIALS'
                     ? { ...prev, walletDiagnosticError: null }
                     : prev
                 );
+              }
+              if (typeof data.liveGateUnlocked === 'boolean') {
+                setServerLiveGateEnabled(data.liveGateUnlocked);
+                setLiveTradingReady(data.liveGateUnlocked && snapshotAuthed);
+              } else if (typeof data.serverLiveGateEnabled === 'boolean') {
+                setServerLiveGateEnabled(data.serverLiveGateEnabled);
+                setLiveTradingReady(data.serverLiveGateEnabled && snapshotAuthed);
               }
             }
             if (typeof data.usdInrRate === 'number' && data.usdInrRate > 0) {
@@ -6304,7 +6310,7 @@ function AppContent() {
     try {
       const [mRes, pRes] = await Promise.all([
         fetch('/api/delta/markets', { signal: controller.signal }),
-        fetch('/api/delta/portfolio', { signal: controller.signal }),
+        authFetch('/api/delta/portfolio', { signal: controller.signal }),
       ]);
       const mData = await mRes.json();
       const pData = await pRes.json();
@@ -6528,7 +6534,7 @@ function AppContent() {
   const refreshAiAnalysis = useCallback(async (sym: string, tf: string, onDemand = true) => {
     setIsAiLoading(true);
     try {
-      const res = await fetch('/api/ai/analyze', {
+      const res = await authFetch('/api/ai/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -6878,7 +6884,7 @@ function AppContent() {
         let serverCloseOk = false;
         let serverAlreadyClosed = false;
         try {
-          const res = await fetch('/api/positions/close', {
+          const res = await authFetch('/api/positions/close', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -7021,7 +7027,7 @@ function AppContent() {
         if (apiCredentials.environment) headers['x-delta-env'] = apiCredentials.environment;
       }
 
-      const res = await fetch('/api/positions/close', {
+      const res = await authFetch('/api/positions/close', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -7103,7 +7109,7 @@ function AppContent() {
           symbol: displaySymbol,
           actionLabel: 'Reconcile Exchange',
           onAction: () => {
-            void fetch('/api/reliability/reconcile-now', {
+            void authFetch('/api/reliability/reconcile-now', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ mode: 'LIVE' }),
@@ -7253,7 +7259,7 @@ function AppContent() {
       return;
     }
     try {
-      const res = await fetch('/api/delta/auto-hedge', {
+      const res = await authFetch('/api/delta/auto-hedge', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -7348,7 +7354,7 @@ function AppContent() {
       } catch {}
 
       try {
-        const res = await fetch('/api/delta/emergency-close', {
+        const res = await authFetch('/api/delta/emergency-close', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -7372,7 +7378,7 @@ function AppContent() {
 
     // LIVE MODE ONLY below this line
     try {
-      const res = await fetch('/api/delta/emergency-close', {
+      const res = await authFetch('/api/delta/emergency-close', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -7408,7 +7414,7 @@ function AppContent() {
     dispatchPositionClosedEvent(modeAtClick, allFlattenIds);
 
     try {
-      const res = await fetch('/api/delta/emergency-close', {
+      const res = await authFetch('/api/delta/emergency-close', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -7459,7 +7465,7 @@ function AppContent() {
   // AI Order Validation helper for Semi-Auto / Fully-Auto
   const handleAiValidate = async (order: any, marketState: any) => {
     try {
-      const res = await fetch('/api/ai/validate-order', {
+      const res = await authFetch('/api/ai/validate-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ order, marketState }),
@@ -7677,7 +7683,7 @@ function AppContent() {
       playTradeFill();
 
       try {
-        await fetch('/api/delta/close-position', {
+        await authFetch('/api/delta/close-position', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -8557,7 +8563,7 @@ function AppContent() {
             }
             onRefresh={() => {
               fetchMarketData();
-              fetch(`/api/delta/sync-full-history?_t=${Date.now()}`, {
+              authFetch(`/api/delta/sync-full-history?_t=${Date.now()}`, {
                 method: 'POST',
                 headers: {
                   'Content-Type': 'application/json',
@@ -8828,7 +8834,7 @@ function AppContent() {
           setLivePositions([]);
           setServerLiveGateEnabled(false);
           setLiveTradingReady(false);
-          fetch('/api/delta/live-gate', {
+          authFetch('/api/delta/live-gate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ unlocked: false }),
@@ -8851,7 +8857,7 @@ function AppContent() {
         upcomingHighImpactEvent={upcomingHighImpactEvent}
         onMarkAllAsRead={() => {
           setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
-          fetch('/api/notifications/mark-read', {
+          authFetch('/api/notifications/mark-read', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({}),
@@ -8859,7 +8865,7 @@ function AppContent() {
         }}
         onClearAll={() => {
           setNotifications([]);
-          fetch('/api/notifications/clear', {
+          authFetch('/api/notifications/clear', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
           }).catch(() => {});

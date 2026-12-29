@@ -10,6 +10,7 @@ import {
 } from 'recharts';
 import { RefreshCw, Play, TrendingUp, TrendingDown, BarChart2, Clock, AlertTriangle } from 'lucide-react';
 import type { BacktestSummary } from './DeltaHistoricalBacktester';
+import { authFetch } from '../services/firebaseClient';
 
 interface PaSniperPerformancePanelProps {
   defaultSymbol?: string;
@@ -93,8 +94,8 @@ export const PaSniperPerformancePanel: React.FC<PaSniperPerformancePanelProps> =
     setPaperError(null);
     try {
       const [metricsRes, tradesRes] = await Promise.all([
-        fetch(`/api/diagnostics/strategy-metrics?mode=PAPER&_t=${Date.now()}`, { cache: 'no-store' }),
-        fetch(`/api/trades?mode=PAPER&_t=${Date.now()}`, { cache: 'no-store' }),
+        authFetch(`/api/diagnostics/strategy-metrics?mode=PAPER&_t=${Date.now()}`, { cache: 'no-store' }),
+        authFetch(`/api/trades?mode=PAPER&_t=${Date.now()}`, { cache: 'no-store' }),
       ]);
 
       if (!metricsRes.ok) {
@@ -154,7 +155,7 @@ export const PaSniperPerformancePanel: React.FC<PaSniperPerformancePanelProps> =
     setRunningBt(true);
     setBtError(null);
     try {
-      const res = await fetch('/api/delta/backtest/run', {
+      const res = await authFetch('/api/delta/backtest/run', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

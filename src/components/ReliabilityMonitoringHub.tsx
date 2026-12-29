@@ -25,6 +25,7 @@ import { PriceActionIntelligenceHub } from './PriceActionIntelligenceHub';
 import { ControlObservabilityPanel } from './ControlObservabilityPanel';
 import { TradeAuditTimelinePanel } from './TradeAuditTimelinePanel';
 import { AiDecisionIntelligencePanel } from './AiDecisionIntelligencePanel';
+import { authFetch } from '../services/firebaseClient';
 
 export type ReliabilitySectionTab =
   | 'watchdog'
@@ -321,7 +322,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
 
   const fetchStatus = useCallback(async () => {
     try {
-      const r = await fetch(`/api/reliability/status?_t=${Date.now()}`, {
+      const r = await authFetch(`/api/reliability/status?_t=${Date.now()}`, {
         cache: 'no-store',
         headers: { 'Cache-Control': 'no-store' },
       });
@@ -336,7 +337,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
 
   const fetchAnalytics = useCallback(async () => {
     try {
-      const r = await fetch('/api/reliability/strategy-analytics', {
+      const r = await authFetch('/api/reliability/strategy-analytics', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ closedTrades: closedTradesRef.current, startingEquityUsd }),
@@ -354,7 +355,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
   const fetchJournal = useCallback(async () => {
     try {
       const qs = new URLSearchParams({ eventType: journalTypeFilter, limit: '150' });
-      const r = await fetch(`/api/reliability/journal?${qs.toString()}`, { cache: 'no-store' });
+      const r = await authFetch(`/api/reliability/journal?${qs.toString()}`, { cache: 'no-store' });
       if (r.ok) {
         const d = await r.json();
         setJournalRows(Array.isArray(d?.entries) ? d.entries : []);
@@ -367,7 +368,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
 
   const fetchVersions = useCallback(async () => {
     try {
-      const r = await fetch('/api/reliability/config-versions', { cache: 'no-store' });
+      const r = await authFetch('/api/reliability/config-versions', { cache: 'no-store' });
       if (r.ok) {
         const d = await r.json();
         setVersions(Array.isArray(d?.versions) ? d.versions : []);
@@ -381,7 +382,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
 
   const fetchIntelligence = useCallback(async () => {
     try {
-      const r = await fetch(`/api/intelligence/market?symbol=${encodeURIComponent(intelSymbol)}`, { cache: 'no-store' });
+      const r = await authFetch(`/api/intelligence/market?symbol=${encodeURIComponent(intelSymbol)}`, { cache: 'no-store' });
       if (r.ok) {
         const d = await r.json();
         setIntelData(d);
@@ -394,17 +395,17 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
     try {
       const currentTrades = closedTradesRef.current;
       const [rDrift, rReport, rSafety] = await Promise.all([
-        fetch('/api/intelligence/drift', {
+        authFetch('/api/intelligence/drift', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ closedTrades: currentTrades, strategyId: 'ALL', minSampleSize: 15 }),
         }),
-        fetch('/api/intelligence/reports', {
+        authFetch('/api/intelligence/reports', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ period: reportPeriod, closedTrades: currentTrades }),
         }),
-        fetch('/api/reliability/order-safety', { cache: 'no-store' }),
+        authFetch('/api/reliability/order-safety', { cache: 'no-store' }),
       ]);
       if (rDrift.ok) {
         const d = await rDrift.json();
@@ -487,7 +488,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
   const handleRunAiAnalyst = async () => {
     setAiRunning(true);
     try {
-      const r = await fetch('/api/intelligence/ai-analyst', {
+      const r = await authFetch('/api/intelligence/ai-analyst', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ symbol: intelSymbol, mode: adaptiveMode }),
@@ -506,7 +507,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
   const handleAdaptiveModeChange = async (mode: 'ASSIST' | 'SHADOW_ADAPTIVE' | 'APPROVED_ADAPTIVE') => {
     setAdaptiveMode(mode);
     try {
-      await fetch('/api/intelligence/adaptive', {
+      await authFetch('/api/intelligence/adaptive', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode, author: 'web-operator' }),
@@ -518,7 +519,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
   const handleRunWhatIf = async () => {
     setLoading(true);
     try {
-      const r = await fetch('/api/intelligence/what-if', {
+      const r = await authFetch('/api/intelligence/what-if', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -546,7 +547,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
     setLoading(true);
     setActionMsg(null);
     try {
-      const r = await fetch('/api/reliability/reconcile-now', {
+      const r = await authFetch('/api/reliability/reconcile-now', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode: tradingMode }),
@@ -566,7 +567,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
     setLoading(true);
     setActionMsg(null);
     try {
-      const r = await fetch('/api/reliability/emergency-policy', {
+      const r = await authFetch('/api/reliability/emergency-policy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ autoClosePolicy: policy, author: 'web-operator' }),
@@ -590,7 +591,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
         tradingMode,
         snapshotAt: new Date().toISOString(),
       };
-      const r = await fetch('/api/reliability/config-versions', {
+      const r = await authFetch('/api/reliability/config-versions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -622,7 +623,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
     setLoading(true);
     setActionMsg(null);
     try {
-      const r = await fetch('/api/reliability/config-versions/rollback', {
+      const r = await authFetch('/api/reliability/config-versions/rollback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ versionId, author: 'web-operator' }),

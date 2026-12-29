@@ -2288,7 +2288,7 @@ export async function closeDeltaPosition(
   }
 ): Promise<{ success: boolean; alreadyClosed?: boolean; message?: string; error?: string }> {
   try {
-    const res = await fetch('/api/delta/close-position', {
+    const res = await authFetch('/api/delta/close-position', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

@@ -14,6 +14,7 @@ import {
   Activity,
   DollarSign
 } from 'lucide-react';
+import { authFetch } from '../services/firebaseClient';
 
 interface HistoricalSyncReport {
   connectedAccountId: string;
@@ -53,7 +54,7 @@ export const LiveAccountSyncDiagnosticsPanel: React.FC<LiveAccountSyncDiagnostic
       setErrorMessage(null);
       const endpoint = force ? '/api/delta/sync-full-history' : '/api/delta/sync-diagnostics';
       const method = force ? 'POST' : 'GET';
-      const res = await fetch(endpoint, {
+      const res = await authFetch(endpoint, {
         method,
         headers: { 'Content-Type': 'application/json' },
       });

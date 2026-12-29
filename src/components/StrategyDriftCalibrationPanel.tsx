@@ -19,6 +19,7 @@ import {
   type BacktestBaselineInput,
   type StrategyScorecardRow,
 } from '../utils/strategyDriftComparison';
+import { authFetch } from '../services/firebaseClient';
 
 interface StrategyDriftCalibrationPanelProps {
   closedTrades: ClosedTrade[];
@@ -119,17 +120,17 @@ export const StrategyDriftCalibrationPanel: React.FC<StrategyDriftCalibrationPan
     const fetchServerDiagnostics = async () => {
       try {
         const [driftRes, reportRes, sigRes] = await Promise.all([
-          fetch('/api/intelligence/drift', {
+          authFetch('/api/intelligence/drift', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ closedTrades: modeTrades, strategyId: 'ALL', minSampleSize: 15 }),
           }).catch(() => null),
-          fetch('/api/intelligence/reports', {
+          authFetch('/api/intelligence/reports', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ closedTrades: modeTrades, period: reportPeriod }),
           }).catch(() => null),
-          fetch(`/api/analytics/signals?mode=${tradingMode}&limit=200&_t=${Date.now()}`, {
+          authFetch(`/api/analytics/signals?mode=${tradingMode}&limit=200&_t=${Date.now()}`, {
             cache: 'no-store',
           }).catch(() => null),
         ]);
@@ -168,7 +169,7 @@ export const StrategyDriftCalibrationPanel: React.FC<StrategyDriftCalibrationPan
     setIsRunningBt(true);
     setBtError(null);
     try {
-      const res = await fetch('/api/delta/backtest/run', {
+      const res = await authFetch('/api/delta/backtest/run', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

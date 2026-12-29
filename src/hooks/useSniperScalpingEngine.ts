@@ -20,6 +20,7 @@ import {
   AiDirectionalBias,
   Gate8SniperTier,
 } from '../types';
+import { authFetch, openAuthEventStream } from '../services/firebaseClient';
 
 const EMPTY_POSITIONS: Position[] = [];
 import { getMarketTicker } from '../utils/marketUtils';
@@ -888,7 +889,7 @@ export function useSniperScalpingEngine({
 
   useEffect(() => {
     let active = true;
-    fetch('/api/settings', { cache: 'no-store' })
+    authFetch('/api/settings', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((json) => {
         if (!active) return;
@@ -1426,7 +1427,7 @@ export function useSniperScalpingEngine({
       }
       const reqId = ++paperDailyGuardReqIdRef.current;
       try {
-        const res = await fetch('/api/paper/daily-guard', {
+        const res = await authFetch('/api/paper/daily-guard', {
           method: 'GET',
           headers: { 'Cache-Control': 'no-store' },
         });
@@ -1567,35 +1568,26 @@ export function useSniperScalpingEngine({
     if (tradingMode !== 'PAPER') return;
     void refreshPaperDailyGuard();
 
-    let es: EventSource | null = null;
-    if (typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
-      try {
-        es = new EventSource('/api/control-state/stream');
-        es.addEventListener(PAPER_DAILY_GUARD_SSE_EVENT, (ev: MessageEvent) => {
-          try {
-            const payload = JSON.parse(ev.data);
-            if (payload?.dailyGuard && payload.dailyGuard.mode === 'PAPER') {
-              applyAuthoritativePaperDailyGuard(payload.dailyGuard as PaperDailyGuardSnapshot);
-            }
-          } catch {
-            // Ignore malformed SSE frame
+    const closeStream = openAuthEventStream('/api/control-state/stream', {
+      onEvent: (eventName, data) => {
+        if (eventName !== PAPER_DAILY_GUARD_SSE_EVENT) return;
+        try {
+          const payload = JSON.parse(data);
+          if (payload?.dailyGuard && payload.dailyGuard.mode === 'PAPER') {
+            applyAuthoritativePaperDailyGuard(payload.dailyGuard as PaperDailyGuardSnapshot);
           }
-        });
-      } catch {
-        es = null;
-      }
-    }
+        } catch {
+          // Ignore malformed SSE frame
+        }
+      },
+    });
 
     const timer = window.setInterval(() => {
       void refreshPaperDailyGuard();
     }, 15_000);
     return () => {
       window.clearInterval(timer);
-      if (es) {
-        try {
-          es.close();
-        } catch {}
-      }
+      closeStream();
     };
   }, [tradingMode, refreshPaperDailyGuard, applyAuthoritativePaperDailyGuard]);
 
@@ -1603,7 +1595,7 @@ export function useSniperScalpingEngine({
   useEffect(() => {
     let cancelled = false;
     const symKey = normalizeMicroAntiChopSymbol(selectedSymbol);
-    fetch(`/api/delta/micro-sniper/status?mode=${encodeURIComponent(tradingMode)}&symbol=${encodeURIComponent(symKey)}`)
+    authFetch(`/api/delta/micro-sniper/status?mode=${encodeURIComponent(tradingMode)}&symbol=${encodeURIComponent(symKey)}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (cancelled || !data || !data.antiChop) return;
@@ -1765,7 +1757,7 @@ export function useSniperScalpingEngine({
       }
       return next;
     });
-    fetch('/api/delta/micro-sniper/sl-hit', {
+    authFetch('/api/delta/micro-sniper/sl-hit', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -2135,7 +2127,7 @@ export function useSniperScalpingEngine({
 
     let active = true;
     const fetchServerAuditLogs = () => {
-      fetch(`/api/delta/audit-logs?mode=${tradingMode}`, { cache: 'no-store' })
+      authFetch(`/api/delta/audit-logs?mode=${tradingMode}`, { cache: 'no-store' })
         .then((res) => (res.ok ? res.json() : null))
         .then((json) => {
           if (active && json?.success && Array.isArray(json.logs)) {
@@ -2241,7 +2233,7 @@ export function useSniperScalpingEngine({
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (creds?.apiKey) headers['x-delta-api-key'] = creds.apiKey;
         if (creds?.apiSecret) headers['x-delta-api-secret'] = creds.apiSecret;
-        const reconcileRes = await fetch('/api/delta/reconcile-closed-position', {
+        const reconcileRes = await authFetch('/api/delta/reconcile-closed-position', {
           method: 'POST',
           headers,
           body: JSON.stringify({
@@ -6129,7 +6121,7 @@ export function useSniperScalpingEngine({
         headers['x-delta-api-key'] = creds.apiKey;
         headers['x-delta-api-secret'] = creds.apiSecret;
       }
-      await fetch(`/api/delta/orders/${encodeURIComponent(String(pending.orderId))}?symbol=${encodeURIComponent(pending.symbol)}`, {
+      await authFetch(`/api/delta/orders/${encodeURIComponent(String(pending.orderId))}?symbol=${encodeURIComponent(pending.symbol)}`, {
         method: 'DELETE',
         headers,
       }).catch(() => {});
@@ -7549,7 +7541,7 @@ export function useSniperScalpingEngine({
       localStorage.setItem(MODE_STORAGE_KEYS.manualHardLock(tradingMode), 'false');
     } catch {}
 
-    fetch('/api/settings', {
+    authFetch('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -7560,7 +7552,7 @@ export function useSniperScalpingEngine({
       }),
     }).catch(() => {});
 
-    fetch('/api/control-state/reset-kill-switch', {
+    authFetch('/api/control-state/reset-kill-switch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -7571,7 +7563,7 @@ export function useSniperScalpingEngine({
     }).catch(() => {});
 
     if (tradingMode === 'LIVE') {
-      fetch('/api/control-state/reset-3sl', {
+      authFetch('/api/control-state/reset-3sl', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ acknowledge: true, clientLabel: 'sniper-engine-reset' }),
@@ -7609,7 +7601,7 @@ export function useSniperScalpingEngine({
     } else {
       setPaperAuditClearedAt(0);
     }
-    fetch(`/api/delta/audit-logs?mode=${tradingMode}`, { cache: 'no-store' })
+    authFetch(`/api/delta/audit-logs?mode=${tradingMode}`, { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
       .then((json) => {
         if (json?.success && Array.isArray(json.logs)) {
@@ -7651,7 +7643,7 @@ export function useSniperScalpingEngine({
   // Hydrate persisted rescue records from ~/.deltaai-data/rescue-adjustments.json on mount
   useEffect(() => {
     let mounted = true;
-    fetch('/api/delta/rescue-state')
+    authFetch('/api/delta/rescue-state')
       .then((res) => res.json())
       .then((data) => {
         if (!mounted || !data?.success || !data?.records) return;
@@ -7962,7 +7954,7 @@ export function useSniperScalpingEngine({
         });
 
         // Persist single-adjustment lock on server
-        const persistRes = await fetch('/api/delta/rescue/validate-and-record', {
+        const persistRes = await authFetch('/api/delta/rescue/validate-and-record', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -8291,7 +8283,7 @@ export function useSniperScalpingEngine({
         });
 
         // Persist single-adjustment lock in ~/.deltaai-data/rescue-adjustments.json & send single LIVE-only Telegram alert
-        const persistRes = await fetch('/api/delta/rescue/validate-and-record', {
+        const persistRes = await authFetch('/api/delta/rescue/validate-and-record', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

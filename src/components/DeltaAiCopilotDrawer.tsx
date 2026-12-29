@@ -38,6 +38,7 @@ import type {
   Part6RecommendationsPayload,
   PermittedGatewayToolId,
 } from '../types/copilotGovernance';
+import { authFetch } from '../services/firebaseClient';
 
 export interface CopilotMessage {
   id: string;
@@ -320,7 +321,7 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
     setHealthError(null);
     try {
       await frontendHealthTracker.syncWithBackend(true);
-      const res = await fetch('/api/copilot/health');
+      const res = await authFetch('/api/copilot/health');
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.success || !data?.health) {
         throw new Error(data?.error || `Health endpoint returned HTTP ${res.status}`);
@@ -335,7 +336,7 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
 
   const handleUpdateIssueStatus = useCallback(
     async (issueId: string, status: HealthIssueStatus) => {
-      const res = await fetch('/api/copilot/health/issues/status', {
+      const res = await authFetch('/api/copilot/health/issues/status', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ issueId, status }),
@@ -352,8 +353,8 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
     setPositionsError(null);
     try {
       const [valRes, scanRes] = await Promise.all([
-        fetch(`/api/copilot/positions-validation?mode=${tradingMode}`),
-        fetch(`/api/copilot/market-scanner?mode=${tradingMode}`),
+        authFetch(`/api/copilot/positions-validation?mode=${tradingMode}`),
+        authFetch(`/api/copilot/market-scanner?mode=${tradingMode}`),
       ]);
       const valData = await valRes.json().catch(() => ({}));
       const scanData = await scanRes.json().catch(() => ({}));
@@ -377,7 +378,7 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
       setIsEventsLoading(true);
       setEventsError(null);
       try {
-        const res = await fetch(
+        const res = await authFetch(
           `/api/copilot/events-intelligence?mode=${tradingMode}&refresh=${forceRefresh ? 'true' : 'false'}`
         );
         const data = await res.json().catch(() => ({}));
@@ -396,7 +397,7 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
 
   const handleUpdateEventPrefs = useCallback(
     async (patch: Partial<CopilotEventNotificationPrefs>) => {
-      const res = await fetch('/api/copilot/events-preferences', {
+      const res = await authFetch('/api/copilot/events-preferences', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch),
@@ -412,7 +413,7 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
     setIsQaLoading(true);
     setQaError(null);
     try {
-      const res = await fetch(`/api/copilot/qa?mode=${tradingMode}`);
+      const res = await authFetch(`/api/copilot/qa?mode=${tradingMode}`);
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.success || !data?.qa) {
         throw new Error(data?.error || `QA endpoint returned HTTP ${res.status}`);
@@ -430,8 +431,8 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
     setControlError(null);
     try {
       const [recRes, archRes] = await Promise.all([
-        fetch(`/api/copilot/recommendations?mode=${tradingMode}`),
-        fetch(`/api/copilot/architecture?mode=${tradingMode}`),
+        authFetch(`/api/copilot/recommendations?mode=${tradingMode}`),
+        authFetch(`/api/copilot/architecture?mode=${tradingMode}`),
       ]);
       const recData = await recRes.json().catch(() => ({}));
       const archData = await archRes.json().catch(() => ({}));
@@ -452,7 +453,7 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
 
   const handleProposeAction = useCallback(
     async (toolId: PermittedGatewayToolId, reason: string, params?: Record<string, unknown>) => {
-      const res = await fetch('/api/copilot/actions/propose', {
+      const res = await authFetch('/api/copilot/actions/propose', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ toolId, mode: tradingMode, reason, params }),
@@ -468,7 +469,7 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
 
   const handleExecuteAction = useCallback(
     async (approvalId: string) => {
-      const res = await fetch('/api/copilot/actions/execute', {
+      const res = await authFetch('/api/copilot/actions/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ approvalId, confirmed: true }),
@@ -484,7 +485,7 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
 
   const handleRejectAction = useCallback(
     async (approvalId: string) => {
-      await fetch('/api/copilot/actions/reject', {
+      await authFetch('/api/copilot/actions/reject', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ approvalId }),
@@ -496,7 +497,7 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
 
   const handleSaveSchedulerConfig = useCallback(
     async (patch: Partial<CopilotSchedulerConfig>) => {
-      const res = await fetch('/api/copilot/scheduler/config', {
+      const res = await authFetch('/api/copilot/scheduler/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch),
@@ -515,13 +516,13 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
     try {
       await frontendHealthTracker.syncWithBackend(true);
       const [hRes, vRes, sRes, eRes, qRes, rRes, aRes] = await Promise.all([
-        fetch('/api/copilot/health'),
-        fetch(`/api/copilot/positions-validation?mode=${targetMode}`),
-        fetch(`/api/copilot/market-scanner?mode=${targetMode}`),
-        fetch(`/api/copilot/events-intelligence?mode=${targetMode}&refresh=false`),
-        fetch(`/api/copilot/qa?mode=${targetMode}`),
-        fetch(`/api/copilot/recommendations?mode=${targetMode}`),
-        fetch(`/api/copilot/architecture?mode=${targetMode}`),
+        authFetch('/api/copilot/health'),
+        authFetch(`/api/copilot/positions-validation?mode=${targetMode}`),
+        authFetch(`/api/copilot/market-scanner?mode=${targetMode}`),
+        authFetch(`/api/copilot/events-intelligence?mode=${targetMode}&refresh=false`),
+        authFetch(`/api/copilot/qa?mode=${targetMode}`),
+        authFetch(`/api/copilot/recommendations?mode=${targetMode}`),
+        authFetch(`/api/copilot/architecture?mode=${targetMode}`),
       ]);
       const [hD, vD, sD, eD, qD, rD, aD] = await Promise.all([
         hRes.json().catch(() => ({})),
@@ -563,7 +564,7 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
     async (query: string, _label: string): Promise<CopilotOrchestratorResponse | null> => {
       setWorkspaceError(null);
       try {
-        const res = await fetch('/api/copilot/orchestrate', {
+        const res = await authFetch('/api/copilot/orchestrate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ query, mode: workspaceMode }),
@@ -1026,7 +1027,7 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
 
       try {
         const clientTelemetry = buildClientTelemetrySnapshot();
-        const res = await fetch('/api/ai/chat', {
+        const res = await authFetch('/api/ai/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,

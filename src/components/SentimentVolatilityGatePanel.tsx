@@ -17,6 +17,7 @@ import {
   PreAlertEvaluationResult,
   TelemetryTimeframe,
 } from '../types';
+import { authFetch } from '../services/firebaseClient';
 
 interface SentimentVolatilityGatePanelProps {
   markets: Record<string, MarketTicker>;
@@ -155,7 +156,7 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
 
   const loadHistory = useCallback(async () => {
     try {
-      const res = await fetch('/api/signals/sentiment-alerts');
+      const res = await authFetch('/api/signals/sentiment-alerts');
       if (!res.ok) return;
       const json = await res.json();
       if (json.success) {
@@ -177,7 +178,7 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
     setIsScanningLive(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/signals/scan-live', {
+      const res = await authFetch('/api/signals/scan-live', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -221,7 +222,7 @@ export const SentimentVolatilityGatePanel: React.FC<SentimentVolatilityGatePanel
         }
       }
 
-      const res = await fetch('/api/signals/analyze-and-alert', {
+      const res = await authFetch('/api/signals/analyze-and-alert', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { authFetch } from '../services/firebaseClient';
 
 export const BRAND_LOGO_STORAGE_KEY = 'deltaai_custom_brand_logo_v1';
 export const BRAND_LOGO_UPDATED_EVENT = 'deltaai-brand-logo-updated';
@@ -128,7 +129,7 @@ export async function saveCustomBrandLogoFile(file: File): Promise<{ ok: boolean
   broadcastBrandLogoChange(dataUrl, Date.now());
 
   try {
-    const res = await fetch('/api/settings/logo', {
+    const res = await authFetch('/api/settings/logo', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ dataUrl, mimeType: mime, fileName: file.name }),
@@ -136,7 +137,7 @@ export async function saveCustomBrandLogoFile(file: File): Promise<{ ok: boolean
     const json = await res.json().catch(() => null);
     if (!res.ok || !json?.success) {
       // Try fallback to /api/brand-logo
-      const res2 = await fetch('/api/brand-logo', {
+      const res2 = await authFetch('/api/brand-logo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dataUrl, mimeType: mime, fileName: file.name }),
@@ -165,8 +166,8 @@ export async function resetCustomBrandLogo(): Promise<void> {
   }
   broadcastBrandLogoChange(null, Date.now());
   try {
-    await fetch('/api/settings/logo', { method: 'DELETE' });
-    await fetch('/api/brand-logo', { method: 'DELETE' });
+    await authFetch('/api/settings/logo', { method: 'DELETE' });
+    await authFetch('/api/brand-logo', { method: 'DELETE' });
   } catch {}
 }
 

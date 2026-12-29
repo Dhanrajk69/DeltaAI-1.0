@@ -1,3 +1,4 @@
+import { authFetch } from '../services/firebaseClient';
 /**
  * Batched & debounced client telemetry publisher for the Cloud Signal & Trade Telemetry Warehouse.
  * Prevents excessive network chatter during polling while guaranteeing critical events flush immediately.
@@ -97,7 +98,7 @@ export function flushQueuedAnalyticsSignals() {
   }
   if (pendingSignals.length === 0) return;
   const batch = pendingSignals.splice(0, MAX_BATCH_SIZE);
-  fetch('/api/analytics/record-signal', {
+  authFetch('/api/analytics/record-signal', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -118,7 +119,7 @@ export function flushQueuedAnalyticsEvents() {
   }
   if (pendingEvents.length === 0) return;
   const batch = pendingEvents.splice(0, MAX_BATCH_SIZE);
-  fetch('/api/analytics/record-event', {
+  authFetch('/api/analytics/record-event', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

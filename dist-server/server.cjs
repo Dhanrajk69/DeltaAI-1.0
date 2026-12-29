@@ -157167,11 +157167,12 @@ function isAuthorizedAdminEmail(email) {
 }
 function normalizeRequestPathname(rawUrl) {
   const input = String(rawUrl || "/");
-  let pathname = input;
+  const withoutQuery = input.split("?")[0].split("#")[0] || "/";
+  const collapsedInput = withoutQuery.replace(/\/{2,}/g, "/");
+  let pathname = collapsedInput.startsWith("/") ? collapsedInput : `/${collapsedInput}`;
   try {
-    pathname = new URL(input, "http://localhost").pathname;
+    pathname = new URL(pathname, "http://localhost").pathname;
   } catch {
-    pathname = input.split("?")[0].split("#")[0] || "/";
   }
   pathname = pathname.replace(/\/{2,}/g, "/");
   if (pathname.length > 1 && pathname.endsWith("/")) {

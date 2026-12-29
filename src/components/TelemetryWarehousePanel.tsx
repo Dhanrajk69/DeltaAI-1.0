@@ -9,6 +9,7 @@ import {
   Radio,
   ShieldCheck,
 } from 'lucide-react';
+import { authFetch } from '../services/firebaseClient';
 
 interface WarehouseSignalRow {
   eventId: string;
@@ -129,7 +130,7 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
   const fetchSummary = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch(`/api/analytics/summary?_t=${Date.now()}`, {
+      const res = await authFetch(`/api/analytics/summary?_t=${Date.now()}`, {
         cache: 'no-store',
       });
       if (res.ok) {
@@ -157,7 +158,7 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
     setDownloadingKey(key);
     try {
       const url = `/api/analytics/export?type=${type}&format=${format}&download=true`;
-      const res = await fetch(url, {
+      const res = await authFetch(url, {
         cache: 'no-store',
       });
       if (!res.ok) return;

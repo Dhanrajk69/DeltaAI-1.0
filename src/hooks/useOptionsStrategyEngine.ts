@@ -29,6 +29,7 @@ import {
   OptionsPerformanceAnalytics,
   OptionsAiAnalystReport,
 } from '../types';
+import { authFetch } from '../services/firebaseClient';
 
 const EMPTY_POSITIONS: Position[] = [];
 import { getMarketTicker, queryDeltaOptionMarket, calculateLiveOptionPremium } from '../utils/marketUtils';
@@ -963,7 +964,7 @@ export function useOptionsStrategyEngine({
   const fetchOptionsAuditLogs = useCallback(
     async (mode: TradingMode = tradingMode) => {
       try {
-        const r = await fetch(`/api/delta/audit-logs?mode=${mode}`);
+        const r = await authFetch(`/api/delta/audit-logs?mode=${mode}`);
         if (!r.ok) return;
         const data = await r.json();
         if (!data?.logs || !Array.isArray(data.logs)) return;
@@ -1135,7 +1136,7 @@ export function useOptionsStrategyEngine({
     setAutoPilotBySymbol(nextMap);
     const anyArmed = Object.values(nextMap).some(Boolean);
     onToggleExternalAutoPilotRef.current?.(anyArmed);
-    fetch('/api/control-state/toggle-auto', {
+    authFetch('/api/control-state/toggle-auto', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
       body: JSON.stringify({
@@ -1160,7 +1161,7 @@ export function useOptionsStrategyEngine({
     }
     const nextCprMap = writePerSymbolBool('optionsAutoCprBySymbol', tradingMode, normalizedSymbolKey, enabled);
     setAutoCprBySymbol(nextCprMap);
-    fetch('/api/control-state/toggle-auto', {
+    authFetch('/api/control-state/toggle-auto', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
       body: JSON.stringify({
@@ -5158,7 +5159,7 @@ export function useOptionsStrategyEngine({
 
               const reconcileResults = await Promise.allSettled(
                 legsToReconcile.map((leg) =>
-                  fetch('/api/delta/reconcile-closed-position', {
+                  authFetch('/api/delta/reconcile-closed-position', {
                     method: 'POST',
                     headers,
                     body: JSON.stringify({
@@ -5876,7 +5877,7 @@ export function useOptionsStrategyEngine({
           } | Margin: $${payload.requiredMarginUsd.toFixed(2)} / $${payload.availableEquityUsd.toFixed(2)} (35% Cap: $${payload.maxEquityBudgetUsd.toFixed(2)}) | Next Scan: ${payload.nextAutoScanSec}s | Gate: ${payload.nearMissReason}`
         );
       }
-      fetch('/api/options/telemetry', {
+      authFetch('/api/options/telemetry', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...payload, logHeartbeat }),
@@ -6307,7 +6308,7 @@ export function useOptionsStrategyEngine({
 
       if (tradingMode === 'LIVE' && !isLiveUnverified) {
         try {
-          const res = await fetch('/api/options/close-leg', {
+          const res = await authFetch('/api/options/close-leg', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',

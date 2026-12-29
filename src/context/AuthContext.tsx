@@ -176,6 +176,17 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     setToken(null);
   }, [hasValidClientId]);
 
+  // Clear in-memory auth state whenever authFetch detects a 401 expired/rejected session
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleAuthExpired = () => {
+      setUser(null);
+      setToken(null);
+    };
+    window.addEventListener('deltaai:auth-expired', handleAuthExpired);
+    return () => window.removeEventListener('deltaai:auth-expired', handleAuthExpired);
+  }, []);
+
   // Initialize Google Identity Services ONLY when a valid Google Client ID is configured
   useEffect(() => {
     if (!hasValidClientId || !activeClientId) {

@@ -156,3 +156,85 @@ export async function authFetch(input: RequestInfo | URL, init: RequestInit = {}
 
   return response;
 }
+
+export interface AuthEventStreamOptions {
+  onEvent: (eventName: string, data: string) => void;
+  onError?: (err: unknown) => void;
+  onOpen?: () => void;
+}
+
+/**
+ * Opens an authenticated Server-Sent Events stream using authFetch + ReadableStream
+ * so Bearer tokens travel strictly in headers (never in URL query parameters).
+ * Returns a cleanup function that aborts the underlying connection.
+ */
+export function openAuthEventStream(url: string, options: AuthEventStreamOptions): () => void {
+  const controller = new AbortController();
+  let closed = false;
+
+  const run = async () => {
+    try {
+      const token = await getAuthToken();
+      if (!token || closed) {
+        return;
+      }
+
+      const res = await authFetch(url, {
+        method: 'GET',
+        headers: {
+          Accept: 'text/event-stream',
+        },
+        signal: controller.signal,
+      });
+
+      if (!res.ok || !res.body) {
+        options.onError?.(new Error(`SSE stream failed (HTTP ${res.status})`));
+        return;
+      }
+
+      options.onOpen?.();
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (!closed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const normalized = buffer.replace(/\r\n/g, '\n');
+        const chunks = normalized.split('\n\n');
+        buffer = chunks.pop() || '';
+
+        for (const chunk of chunks) {
+          if (!chunk || chunk.startsWith(':')) continue;
+          let eventName = 'message';
+          const dataLines: string[] = [];
+          for (const line of chunk.split('\n')) {
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim() || 'message';
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+          if (dataLines.length > 0) {
+            options.onEvent(eventName, dataLines.join('\n'));
+          }
+        }
+      }
+    } catch (err: any) {
+      if (!closed && err?.name !== 'AbortError') {
+        options.onError?.(err);
+      }
+    }
+  };
+
+  void run();
+
+  return () => {
+    closed = true;
+    controller.abort();
+  };
+}
+

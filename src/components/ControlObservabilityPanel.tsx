@@ -16,6 +16,7 @@ import {
   Check,
 } from 'lucide-react';
 import type { TradingMode } from '../types';
+import { authFetch } from '../services/firebaseClient';
 
 type ServiceHealthState = 'HEALTHY' | 'WARNING' | 'DEGRADED' | 'OFFLINE' | 'RECOVERING';
 
@@ -166,9 +167,9 @@ export const ControlObservabilityPanel: React.FC<ControlObservabilityPanelProps>
     if (manual) setIsManualProbing(true);
     try {
       const [hRes, pRes, aRes] = await Promise.all([
-        fetch('/api/control/system-health', { headers: { 'Cache-Control': 'no-store' } }),
-        fetch('/api/control/parity-monitor', { headers: { 'Cache-Control': 'no-store' } }),
-        fetch('/api/control/alerts', { headers: { 'Cache-Control': 'no-store' } }),
+        authFetch('/api/control/system-health', { headers: { 'Cache-Control': 'no-store' } }),
+        authFetch('/api/control/parity-monitor', { headers: { 'Cache-Control': 'no-store' } }),
+        authFetch('/api/control/alerts', { headers: { 'Cache-Control': 'no-store' } }),
       ]);
       if (hRes.ok) {
         const hJson = await hRes.json();
@@ -200,7 +201,7 @@ export const ControlObservabilityPanel: React.FC<ControlObservabilityPanelProps>
 
   const handleAcknowledgeAlert = async (dedupKey: string) => {
     try {
-      const res = await fetch('/api/control/alerts/ack', {
+      const res = await authFetch('/api/control/alerts/ack', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dedupKey, acknowledgedBy: 'operator' }),
@@ -218,7 +219,7 @@ export const ControlObservabilityPanel: React.FC<ControlObservabilityPanelProps>
   const handleExportBackup = async () => {
     setBackupBusy(true);
     try {
-      const res = await fetch(`/api/control/backup/export?mode=${tradingMode}`, {
+      const res = await authFetch(`/api/control/backup/export?mode=${tradingMode}`, {
         headers: { 'Cache-Control': 'no-store' },
       });
       const json = await res.json();
@@ -259,7 +260,7 @@ export const ControlObservabilityPanel: React.FC<ControlObservabilityPanelProps>
     }
     setBackupBusy(true);
     try {
-      const res = await fetch('/api/control/backup/validate-restore', {
+      const res = await authFetch('/api/control/backup/validate-restore', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

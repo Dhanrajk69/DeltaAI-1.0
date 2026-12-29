@@ -7,6 +7,7 @@
  */
 
 import type { TelegramNotificationPriority } from './notificationService';
+import { authFetch } from './firebaseClient';
 
 export interface TelegramTestVerificationResult {
   success: boolean;
@@ -57,7 +58,7 @@ export const sendTelegramAlert = async (
   }
 
   try {
-    const res = await fetch('/api/notifications/dispatch', {
+    const res = await authFetch('/api/notifications/dispatch', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -124,7 +125,7 @@ export const testTelegramConnection = async (
   }
 
   try {
-    const res = await fetch('/api/notifications/telegram/test', {
+    const res = await authFetch('/api/notifications/telegram/test', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

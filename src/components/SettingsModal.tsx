@@ -258,7 +258,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setShowGeminiKey(false);
       setGeminiKeySavedBadge(false);
 
-      fetch('/api/config')
+      authFetch('/api/config')
         .then((res) => res.json())
         .then((data) => {
           if (data?.success) {
@@ -270,7 +270,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         })
         .catch(() => {});
 
-      fetch('/api/delta/config')
+      authFetch('/api/delta/config')
         .then(res => res.json())
         .then(data => {
           if (data.routingMode) setRoutingMode(data.routingMode);
@@ -279,7 +279,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         })
         .catch(() => {});
 
-      fetch('/api/delta/auth-status')
+      authFetch('/api/delta/auth-status')
         .then(res => res.json())
         .then(data => {
           if (data?.hasCredentials) {
@@ -289,7 +289,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         })
         .catch(() => {});
 
-      fetch('/api/delta/server-config', {
+      authFetch('/api/delta/server-config', {
         headers: {
           ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {}),
         },
@@ -350,7 +350,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleUpdateRoutingMode = async (mode: 'DUAL_STACK' | 'IPV4_ONLY' | 'IPV6_ONLY') => {
     setRoutingMode(mode);
     try {
-      await fetch('/api/delta/config', {
+      await authFetch('/api/delta/config', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -365,7 +365,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setTestingDiagnostic(true);
     setDiagnosticResult(null);
     try {
-      const res = await fetch('/api/delta/ip-diagnostic', {
+      const res = await authFetch('/api/delta/ip-diagnostic', {
         headers: {
           ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {}),
         },
@@ -514,7 +514,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (!trimmedSecret && hasExistingKeys) {
       setTestingSig(true);
       try {
-        const walletRes = await fetch(`/api/delta/wallet?_t=${Date.now()}`, {
+        const walletRes = await authFetch(`/api/delta/wallet?_t=${Date.now()}`, {
           method: 'GET',
           headers: {
             'Content-Type': 'application/json',
@@ -552,7 +552,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       const activeSessionToken = await resolveValidSessionToken();
       const [sigRes, walletRes] = await Promise.all([
-        fetch('/api/delta/signature-test', {
+        authFetch('/api/delta/signature-test', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -565,7 +565,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             path: '/v2/positions',
           }),
         }),
-        fetch(`/api/delta/wallet?_t=${Date.now()}`, {
+        authFetch(`/api/delta/wallet?_t=${Date.now()}`, {
           method: 'GET',
           headers: {
             'Content-Type': 'application/json',
@@ -647,7 +647,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       try {
         const activeSessionToken = await resolveValidSessionToken();
         const [sigRes, walletRes] = await Promise.all([
-          fetch('/api/delta/signature-test', {
+          authFetch('/api/delta/signature-test', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -660,7 +660,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               path: '/v2/positions',
             }),
           }),
-          fetch(`/api/delta/wallet?_t=${Date.now()}`, {
+          authFetch(`/api/delta/wallet?_t=${Date.now()}`, {
             method: 'GET',
             headers: {
               'Content-Type': 'application/json',
@@ -749,7 +749,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         serverConfigPayload.geminiModel = geminiModelDraft;
       }
 
-      const serverConfigRes = await fetch('/api/delta/server-config', {
+      const serverConfigRes = await authFetch('/api/delta/server-config', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -816,7 +816,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setIsSavingGeminiKey(true);
     setGeminiTestResult(null);
     try {
-      const res = await fetch('/api/config', {
+      const res = await authFetch('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -858,7 +858,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleClearGeminiKey = async () => {
     setIsSavingGeminiKey(true);
     try {
-      const res = await fetch('/api/config', {
+      const res = await authFetch('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -885,7 +885,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setIsTestingGeminiKey(true);
     setGeminiTestResult(null);
     try {
-      const res = await fetch('/api/ai/test-key', {
+      const res = await authFetch('/api/ai/test-key', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

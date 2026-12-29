@@ -1,3 +1,4 @@
+import { authFetch } from './firebaseClient';
 /**
  * Telegram Bot Notification Routing Service
  *
@@ -102,7 +103,7 @@ export function generateNtfyTopic(): string {
  */
 export async function fetchMobileNotificationConfig(sessionToken?: string | null): Promise<MobileNotificationConfig> {
   try {
-    const res = await fetch('/api/notifications/config', {
+    const res = await authFetch('/api/notifications/config', {
       headers: {
         ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
       },
@@ -134,7 +135,7 @@ export async function saveMobileNotificationConfig(
   sessionToken?: string | null
 ): Promise<{ success: boolean; config: MobileNotificationConfig }> {
   try {
-    const res = await fetch('/api/notifications/config', {
+    const res = await authFetch('/api/notifications/config', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -164,7 +165,7 @@ export async function dispatchMobileAlert(
   sessionToken?: string | null
 ): Promise<MobileDispatchResponse> {
   try {
-    const res = await fetch('/api/notifications/dispatch', {
+    const res = await authFetch('/api/notifications/dispatch', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

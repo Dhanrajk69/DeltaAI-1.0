@@ -130,6 +130,7 @@ import {
   X,
   ChevronRight,
 } from 'lucide-react';
+import { authFetch } from '../services/firebaseClient';
 
 export type RightExecutionRailTab = 'SNIPER_MICRO' | 'OPTIONS_LAB' | 'MANUAL_ORDER';
 export type BottomDrawerTab = 'LIVE_POSITIONS' | 'PAIR_MATRIX' | 'EXECUTION_INTEGRITY' | 'SNIPER_AUDIT_LOG' | 'TRADE_HISTORY';
@@ -524,7 +525,7 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     // PAPER mode only: reset authoritative server & local Paper Daily Guard via persistent watermark (Live untouched)
     if (tradingMode === 'PAPER') {
       resetPaperDailyGuardLocalStorage(undefined, { dailyGuardResetAt: nowMs });
-      void fetch('/api/paper/daily-guard/reset', {
+      void authFetch('/api/paper/daily-guard/reset', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({ mode: 'PAPER', resetAt: nowMs }),
@@ -830,7 +831,7 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     const reqId = ++signalLedgerReqIdRef.current;
     setSignalLedgerLoading(true);
     try {
-      const res = await fetch(`/api/analytics/signals?mode=${reqMode}&limit=120&_t=${Date.now()}`, {
+      const res = await authFetch(`/api/analytics/signals?mode=${reqMode}&limit=120&_t=${Date.now()}`, {
         cache: 'no-store',
       });
       if (reqId !== signalLedgerReqIdRef.current) return;
@@ -956,7 +957,7 @@ export const ProDeskTerminal: React.FC<ProDeskTerminalProps> = ({
     let cancelled = false;
     const pollWatchdog = async () => {
       try {
-        const res = await fetch(`/api/reliability/status?mode=${tradingMode}&_t=${Date.now()}`, {
+        const res = await authFetch(`/api/reliability/status?mode=${tradingMode}&_t=${Date.now()}`, {
           cache: 'no-store',
           headers: { 'Cache-Control': 'no-store' },
         });

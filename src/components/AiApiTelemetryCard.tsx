@@ -11,6 +11,7 @@ import {
   Cloud,
   Sparkles,
 } from 'lucide-react';
+import { authFetch } from '../services/firebaseClient';
 
 export interface AiStatusTelemetry {
   success?: boolean;
@@ -89,7 +90,7 @@ export const AiApiTelemetryCard: React.FC<AiApiTelemetryCardProps> = ({
   const fetchStatus = useCallback(async (manual = false) => {
     if (manual) setIsRefreshing(true);
     try {
-      const res = await fetch('/api/ai/status', {
+      const res = await authFetch('/api/ai/status', {
         method: 'GET',
         headers: { Accept: 'application/json' },
       });

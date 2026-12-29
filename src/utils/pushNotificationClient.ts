@@ -1,3 +1,4 @@
+import { authFetch } from '../services/firebaseClient';
 function urlBase64ToUint8Array(base64String: string): Uint8Array {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
   const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
@@ -51,7 +52,7 @@ export async function subscribeToPushNotifications(): Promise<{ success: boolean
       return { success: false, error: 'Notification permission was denied.' };
     }
 
-    const keyRes = await fetch('/api/push/vapid-public-key');
+    const keyRes = await authFetch('/api/push/vapid-public-key');
     const keyData = await keyRes.json().catch(() => null);
     if (!keyData?.success || !keyData.publicKey) {
       return { success: false, error: 'Failed to retrieve VAPID public key from server.' };
@@ -64,7 +65,7 @@ export async function subscribeToPushNotifications(): Promise<{ success: boolean
       applicationServerKey: applicationServerKey as any,
     });
 
-    const subRes = await fetch('/api/push/subscribe', {
+    const subRes = await authFetch('/api/push/subscribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(subscription.toJSON()),
@@ -89,7 +90,7 @@ export async function unsubscribeFromPushNotifications(): Promise<{ success: boo
     const reg = await navigator.serviceWorker.ready;
     const sub = await reg.pushManager.getSubscription();
     if (sub) {
-      await fetch('/api/push/unsubscribe', {
+      await authFetch('/api/push/unsubscribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ endpoint: sub.endpoint }),
@@ -104,7 +105,7 @@ export async function unsubscribeFromPushNotifications(): Promise<{ success: boo
 
 export async function sendTestPushAlert(): Promise<{ success: boolean; message?: string; error?: string }> {
   try {
-    const res = await fetch('/api/push/test', { method: 'POST' });
+    const res = await authFetch('/api/push/test', { method: 'POST' });
     const data = await res.json().catch(() => null);
     if (res.ok && data?.success) {
       return { success: true, message: data.message };

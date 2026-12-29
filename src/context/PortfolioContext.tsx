@@ -32,6 +32,7 @@ import {
   isValidLiveMarkPrice,
   computePositionUnrealizedPnlUsd,
 } from '../utils/optionPnlSanitizer';
+import { authFetch } from '../services/firebaseClient';
 
 export type { WalletAssetBalanceRow, TradeJournalMetadata, PortfolioTelemetryState, PortfolioContextType };
 
@@ -248,7 +249,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
         headers['x-delta-api-key'] = creds.apiKey;
         headers['x-delta-api-secret'] = creds.apiSecret;
       }
-      const res = await fetch(`/api/delta/pnl-30d?days=30${force ? '&force=true' : ''}`, {
+      const res = await authFetch(`/api/delta/pnl-30d?days=30${force ? '&force=true' : ''}`, {
         cache: 'no-store',
         headers,
       });
@@ -726,7 +727,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
 
             closedPositions.forEach((pos) => {
               const sym = pos.rawSymbol || pos.symbol;
-              fetch('/api/delta/purge-stale-positions', {
+              authFetch('/api/delta/purge-stale-positions', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ symbol: sym }),
@@ -753,7 +754,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
                 reqHeaders['x-delta-api-key'] = effectiveCreds.apiKey;
                 reqHeaders['x-delta-api-secret'] = effectiveCreds.apiSecret;
               }
-              fetch('/api/delta/reconcile-closed-position', {
+              authFetch('/api/delta/reconcile-closed-position', {
                 method: 'POST',
                 headers: reqHeaders,
                 body: JSON.stringify({

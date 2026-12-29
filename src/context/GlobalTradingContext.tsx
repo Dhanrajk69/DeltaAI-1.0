@@ -50,6 +50,7 @@ import type {
   MarketRegimeState,
   RangeThetaOptionsRecommendation,
 } from '../utils/optionsExpiryUtils';
+import { authFetch } from '../services/firebaseClient';
 
 export {
   PAIR_SPECS,
@@ -677,7 +678,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     setServerProfitLadderState(null);
     const pollMode = executionMode;
     let active = true;
-    fetch(`/api/server-auto-engine/status?mode=${pollMode}&_t=${Date.now()}`, { cache: 'no-store' })
+    authFetch(`/api/server-auto-engine/status?mode=${pollMode}&_t=${Date.now()}`, { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!active || !data || executionModeRef.current !== pollMode) return;
@@ -849,7 +850,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     };
 
     const requestMode: 'PAPER' | 'LIVE' = executionMode;
-    fetch(`/api/auto-engine/state?mode=${requestMode}`, { cache: 'no-store' })
+    authFetch(`/api/auto-engine/state?mode=${requestMode}`, { cache: 'no-store' })
       .then((res) => res.json())
       .then((data) => {
         if (!mounted || executionModeRef.current !== requestMode) return;
@@ -887,7 +888,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     const pollServerHeartbeat = async () => {
       try {
         const pollMode: 'PAPER' | 'LIVE' = executionModeRef.current;
-        const res = await fetch(`/api/server-auto-engine/status?mode=${pollMode}&_t=${Date.now()}`, { cache: 'no-store' });
+        const res = await authFetch(`/api/server-auto-engine/status?mode=${pollMode}&_t=${Date.now()}`, { cache: 'no-store' });
         if (!res.ok || !mounted || executionModeRef.current !== pollMode) return;
         const data = await res.json();
         if (!mounted || executionModeRef.current !== pollMode) return;
@@ -1273,7 +1274,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     });
 
     try {
-      const res = await fetch('/api/auto-engine/state', {
+      const res = await authFetch('/api/auto-engine/state', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({
@@ -1354,7 +1355,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
         const reverted = writeSniperAutoPairs(targetMode, serverModeMapRaw);
         setAutoPilotBySymbol((prev) => ({ ...prev, [targetMode]: reverted }));
       } else {
-        const fallbackRes = await fetch(`/api/auto-engine/state?mode=${targetMode}`, { cache: 'no-store' }).catch(() => null);
+        const fallbackRes = await authFetch(`/api/auto-engine/state?mode=${targetMode}`, { cache: 'no-store' }).catch(() => null);
         const fallbackJson = fallbackRes ? await fallbackRes.json().catch(() => null) : null;
         const fbRaw =
           targetMode === 'PAPER'
@@ -1386,12 +1387,12 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     }
     try {
       const [resEngine] = await Promise.all([
-        fetch('/api/auto-engine/state', {
+        authFetch('/api/auto-engine/state', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
           body: JSON.stringify({ autoRearm1hEnabled: nextVal }),
         }),
-        fetch('/api/settings', {
+        authFetch('/api/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
           body: JSON.stringify({ autoRearm1hEnabled: nextVal, clientLabel: 'auto-rearm-1h-toggle' }),
@@ -1438,7 +1439,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       } catch {}
     }
     try {
-      const res = await fetch('/api/settings', {
+      const res = await authFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({ autoHedgeTriggerR: clamped, clientLabel: 'auto-hedge-threshold' }),
@@ -1488,7 +1489,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       } catch {}
     }
     try {
-      const res = await fetch('/api/settings', {
+      const res = await authFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({ trailingStopOffsetPct: clamped, clientLabel: 'trailing-stop-offset-pct' }),
@@ -1520,7 +1521,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
           try {
             localStorage.setItem('deltaai_trailing_stop_offset_pct', String(clamped));
           } catch {}
-          void fetch('/api/settings', {
+          void authFetch('/api/settings', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
             body: JSON.stringify({ trailingStopOffsetPct: clamped, clientLabel: 'ladder-config-sync' }),
@@ -1543,7 +1544,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       } catch {}
     }
     try {
-      const res = await fetch('/api/settings', {
+      const res = await authFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({ newsMacroBlackoutGuard: nextVal, clientLabel: 'macro-blackout-guard' }),
@@ -1574,7 +1575,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       } catch {}
     }
     try {
-      const res = await fetch('/api/settings', {
+      const res = await authFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({ entryOrderType: normalized, clientLabel: 'entry-order-type-toggle' }),
@@ -1605,7 +1606,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       } catch {}
     }
     try {
-      const res = await fetch('/api/settings', {
+      const res = await authFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({
@@ -1634,7 +1635,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       } catch {}
     }
     try {
-      const res = await fetch('/api/settings', {
+      const res = await authFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({
@@ -1663,7 +1664,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       } catch {}
     }
     try {
-      const res = await fetch('/api/settings', {
+      const res = await authFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({
@@ -1688,7 +1689,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       } catch {}
     }
     try {
-      const res = await fetch('/api/settings', {
+      const res = await authFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({
@@ -2258,7 +2259,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
             headers['x-delta-api-secret'] = creds.apiSecret;
           }
 
-          const res = await fetch('/api/delta/modify-sl', {
+          const res = await authFetch('/api/delta/modify-sl', {
             method: 'POST',
             headers,
             body: JSON.stringify({
@@ -2506,7 +2507,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
   const syncSettingsFromServer = useCallback(async () => {
     try {
       const reqMode: 'PAPER' | 'LIVE' = executionModeRef.current;
-      const res = await fetch('/api/settings', { cache: 'no-store' });
+      const res = await authFetch('/api/settings', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (data?.success && data?.settings) {
@@ -2713,7 +2714,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     // 1. Sync to ~/.deltaai-data/config.json via POST /api/settings (LIVE only for global breaker fields!)
     if (executionMode === 'LIVE') {
       try {
-        await fetch('/api/settings', {
+        await authFetch('/api/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
           body: JSON.stringify({
@@ -2736,7 +2737,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
 
     // 2. Clear backend control-state.json (mode-scoped)
     try {
-      await fetch('/api/control-state/reset-kill-switch', {
+      await authFetch('/api/control-state/reset-kill-switch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({
@@ -2749,7 +2750,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
 
     if (executionMode === 'LIVE') {
       try {
-        await fetch('/api/control-state/reset-3sl', {
+        await authFetch('/api/control-state/reset-3sl', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
           body: JSON.stringify({ acknowledge: true, clientLabel: 'deactivate-reset-button' }),
@@ -2836,7 +2837,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       } catch {}
 
       try {
-        await fetch('/api/settings', {
+        await authFetch('/api/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
           body: JSON.stringify({
@@ -2853,7 +2854,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       } catch {}
 
       try {
-        await fetch('/api/control-state/kill-switch', {
+        await authFetch('/api/control-state/kill-switch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
           body: JSON.stringify({

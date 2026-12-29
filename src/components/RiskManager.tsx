@@ -42,6 +42,7 @@ import {
   DEFAULT_MAX_CONSECUTIVE_LOSSES,
   MIN_AI_COMMAND_CONVICTION_SCORE,
 } from '../utils/pairSpecs';
+import { authFetch } from '../services/firebaseClient';
 
 export type RebalanceStrategyMode = 'RISK_PARITY' | 'VOL_TARGET_CAPPED' | 'DEFENSIVE_SHIELD';
 
@@ -240,7 +241,7 @@ export const RiskManager: React.FC<RiskManagerProps> = ({
 
   useEffect(() => {
     let active = true;
-    fetch('/api/settings', { cache: 'no-store' })
+    authFetch('/api/settings', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((json) => {
         if (!active) return;
@@ -261,7 +262,7 @@ export const RiskManager: React.FC<RiskManagerProps> = ({
     const clamped = +Math.max(0.05, Math.min(1.5, Number.isFinite(rawValue) ? rawValue : 0.4)).toFixed(2);
     setIsSavingCprThreshold(true);
     try {
-      const res = await fetch('/api/settings', {
+      const res = await authFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
         body: JSON.stringify({ autoRegimeCprThresholdPct: clamped, clientLabel: 'risk-manager-cpr' }),

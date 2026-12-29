@@ -28,6 +28,7 @@ import {
   Tooltip,
   ReferenceLine,
 } from 'recharts';
+import { authFetch } from '../services/firebaseClient';
 
 type HistoricalSymbol = 'BTCUSD' | 'ETHUSD' | 'SOLUSD' | 'XRPUSD' | 'DOGEUSD' | 'AVAXUSD';
 type HistoricalTimeframe = '5m' | '15m' | '1h' | '4h';
@@ -303,7 +304,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
 
   const fetchWatchdogStatus = useCallback(async () => {
     try {
-      const res = await fetch(`/api/delta/watchdog-status?_t=${Date.now()}`, {
+      const res = await authFetch(`/api/delta/watchdog-status?_t=${Date.now()}`, {
         cache: 'no-store',
       });
       if (res.ok) {
@@ -341,7 +342,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
         const clampedBeTriggerR = Math.max(0.5, Math.min(3.0, Number(useBeTriggerR) || 1.0));
 
         if (useCompare) {
-          const res = await fetch('/api/delta/backtest/compare', {
+          const res = await authFetch('/api/delta/backtest/compare', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -372,7 +373,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
             onBacktestComplete(json.m15);
           }
         } else {
-          const res = await fetch('/api/delta/backtest/run', {
+          const res = await authFetch('/api/delta/backtest/run', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -443,7 +444,7 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
     if (!targetSummary || targetSummary.trades.length === 0) return;
     setIsExporting(true);
     try {
-      const res = await fetch('/api/delta/backtest/export-csv', {
+      const res = await authFetch('/api/delta/backtest/export-csv', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

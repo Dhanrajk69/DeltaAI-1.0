@@ -56,6 +56,7 @@ import {
 } from '../hooks/useSl70OptionRescueStatus';
 import { SniperModeBar } from './SniperInstitutionalPanels';
 import type { FinalExecutionDiagnostic, FinalExecutionCheckStatus } from '../utils/finalExecutionAuthorization';
+import { authFetch } from '../services/firebaseClient';
 
 export interface ExecutionCockpitProps {
   currentSignal: SniperSignal;
@@ -235,7 +236,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
     setBackendFinalAuth(null);
     const loadFinalAuth = async () => {
       try {
-        const res = await fetch(`/api/server-auto-engine/status?mode=${encodeURIComponent(tradingMode)}`, {
+        const res = await authFetch(`/api/server-auto-engine/status?mode=${encodeURIComponent(tradingMode)}`, {
           cache: 'no-store',
         });
         if (!res.ok) return;
@@ -264,7 +265,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
     setCloseSuccessMsg(null);
     setCloseErrorMsg(null);
     try {
-      const res = await fetch('/api/delta/emergency-close', {
+      const res = await authFetch('/api/delta/emergency-close', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1019,7 +1020,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
         side === 'LONG' ? refEntry + slDistPts * 1.5 : Math.max(pairSpec.tickSize, refEntry - slDistPts * 1.5),
         cleanPair
       );
-      const res = await fetch('/api/delta/order', {
+      const res = await authFetch('/api/delta/order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

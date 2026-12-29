@@ -533,9 +533,9 @@ runTest('Profit Ladder has all 5 institutional stages (STEP 00–STEP 04) with Z
   assert.equal(ladder.steps[0].stepLabel, 'STEP 02');
   assert.ok(ladder.steps[0].shortTitle.startsWith('PROFIT LOCK'));
   assert.equal(ladder.steps[1].stepLabel, 'STEP 03');
-  assert.ok(ladder.steps[1].shortTitle.startsWith('PROFIT EXPANSION'));
+  assert.ok(ladder.steps[1].shortTitle.startsWith('PARTIAL / LOCK'));
   assert.equal(ladder.steps[2].stepLabel, 'STEP 04');
-  assert.ok(ladder.steps[2].shortTitle.startsWith('RUNNER PROTECTION'));
+  assert.ok(ladder.steps[2].shortTitle.startsWith('RUNNER TARGET'));
   assert.equal(ladder.steps[3].stepLabel, 'RUNNER');
   assert.ok(ladder.steps[3].shortTitle.startsWith('EXTENDED RUNNER'));
   for (const s of ladder.steps) {
@@ -569,8 +569,8 @@ runTest('Profit Ladder has all 5 institutional stages (STEP 00–STEP 04) with Z
   assert.equal(step01.highestStepReached, 1);
   assert.equal(step01.autoCloseContracts, 0);
   assert.equal(step01.snapshot.tp1, 70750); // +1.5R
-  assert.equal(step01.snapshot.tp2, 71250); // +2.5R
-  assert.equal(step01.snapshot.tp3, 71750); // +3.5R
+  assert.equal(step01.snapshot.tp2, 71000); // +2.0R
+  assert.equal(step01.snapshot.tp3, 71500); // +3.0R
 });
 
 runTest('Authoritative Cloud Sync snapshot preserves strategy (including SMC_FVG_SWEEP), AUTO REGIME, open positions, Profit Ladder stage, Initial SL & Active SL across restart & desktop/PWA devices', () => {

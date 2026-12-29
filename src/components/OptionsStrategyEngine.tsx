@@ -92,6 +92,7 @@ import {
   BarChart2,
   Layers,
 } from 'lucide-react';
+import { authFetch } from '../services/firebaseClient';
 
 interface OptionsStrategyEngineProps {
   markets: Record<string, MarketTicker>;
@@ -872,7 +873,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     setIsReconcilingOptions(true);
     setOptionsReconcileFeedback(null);
     try {
-      const res = await fetch('/api/reliability/reconcile-now', {
+      const res = await authFetch('/api/reliability/reconcile-now', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode: optionsLabMode }),

@@ -27,6 +27,7 @@ import {
   computePairCoinQty,
   resolveStrategyDefaultFixedLots,
 } from '../utils/pairSpecs';
+import { authFetch } from '../services/firebaseClient';
 
 function readSavedSniperMode(): string {
   try {
@@ -273,7 +274,7 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
 
     const executePost = () => {
       const riskPayload = toRiskSettingsObject(nextCfg);
-      fetch('/api/delta/save-config', {
+      authFetch('/api/delta/save-config', {
         method: 'POST',
         headers: getAuthHeadersForConfigSync(),
         body: JSON.stringify({
@@ -324,7 +325,7 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
   useEffect(() => {
     if (hasHydratedFromServerRef.current || typeof window === 'undefined') return;
     hasHydratedFromServerRef.current = true;
-    fetch('/api/delta/server-config', {
+    authFetch('/api/delta/server-config', {
       headers: getAuthHeadersForConfigSync(),
     })
       .then((res) => (res.ok ? res.json() : null))

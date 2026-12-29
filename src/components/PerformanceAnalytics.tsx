@@ -94,6 +94,7 @@ import {
   Line,
   ComposedChart,
 } from 'recharts';
+import { authFetch } from '../services/firebaseClient';
 
 interface PerformanceAnalyticsProps {
   portfolio: PortfolioData;
@@ -502,7 +503,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
     setIsSyncingHistory(true);
     setHistorySyncStatus('Syncing executed fills...');
     try {
-      const res = await fetch(`/api/delta/sync-full-history?_t=${Date.now()}`, {
+      const res = await authFetch(`/api/delta/sync-full-history?_t=${Date.now()}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

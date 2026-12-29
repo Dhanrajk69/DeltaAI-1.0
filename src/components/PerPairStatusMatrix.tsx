@@ -30,6 +30,7 @@ import {
   type MatrixBackendVerdict,
   type ModeDailyGuardSummary,
 } from '../utils/pairExecutionDiagnostics';
+import { authFetch } from '../services/firebaseClient';
 
 export interface PairStatusMatrixRow {
   symbol: string;
@@ -329,7 +330,7 @@ export const PerPairStatusMatrix: React.FC<PerPairStatusMatrixProps> = ({
     const reqId = ++matrixReqIdRef.current;
     setLoading(true);
     try {
-      const res = await fetch(`/api/server-auto-engine/status?mode=${modeToLoad}`, {
+      const res = await authFetch(`/api/server-auto-engine/status?mode=${modeToLoad}`, {
         cache: 'no-store',
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -373,8 +374,8 @@ export const PerPairStatusMatrix: React.FC<PerPairStatusMatrixProps> = ({
     setMetricsLoading(true);
     try {
       const [metricsRes, qualityRes] = await Promise.all([
-        fetch(`/api/diagnostics/strategy-metrics?mode=${modeToLoad}`, { cache: 'no-store' }),
-        fetch(`/api/diagnostics/signal-quality?mode=${modeToLoad}`, { cache: 'no-store' }),
+        authFetch(`/api/diagnostics/strategy-metrics?mode=${modeToLoad}`, { cache: 'no-store' }),
+        authFetch(`/api/diagnostics/signal-quality?mode=${modeToLoad}`, { cache: 'no-store' }),
       ]);
       if (!metricsRes.ok) throw new Error(`HTTP ${metricsRes.status}`);
       const json = await metricsRes.json();
@@ -401,7 +402,7 @@ export const PerPairStatusMatrix: React.FC<PerPairStatusMatrixProps> = ({
 
   const fetchFlags = useCallback(async () => {
     try {
-      const res = await fetch('/api/diagnostics/feature-flags', { cache: 'no-store' });
+      const res = await authFetch('/api/diagnostics/feature-flags', { cache: 'no-store' });
       if (!res.ok) return;
       const json = await res.json();
       if (json?.flags) setFlags(json.flags);
@@ -411,7 +412,7 @@ export const PerPairStatusMatrix: React.FC<PerPairStatusMatrixProps> = ({
   const handleSafeRollback = useCallback(async () => {
     setRollbackBusy(true);
     try {
-      const res = await fetch('/api/diagnostics/feature-flags/rollback', {
+      const res = await authFetch('/api/diagnostics/feature-flags/rollback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: 'Operator safe rollback from Trigger Health Dashboard' }),
@@ -434,7 +435,7 @@ export const PerPairStatusMatrix: React.FC<PerPairStatusMatrixProps> = ({
     ) => {
       setReconcilingSymbol(row.symbol);
       try {
-        const res = await fetch('/api/diagnostics/trigger/reconcile', {
+        const res = await authFetch('/api/diagnostics/trigger/reconcile', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -465,7 +466,7 @@ export const PerPairStatusMatrix: React.FC<PerPairStatusMatrixProps> = ({
       setReconcilingSymbol(symbol);
       setReconcileBanner(null);
       try {
-        const res = await fetch('/api/reliability/reconcile-now', {
+        const res = await authFetch('/api/reliability/reconcile-now', {
           method: 'POST',
           cache: 'no-store',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },

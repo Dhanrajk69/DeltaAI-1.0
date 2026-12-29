@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useControlState } from '../context/ControlStateContext';
+import { authFetch } from '../services/firebaseClient';
 
 export interface Sl70OptionRescuePairClient {
   id: string;
@@ -63,7 +64,7 @@ export function useSl70OptionRescueStatus(pollIntervalMs: number = 6000) {
 
   const refresh = useCallback(async () => {
     try {
-      const res = await fetch('/api/sl70-option-rescue/status', { cache: 'no-store' });
+      const res = await authFetch('/api/sl70-option-rescue/status', { cache: 'no-store' });
       if (!res.ok) return;
       const json = await res.json();
       if (json?.success) {

@@ -32,6 +32,7 @@ import {
   type UnifiedJournalRowInput,
   type UnifiedSuggestedActionId,
 } from '../utils/unifiedAuditTimeline';
+import { authFetch } from '../services/firebaseClient';
 
 interface CapitalExposureLike {
   equityUsd: number;
@@ -118,7 +119,7 @@ export const TradeAuditTimelinePanel: React.FC<TradeAuditTimelinePanelProps> = (
     const epoch = ++reqEpochRef.current;
     setIsLoadingServer(true);
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/execution/unified-timeline?mode=${tradingMode}&limit=200&_t=${Date.now()}`,
         { cache: 'no-store', headers: { 'Cache-Control': 'no-store' } }
       );
@@ -160,7 +161,7 @@ export const TradeAuditTimelinePanel: React.FC<TradeAuditTimelinePanelProps> = (
       if (onReconcileNow) {
         await onReconcileNow();
       }
-      const res = await fetch('/api/reliability/reconcile-now', {
+      const res = await authFetch('/api/reliability/reconcile-now', {
         method: 'POST',
         cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
@@ -192,7 +193,7 @@ export const TradeAuditTimelinePanel: React.FC<TradeAuditTimelinePanelProps> = (
     setIsRetryingOptExit(true);
     setActionFeedback(null);
     try {
-      const res = await fetch('/api/delta/options/recover-exit', {
+      const res = await authFetch('/api/delta/options/recover-exit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

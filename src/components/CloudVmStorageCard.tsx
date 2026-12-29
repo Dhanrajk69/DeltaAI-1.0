@@ -8,6 +8,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { authFetch } from '../services/firebaseClient';
 
 interface DirectoryStorageEntry {
   path: string;
@@ -134,7 +135,7 @@ export const CloudVmStorageCard: React.FC<CloudVmStorageCardProps> = ({
     async (manual = false) => {
       if (manual) setIsRefreshing(true);
       try {
-        const res = await fetch('/api/system/storage', {
+        const res = await authFetch('/api/system/storage', {
           method: 'GET',
           headers: { Accept: 'application/json' },
         });
@@ -171,7 +172,7 @@ export const CloudVmStorageCard: React.FC<CloudVmStorageCardProps> = ({
     const nextEnabled = !(storage?.autoClear?.enabled ?? true);
     setIsTogglingAutoClear(true);
     try {
-      const res = await fetch('/api/system/storage/auto-clear', {
+      const res = await authFetch('/api/system/storage/auto-clear', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -206,7 +207,7 @@ export const CloudVmStorageCard: React.FC<CloudVmStorageCardProps> = ({
     setIsClearing(true);
     setErrorMessage(null);
     try {
-      const res = await fetch('/api/system/clear-temp', {
+      const res = await authFetch('/api/system/clear-temp', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

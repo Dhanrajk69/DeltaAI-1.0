@@ -17,6 +17,7 @@ import {
   TelemetryTimeframe,
 } from '../types';
 import { copyToClipboard } from '../utils/clipboardUtils';
+import { authFetch } from '../services/firebaseClient';
 
 interface TelemetryProcessorPanelProps {
   markets: Record<string, MarketTicker>;
@@ -186,7 +187,7 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
 
   const fetchFeed = useCallback(async () => {
     try {
-      const res = await fetch('/api/telemetry/feed');
+      const res = await authFetch('/api/telemetry/feed');
       if (!res.ok) return;
       const json = await res.json();
       if (json.success) {
@@ -214,7 +215,7 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
     setShowAiSpec(next);
     if (next && !aiSpec) {
       try {
-        const res = await fetch('/api/ai/telemetry-processor/spec');
+        const res = await authFetch('/api/ai/telemetry-processor/spec');
         if (res.ok) {
           const json = await res.json();
           if (json.success) {
@@ -252,7 +253,7 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
         ? '/api/ai/telemetry-processor'
         : '/api/telemetry/normalize';
 
-      const res = await fetch(endpoint, {
+      const res = await authFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -295,7 +296,7 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
     setIsSyncingLive(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/telemetry/validate-live', {
+      const res = await authFetch('/api/telemetry/validate-live', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

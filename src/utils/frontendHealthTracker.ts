@@ -3,6 +3,7 @@ import type {
   FrontendIncidentInput,
   HealthScopeMode,
 } from '../types/copilotHealth';
+import { authFetch, getActiveSessionToken } from '../services/firebaseClient';
 
 const MAX_FRONTEND_INCIDENTS = 60;
 const SECRET_PATTERN = /(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|Bearer\s+[A-Za-z0-9._-]{16,})/gi;
@@ -17,7 +18,6 @@ class FrontendHealthTracker {
   private incidents: FrontendIncidentInput[] = [];
   private activeMode: 'LIVE' | 'PAPER' = 'PAPER';
   private clientContext: Partial<FrontendClientTelemetrySnapshot> = {};
-  private originalFetch: typeof window.fetch | null = null;
   private lastFlushAtMs = 0;
 
   public setContext(ctx: {
@@ -97,68 +97,30 @@ class FrontendHealthTracker {
       });
     });
 
-    // Passive fetch observer — never blocks or alters responses
-    if (typeof window.fetch === 'function' && !this.originalFetch) {
-      const rawFetch = window.fetch.bind(window);
-      this.originalFetch = rawFetch;
-      window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        const urlStr =
-          typeof input === 'string'
-            ? input
-            : input instanceof URL
-            ? input.toString()
-            : typeof (input as Request)?.url === 'string'
-            ? (input as Request).url
-            : '';
-        const isTrackedApi =
-          (urlStr.startsWith('/api/') || urlStr.startsWith('/v2/')) &&
-          !urlStr.startsWith('/api/copilot/frontend-incidents');
+  }
 
-        const startMs = Date.now();
-        try {
-          const response = await rawFetch(input, init);
-          if (isTrackedApi && (response.status >= 500 || response.status === 429)) {
-            const cleanPath = scrubText(urlStr.split('?')[0], 100);
-            this.recordIncident({
-              fingerprint: `fe-api:${response.status}:${cleanPath}`,
-              category: 'API_FAILURE',
-              severity: response.status >= 500 ? 'HIGH' : 'MEDIUM',
-              mode: this.activeMode,
-              affectedTarget: cleanPath || 'API Request',
-              description: `Frontend API request failed with HTTP ${response.status} on ${cleanPath}`,
-              errorDetails: `HTTP ${response.status} (${Date.now() - startMs}ms)`,
-              occurredAtMs: Date.now(),
-              evidence: {
-                status: response.status,
-                latencyMs: Date.now() - startMs,
-                endpoint: cleanPath,
-              },
-            });
-          }
-          return response;
-        } catch (err: any) {
-          const msg = scrubText(err?.message || 'Network request failed');
-          if (isTrackedApi && err?.name !== 'AbortError' && !msg.includes('aborted')) {
-            const cleanPath = scrubText(urlStr.split('?')[0], 100);
-            this.recordIncident({
-              fingerprint: `fe-net:${cleanPath}:${msg.slice(0, 48)}`,
-              category: 'API_FAILURE',
-              severity: 'HIGH',
-              mode: this.activeMode,
-              affectedTarget: cleanPath || 'Network Fetch',
-              description: `Network fetch failure calling ${cleanPath}: ${msg}`,
-              errorDetails: msg,
-              occurredAtMs: Date.now(),
-              evidence: {
-                latencyMs: Date.now() - startMs,
-                endpoint: cleanPath,
-              },
-            });
-          }
-          throw err;
-        }
-      };
-    }
+  public recordApiFailure(urlStr: string, status: number, latencyMs: number, errorMsg?: string) {
+    if (!urlStr || urlStr.startsWith('/api/copilot/frontend-incidents')) return;
+    const cleanPath = scrubText(urlStr.split('?')[0], 100);
+    const msg = errorMsg ? scrubText(errorMsg) : `HTTP ${status} (${latencyMs}ms)`;
+    this.recordIncident({
+      fingerprint: status > 0 ? `fe-api:${status}:${cleanPath}` : `fe-net:${cleanPath}:${msg.slice(0, 48)}`,
+      category: 'API_FAILURE',
+      severity: status === 0 || status >= 500 ? 'HIGH' : 'MEDIUM',
+      mode: this.activeMode,
+      affectedTarget: cleanPath || 'API Request',
+      description:
+        status > 0
+          ? `Frontend API request failed with HTTP ${status} on ${cleanPath}`
+          : `Network fetch failure calling ${cleanPath}: ${msg}`,
+      errorDetails: msg,
+      occurredAtMs: Date.now(),
+      evidence: {
+        status,
+        latencyMs,
+        endpoint: cleanPath,
+      },
+    });
   }
 
   public recordIncident(incident: FrontendIncidentInput) {
@@ -249,13 +211,14 @@ class FrontendHealthTracker {
 
   public async syncWithBackend(force = false): Promise<void> {
     if (typeof window === 'undefined') return;
+    if (!getActiveSessionToken()) return;
     const now = Date.now();
     if (!force && now - this.lastFlushAtMs < 5000) return;
     this.lastFlushAtMs = now;
     const snapshot = this.buildClientSnapshot();
     const incidents = this.getIncidents().slice(0, 25);
     try {
-      await (this.originalFetch || window.fetch)('/api/copilot/frontend-incidents', {
+      await authFetch('/api/copilot/frontend-incidents', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ snapshot, incidents }),
