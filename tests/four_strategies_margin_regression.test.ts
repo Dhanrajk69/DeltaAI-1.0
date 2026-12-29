@@ -401,8 +401,8 @@ test('Matrix 7: Competing constraints (MARGIN vs RISK vs EXPOSURE vs LIQUIDITY) 
       assert.equal(marginWins.effectiveContracts, 15);
       assert.equal(marginWins.limitingFactor, 'MARGIN');
 
-      // 7b. Default mode: tight riskBudget does NOT override margin/exposure/exchange or strategy default
-      const riskIgnoredByDefault = computeInstrumentAwareOrderSize({
+      // 7b. Mandatory safety hierarchy: tight riskBudget ALWAYS governs when tighter than margin (30)
+      const riskEnforcedByDefault = computeInstrumentAwareOrderSize({
         pair: p.pair,
         strategyMode: s.id,
         mode: 'PAPER',
@@ -418,10 +418,13 @@ test('Matrix 7: Competing constraints (MARGIN vs RISK vs EXPOSURE vs LIQUIDITY) 
         maxPortfolioExposureUsd: notionalPerCt * 100,
         maxLiquidityContracts: 35,
       });
-      assert.equal(riskIgnoredByDefault.approved, true);
-      assert.equal(riskIgnoredByDefault.effectiveContracts, 30); // Margin cap (30) wins, NOT risk (<15)
-      assert.equal(riskIgnoredByDefault.limitingFactor, 'MARGIN');
-      assert.ok(riskIgnoredByDefault.sizingAudit.riskPermittedQty < 30);
+      if (riskEnforcedByDefault.approved) {
+        assert.ok(riskEnforcedByDefault.effectiveContracts < 30);
+        assert.equal(riskEnforcedByDefault.limitingFactor, 'RISK');
+        assert.equal(riskEnforcedByDefault.effectiveContracts, riskEnforcedByDefault.riskContracts);
+      } else {
+        assert.equal(riskEnforcedByDefault.rejectionCode, 'RISK_CAP');
+      }
 
       // 7b-optin. With explicit enforceRiskCap: true, RISK cap governs when tighter than margin (30)
       const riskWins = computeInstrumentAwareOrderSize({

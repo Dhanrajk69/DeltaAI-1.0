@@ -963,9 +963,7 @@ export function useOptionsStrategyEngine({
   const fetchOptionsAuditLogs = useCallback(
     async (mode: TradingMode = tradingMode) => {
       try {
-        const r = await fetch(`/api/delta/audit-logs?mode=${mode}`, {
-          headers: { 'x-admin-email': 'dhanrajk69@gmail.com' },
-        });
+        const r = await fetch(`/api/delta/audit-logs?mode=${mode}`);
         if (!r.ok) return;
         const data = await r.json();
         if (!data?.logs || !Array.isArray(data.logs)) return;

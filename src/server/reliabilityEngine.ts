@@ -2470,10 +2470,10 @@ export interface CentralTradeOrchestrationRequest {
   /** Pre-sized contracts computed by the authoritative instrument-aware sizing engine */
   requestedContracts?: number;
   /**
-   * When true, preserves requestedContracts (strategy defaults 50/75/100/100 clamped only by
-   * hard margin, exposure, liquidity, and exchange caps) instead of overwriting with
-   * validateUnifiedTradeRisk().recommendedContracts (riskBudget / slDistance).
-   * Operational, kill-switch, freshness, conflict, leverage, margin & exposure gates stay active.
+   * @deprecated Safety invariant: `preserveRequestedContracts` can NEVER override a lower
+   * Risk Engine `recommendedContracts` or bypass a Risk Engine rejection (including
+   * `MIN_QTY_EXCEEDS_RISK_LIMIT`). Retained strictly as an optional upper-bound hint:
+   * `effectiveApprovedContracts = min(requestedContracts, riskValidation.recommendedContracts)`.
    */
   preserveRequestedContracts?: boolean;
 }
@@ -2621,39 +2621,46 @@ export function authorizeCentralTradeExecution(
     return reject(conflictCheck.code, conflictCheck.reason, conflictCheck);
   }
 
-  // 6. Independent Deterministic Risk Guardian (AI-independent!)
-  const preserveRequested =
-    req.preserveRequestedContracts === true &&
-    typeof req.requestedContracts === 'number' &&
-    Number.isFinite(req.requestedContracts) &&
-    req.requestedContracts >= 1;
+  // 6. Independent Deterministic Risk Guardian (AI-independent — NEVER bypassed!)
   const riskValidation = validateUnifiedTradeRisk({
     ...req.riskGuardian,
     marketDataAgeMs: mdResult.tickAgeMs >= 0 ? mdResult.tickAgeMs : req.riskGuardian.marketDataAgeMs,
   });
-  const blockedByHardRiskGuard =
-    !riskValidation.approved &&
-    !(preserveRequested && riskValidation.code === 'MIN_QTY_EXCEEDS_RISK_LIMIT');
-  if (blockedByHardRiskGuard || (!preserveRequested && riskValidation.recommendedContracts < 1)) {
+  if (!riskValidation.approved || riskValidation.recommendedContracts < 1) {
     return reject(riskValidation.code, riskValidation.reason, conflictCheck, riskValidation);
   }
 
-  const effectiveApprovedContracts = preserveRequested
-    ? Math.floor(Number(req.requestedContracts))
+  // requestedContracts acts strictly as an upper bound (strategy default);
+  // it can NEVER exceed riskValidation.recommendedContracts.
+  const hasValidRequested =
+    typeof req.requestedContracts === 'number' &&
+    Number.isFinite(req.requestedContracts) &&
+    req.requestedContracts >= 1;
+  const effectiveApprovedContracts = hasValidRequested
+    ? Math.min(Math.floor(Number(req.requestedContracts)), riskValidation.recommendedContracts)
     : riskValidation.recommendedContracts;
+  if (effectiveApprovedContracts < Math.max(1, Number(req.riskGuardian.minContracts || 1))) {
+    return reject(
+      'MIN_QTY_EXCEEDS_RISK_LIMIT',
+      `Requested quantity (${req.requestedContracts}) clamped by Risk Engine (${riskValidation.recommendedContracts}) falls below minimum ${req.riskGuardian.minContracts || 1} ct.`,
+      conflictCheck,
+      riskValidation
+    );
+  }
   const dynMult = Math.max(
     1e-10,
     Number(riskValidation.contractMultiplier || req.riskGuardian.contractMultiplier || 0)
   );
   const dynEntry = Math.max(0, Number(req.riskGuardian.entryPrice || 0));
   const dynLev = Math.max(1, Number(req.riskGuardian.leverage || 1));
-  const proposedNotionalUsd = preserveRequested
+  const wasClampedBelowRiskRec = effectiveApprovedContracts < riskValidation.recommendedContracts;
+  const proposedNotionalUsd = wasClampedBelowRiskRec
     ? +(effectiveApprovedContracts * dynMult * dynEntry).toFixed(2)
     : riskValidation.notionalUsd;
-  const proposedMarginUsd = preserveRequested
+  const proposedMarginUsd = wasClampedBelowRiskRec
     ? +(proposedNotionalUsd / dynLev).toFixed(4)
     : riskValidation.requiredMarginUsd;
-  const proposedMaxLossUsd = preserveRequested
+  const proposedMaxLossUsd = wasClampedBelowRiskRec
     ? +(
         effectiveApprovedContracts *
         dynMult *

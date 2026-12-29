@@ -506,7 +506,6 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-admin-email': 'dhanrajk69@gmail.com',
         },
         body: JSON.stringify({ maxFillPages: 25, maxOrderPages: 15 }),
       });

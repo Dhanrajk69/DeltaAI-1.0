@@ -7,5 +7,10 @@ coverage/
 .env*
 !.env.example
 .deltaai-credentials.json
+.deltaai-server-config.json
+.delta_notifications_config.json
+.delta_micro_chop.json
 .delta_autopilot_state.json
+local-session.json
+*.local-session.json
 

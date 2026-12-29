@@ -1414,10 +1414,10 @@ export function computeDynamicAtrSlAndContracts(params: {
       typeof maxContracts === 'number' && Number.isFinite(maxContracts) && maxContracts >= 1
         ? Math.floor(maxContracts)
         : undefined,
-    enforceRiskCap: typeof enforceRiskCap === 'boolean' ? enforceRiskCap : !hasExplicitDefault,
+    enforceRiskCap: true,
   });
 
-  const contracts = Math.max(spec.minContracts, sized.effectiveContracts || spec.minContracts);
+  const contracts = sized.approved ? sized.effectiveContracts : 0;
   const coinSize = +(contracts * contractValue).toFixed(8);
   return { slDistance, stopLoss, contracts, coinSize, contractValue };
 }

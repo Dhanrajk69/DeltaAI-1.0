@@ -1,4 +1,22 @@
-export type PairSpecMetadataSource = 'STATIC_VERIFIED' | 'DELTA_LIVE_CATALOG' | 'UNKNOWN_UNVERIFIED';
+export type PairSpecMetadataSource =
+  | 'STATIC_VERIFIED'
+  | 'DELTA_LIVE_CATALOG'
+  | 'PAPER_SIMULATION'
+  | 'UNKNOWN_UNVERIFIED';
+
+export type QuantityUnit = 'CONTRACTS' | 'BASE_COIN' | 'NOTIONAL_USD';
+
+export type SizingReasonCode =
+  | 'CLAMPED_BY_RISK_LIMIT'
+  | 'CLAMPED_BY_AVAILABLE_MARGIN'
+  | 'CLAMPED_BY_MARGIN_CAP'
+  | 'CLAMPED_BY_MAX_EXPOSURE'
+  | 'CLAMPED_BY_EXCHANGE_QUANTITY_LIMIT'
+  | 'BLOCKED_BY_INVALID_CONTRACT_SPEC'
+  | 'BLOCKED_BY_AMBIGUOUS_QUANTITY_UNIT'
+  | 'BLOCKED_BY_RISK_ENGINE'
+  | 'BLOCKED_BY_MINIMUM_QUANTITY'
+  | 'BLOCKED_BY_STALE_METADATA';
 
 export interface PairSpec {
   pair: string; // Canonical Delta Exchange India pair key (alias of symbol, e.g. BTCUSD, PAXGUSD, NVDAXUSD)
@@ -7,6 +25,7 @@ export interface PairSpec {
   baseAsset: string;
   quoteAsset?: string; // Quote currency (e.g. USD)
   settlingAsset?: string; // Settlement currency (e.g. USD)
+  contractType?: string; // e.g. 'perpetual_futures' | 'call_options' | 'put_options'
   contractDenomination?: string; // Human-readable denomination (e.g. "0.001 BTC / contract")
   productId?: number; // Verified Delta Exchange India product_id (undefined until known)
   contractSize: number; // Underlying asset units per 1 Delta contract (contract_value)
@@ -18,10 +37,13 @@ export interface PairSpec {
   qtyPrecision?: number; // Decimal precision derived from stepSize
   minNotionalUsd?: number; // Minimum notional order value in USD
   maxLeverage: number;
+  initialMarginPct?: number; // Exchange initial margin requirement (%) if known
   category?: PerpetualCategory;
   metadataSource?: PairSpecMetadataSource;
   metadataVersion?: string;
   metadataUpdatedAt?: number;
+  metadataComplete?: boolean;
+  missingMetadataFields?: string[];
 }
 
 export type PerpetualCategory = 'TOP_CRYPTO' | 'COMMODITIES' | 'US_STOCKS_RWA' | 'CRYPTO';
@@ -314,6 +336,7 @@ function hydrateStaticSpecDefaults(raw: PairSpec, productId?: number, maxContrac
     ...raw,
     quoteAsset: raw.quoteAsset || 'USD',
     settlingAsset: raw.settlingAsset || 'USD',
+    contractType: raw.contractType || 'perpetual_futures',
     contractDenomination: raw.contractDenomination || `${raw.contractSize} ${raw.baseAsset} / contract`,
     productId: productId ?? raw.productId,
     stepSize,
@@ -323,6 +346,8 @@ function hydrateStaticSpecDefaults(raw: PairSpec, productId?: number, maxContrac
     metadataSource: raw.metadataSource || 'STATIC_VERIFIED',
     metadataVersion: raw.metadataVersion || STATIC_PAIR_SPECS_METADATA_VERSION,
     metadataUpdatedAt: raw.metadataUpdatedAt,
+    metadataComplete: true,
+    missingMetadataFields: [],
   };
 }
 
@@ -733,15 +758,163 @@ export interface DynamicPairSpecInput {
   stepSize?: number;
   minNotionalUsd?: number;
   maxLeverage?: number;
+  initialMarginPct?: number;
+  contractType?: string;
   description?: string;
   metadataVersion?: string;
   metadataUpdatedAt?: number;
+  /** Optional explicit source (defaults to DELTA_LIVE_CATALOG only when required fields are valid) */
+  metadataSource?: PairSpecMetadataSource;
+}
+
+export interface ContractSpecValidationResult {
+  valid: boolean;
+  isStale: boolean;
+  isLiveExchangeReady: boolean;
+  missingFields: string[];
+  reasonCode: SizingReasonCode | null;
+  legacyRejectionCode: 'INVALID_CONTRACT_METADATA' | 'STALE_INSTRUMENT_METADATA' | null;
+  reason: string | null;
 }
 
 /**
- * Hydrates PAIR_SPECS dynamically from live Delta Exchange India `/v2/products` responses
- * so every active perpetual gets accurate productId, contract_value, tick_size, step_size,
- * max/min order quantity, decimals, and metadata provenance timestamp/version.
+ * Validates instrument contract metadata completeness, provenance, and freshness.
+ * Fails closed for LIVE execution whenever required fields are missing, unverified,
+ * sourced from simulation metadata, or stale.
+ */
+export function validateContractSpec(
+  spec: PairSpec | undefined | null,
+  options?: {
+    mode?: 'PAPER' | 'LIVE';
+    requireVerifiedMetadata?: boolean;
+    requireProductId?: boolean;
+    maxMetadataAgeMs?: number;
+    nowMs?: number;
+  }
+): ContractSpecValidationResult {
+  const mode: 'PAPER' | 'LIVE' = options?.mode === 'LIVE' ? 'LIVE' : 'PAPER';
+  const requireVerified = options?.requireVerifiedMetadata ?? mode === 'LIVE';
+  const requireProductId = options?.requireProductId === true;
+  const nowMs =
+    typeof options?.nowMs === 'number' && Number.isFinite(options.nowMs) && options.nowMs > 0
+      ? options.nowMs
+      : Date.now();
+
+  if (!spec) {
+    return {
+      valid: false,
+      isStale: false,
+      isLiveExchangeReady: false,
+      missingFields: ['spec'],
+      reasonCode: 'BLOCKED_BY_INVALID_CONTRACT_SPEC',
+      legacyRejectionCode: 'INVALID_CONTRACT_METADATA',
+      reason: 'Instrument contract specification is missing.',
+    };
+  }
+
+  const missing: string[] = Array.isArray(spec.missingMetadataFields)
+    ? [...spec.missingMetadataFields]
+    : [];
+  const pushMissing = (field: string) => {
+    if (!missing.includes(field)) missing.push(field);
+  };
+
+  const contractSize = Number(spec.contractSize);
+  const tickSize = Number(spec.tickSize);
+  const stepSize = Number(spec.stepSize);
+  const minContracts = Number(spec.minContracts);
+  const maxContracts = Number(spec.maxContracts);
+  const maxLeverage = Number(spec.maxLeverage);
+  const productId = Number(spec.productId);
+  const source: PairSpecMetadataSource = spec.metadataSource || 'UNKNOWN_UNVERIFIED';
+
+  if (!Number.isFinite(contractSize) || contractSize <= 0) pushMissing('contractSize');
+  if (!Number.isFinite(tickSize) || tickSize <= 0) pushMissing('tickSize');
+  if (!Number.isFinite(stepSize) || stepSize <= 0) pushMissing('stepSize');
+  if (!Number.isFinite(minContracts) || minContracts <= 0) pushMissing('minContracts');
+  if (!Number.isFinite(maxContracts) || maxContracts <= 0 || maxContracts < minContracts) {
+    pushMissing('maxContracts');
+  }
+  if (!spec.baseAsset || !String(spec.baseAsset).trim()) pushMissing('baseAsset');
+  if (!spec.quoteAsset || !String(spec.quoteAsset).trim()) pushMissing('quoteAsset');
+  if (!Number.isFinite(maxLeverage) || maxLeverage <= 0) pushMissing('maxLeverage');
+  if (
+    spec.minNotionalUsd !== undefined &&
+    (!Number.isFinite(Number(spec.minNotionalUsd)) || Number(spec.minNotionalUsd) < 0)
+  ) {
+    pushMissing('minNotionalUsd');
+  }
+
+  const hasValidProductId = Number.isFinite(productId) && Number.isInteger(productId) && productId > 0;
+  if (requireProductId && !hasValidProductId) {
+    pushMissing('productId');
+  }
+
+  const metadataTimestampMs =
+    typeof spec.metadataUpdatedAt === 'number' &&
+    Number.isFinite(spec.metadataUpdatedAt) &&
+    spec.metadataUpdatedAt > 0
+      ? spec.metadataUpdatedAt
+      : null;
+  const maxMetaAgeMs = options?.maxMetadataAgeMs ?? DEFAULT_MAX_METADATA_AGE_MS;
+  const isStale = Boolean(
+    metadataTimestampMs !== null &&
+      options?.maxMetadataAgeMs !== undefined &&
+      nowMs - metadataTimestampMs > maxMetaAgeMs
+  );
+
+  const isSourceInvalidForMode =
+    (requireVerified && source === 'UNKNOWN_UNVERIFIED') ||
+    (mode === 'LIVE' && source === 'PAPER_SIMULATION');
+  const isComplete = spec.metadataComplete !== false && missing.length === 0;
+  const isLiveExchangeReady =
+    isComplete &&
+    !isStale &&
+    hasValidProductId &&
+    (source === 'DELTA_LIVE_CATALOG' || source === 'STATIC_VERIFIED');
+
+  if (isStale && metadataTimestampMs !== null) {
+    const ageSec = Math.round((nowMs - metadataTimestampMs) / 1000);
+    return {
+      valid: false,
+      isStale: true,
+      isLiveExchangeReady: false,
+      missingFields: missing,
+      reasonCode: 'BLOCKED_BY_STALE_METADATA',
+      legacyRejectionCode: 'STALE_INSTRUMENT_METADATA',
+      reason: `Instrument metadata for ${spec.pair} is stale (${ageSec}s old > max ${Math.round(maxMetaAgeMs / 1000)}s).`,
+    };
+  }
+
+  if (isSourceInvalidForMode || !isComplete) {
+    return {
+      valid: false,
+      isStale: false,
+      isLiveExchangeReady: false,
+      missingFields: missing,
+      reasonCode: 'BLOCKED_BY_INVALID_CONTRACT_SPEC',
+      legacyRejectionCode: 'INVALID_CONTRACT_METADATA',
+      reason: `Invalid or incomplete contract metadata for ${spec.pair} (source=${source}, missing=[${missing.join(', ')}], contractSize=${contractSize}, tickSize=${tickSize}, stepSize=${stepSize}, min=${minContracts}, max=${maxContracts}).`,
+    };
+  }
+
+  return {
+    valid: true,
+    isStale: false,
+    isLiveExchangeReady,
+    missingFields: missing,
+    reasonCode: null,
+    legacyRejectionCode: null,
+    reason: null,
+  };
+}
+
+/**
+ * Hydrates PAIR_SPECS dynamically from live Delta Exchange India `/v2/products` responses.
+ * Never silently fabricates missing critical fields (contractSize, tickSize, stepSize,
+ * min/maxContracts, maxLeverage) or mislabels incomplete/assumed specs as DELTA_LIVE_CATALOG.
+ * Incomplete instruments are isolated with UNKNOWN_UNVERIFIED / metadataComplete=false
+ * without affecting valid instruments.
  */
 export function registerDynamicPairSpecs(products: DynamicPairSpecInput[]): void {
   if (!Array.isArray(products)) return;
@@ -750,45 +923,98 @@ export function registerDynamicPairSpecs(products: DynamicPairSpecInput[]): void
     if (!item?.symbol) continue;
     const deltaKey = toDeltaExchangeSymbol(item.symbol);
     if (!deltaKey || deltaKey.startsWith('C-') || deltaKey.startsWith('P-')) continue;
+
     const existing = PAIR_SPECS[deltaKey];
+    const missingFields: string[] = [];
+
+    const parsedPid = Number(item.productId ?? item.id);
+    const hasPid = Number.isFinite(parsedPid) && Number.isInteger(parsedPid) && parsedPid > 0;
+    const productId = hasPid ? parsedPid : undefined;
+    if (!hasPid) missingFields.push('productId');
+
     const parsedTick = Number(item.tickSize);
-    const tickSize =
-      Number.isFinite(parsedTick) && parsedTick > 0
-        ? parsedTick
-        : existing?.tickSize ?? 0.01;
+    const hasTick = Number.isFinite(parsedTick) && parsedTick > 0;
+    if (!hasTick) missingFields.push('tickSize');
+
     const parsedContractSize = Number(item.contractValue);
-    const contractSize =
-      Number.isFinite(parsedContractSize) && parsedContractSize > 0
-        ? parsedContractSize
-        : existing?.contractSize ?? 1;
+    const hasContractSize = Number.isFinite(parsedContractSize) && parsedContractSize > 0;
+    if (!hasContractSize) missingFields.push('contractSize');
+
+    const rawBaseAsset = String(item.underlyingAsset || '').trim().toUpperCase();
+    const hasBaseAsset = rawBaseAsset.length > 0;
+    if (!hasBaseAsset) missingFields.push('baseAsset');
+
+    const rawQuoteAsset = String(item.quoteAsset || '').trim().toUpperCase();
+    const hasQuoteAsset = rawQuoteAsset.length > 0;
+    if (!hasQuoteAsset) missingFields.push('quoteAsset');
+
+    const rawSettlingAsset = String(item.settlingAsset || '').trim().toUpperCase();
+
+    const parsedMaxLev = Number(item.maxLeverage);
+    const hasMaxLev = Number.isFinite(parsedMaxLev) && parsedMaxLev > 0;
+    if (!hasMaxLev) missingFields.push('maxLeverage');
+
+    const parsedMin = Number(item.minContracts);
+    const hasMin = Number.isFinite(parsedMin) && parsedMin > 0;
+    if (!hasMin) missingFields.push('minContracts');
+
+    const parsedMax = Number(item.maxContracts);
+    const hasMax = Number.isFinite(parsedMax) && parsedMax > 0 && (!hasMin || parsedMax >= parsedMin);
+    if (!hasMax) missingFields.push('maxContracts');
+
+    const parsedStep = Number(item.stepSize);
+    const hasStep = Number.isFinite(parsedStep) && parsedStep > 0;
+    if (!hasStep) missingFields.push('stepSize');
+
+    const hasMinNotionalInput = item.minNotionalUsd !== undefined && item.minNotionalUsd !== null;
+    const parsedMinNotional = hasMinNotionalInput ? Number(item.minNotionalUsd) : undefined;
+    if (hasMinNotionalInput && (!Number.isFinite(parsedMinNotional) || (parsedMinNotional ?? -1) < 0)) {
+      missingFields.push('minNotionalUsd');
+    }
+
+    const parsedInitMargin = Number(item.initialMarginPct);
+    const initialMarginPct =
+      Number.isFinite(parsedInitMargin) && parsedInitMargin > 0 ? parsedInitMargin : undefined;
+
+    const updatedAt =
+      Number.isFinite(Number(item.metadataUpdatedAt)) && Number(item.metadataUpdatedAt) > 0
+        ? Number(item.metadataUpdatedAt)
+        : nowMs;
     const canonicalSymbol = item.canonicalSymbol
       ? toAppCanonicalSymbol(item.canonicalSymbol)
       : toAppCanonicalSymbol(deltaKey);
-    const baseAsset =
-      String(item.underlyingAsset || existing?.baseAsset || deltaKey.replace(/(USDT|USD)$/i, '')).toUpperCase();
-    const quoteAsset = String(item.quoteAsset || existing?.quoteAsset || 'USD').toUpperCase();
-    const settlingAsset = String(item.settlingAsset || existing?.settlingAsset || 'USD').toUpperCase();
-    const maxLeverage =
-      Number.isFinite(Number(item.maxLeverage)) && Number(item.maxLeverage) > 0
-        ? Number(item.maxLeverage)
-        : existing?.maxLeverage ?? (isUsStockRwaSymbol(deltaKey, item.description) ? 20 : 50);
-    const parsedPid = Number(item.productId ?? item.id ?? 0);
-    const productId = Number.isFinite(parsedPid) && parsedPid > 0 ? Math.floor(parsedPid) : existing?.productId;
-    const parsedMin = Number(item.minContracts);
-    const minContracts = Number.isFinite(parsedMin) && parsedMin > 0 ? parsedMin : existing?.minContracts ?? 1;
-    const parsedMax = Number(item.maxContracts);
-    const maxContracts =
-      Number.isFinite(parsedMax) && parsedMax >= minContracts ? parsedMax : existing?.maxContracts ?? 50000;
-    const parsedStep = Number(item.stepSize);
-    const stepSize = Number.isFinite(parsedStep) && parsedStep > 0 ? parsedStep : existing?.stepSize ?? 1;
-    const parsedMinNotional = Number(item.minNotionalUsd);
-    const minNotionalUsd =
-      Number.isFinite(parsedMinNotional) && parsedMinNotional >= 0
-        ? parsedMinNotional
-        : existing?.minNotionalUsd ?? 0.1;
-    const updatedAt = Number.isFinite(Number(item.metadataUpdatedAt)) && Number(item.metadataUpdatedAt) > 0
-      ? Number(item.metadataUpdatedAt)
-      : nowMs;
+
+    const requestedSource = item.metadataSource;
+    const isComplete = missingFields.length === 0;
+    const isPaperSim = requestedSource === 'PAPER_SIMULATION';
+
+    // Never overwrite a verified existing spec with an incomplete/corrupt dynamic payload
+    if (!isComplete && existing && existing.metadataComplete !== false && existing.metadataSource !== 'UNKNOWN_UNVERIFIED' && !isPaperSim) {
+      PAIR_SPECS[deltaKey] = {
+        ...existing,
+        metadataComplete: false,
+        missingMetadataFields: missingFields,
+        metadataSource: 'UNKNOWN_UNVERIFIED',
+        metadataVersion: item.metadataVersion || `incomplete-${updatedAt}`,
+        metadataUpdatedAt: updatedAt,
+      };
+      continue;
+    }
+
+    const contractSize = hasContractSize ? parsedContractSize : 0;
+    const tickSize = hasTick ? parsedTick : 0;
+    const minContracts = hasMin ? parsedMin : 0;
+    const maxContracts = hasMax ? parsedMax : 0;
+    const stepSize = hasStep ? parsedStep : 0;
+    const maxLeverage = hasMaxLev ? parsedMaxLev : 0;
+    const baseAsset = hasBaseAsset ? rawBaseAsset : deltaKey.replace(/(USDT|USD)$/i, '');
+    const quoteAsset = hasQuoteAsset ? rawQuoteAsset : '';
+    const settlingAsset = rawSettlingAsset || quoteAsset;
+    const resolvedSource: PairSpecMetadataSource = isPaperSim
+      ? 'PAPER_SIMULATION'
+      : isComplete
+      ? requestedSource || 'DELTA_LIVE_CATALOG'
+      : 'UNKNOWN_UNVERIFIED';
 
     PAIR_SPECS[deltaKey] = {
       pair: deltaKey,
@@ -797,21 +1023,28 @@ export function registerDynamicPairSpecs(products: DynamicPairSpecInput[]): void
       baseAsset,
       quoteAsset,
       settlingAsset,
-      contractDenomination: `${contractSize} ${baseAsset} / contract`,
+      contractType: item.contractType || 'perpetual_futures',
+      contractDenomination:
+        contractSize > 0 ? `${contractSize} ${baseAsset} / contract` : `UNVERIFIED (${baseAsset})`,
       productId,
       contractSize,
       tickSize,
-      decimals: getTickDecimals(tickSize),
+      decimals: tickSize > 0 ? getTickDecimals(tickSize) : 2,
       minContracts,
       maxContracts,
       stepSize,
-      qtyPrecision: getTickDecimals(stepSize),
-      minNotionalUsd,
+      qtyPrecision: stepSize > 0 ? getTickDecimals(stepSize) : 0,
+      minNotionalUsd: hasMinNotionalInput && Number.isFinite(parsedMinNotional) && (parsedMinNotional ?? -1) >= 0
+        ? parsedMinNotional
+        : undefined,
       maxLeverage,
+      initialMarginPct,
       category: classifyPerpetualCategory(deltaKey, item.description),
-      metadataSource: 'DELTA_LIVE_CATALOG',
-      metadataVersion: item.metadataVersion || `live-${updatedAt}`,
+      metadataSource: resolvedSource,
+      metadataVersion: item.metadataVersion || `${resolvedSource === 'DELTA_LIVE_CATALOG' ? 'live' : 'unverified'}-${updatedAt}`,
       metadataUpdatedAt: updatedAt,
+      metadataComplete: isComplete || (isPaperSim && contractSize > 0 && tickSize > 0),
+      missingMetadataFields: missingFields,
     };
 
     if (!SUPPORTED_PERP_PAIRS.includes(deltaKey)) {
@@ -823,17 +1056,25 @@ export function registerDynamicPairSpecs(products: DynamicPairSpecInput[]): void
   }
 }
 
-export function hasVerifiedContractSpec(symbol?: string): boolean {
+export function hasVerifiedContractSpec(
+  symbol?: string,
+  options?: {
+    mode?: 'PAPER' | 'LIVE';
+    requireProductId?: boolean;
+    maxMetadataAgeMs?: number;
+    nowMs?: number;
+  }
+): boolean {
   const key = normalizePairSpecKey(symbol);
   const spec = PAIR_SPECS[key];
   if (!spec) return false;
-  return (
-    spec.metadataSource !== 'UNKNOWN_UNVERIFIED' &&
-    Number.isFinite(spec.contractSize) &&
-    spec.contractSize > 0 &&
-    Number.isFinite(spec.tickSize) &&
-    spec.tickSize > 0
-  );
+  return validateContractSpec(spec, {
+    mode: options?.mode ?? 'LIVE',
+    requireVerifiedMetadata: true,
+    requireProductId: options?.requireProductId,
+    maxMetadataAgeMs: options?.maxMetadataAgeMs,
+    nowMs: options?.nowMs,
+  }).valid;
 }
 
 /**
@@ -853,33 +1094,41 @@ export function getPairSpec(symbol?: string): PairSpec {
     const underlying = optMatch[1];
     const underlyingKey = `${underlying}USD`;
     const underlyingSpec = PAIR_SPECS[underlyingKey];
+    const hasVerifiedUnderlying =
+      underlying === 'BTC' || underlying === 'ETH' || Boolean(underlyingSpec);
     const optContractSize =
       underlying === 'BTC'
         ? 0.001
         : underlying === 'ETH'
         ? 0.01
-        : underlyingSpec?.contractSize ?? 1;
+        : underlyingSpec?.contractSize ?? 0;
     return {
       pair: rawUpper,
       symbol: rawUpper,
       canonicalSymbol: rawUpper,
       baseAsset: underlying,
-      quoteAsset: 'USD',
-      settlingAsset: 'USD',
-      contractDenomination: `${optContractSize} ${underlying} / contract`,
+      quoteAsset: underlyingSpec?.quoteAsset || (hasVerifiedUnderlying ? 'USD' : ''),
+      settlingAsset: underlyingSpec?.settlingAsset || (hasVerifiedUnderlying ? 'USD' : ''),
+      contractType: rawUpper.startsWith('C-') ? 'call_options' : 'put_options',
+      contractDenomination:
+        optContractSize > 0
+          ? `${optContractSize} ${underlying} / contract`
+          : `UNVERIFIED (${underlying} option)`,
       contractSize: optContractSize,
-      tickSize: underlyingSpec?.tickSize ?? 0.1,
+      tickSize: underlyingSpec?.tickSize ?? (hasVerifiedUnderlying ? 0.1 : 0),
       decimals: underlyingSpec?.decimals ?? 2,
-      minContracts: 1,
-      maxContracts: 50000,
-      stepSize: 1,
+      minContracts: hasVerifiedUnderlying ? 1 : 0,
+      maxContracts: hasVerifiedUnderlying ? 50000 : 0,
+      stepSize: hasVerifiedUnderlying ? 1 : 0,
       qtyPrecision: 0,
       minNotionalUsd: 0,
       maxLeverage: 1,
       category: 'CRYPTO',
-      metadataSource: underlying === 'BTC' || underlying === 'ETH' || underlyingSpec ? 'STATIC_VERIFIED' : 'UNKNOWN_UNVERIFIED',
-      metadataVersion: underlyingSpec?.metadataVersion || STATIC_PAIR_SPECS_METADATA_VERSION,
+      metadataSource: hasVerifiedUnderlying ? 'STATIC_VERIFIED' : 'UNKNOWN_UNVERIFIED',
+      metadataVersion: underlyingSpec?.metadataVersion || (hasVerifiedUnderlying ? STATIC_PAIR_SPECS_METADATA_VERSION : 'unknown-unverified'),
       metadataUpdatedAt: underlyingSpec?.metadataUpdatedAt,
+      metadataComplete: hasVerifiedUnderlying && optContractSize > 0,
+      missingMetadataFields: hasVerifiedUnderlying ? [] : ['productId', 'contractSize', 'tickSize'],
     };
   }
 
@@ -892,21 +1141,33 @@ export function getPairSpec(symbol?: string): PairSpec {
     symbol: key,
     canonicalSymbol: toAppCanonicalSymbol(key),
     baseAsset: base,
-    quoteAsset: 'USD',
-    settlingAsset: 'USD',
-    contractDenomination: `1 ${base} / contract (UNVERIFIED)`,
-    contractSize: 1,
-    tickSize: 0.01,
+    quoteAsset: '',
+    settlingAsset: '',
+    contractType: 'perpetual_futures',
+    contractDenomination: `UNVERIFIED (${base})`,
+    contractSize: 0,
+    tickSize: 0,
     decimals: 2,
-    minContracts: 1,
-    maxContracts: 50000,
-    stepSize: 1,
+    minContracts: 0,
+    maxContracts: 0,
+    stepSize: 0,
     qtyPrecision: 0,
-    minNotionalUsd: 0.1,
-    maxLeverage: isUsStockRwaSymbol(key) ? 20 : 50,
+    minNotionalUsd: undefined,
+    maxLeverage: 0,
     category: classifyPerpetualCategory(key),
     metadataSource: 'UNKNOWN_UNVERIFIED',
     metadataVersion: 'unknown-unverified',
+    metadataComplete: false,
+    missingMetadataFields: [
+      'productId',
+      'contractSize',
+      'tickSize',
+      'quoteAsset',
+      'minContracts',
+      'maxContracts',
+      'stepSize',
+      'maxLeverage',
+    ],
   };
 }
 
@@ -916,29 +1177,200 @@ export function getPairSpec(symbol?: string): PairSpec {
 export function computePairCoinQty(contracts: number, symbol?: string): number {
   const spec = getPairSpec(symbol);
   const absCts = Number.isFinite(contracts) ? Math.max(0, Math.abs(contracts)) : 0;
-  return +(absCts * spec.contractSize).toFixed(6);
+  const mult = Number.isFinite(spec.contractSize) && spec.contractSize > 0 ? spec.contractSize : 0;
+  return +(absCts * mult).toFixed(6);
+}
+
+export interface QuantityConversionResult {
+  ok: boolean;
+  originalQuantity: number;
+  inputUnit: QuantityUnit | 'AMBIGUOUS';
+  contractSize: number;
+  rawConvertedContracts: number;
+  contracts: number;
+  stepSize: number;
+  roundingAdjustment: number;
+  reasonCode: SizingReasonCode | null;
+  reason: string | null;
 }
 
 /**
- * Normalizes user/config input (which might be fractional coin quantity or integer contracts)
- * into a safe positive integer contract count for the given pair.
+ * Strict, explicit quantity-unit converter.
+ * - Never infers quantity unit from `value < 1`.
+ * - Preserves full floating-point precision until final step-size flooring.
+ * - Never rounds upward.
+ * - Rejects ambiguous non-integer inputs when unit is not explicitly declared.
+ */
+export function convertQuantityToContracts(params: {
+  quantity: unknown;
+  unit?: QuantityUnit;
+  symbol?: string;
+  markPrice?: number;
+  overrideSpec?: Partial<PairSpec>;
+}): QuantityConversionResult {
+  const baseSpec = getPairSpec(params.symbol);
+  const spec: PairSpec = params.overrideSpec ? { ...baseSpec, ...params.overrideSpec } : baseSpec;
+  const rawNum = Number(params.quantity);
+  const contractSize = Number(spec.contractSize);
+  const stepSize = Number(spec.stepSize);
+  const minContracts = Number(spec.minContracts);
+
+  const fail = (
+    inputUnit: QuantityUnit | 'AMBIGUOUS',
+    reasonCode: SizingReasonCode,
+    reason: string,
+    rawConverted = 0
+  ): QuantityConversionResult => ({
+    ok: false,
+    originalQuantity: Number.isFinite(rawNum) ? rawNum : 0,
+    inputUnit,
+    contractSize: Number.isFinite(contractSize) ? contractSize : 0,
+    rawConvertedContracts: rawConverted,
+    contracts: 0,
+    stepSize: Number.isFinite(stepSize) && stepSize > 0 ? stepSize : 0,
+    roundingAdjustment: 0,
+    reasonCode,
+    reason,
+  });
+
+  if (!Number.isFinite(rawNum) || rawNum <= 0) {
+    return fail(
+      params.unit || 'AMBIGUOUS',
+      'BLOCKED_BY_AMBIGUOUS_QUANTITY_UNIT',
+      `Invalid non-positive quantity (${String(params.quantity)}) for ${spec.pair}.`
+    );
+  }
+
+  if (!Number.isFinite(stepSize) || stepSize <= 0 || !Number.isFinite(minContracts) || minContracts <= 0) {
+    return fail(
+      params.unit || 'AMBIGUOUS',
+      'BLOCKED_BY_INVALID_CONTRACT_SPEC',
+      `Invalid stepSize (${stepSize}) or minContracts (${minContracts}) for ${spec.pair}.`
+    );
+  }
+
+  // When unit is omitted, accept strictly valid step-aligned contract counts; reject ambiguous fractional numbers.
+  if (!params.unit) {
+    const { roundedQty, roundingAdjustment } = floorQuantityToStep(rawNum, stepSize);
+    const isExactStepAligned = Math.abs(rawNum - roundedQty) <= 1e-9;
+    if (!Number.isInteger(rawNum) && !isExactStepAligned) {
+      return fail(
+        'AMBIGUOUS',
+        'BLOCKED_BY_AMBIGUOUS_QUANTITY_UNIT',
+        `Ambiguous fractional quantity (${rawNum}) for ${spec.pair} without explicit unit ('CONTRACTS' | 'BASE_COIN' | 'NOTIONAL_USD').`
+      );
+    }
+    if (roundedQty < minContracts) {
+      return fail(
+        'CONTRACTS',
+        'BLOCKED_BY_MINIMUM_QUANTITY',
+        `Quantity ${roundedQty} ct for ${spec.pair} is below minimum ${minContracts} ct.`,
+        rawNum
+      );
+    }
+    return {
+      ok: true,
+      originalQuantity: rawNum,
+      inputUnit: 'CONTRACTS',
+      contractSize: Number.isFinite(contractSize) ? contractSize : 0,
+      rawConvertedContracts: rawNum,
+      contracts: roundedQty,
+      stepSize,
+      roundingAdjustment,
+      reasonCode: null,
+      reason: null,
+    };
+  }
+
+  let rawConvertedContracts = 0;
+  if (params.unit === 'CONTRACTS') {
+    rawConvertedContracts = rawNum;
+  } else if (params.unit === 'BASE_COIN') {
+    if (!Number.isFinite(contractSize) || contractSize <= 0) {
+      return fail(
+        'BASE_COIN',
+        'BLOCKED_BY_INVALID_CONTRACT_SPEC',
+        `Cannot convert BASE_COIN quantity (${rawNum}) for ${spec.pair}: invalid contractSize (${contractSize}).`
+      );
+    }
+    rawConvertedContracts = rawNum / contractSize;
+  } else if (params.unit === 'NOTIONAL_USD') {
+    const markPrice = Number(params.markPrice);
+    if (!Number.isFinite(contractSize) || contractSize <= 0) {
+      return fail(
+        'NOTIONAL_USD',
+        'BLOCKED_BY_INVALID_CONTRACT_SPEC',
+        `Cannot convert NOTIONAL_USD quantity ($${rawNum}) for ${spec.pair}: invalid contractSize (${contractSize}).`
+      );
+    }
+    if (!Number.isFinite(markPrice) || markPrice <= 0) {
+      return fail(
+        'NOTIONAL_USD',
+        'BLOCKED_BY_AMBIGUOUS_QUANTITY_UNIT',
+        `Cannot convert NOTIONAL_USD quantity ($${rawNum}) for ${spec.pair}: missing valid markPrice.`
+      );
+    }
+    rawConvertedContracts = rawNum / (markPrice * contractSize);
+  } else {
+    return fail(
+      'AMBIGUOUS',
+      'BLOCKED_BY_AMBIGUOUS_QUANTITY_UNIT',
+      `Unsupported quantity unit '${String(params.unit)}' for ${spec.pair}.`
+    );
+  }
+
+  const { roundedQty, roundingAdjustment } = floorQuantityToStep(rawConvertedContracts, stepSize);
+  if (roundedQty < minContracts) {
+    return fail(
+      params.unit,
+      'BLOCKED_BY_MINIMUM_QUANTITY',
+      `Converted quantity ${rawConvertedContracts.toFixed(6)} -> ${roundedQty} ct for ${spec.pair} (unit=${params.unit}, original=${rawNum}, contractSize=${contractSize}) is below minimum ${minContracts} ct.`,
+      rawConvertedContracts
+    );
+  }
+
+  return {
+    ok: true,
+    originalQuantity: rawNum,
+    inputUnit: params.unit,
+    contractSize: Number.isFinite(contractSize) ? contractSize : 0,
+    rawConvertedContracts: +rawConvertedContracts.toFixed(8),
+    contracts: roundedQty,
+    stepSize,
+    roundingAdjustment,
+    reasonCode: null,
+    reason: null,
+  };
+}
+
+/**
+ * Normalizes user/config contract input into a safe positive integer/step-aligned contract count.
+ * - Does NOT infer coin quantity solely from `rawValue < 1`.
+ * - Does NOT silently round upward (`Math.floor` / `floorQuantityToStep` only).
+ * - Requires explicit `explicitUnit = 'BASE_COIN'` to convert underlying coin quantities.
+ * - For order-entry paths, prefer `convertQuantityToContracts()` to fail closed on ambiguous inputs.
  */
 export function normalizeContractsInput(
   rawValue: unknown,
   symbol?: string,
-  fallbackContracts = 10
+  fallbackContracts = 10,
+  explicitUnit?: QuantityUnit
 ): number {
   const spec = getPairSpec(symbol);
-  const num = Number(rawValue);
-  if (!Number.isFinite(num) || num <= 0) {
-    return Math.max(spec.minContracts, Math.round(fallbackContracts));
+  const safeMin = Number.isFinite(spec.minContracts) && spec.minContracts > 0 ? spec.minContracts : 1;
+  const safeStep = Number.isFinite(spec.stepSize) && (spec.stepSize ?? 0) > 0 ? Number(spec.stepSize) : 1;
+  const safeFallbackRaw = Number.isFinite(fallbackContracts) && fallbackContracts > 0 ? fallbackContracts : safeMin;
+  const safeFallback = Math.max(safeMin, floorQuantityToStep(safeFallbackRaw, safeStep).roundedQty || safeMin);
+
+  const conv = convertQuantityToContracts({
+    quantity: rawValue,
+    unit: explicitUnit,
+    symbol,
+  });
+  if (conv.ok) {
+    return conv.contracts;
   }
-  // If user passed fractional coin quantity smaller than 1 when contractSize < 1 (e.g. 0.01 BTC -> 10 cts)
-  if (num < 1 && spec.contractSize > 0 && spec.contractSize < 1) {
-    const converted = Math.round(num / spec.contractSize);
-    return Math.max(spec.minContracts, converted);
-  }
-  return Math.max(spec.minContracts, Math.round(num));
+  return safeFallback;
 }
 
 /**
@@ -948,7 +1380,7 @@ export function normalizeLotSizeByPair(
   rawMap?: unknown,
   fallbackContracts = 10
 ): Record<string, number> {
-  const safeFallback = Math.max(1, Math.round(Number(fallbackContracts) || 10));
+  const safeFallback = Math.max(1, Math.floor(Number(fallbackContracts) || 10));
   const out: Record<string, number> = {};
   for (const key of SUPPORTED_PERP_PAIRS) {
     out[key] = DEFAULT_LOT_SIZE_BY_PAIR[key] ?? safeFallback;
@@ -1087,6 +1519,19 @@ export interface InstrumentSizingAuditRecord {
   metadataVersion: string;
   metadataTimestampMs: number | null;
   marketDataTimestampMs: number | null;
+  /** Structured safety reason codes (CLAMPED_BY_* / BLOCKED_BY_*) */
+  reasonCodes?: SizingReasonCode[];
+  /** All constraints evaluated that reduced or blocked the requested quantity */
+  applicableConstraints?: string[];
+  /** Single tightest constraint that bound finalQty */
+  bindingConstraint?: string | null;
+  /** Original requested quantity and explicit unit before conversion */
+  inputQuantity?: number;
+  inputUnit?: QuantityUnit | 'AMBIGUOUS';
+  originalConvertedQty?: number;
+  metadataValid?: boolean;
+  missingMetadataFields?: string[];
+  riskCapBypassAttempted?: boolean;
   timestamp: number;
 }
 
@@ -1095,6 +1540,8 @@ export interface InstrumentAwareOrderSizeInput {
   strategyMode?: string;
   mode?: 'PAPER' | 'LIVE';
   defaultFixedContracts?: number;
+  /** Optional explicit unit when caller passes a raw quantity instead of strategy defaults */
+  quantityUnit?: QuantityUnit;
   maxContracts?: number;
   availableMarginUsd: number;
   availableEquityUsd?: number;
@@ -1112,8 +1559,10 @@ export interface InstrumentAwareOrderSizeInput {
   maxLiquidityContracts?: number;
   /** Optional explicit override spec for testing invalid/custom exchange specs */
   overrideSpec?: Partial<PairSpec>;
-  /** Require metadataSource !== UNKNOWN_UNVERIFIED */
+  /** Require verified metadata (defaults to true in LIVE mode) */
   requireVerifiedMetadata?: boolean;
+  /** Require verified exchange productId (positive integer) for real LIVE submission */
+  requireProductId?: boolean;
   /** Timestamp of market mark price quote (ms); checked when provided */
   marketDataTimestampMs?: number;
   maxMarketDataAgeMs?: number;
@@ -1122,9 +1571,8 @@ export interface InstrumentAwareOrderSizeInput {
   /** Reference clock for deterministic testing */
   nowMs?: number;
   /**
-   * When true, includes riskPermittedQuantity (riskBudget / slDistance) inside the min(...) cap.
-   * Defaults to FALSE in the authoritative sizing engine so strategy default lots (50/75/100/100)
-   * are respected first and only clamped by hard margin, exposure, liquidity, and exchange limits.
+   * @deprecated Safety invariant: risk-cap enforcement is ALWAYS active on all sizing paths.
+   * Passing `false` is ignored and recorded in `sizingAudit.riskCapBypassAttempted`.
    */
   enforceRiskCap?: boolean;
 }
@@ -1230,22 +1678,23 @@ export function computeLiveBidAskSpreadPct(
 /**
  * SINGLE AUTHORITATIVE INSTRUMENT-AWARE SIZING ENGINE
  *
- * Implements:
+ * Implements the mandatory safety hierarchy:
  *   finalQuantity = floorToStep(min(
  *     strategyDefaultQuantity,
+ *     riskPermittedQuantity,
  *     marginPermittedQuantity,
  *     exposurePermittedQuantity,
  *     exchangePermittedQuantity
  *   ))
- *   (riskPermittedQuantity is always audited in sizingAudit.riskPermittedQty, and only
- *   enters the min(...) clamp when a caller explicitly sets enforceRiskCap: true.)
+ *
+ * Risk-cap enforcement is ALWAYS enabled — `enforceRiskCap: false` is ignored and audited.
  *
  * Validates:
- * - Instrument contract metadata integrity (multiplier, tickSize, stepSize, min/max qty, minNotional)
- * - Market data & metadata freshness when timestamps are supplied
+ * - Instrument contract metadata integrity (multiplier, tickSize, stepSize, min/max qty, minNotional, source, freshness)
+ * - Market data freshness when timestamps are supplied
  * - Exact instrument contract multiplier conversion to exchange base quantity
- * - Step-size flooring with exact rounding adjustment audit
- * - Minimum quantity and minimum notional thresholds
+ * - Step-size flooring with exact rounding adjustment audit (never rounds upward)
+ * - Minimum quantity and minimum notional thresholds (never upsizes to meet min qty)
  * - Complete Paper/Live isolation via explicit mode tagging in sizingAudit
  */
 export function computeInstrumentAwareOrderSize(
@@ -1260,13 +1709,14 @@ export function computeInstrumentAwareOrderSize(
   const pair = normalizePairSpecKey(params.pair);
   const baseSpec = getPairSpec(pair);
   const spec: PairSpec = params.overrideSpec ? { ...baseSpec, ...params.overrideSpec } : baseSpec;
+  const riskCapBypassAttempted = params.enforceRiskCap === false;
 
   const contractSize = Number(spec.contractSize);
   const tickSize = Number(spec.tickSize);
-  const stepSize = Number(spec.stepSize ?? 1);
-  const minContracts = Number(spec.minContracts ?? 1);
-  const maxContracts = Number(spec.maxContracts ?? 50000);
-  const minNotionalUsd = Number(spec.minNotionalUsd ?? 0.1);
+  const stepSize = Number(spec.stepSize);
+  const minContracts = Number(spec.minContracts);
+  const maxContracts = Number(spec.maxContracts);
+  const minNotionalUsd = spec.minNotionalUsd !== undefined ? Number(spec.minNotionalUsd) : 0;
   const metadataSource: PairSpecMetadataSource = spec.metadataSource || 'UNKNOWN_UNVERIFIED';
   const metadataVersion = spec.metadataVersion || 'unknown-unverified';
   const metadataTimestampMs =
@@ -1280,6 +1730,7 @@ export function computeInstrumentAwareOrderSize(
       ? params.marketDataTimestampMs
       : null;
 
+  const inputUnit: QuantityUnit = params.quantityUnit || 'CONTRACTS';
   const rawDefaultCandidate =
     typeof params.defaultFixedContracts === 'number' &&
     Number.isFinite(params.defaultFixedContracts) &&
@@ -1287,7 +1738,7 @@ export function computeInstrumentAwareOrderSize(
       ? params.defaultFixedContracts
       : resolveStrategyDefaultFixedLots(strategyId);
   const requestedDefaultLots = Math.max(
-    minContracts > 0 ? minContracts : 1,
+    Number.isFinite(minContracts) && minContracts > 0 ? minContracts : 1,
     Math.floor(rawDefaultCandidate)
   );
   const hasMaxContractsCap =
@@ -1329,6 +1780,11 @@ export function computeInstrumentAwareOrderSize(
       strategyRiskMultiplier?: number;
       volatilityScale?: number;
       maxAllowedRiskUsd?: number;
+      reasonCodes?: SizingReasonCode[];
+      applicableConstraints?: string[];
+      bindingConstraint?: string | null;
+      metadataValid?: boolean;
+      missingMetadataFields?: string[];
     }
   ): InstrumentAwareOrderSizeResult => {
     const qtyPrecision = getTickDecimals(Number.isFinite(stepSize) && stepSize > 0 ? stepSize : 1);
@@ -1349,9 +1805,9 @@ export function computeInstrumentAwareOrderSize(
       rawFinalQty: opts?.rawQty ?? 0,
       finalQty: 0,
       roundingAdjustment: opts?.roundingAdjustment ?? 0,
-      stepSize: Number.isFinite(stepSize) && stepSize > 0 ? stepSize : 1,
+      stepSize: Number.isFinite(stepSize) && stepSize > 0 ? stepSize : 0,
       qtyPrecision,
-      minContracts: Number.isFinite(minContracts) && minContracts > 0 ? minContracts : 1,
+      minContracts: Number.isFinite(minContracts) && minContracts > 0 ? minContracts : 0,
       maxContracts: Number.isFinite(maxContracts) && maxContracts > 0 ? maxContracts : 0,
       minNotionalUsd: Number.isFinite(minNotionalUsd) && minNotionalUsd >= 0 ? minNotionalUsd : 0,
       notionalUsd: 0,
@@ -1369,6 +1825,15 @@ export function computeInstrumentAwareOrderSize(
       metadataVersion,
       metadataTimestampMs,
       marketDataTimestampMs,
+      reasonCodes: opts?.reasonCodes ?? [],
+      applicableConstraints: opts?.applicableConstraints ?? [],
+      bindingConstraint: opts?.bindingConstraint ?? rejectionCode,
+      inputQuantity: rawDefaultCandidate,
+      inputUnit,
+      originalConvertedQty: rawDefaultCandidate,
+      metadataValid: opts?.metadataValid ?? true,
+      missingMetadataFields: opts?.missingMetadataFields ?? [],
+      riskCapBypassAttempted,
       timestamp: nowMs,
     };
     return {
@@ -1405,30 +1870,45 @@ export function computeInstrumentAwareOrderSize(
       exchangePermittedContracts: Math.max(0, opts?.exchangeContracts ?? 0),
       rawQuantityBeforeRounding: opts?.rawQty ?? 0,
       roundingAdjustment: opts?.roundingAdjustment ?? 0,
-      stepSize: Number.isFinite(stepSize) && stepSize > 0 ? stepSize : 1,
+      stepSize: Number.isFinite(stepSize) && stepSize > 0 ? stepSize : 0,
       qtyPrecision,
       minNotionalUsd: Number.isFinite(minNotionalUsd) && minNotionalUsd >= 0 ? minNotionalUsd : 0,
       sizingAudit: audit,
     };
   };
 
-  // 1. Validate contract metadata integrity
-  if (
-    !Number.isFinite(contractSize) ||
-    contractSize <= 0 ||
-    !Number.isFinite(tickSize) ||
-    tickSize <= 0 ||
-    !Number.isFinite(stepSize) ||
-    stepSize <= 0 ||
-    !Number.isFinite(minContracts) ||
-    minContracts <= 0 ||
-    !Number.isFinite(maxContracts) ||
-    maxContracts < minContracts ||
-    (params.requireVerifiedMetadata && metadataSource === 'UNKNOWN_UNVERIFIED')
-  ) {
+  // 1. Validate contract metadata integrity (source, completeness, freshness)
+  const metaValidation = validateContractSpec(spec, {
+    mode,
+    requireVerifiedMetadata: params.requireVerifiedMetadata ?? mode === 'LIVE',
+    requireProductId: params.requireProductId === true,
+    maxMetadataAgeMs: params.maxMetadataAgeMs,
+    nowMs,
+  });
+  if (!metaValidation.valid && !metaValidation.isStale) {
     return buildRejected(
-      'INVALID_CONTRACT_METADATA',
-      `Invalid or unavailable contract metadata for ${pair} (source=${metadataSource}, contractSize=${contractSize}, tickSize=${tickSize}, stepSize=${stepSize}, min=${minContracts}, max=${maxContracts}).`
+      metaValidation.legacyRejectionCode || 'INVALID_CONTRACT_METADATA',
+      metaValidation.reason || `Invalid contract metadata for ${pair}.`,
+      {
+        reasonCodes: ['BLOCKED_BY_INVALID_CONTRACT_SPEC'],
+        applicableConstraints: ['BLOCKED_BY_INVALID_CONTRACT_SPEC'],
+        bindingConstraint: 'BLOCKED_BY_INVALID_CONTRACT_SPEC',
+        metadataValid: false,
+        missingMetadataFields: metaValidation.missingFields,
+      }
+    );
+  }
+  if (metaValidation.isStale) {
+    return buildRejected(
+      'STALE_INSTRUMENT_METADATA',
+      metaValidation.reason || `Instrument metadata for ${pair} is stale.`,
+      {
+        reasonCodes: ['BLOCKED_BY_STALE_METADATA'],
+        applicableConstraints: ['BLOCKED_BY_STALE_METADATA'],
+        bindingConstraint: 'BLOCKED_BY_STALE_METADATA',
+        metadataValid: false,
+        missingMetadataFields: metaValidation.missingFields,
+      }
     );
   }
 
@@ -1437,7 +1917,12 @@ export function computeInstrumentAwareOrderSize(
   if (!Number.isFinite(rawMark) || rawMark <= 0) {
     return buildRejected(
       'INVALID_MARKET_PRICE',
-      `Invalid or missing mark price (${params.markPrice}) for ${pair}.`
+      `Invalid or missing mark price (${params.markPrice}) for ${pair}.`,
+      {
+        applicableConstraints: ['INVALID_MARKET_PRICE'],
+        bindingConstraint: 'INVALID_MARKET_PRICE',
+        metadataValid: true,
+      }
     );
   }
   const safeMark = rawMark;
@@ -1447,20 +1932,13 @@ export function computeInstrumentAwareOrderSize(
     const ageSec = Math.round((nowMs - marketDataTimestampMs) / 1000);
     return buildRejected(
       'STALE_MARKET_DATA',
-      `Market data for ${pair} is stale (${ageSec}s old > max ${Math.round(maxMarketAgeMs / 1000)}s).`
-    );
-  }
-
-  const maxMetaAgeMs = params.maxMetadataAgeMs ?? DEFAULT_MAX_METADATA_AGE_MS;
-  if (
-    metadataTimestampMs !== null &&
-    params.maxMetadataAgeMs !== undefined &&
-    nowMs - metadataTimestampMs > maxMetaAgeMs
-  ) {
-    const ageSec = Math.round((nowMs - metadataTimestampMs) / 1000);
-    return buildRejected(
-      'STALE_INSTRUMENT_METADATA',
-      `Instrument metadata for ${pair} is stale (${ageSec}s old > max ${Math.round(maxMetaAgeMs / 1000)}s).`
+      `Market data for ${pair} is stale (${ageSec}s old > max ${Math.round(maxMarketAgeMs / 1000)}s).`,
+      {
+        reasonCodes: ['BLOCKED_BY_STALE_METADATA'],
+        applicableConstraints: ['STALE_MARKET_DATA'],
+        bindingConstraint: 'STALE_MARKET_DATA',
+        metadataValid: true,
+      }
     );
   }
 
@@ -1549,31 +2027,51 @@ export function computeInstrumentAwareOrderSize(
   const rawExchangeCap = Math.min(maxContracts, liquidityContracts ?? Infinity, callerMaxCap);
   const exchangePermittedQuantity = floorQuantityToStep(rawExchangeCap, stepSize).roundedQty;
 
-  const enforceRiskCap = params.enforceRiskCap === true;
+  // SAFETY INVARIANT: Risk-cap enforcement is ALWAYS active on every sizing path.
+  // Passing `enforceRiskCap: false` is ignored and recorded in audit.riskCapBypassAttempted.
+  const rawAvailMarginContracts =
+    availMargin > 0 ? availMargin / marginPerContractUsd : 0;
+  const rawMarginCapContracts =
+    maxMarginBudgetUsd > 0 ? maxMarginBudgetUsd / marginPerContractUsd : 0;
+  const isRawAvailableMarginBinding = rawAvailMarginContracts <= rawMarginCapContracts;
+  const marginReasonCode: SizingReasonCode = isRawAvailableMarginBinding
+    ? 'CLAMPED_BY_AVAILABLE_MARGIN'
+    : 'CLAMPED_BY_MARGIN_CAP';
 
-  // 4. Authoritative formula:
-  //    finalQuantity = min(strategyDefaultQuantity, margin, exposure, exchange)
-  //    (riskPermittedQuantity is audited only unless enforceRiskCap === true)
+  // 4. Authoritative formula (MANDATORY hierarchy):
+  //    finalQuantity = floorToStep(min(
+  //      strategyDefaultQuantity,
+  //      riskPermittedQuantity,
+  //      marginPermittedQuantity,
+  //      exposurePermittedQuantity,
+  //      exchangePermittedQuantity
+  //    ))
   const bounds: Array<{
     tag: 'DEFAULT' | 'RISK' | 'MARGIN' | 'EXPOSURE' | 'LIQUIDITY' | 'EXCHANGE';
     raw: number;
     stepped: number;
+    reasonCode?: SizingReasonCode;
   }> = [
     { tag: 'DEFAULT', raw: requestedDefaultLots, stepped: floorQuantityToStep(requestedDefaultLots, stepSize).roundedQty },
-    { tag: 'MARGIN', raw: maxMarginBudgetUsd > 0 ? maxMarginBudgetUsd / marginPerContractUsd : 0, stepped: marginPermittedQuantity },
-  ];
-  if (enforceRiskCap) {
-    bounds.push({
+    {
       tag: 'RISK',
       raw: riskBudgetUsd > 0 ? riskBudgetUsd / riskPerContractUsd : 0,
       stepped: riskPermittedQuantity,
-    });
-  }
+      reasonCode: 'CLAMPED_BY_RISK_LIMIT',
+    },
+    {
+      tag: 'MARGIN',
+      raw: rawMarginCapContracts,
+      stepped: marginPermittedQuantity,
+      reasonCode: marginReasonCode,
+    },
+  ];
   if (exposurePermittedQuantity !== undefined) {
     bounds.push({
       tag: 'EXPOSURE',
       raw: (remainingExposureBudgetUsd ?? 0) / notionalPerContractUsd,
       stepped: exposurePermittedQuantity,
+      reasonCode: 'CLAMPED_BY_MAX_EXPOSURE',
     });
   }
   if (liquidityContracts !== undefined && liquidityContracts <= maxContracts) {
@@ -1581,13 +2079,28 @@ export function computeInstrumentAwareOrderSize(
       tag: 'LIQUIDITY',
       raw: Number(params.maxLiquidityContracts),
       stepped: liquidityContracts,
+      reasonCode: 'CLAMPED_BY_EXCHANGE_QUANTITY_LIMIT',
     });
   }
   bounds.push({
     tag: 'EXCHANGE',
     raw: Math.min(maxContracts, callerMaxCap),
     stepped: floorQuantityToStep(Math.min(maxContracts, callerMaxCap), stepSize).roundedQty,
+    reasonCode: 'CLAMPED_BY_EXCHANGE_QUANTITY_LIMIT',
   });
+
+  // Collect ALL applicable constraints that tighten requestedDefaultLots
+  const applicableConstraints: string[] = [];
+  const reasonCodes: SizingReasonCode[] = [];
+  for (const b of bounds) {
+    if (b.tag === 'DEFAULT') continue;
+    if (b.stepped < requestedDefaultLots && b.reasonCode) {
+      applicableConstraints.push(b.reasonCode);
+      if (!reasonCodes.includes(b.reasonCode)) {
+        reasonCodes.push(b.reasonCode);
+      }
+    }
+  }
 
   let tightest = bounds[0];
   for (let i = 1; i < bounds.length; i++) {
@@ -1602,14 +2115,14 @@ export function computeInstrumentAwareOrderSize(
     stepSize
   );
 
-  const minQtyViolatesRiskLimit = enforceRiskCap && riskPermittedQuantity < minContracts;
+  const minQtyViolatesRiskLimit = riskPermittedQuantity < minContracts;
   const minQtyViolatesMarginLimit = marginPermittedQuantity < minContracts;
   const minQtyViolatesExposureLimit =
     exposurePermittedQuantity !== undefined && exposurePermittedQuantity < minContracts;
   const minQtyViolatesLiquidityLimit =
     liquidityContracts !== undefined && liquidityContracts < minContracts;
 
-  // 5. Reject cleanly if finalQuantity < minContracts
+  // 5. Reject cleanly if finalQuantity < minContracts (NEVER upsize above risk/margin/exposure)
   if (finalQty < minContracts) {
     const code = minQtyViolatesRiskLimit
       ? 'RISK_CAP'
@@ -1620,6 +2133,13 @@ export function computeInstrumentAwareOrderSize(
       : minQtyViolatesLiquidityLimit
       ? 'LIQUIDITY_CAP'
       : 'MIN_QUANTITY_VIOLATION';
+    const rejectReasonCodes: SizingReasonCode[] = [...reasonCodes];
+    if (!rejectReasonCodes.includes('BLOCKED_BY_MINIMUM_QUANTITY')) {
+      rejectReasonCodes.push('BLOCKED_BY_MINIMUM_QUANTITY');
+    }
+    if (minQtyViolatesRiskLimit && !rejectReasonCodes.includes('BLOCKED_BY_RISK_ENGINE')) {
+      rejectReasonCodes.push('BLOCKED_BY_RISK_ENGINE');
+    }
     const minNotionalAtOne = +(minContracts * notionalPerContractUsd).toFixed(2);
     const minRiskAtOne = +(minContracts * riskPerContractUsd).toFixed(2);
     const minMarginAtOne = +(minContracts * marginPerContractUsd).toFixed(2);
@@ -1651,6 +2171,16 @@ export function computeInstrumentAwareOrderSize(
       strategyRiskMultiplier,
       volatilityScale,
       maxAllowedRiskUsd: riskBudgetUsd,
+      reasonCodes: rejectReasonCodes,
+      applicableConstraints,
+      bindingConstraint: minQtyViolatesRiskLimit
+        ? 'BLOCKED_BY_RISK_ENGINE'
+        : minQtyViolatesMarginLimit
+        ? marginReasonCode
+        : minQtyViolatesExposureLimit
+        ? 'CLAMPED_BY_MAX_EXPOSURE'
+        : 'BLOCKED_BY_MINIMUM_QUANTITY',
+      metadataValid: true,
     });
   }
 
@@ -1658,6 +2188,10 @@ export function computeInstrumentAwareOrderSize(
   const coinQty = +(finalQty * contractSize).toFixed(8);
   const notionalUsd = +(coinQty * safeMark).toFixed(2);
   if (minNotionalUsd > 0 && notionalUsd < minNotionalUsd) {
+    const rejectReasonCodes: SizingReasonCode[] = [...reasonCodes];
+    if (!rejectReasonCodes.includes('BLOCKED_BY_MINIMUM_QUANTITY')) {
+      rejectReasonCodes.push('BLOCKED_BY_MINIMUM_QUANTITY');
+    }
     return buildRejected(
       'MIN_NOTIONAL_VIOLATION',
       `Order notional $${notionalUsd.toFixed(2)} for ${finalQty} ${pair} ct (${coinQty} ${spec.baseAsset}) is below exchange minimum notional $${minNotionalUsd.toFixed(2)}.`,
@@ -1676,6 +2210,10 @@ export function computeInstrumentAwareOrderSize(
         strategyRiskMultiplier,
         volatilityScale,
         maxAllowedRiskUsd: riskBudgetUsd,
+        reasonCodes: rejectReasonCodes,
+        applicableConstraints,
+        bindingConstraint: 'BLOCKED_BY_MINIMUM_QUANTITY',
+        metadataValid: true,
       }
     );
   }
@@ -1692,6 +2230,8 @@ export function computeInstrumentAwareOrderSize(
       : tightest.tag === 'RISK' && volatilityScale < 1.0
       ? 'VOLATILITY'
       : tightest.tag;
+  const bindingConstraint =
+    tightest.tag === 'DEFAULT' ? 'STRATEGY_DEFAULT' : tightest.reasonCode || tightest.tag;
 
   const wasSafetyClamped = finalQty < requestedDefaultLots;
   let clampReason: string | null = null;
@@ -1700,7 +2240,7 @@ export function computeInstrumentAwareOrderSize(
       clampReason = `${pair} default ${requestedDefaultLots} cts reduced to ${finalQty} cts (RISK: ${effectiveRiskPct.toFixed(2)}% budget $${riskBudgetUsd.toFixed(2)} / $${riskPerContractUsd.toFixed(4)} per ct at multiplier ${contractSize})`;
     } else if (tightest.tag === 'MARGIN') {
       const reqMargin = +(requestedDefaultLots * marginPerContractUsd).toFixed(2);
-      clampReason = `${pair} default ${requestedDefaultLots} cts reduced to ${finalQty} cts (MARGIN: required $${reqMargin.toFixed(2)} exceeds ${marginCapPct}% cap $${maxMarginBudgetUsd.toFixed(2)} at ${effLev}x)`;
+      clampReason = `${pair} default ${requestedDefaultLots} cts reduced to ${finalQty} cts (MARGIN: required $${reqMargin.toFixed(2)} exceeds ${isRawAvailableMarginBinding ? `available margin $${availMargin.toFixed(2)}` : `${marginCapPct}% cap $${maxMarginBudgetUsd.toFixed(2)}`} at ${effLev}x)`;
     } else if (tightest.tag === 'EXPOSURE') {
       const reqNotional = +(requestedDefaultLots * notionalPerContractUsd).toFixed(2);
       clampReason = `${pair} default ${requestedDefaultLots} cts reduced to ${finalQty} cts (EXPOSURE: required $${reqNotional.toFixed(2)} exceeds remaining exposure $${(remainingExposureBudgetUsd ?? 0).toFixed(2)})`;
@@ -1750,6 +2290,15 @@ export function computeInstrumentAwareOrderSize(
     metadataVersion,
     metadataTimestampMs,
     marketDataTimestampMs,
+    reasonCodes,
+    applicableConstraints,
+    bindingConstraint,
+    inputQuantity: rawDefaultCandidate,
+    inputUnit,
+    originalConvertedQty: rawDefaultCandidate,
+    metadataValid: true,
+    missingMetadataFields: metaValidation.missingFields,
+    riskCapBypassAttempted,
     timestamp: nowMs,
   };
 
@@ -1817,9 +2366,15 @@ export function formatInstrumentSizingAuditEntry(audit: InstrumentSizingAuditRec
     ? 'CLAMPED'
     : 'APPROVED';
   const title = `[SIZING:${status}] ${audit.mode} ${audit.symbol}${audit.exchangeInstrumentId ? ` (#${audit.exchangeInstrumentId})` : ''} ${audit.defaultRequestedLots}→${audit.finalQty} cts`;
-  const message =
+  const reasonCodesTag =
+    Array.isArray(audit.reasonCodes) && audit.reasonCodes.length > 0
+      ? ` · codes=[${audit.reasonCodes.join(',')}]`
+      : '';
+  const bypassTag = audit.riskCapBypassAttempted ? ' · riskCapBypassIgnored=true' : '';
+  const baseMessage =
     audit.reductionReason ||
-    `${audit.strategyId} · mult=${audit.contractMultiplier} ${audit.contractDenomination} · exQty=${audit.convertedExchangeQty} · limits[risk=${audit.riskPermittedQty}, margin=${audit.marginPermittedQty}, exp=${audit.exposurePermittedQty ?? '∞'}, ex=${audit.exchangePermittedQty}] · round=${audit.roundingAdjustment} · meta=${audit.metadataVersion}`;
+    `${audit.strategyId} · unit=${audit.inputUnit || 'CONTRACTS'} orig=${audit.inputQuantity ?? audit.defaultRequestedLots} · mult=${audit.contractMultiplier} ${audit.contractDenomination} · exQty=${audit.convertedExchangeQty} · limits[risk=${audit.riskPermittedQty}, margin=${audit.marginPermittedQty}, exp=${audit.exposurePermittedQty ?? '∞'}, ex=${audit.exchangePermittedQty}] · bind=${audit.bindingConstraint || audit.limitingFactor} · round=${audit.roundingAdjustment} · meta=${audit.metadataVersion}`;
+  const message = `${baseMessage}${reasonCodesTag}${bypassTag}`;
   return {
     type: status === 'APPROVED' ? 'LOT_SIZE_SIZED' : status === 'CLAMPED' ? 'LOT_SIZE_CLAMPED' : 'LOT_SIZE_REJECTED',
     category: 'AUTO_PILOT',
@@ -1827,7 +2382,7 @@ export function formatInstrumentSizingAuditEntry(audit: InstrumentSizingAuditRec
     message,
     symbol: audit.symbol,
     status,
-    blockCode: status === 'APPROVED' ? null : audit.rejectionCode || audit.limitingFactor,
+    blockCode: status === 'APPROVED' ? null : audit.rejectionCode || audit.bindingConstraint || audit.limitingFactor,
     reason: audit.reductionReason,
     mode: audit.mode,
     metadata: audit,
@@ -1838,7 +2393,7 @@ export function formatInstrumentSizingAuditEntry(audit: InstrumentSizingAuditRec
 /**
  * Institutional Auto Risk-Margin sizing calculator shared by serverAutoEngine, server.ts,
  * and CapitalAllocationContext. Delegates directly to the single authoritative
- * `computeInstrumentAwareOrderSize` engine so there is zero duplicated sizing math.
+ * `computeInstrumentAwareOrderSize` engine with mandatory risk-cap enforcement.
  */
 export function computeAutoRiskMarginContracts(params: {
   pair: string;
@@ -1862,10 +2417,12 @@ export function computeAutoRiskMarginContracts(params: {
   mode?: 'PAPER' | 'LIVE';
   overrideSpec?: Partial<PairSpec>;
   requireVerifiedMetadata?: boolean;
+  requireProductId?: boolean;
   marketDataTimestampMs?: number;
   maxMarketDataAgeMs?: number;
   maxMetadataAgeMs?: number;
   nowMs?: number;
+  /** @deprecated Ignored for safety; risk-cap enforcement is always active. */
   enforceRiskCap?: boolean;
 }): AutoRiskMarginContractsResult {
   const hasExplicitDefault =
@@ -1874,18 +2431,14 @@ export function computeAutoRiskMarginContracts(params: {
       params.defaultFixedContracts > 0) ||
     (typeof params.strategyMode === 'string' && params.strategyMode.trim().length > 0);
 
-  // Legacy callers that omit BOTH defaultFixedContracts and strategyMode size unconstrained by a default cap
-  // (using maxContracts if passed, or the instrument's exchange maxContracts) and preserve risk-cap enforcement.
-  // All strategy-default callers (defaultFixedContracts or strategyMode present) respect strategy default lots
-  // first and are clamped only by hard margin, exposure, liquidity, and exchange caps unless enforceRiskCap: true.
   const specMax = getPairSpec(params.pair).maxContracts ?? 50000;
   const effectiveDefault = hasExplicitDefault
     ? params.defaultFixedContracts
     : typeof params.maxContracts === 'number' && Number.isFinite(params.maxContracts) && params.maxContracts > 0
     ? params.maxContracts
-    : specMax;
-  const enforceRiskCap =
-    typeof params.enforceRiskCap === 'boolean' ? params.enforceRiskCap : !hasExplicitDefault;
+    : specMax > 0
+    ? specMax
+    : 50000;
 
   return computeInstrumentAwareOrderSize({
     pair: params.pair,
@@ -1909,11 +2462,12 @@ export function computeAutoRiskMarginContracts(params: {
     maxLiquidityContracts: params.maxLiquidityContracts,
     overrideSpec: params.overrideSpec,
     requireVerifiedMetadata: params.requireVerifiedMetadata,
+    requireProductId: params.requireProductId,
     marketDataTimestampMs: params.marketDataTimestampMs,
     maxMarketDataAgeMs: params.maxMarketDataAgeMs,
     maxMetadataAgeMs: params.maxMetadataAgeMs,
     nowMs: params.nowMs,
-    enforceRiskCap,
+    enforceRiskCap: params.enforceRiskCap === false ? false : true,
   });
 }
 

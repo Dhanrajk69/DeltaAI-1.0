@@ -113,22 +113,11 @@ export function decodeJwtPayload(token: string): any {
   }
 }
 
-const DEFAULT_LOCAL_USER: GoogleUser = {
-  sub: 'admin-dhanrajk69-uid',
-  name: 'Dhanraj K',
-  email: 'dhanrajk69@gmail.com',
-  picture: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&h=100&fit=crop&crop=face',
-  givenName: 'Dhanraj',
-  familyName: 'K',
-  emailVerified: true,
-};
-const DEFAULT_LOCAL_TOKEN = 'admin-local-session-dhanrajk69-token';
-
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<GoogleUser | null>(DEFAULT_LOCAL_USER);
-  const [token, setToken] = useState<string | null>(DEFAULT_LOCAL_TOKEN);
+  const [user, setUser] = useState<GoogleUser | null>(null);
+  const [token, setToken] = useState<string | null>(null);
   const [customClientId, setCustomClientIdState] = useState<string>('');
   const [isGsiLoaded, setIsGsiLoaded] = useState<boolean>(false);
 
@@ -170,20 +159,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     saveSession(googleUser, credential);
   }, [saveSession]);
 
-  // Demo sign-in fallback (ensures preview works seamlessly in Local Session Mode without triggering Error 401: invalid_client)
-  const loginDemo = useCallback((userOverride?: Partial<GoogleUser>) => {
-    const demoUser: GoogleUser = {
-      sub: 'google-sub-demo-777',
-      name: userOverride?.name || 'Dhanraj K',
-      email: userOverride?.email || 'dhanrajk69@gmail.com',
-      picture: userOverride?.picture || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&h=100&fit=crop&crop=face',
-      givenName: 'Dhanraj',
-      familyName: 'K',
-      emailVerified: true,
-      ...userOverride,
-    };
-    const syntheticJwt = `header.${btoa(JSON.stringify(demoUser))}.signature`;
-    saveSession(demoUser, syntheticJwt);
+  // Demo sign-in is disabled for security; requires real verified authentication
+  const loginDemo = useCallback((_userOverride?: Partial<GoogleUser>) => {
+    console.warn('[AuthContext] Unverified demo/local login bypass is disabled. Sign in with a verified identity.');
+    saveSession(null, null);
   }, [saveSession]);
 
   // Logout handler

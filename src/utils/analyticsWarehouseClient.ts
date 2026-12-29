@@ -101,7 +101,6 @@ export function flushQueuedAnalyticsSignals() {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'x-admin-email': 'dhanrajk69@gmail.com',
     },
     body: JSON.stringify({ signals: batch }),
     keepalive: true,
@@ -123,7 +122,6 @@ export function flushQueuedAnalyticsEvents() {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'x-admin-email': 'dhanrajk69@gmail.com',
     },
     body: JSON.stringify({ events: batch }),
     keepalive: true,

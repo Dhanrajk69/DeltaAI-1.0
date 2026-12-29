@@ -255,18 +255,26 @@ async function runTestSuite() {
     delete process.env.DELTA_API_KEY;
     delete process.env.DELTA_API_SECRET;
 
+    // Header alone must NEVER unlock Live trading when server gate is locked
+    const headerOnlyCheck = enforceExecutionBoundary('LIVE', {
+      hasRuntimeCredentials: true,
+      headers: { 'x-delta-live-unlocked': 'true' },
+    });
+    assert(
+      headerOnlyCheck.permitted === false && headerOnlyCheck.statusCode === 403,
+      'Rejects client-supplied x-delta-live-unlocked header when server gate is locked'
+    );
+
     setRuntimeLiveTradingGate({
       unlocked: true,
       apiKey: 'RUNTIME_DELTA_KEY_98765',
       apiSecret: 'RUNTIME_DELTA_SECRET_98765',
       environment: 'PROD',
     });
-    const runtimeUnlockedCheck = enforceExecutionBoundary('LIVE', {
-      headers: { 'x-delta-live-unlocked': 'true' },
-    });
+    const runtimeUnlockedCheck = enforceExecutionBoundary('LIVE');
     assert(
       runtimeUnlockedCheck.permitted === true,
-      'Permits LIVE mode when dynamically unlocked at runtime with valid API credentials'
+      'Permits LIVE mode when dynamically unlocked on server runtime state with valid API credentials'
     );
 
     setRuntimeLiveTradingGate({ unlocked: false, apiKey: '', apiSecret: '' });

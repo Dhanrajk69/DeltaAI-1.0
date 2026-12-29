@@ -748,7 +748,6 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
             closedPositions.forEach((pos) => {
               const reqHeaders: Record<string, string> = {
                 'Content-Type': 'application/json',
-                'x-admin-email': 'dhanrajk69@gmail.com',
               };
               if (effectiveCreds?.apiKey && effectiveCreds?.apiSecret) {
                 reqHeaders['x-delta-api-key'] = effectiveCreds.apiKey;

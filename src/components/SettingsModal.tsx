@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { TradingMode, DeltaApiCredentials, RiskSettings } from '../types';
+import { authFetch } from '../services/firebaseClient';
 import {
   X,
   Key,
@@ -291,7 +292,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       fetch('/api/delta/server-config', {
         headers: {
           ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {}),
-          'x-admin-email': 'dhanrajk69@gmail.com',
         },
       })
         .then(res => res.json())
@@ -451,16 +451,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (sessionToken && sessionToken.split('.').length === 3) {
       return sessionToken;
     }
-    try {
-      const res = await fetch('/api/auth/session');
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.token && String(data.token).split('.').length === 3) {
-          return String(data.token);
-        }
-      }
-    } catch {}
-    return sessionToken || '';
+    return '';
   };
 
   const handleToggleLiveGate = async (targetUnlock: boolean) => {
@@ -475,16 +466,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
     setTogglingLiveGate(true);
     try {
-      const res = await fetch('/api/delta/live-gate', {
+      const res = await authFetch('/api/delta/live-gate', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-delta-live-unlocked': targetUnlock ? 'true' : 'false',
-          'x-admin-email': 'dhanrajk69@gmail.com',
-          Authorization: `Bearer ${sessionToken || 'admin-local-session-dhanrajk69'}`,
+          ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
         },
         body: JSON.stringify({
           unlocked: targetUnlock,
+          confirmed: targetUnlock,
           apiKey: effectiveKey,
           apiSecret: effectiveSecret,
           environment,
@@ -529,7 +519,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           headers: {
             'Content-Type': 'application/json',
             'x-delta-environment': environment,
-            'x-admin-email': 'dhanrajk69@gmail.com',
             ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {}),
           },
         });
@@ -567,7 +556,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-admin-email': 'dhanrajk69@gmail.com',
             ...(activeSessionToken ? { 'Authorization': `Bearer ${activeSessionToken}` } : {}),
           },
           body: JSON.stringify({
@@ -581,7 +569,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           method: 'GET',
           headers: {
             'Content-Type': 'application/json',
-            'x-admin-email': 'dhanrajk69@gmail.com',
             'x-delta-api-key': trimmedKey,
             'x-delta-api-secret': trimmedSecret,
             'x-delta-environment': environment,
@@ -664,7 +651,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'x-admin-email': 'dhanrajk69@gmail.com',
               ...(activeSessionToken ? { 'Authorization': `Bearer ${activeSessionToken}` } : {}),
             },
             body: JSON.stringify({
@@ -678,7 +664,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             method: 'GET',
             headers: {
               'Content-Type': 'application/json',
-              'x-admin-email': 'dhanrajk69@gmail.com',
               'x-delta-api-key': trimmedKey,
               'x-delta-api-secret': trimmedSecret,
               'x-delta-environment': environment,
@@ -768,7 +753,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-admin-email': 'dhanrajk69@gmail.com',
           ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {}),
         },
         body: JSON.stringify(serverConfigPayload),

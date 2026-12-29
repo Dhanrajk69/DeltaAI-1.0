@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import { Request, Response, NextFunction } from 'express';
 
 // ================= CONSTANTS & WHITELISTS =================
@@ -352,10 +354,12 @@ export class InMemoryRateLimiter {
   private limits = new Map<string, RateLimitRecord>();
   private readonly maxRequests: number;
   private readonly windowMs: number;
+  private readonly maxKeys: number;
 
-  constructor(options: { maxRequests: number; windowMs: number }) {
+  constructor(options: { maxRequests: number; windowMs: number; maxKeys?: number }) {
     this.maxRequests = options.maxRequests;
     this.windowMs = options.windowMs;
+    this.maxKeys = options.maxKeys ?? 10000;
 
     // Periodic sweep to prevent memory leakage
     setInterval(() => {
@@ -373,6 +377,12 @@ export class InMemoryRateLimiter {
     let record = this.limits.get(key);
 
     if (!record) {
+      if (this.limits.size >= this.maxKeys) {
+        const oldestKey = this.limits.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.limits.delete(oldestKey);
+        }
+      }
       record = { tokens: this.maxRequests - 1, lastRefill: now };
       this.limits.set(key, record);
       return { allowed: true, remaining: this.maxRequests - 1, retryAfterSeconds: 0 };
@@ -396,11 +406,13 @@ export class InMemoryRateLimiter {
 
   public middleware(actionName = 'action') {
     return (req: Request, res: Response, next: NextFunction) => {
+      // Use Express req.ip (respects trust proxy configuration) rather than raw spoofable X-Forwarded-For
       const ip =
-        (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
-        req.socket.remoteAddress ||
+        req.ip ||
+        req.socket?.remoteAddress ||
         'unknown-ip';
-      const key = `${ip}:${req.path}`;
+      const normalizedPath = normalizeRequestPathname(req.originalUrl || req.path || '/');
+      const key = `${ip}:${normalizedPath}`;
       const result = this.check(key);
 
       res.setHeader('X-RateLimit-Limit', this.maxRequests);
@@ -427,20 +439,34 @@ export interface SessionVerificationResult {
   valid: boolean;
   sessionId?: string;
   createdAt?: number;
+  email?: string;
+  role?: 'admin' | 'viewer';
+  authSource?: 'firebase' | 'local_loopback' | 'session';
   error?: string;
+}
+
+interface SessionMetadata {
+  email: string;
+  role: 'admin' | 'viewer';
+  authSource: 'firebase' | 'local_loopback' | 'session';
+  expiresAt: number;
 }
 
 export class SessionTokenManager {
   private readonly secret: string;
   private readonly sessionTtlMs: number;
-  private activeSessions = new Set<string>();
+  private activeSessions = new Map<string, SessionMetadata>();
 
   constructor(secret: string, sessionTtlMs = 24 * 60 * 60 * 1000) {
     this.secret = secret;
     this.sessionTtlMs = sessionTtlMs;
   }
 
-  public issueToken(): { token: string; sessionId: string; expiresAt: number } {
+  public issueToken(meta?: {
+    email?: string;
+    role?: 'admin' | 'viewer';
+    authSource?: 'firebase' | 'local_loopback' | 'session';
+  }): { token: string; sessionId: string; expiresAt: number } {
     const sessionId = crypto.randomBytes(16).toString('hex');
     const now = Date.now();
     const expiresAt = now + this.sessionTtlMs;
@@ -448,8 +474,32 @@ export class SessionTokenManager {
     const signature = crypto.createHmac('sha256', this.secret).update(payload).digest('hex');
     const token = `${payload}.${signature}`;
 
-    this.activeSessions.add(sessionId);
+    this.activeSessions.set(sessionId, {
+      email: meta?.email || '',
+      role: meta?.role || 'admin',
+      authSource: meta?.authSource || 'session',
+      expiresAt,
+    });
     return { token, sessionId, expiresAt };
+  }
+
+  public revokeSession(sessionId: string): boolean {
+    if (!sessionId) return false;
+    return this.activeSessions.delete(sessionId);
+  }
+
+  public revokeAllSessions(): void {
+    this.activeSessions.clear();
+  }
+
+  public getActiveSessionCount(): number {
+    const now = Date.now();
+    for (const [id, meta] of this.activeSessions.entries()) {
+      if (now > meta.expiresAt) {
+        this.activeSessions.delete(id);
+      }
+    }
+    return this.activeSessions.size;
   }
 
   public verifyToken(token: string | undefined): SessionVerificationResult {
@@ -485,7 +535,20 @@ export class SessionTokenManager {
       return { valid: false, error: 'Invalid or forged session token signature' };
     }
 
-    return { valid: true, sessionId, createdAt: expiresAt - this.sessionTtlMs };
+    // Enforce server-side session revocation check
+    const meta = this.activeSessions.get(sessionId);
+    if (!meta) {
+      return { valid: false, error: 'Session token has been revoked or is not active' };
+    }
+
+    return {
+      valid: true,
+      sessionId,
+      createdAt: expiresAt - this.sessionTtlMs,
+      email: meta.email,
+      role: meta.role,
+      authSource: meta.authSource,
+    };
   }
 
   public authMiddleware() {
@@ -493,12 +556,11 @@ export class SessionTokenManager {
       const authHeader = req.headers['authorization'];
       let token: string | undefined;
 
+      // Never accept bearer/session tokens from URL query parameters
       if (authHeader && authHeader.startsWith('Bearer ')) {
         token = authHeader.substring(7).trim();
       } else if (req.headers['x-session-token']) {
         token = (req.headers['x-session-token'] as string).trim();
-      } else if (req.query.token) {
-        token = (req.query.token as string).trim();
       }
 
       const verification = this.verifyToken(token);
@@ -511,6 +573,11 @@ export class SessionTokenManager {
       }
 
       (req as any).sessionId = verification.sessionId;
+      (req as any).user = {
+        email: verification.email || undefined,
+        role: verification.role || 'admin',
+        authSource: verification.authSource || 'session',
+      };
       next();
     };
   }
@@ -566,7 +633,7 @@ export function setRuntimeLiveTradingGate(config: {
   apiSecret?: string;
   environment?: 'PROD' | 'TESTNET';
 }): RuntimeLiveGateState {
-  if (!config.unlocked) {
+  if (!config.unlocked || String(process.env.DELTA_LIVE_TRADING_ENABLED || '').trim().toLowerCase() === 'false') {
     runtimeLiveGateState = {
       ...runtimeLiveGateState,
       unlocked: false,
@@ -602,10 +669,11 @@ export function evaluateLiveTradingGate(options?: LiveGateEvaluationOptions): {
   allowed: boolean;
   status: LiveTradingGateStatus;
 } {
-  const envGateEnabled = process.env.DELTA_LIVE_TRADING_ENABLED === 'true';
-  const rawHeader = options?.headers?.['x-delta-live-unlocked'];
-  const headerValue = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
-  const headerUnlocked = String(headerValue || '').trim().toLowerCase() === 'true';
+  // Explicit env hard-lock always wins over runtime unlock state.
+  // Client headers (including x-delta-live-unlocked) are NEVER trusted for authorization.
+  const envRaw = String(process.env.DELTA_LIVE_TRADING_ENABLED || '').trim().toLowerCase();
+  const envHardLocked = envRaw === 'false' || envRaw === '0';
+  const envGateEnabled = envRaw === 'true';
 
   const envHasCredentials = isValidCredentialPair(
     process.env.DELTA_API_KEY,
@@ -617,11 +685,10 @@ export function evaluateLiveTradingGate(options?: LiveGateEvaluationOptions): {
 
   const hasCredentials = envHasCredentials || runtimeHasCredentials;
   const runtimeGateActive =
-    runtimeLiveGateState.unlocked ||
-    Boolean(options?.runtimeUnlocked) ||
-    (headerUnlocked && hasCredentials);
+    !envHardLocked &&
+    (runtimeLiveGateState.unlocked || Boolean(options?.runtimeUnlocked));
 
-  const gateEnabled = envGateEnabled || runtimeGateActive;
+  const gateEnabled = !envHardLocked && (envGateEnabled || runtimeGateActive);
   const allowed = gateEnabled && hasCredentials;
 
   return {
@@ -657,8 +724,11 @@ export function enforceExecutionBoundary(
     return { permitted: true };
   }
 
-  // Requested LIVE mode: Check server-side live gate (env or explicit runtime unlock)
-  const gate = evaluateLiveTradingGate(options);
+  // Requested LIVE mode: Check server-side live gate ONLY (never trust client headers)
+  const gate = evaluateLiveTradingGate({
+    runtimeUnlocked: options?.runtimeUnlocked,
+    hasRuntimeCredentials: options?.hasRuntimeCredentials,
+  });
 
   if (!gate.gateEnabled) {
     return {
@@ -666,7 +736,7 @@ export function enforceExecutionBoundary(
       statusCode: 403,
       errorCode: 'LIVE_TRADING_GATE_LOCKED',
       message:
-        'Live trading is disabled on this server instance (DELTA_LIVE_TRADING_ENABLED is false). Live orders are blocked by server safety policy. Use PAPER mode for simulated trading.',
+        'Live trading is disabled on this server instance (DELTA_LIVE_TRADING_ENABLED is false or runtime gate is locked). Live orders are blocked by server safety policy. Use PAPER mode for simulated trading.',
     };
   }
 
@@ -681,4 +751,179 @@ export function enforceExecutionBoundary(
   }
 
   return { permitted: true };
+}
+
+// ================= 7. ROUTE NORMALIZATION, ADMIN ALLOWLIST & PROTECTED STORAGE =================
+
+const DEFAULT_ADMIN_ALLOWLIST = ['dhanrajk69@gmail.com'];
+
+/**
+ * Returns normalized lowercase allowlist of administrator emails authorized after cryptographic verification.
+ */
+export function getAuthorizedAdminEmails(): string[] {
+  const raw = String(process.env.ADMIN_EMAILS || process.env.DELTAAI_ADMIN_EMAILS || '').trim();
+  if (!raw) return [...DEFAULT_ADMIN_ALLOWLIST];
+  const parsed = raw
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter((e) => e.includes('@') && e.length >= 5);
+  return parsed.length > 0 ? Array.from(new Set(parsed)) : [...DEFAULT_ADMIN_ALLOWLIST];
+}
+
+export function isAuthorizedAdminEmail(email: unknown): boolean {
+  if (typeof email !== 'string') return false;
+  const normalized = email.trim().toLowerCase();
+  if (!normalized || !normalized.includes('@')) return false;
+  return getAuthorizedAdminEmails().includes(normalized);
+}
+
+/**
+ * Normalizes an Express request URL to its exact pathname with no query string,
+ * collapsed duplicate slashes, and no trailing slash (except root '/').
+ * Prevents query-string or double-slash auth bypasses.
+ */
+export function normalizeRequestPathname(rawUrl: string): string {
+  const input = String(rawUrl || '/');
+  // Strip query/hash first and collapse leading/repeated slashes before URL parsing
+  // so protocol-relative inputs like "//api//delta/orders" never treat "api" as hostname.
+  const withoutQuery = input.split('?')[0].split('#')[0] || '/';
+  const collapsedInput = withoutQuery.replace(/\/{2,}/g, '/');
+  let pathname = collapsedInput.startsWith('/') ? collapsedInput : `/${collapsedInput}`;
+  try {
+    pathname = new URL(pathname, 'http://localhost').pathname;
+  } catch {
+    // Keep sanitized pathname fallback
+  }
+  pathname = pathname.replace(/\/{2,}/g, '/');
+  if (pathname.length > 1 && pathname.endsWith('/')) {
+    pathname = pathname.slice(0, -1);
+  }
+  return pathname || '/';
+}
+
+/**
+ * Exact-match allowlist of intentionally public API routes.
+ * Everything else under /api/* and /v2/* is default-deny (requires verified authentication).
+ */
+export const PUBLIC_GET_ROUTES = new Set<string>([
+  '/api/delta/ws-status',
+  '/api/delta/markets',
+  '/api/delta/candles',
+  '/api/delta/historical-candles',
+  '/api/delta/cpr-regime',
+  '/api/delta/products',
+  '/api/delta/options-chain',
+  '/api/delta/options/chain',
+  '/api/delta/options/greeks',
+  '/api/delta/options/nearest-same-day',
+  '/api/delta/status',
+  '/api/delta/auth-status',
+  '/api/market/events',
+  '/api/settings/logo',
+  '/api/brand-logo',
+  '/api/pwa/icon-192.png',
+  '/api/pwa/icon-512.png',
+  '/api/pwa/manifest.json',
+  '/api/download/macos-info',
+]);
+
+export const PUBLIC_POST_ROUTES = new Set<string>([
+  '/api/auth/exchange',
+  '/api/auth/local-session',
+]);
+
+export function isPublicApiRoute(method: string, rawUrl: string): boolean {
+  const upperMethod = String(method || 'GET').toUpperCase();
+  const pathname = normalizeRequestPathname(rawUrl);
+  if (upperMethod === 'GET' || upperMethod === 'HEAD') {
+    return PUBLIC_GET_ROUTES.has(pathname);
+  }
+  if (upperMethod === 'POST') {
+    return PUBLIC_POST_ROUTES.has(pathname);
+  }
+  return false;
+}
+
+/**
+ * Safely checks whether a request originates strictly from local loopback
+ * with no reverse-proxy forwarding headers present.
+ */
+export function isDirectLoopbackRequest(req: Request): boolean {
+  const forwardingHeaders = [
+    req.headers['x-forwarded-for'],
+    req.headers['x-real-ip'],
+    req.headers['forwarded'],
+    req.headers['x-forwarded-host'],
+  ];
+  if (forwardingHeaders.some((h) => h !== undefined && String(h).trim().length > 0)) {
+    return false;
+  }
+  const addr = String(req.socket?.remoteAddress || '').trim();
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+/**
+ * Constant-time string comparison for CSPRNG local session tokens.
+ */
+export function timingSafeTokenEqual(a: unknown, b: unknown): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Ensures a directory exists with owner-only POSIX permissions (0700).
+ */
+export function ensureProtectedDir(dirPath: string): void {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dirPath, 0o700);
+  } catch {
+    // Non-POSIX filesystems ignore chmod
+  }
+}
+
+/**
+ * Atomically writes sensitive JSON data with owner-only POSIX permissions (0600).
+ */
+export function writeProtectedJsonAtomic(filePath: string, data: unknown): void {
+  const dir = path.dirname(filePath);
+  ensureProtectedDir(dir);
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+  try {
+    fs.chmodSync(tmpPath, 0o600);
+  } catch {}
+  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch {}
+}
+
+/**
+ * Reads or creates a CSPRNG local session secret stored outside the repository in DATA_DIR (0600).
+ */
+export function loadOrCreateLocalSessionToken(dataDir: string): { token: string; filePath: string } {
+  ensureProtectedDir(dataDir);
+  const filePath = path.join(dataDir, 'local-session.json');
+  try {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (typeof parsed?.token === 'string' && parsed.token.length >= 48) {
+        try {
+          fs.chmodSync(filePath, 0o600);
+        } catch {}
+        return { token: parsed.token, filePath };
+      }
+    }
+  } catch {}
+  const token = crypto.randomBytes(32).toString('hex');
+  writeProtectedJsonAtomic(filePath, {
+    token,
+    createdAt: new Date().toISOString(),
+    note: 'Local loopback session token for DeltaAI desktop/localhost auth bootstrap. Do not share or commit.',
+  });
+  return { token, filePath };
 }

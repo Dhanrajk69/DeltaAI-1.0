@@ -61,7 +61,6 @@ export const sendTelegramAlert = async (
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-admin-email': 'dhanrajk69@gmail.com',
         ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
       },
       body: JSON.stringify({
@@ -129,7 +128,6 @@ export const testTelegramConnection = async (
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-admin-email': 'dhanrajk69@gmail.com',
         ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
       },
       body: JSON.stringify({

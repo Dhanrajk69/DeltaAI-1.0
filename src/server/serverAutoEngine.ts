@@ -273,9 +273,9 @@ export interface CentralizedServerSizingResult {
 /**
  * Single centralized instrument-aware sizing entry point for serverAutoEngine.ts.
  * Applies strategy default lots (50 / 75 / 100 / 100) across ALL supported perpetual pairs
- * (or user's explicit per-pair fixed override when fixed_lots mode is enabled) and clamps
- * strictly by hard margin, exposure, liquidity, and exchange constraints via
- * `computeInstrumentAwareOrderSize` — never overwriting defaults with riskBudget/slDistance.
+ * (or user's explicit per-pair fixed override when fixed_lots mode is enabled) and strictly
+ * enforces the safety hierarchy via `computeInstrumentAwareOrderSize`:
+ *   finalQuantity = floorToStep(min(default, risk, margin, exposure, exchange))
  */
 export function resolveCentralizedServerOrderSize(
   input: CentralizedServerSizingInput
@@ -340,7 +340,7 @@ export function resolveCentralizedServerOrderSize(
     maxMarketDataAgeMs: input.maxMarketDataAgeMs,
     requireVerifiedMetadata: input.requireVerifiedMetadata ?? input.mode === 'LIVE',
     nowMs: input.nowMs,
-    enforceRiskCap: false,
+    enforceRiskCap: true,
   });
 
   return {
@@ -10113,7 +10113,6 @@ export function initServerAutoEngine(
                               mode: tradingMode,
                               callerModule: 'SERVER_AUTO_ENGINE',
                               requestedContracts: orderContracts,
-                              preserveRequestedContracts: true,
                               marketData: mdCheck,
                               conflictGuard: {
                                 symbol: targetSymbol,
@@ -10655,7 +10654,63 @@ export function initServerAutoEngine(
                                     reason: `Dispatching ${executionMethodLabel}`,
                                   });
 
-                                  if (tradingMode === 'PAPER') {
+                                  // Pre-submission final sizing & metadata integrity re-validation
+                                  const preSubmitSized = resolveCentralizedServerOrderSize({
+                                    symbol: targetSymbol,
+                                    strategyMode: activeStrategyContextId,
+                                    mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+                                    lotConfig,
+                                    availableMarginUsd: liveAvailMarginUsd,
+                                    availableEquityUsd: liveTotalEquityUsd,
+                                    markPrice: chosenEntryPrice > 0 ? chosenEntryPrice : estEntryPrice,
+                                    slDistanceUsd: preFillSlDist,
+                                    atr14: safeAtr,
+                                    leverage: enforcedEntryLeverage,
+                                    maxRiskPerTradePct: cappedRiskPct,
+                                    maxMarginUtilPct: 50,
+                                    openPositions: activeRunnerPositions,
+                                    marketDataTimestampMs:
+                                      mdCheck.tickAgeMs >= 0 ? Date.now() - mdCheck.tickAgeMs : undefined,
+                                    requireVerifiedMetadata: tradingMode === 'LIVE',
+                                  });
+                                  const missingLiveProductId = tradingMode === 'LIVE' && !(productId > 0);
+                                  if (!preSubmitSized.approved || preSubmitSized.contracts < 1 || missingLiveProductId) {
+                                    dispatchBlockedBySafety = true;
+                                    const blockCode = missingLiveProductId
+                                      ? 'BLOCKED_BY_INVALID_CONTRACT_SPEC'
+                                      : preSubmitSized.rejectionCode || 'BLOCKED_BY_RISK_ENGINE';
+                                    const blockReason = missingLiveProductId
+                                      ? `Missing verified exchange product_id for LIVE order on ${targetSymbol}.`
+                                      : preSubmitSized.rejectionReason || 'Pre-submission sizing re-validation failed.';
+                                    if (deps.appendAuditLog) {
+                                      deps.appendAuditLog({
+                                        ...preSubmitSized.auditEntry,
+                                        side: signalSide,
+                                      });
+                                    }
+                                    orderSafetyEngine.transitionState(safetyIdemKey, 'CANCELLED', {
+                                      lastError: blockReason,
+                                      note: `Pre-submit re-validation blocked: ${blockCode}`,
+                                    });
+                                    emitDispatchSkip(blockCode, blockReason, 'SKIPPED', unifiedRequiredGateCount);
+                                  } else {
+                                    const revalidatedContracts = Math.min(orderContracts, preSubmitSized.contracts);
+                                    if (revalidatedContracts !== orderContracts) {
+                                      orderContracts = revalidatedContracts;
+                                      effectiveOrderContracts = revalidatedContracts;
+                                      orderPayload.size = revalidatedContracts;
+                                      if (deps.appendAuditLog) {
+                                        deps.appendAuditLog({
+                                          ...preSubmitSized.auditEntry,
+                                          side: signalSide,
+                                        });
+                                      }
+                                    }
+                                  }
+
+                                  if (dispatchBlockedBySafety) {
+                                    // Blocked by pre-submission re-validation; skip dispatch cleanly
+                                  } else if (tradingMode === 'PAPER') {
                                     if (isMakerLimitOrder) {
                                       // Simulate resting limit order in isolated PAPER mode (monitored by maker limit sweep)
                                       orderRes = {

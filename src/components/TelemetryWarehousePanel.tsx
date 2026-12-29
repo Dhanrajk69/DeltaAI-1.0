@@ -131,7 +131,6 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
     try {
       const res = await fetch(`/api/analytics/summary?_t=${Date.now()}`, {
         cache: 'no-store',
-        headers: { 'x-admin-email': 'dhanrajk69@gmail.com' },
       });
       if (res.ok) {
         const json = await res.json();
@@ -160,7 +159,6 @@ export const TelemetryWarehousePanel: React.FC<TelemetryWarehousePanelProps> = (
       const url = `/api/analytics/export?type=${type}&format=${format}&download=true`;
       const res = await fetch(url, {
         cache: 'no-store',
-        headers: { 'x-admin-email': 'dhanrajk69@gmail.com' },
       });
       if (!res.ok) return;
       const blob = await res.blob();

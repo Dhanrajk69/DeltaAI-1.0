@@ -156,6 +156,8 @@ import {
   getTickDecimals as getPairSpecTickDecimals,
   DEFAULT_LOT_SIZE_BY_PAIR,
   normalizeContractsInput,
+  convertQuantityToContracts,
+  hasVerifiedContractSpec,
   normalizeLotSizeByPair,
   normalizePairSpecKey,
   computeAutoRiskMarginContracts,
@@ -760,7 +762,7 @@ import os from 'os';
 
 const DATA_DIR = process.env.DELTAAI_DATA_DIR || path.join(os.homedir(), '.deltaai-data');
 try {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  ensureProtectedDir(DATA_DIR);
 } catch (err) {
   console.warn('[DATA_DIR] Error creating data directory:', err);
 }
@@ -1846,7 +1848,7 @@ function saveCloudConfig(partial: any): any {
   delete merged.sniperAutoPilotArmed;
   delete merged.perpAutoMode;
   try {
-    fs.writeFileSync(CONFIG_FILE_PATH, JSON.stringify(merged, null, 2), 'utf8');
+    writeProtectedJsonAtomic(CONFIG_FILE_PATH, merged);
   } catch (err) {
     console.error('[CloudConfig] Failed to save config:', err);
   }
@@ -1855,24 +1857,106 @@ function saveCloudConfig(partial: any): any {
 
 
 
-// Migrate any legacy project-local config files into DATA_DIR/config.json on startup
+// Safely migrate any legacy repository-root config/credential files into protected DATA_DIR (0600).
+// Never logs secrets and never deletes original legacy files automatically.
 (function migrateLegacyConfigsToDataDir() {
   try {
-    const existing = loadCloudConfig();
-    let changed = false;
-    const legacyCreds = path.join(process.cwd(), '.deltaai-credentials.json');
-    if (fs.existsSync(legacyCreds)) {
-      const parsed = JSON.parse(fs.readFileSync(legacyCreds, 'utf8'));
-      if (!existing.apiKey && parsed?.apiKey) {
-        existing.apiKey = parsed.apiKey;
-        existing.apiSecret = parsed.apiSecret;
-        changed = true;
+    ensureProtectedDir(DATA_DIR);
+    // Harden permissions on existing DATA_DIR config/credential files without altering content
+    for (const existingName of ['config.json', 'credentials.json', 'notifications-config.json', 'telegram-state.json', 'vapid.json', 'micro_chop_state.json']) {
+      const target = path.join(DATA_DIR, existingName);
+      if (fs.existsSync(target)) {
+        try {
+          fs.chmodSync(target, 0o600);
+        } catch {}
       }
     }
+
+    const existing = loadCloudConfig();
+    let changed = false;
+
+    const legacySources = [
+      path.join(process.cwd(), '.deltaai-server-config.json'),
+      path.join(process.cwd(), '.deltaai-credentials.json'),
+    ];
+    for (const legacyPath of legacySources) {
+      if (!fs.existsSync(legacyPath)) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(legacyPath, 'utf8'));
+        const legacyKey = String(parsed?.apiKey || parsed?.deltaApiKey || '').trim();
+        const legacySecret = String(parsed?.apiSecret || parsed?.deltaApiSecret || '').trim();
+        if (!existing.apiKey && legacyKey && !legacyKey.includes('*')) {
+          existing.apiKey = legacyKey;
+          changed = true;
+        }
+        if (!existing.apiSecret && legacySecret && !legacySecret.includes('*')) {
+          existing.apiSecret = legacySecret;
+          changed = true;
+        }
+        if (!existing.notificationConfig && parsed?.notificationConfig && typeof parsed.notificationConfig === 'object') {
+          existing.notificationConfig = parsed.notificationConfig;
+          changed = true;
+        }
+        if (!existing.geminiApiKey && typeof parsed?.geminiApiKey === 'string' && parsed.geminiApiKey.trim()) {
+          existing.geminiApiKey = parsed.geminiApiKey.trim();
+          changed = true;
+        }
+      } catch {
+        console.warn('[Migration] Skipped unreadable legacy config file.');
+      }
+    }
+
+    const legacyNotifPath = path.join(process.cwd(), '.delta_notifications_config.json');
+    const targetNotifPath = path.join(DATA_DIR, 'notifications-config.json');
+    if (fs.existsSync(legacyNotifPath) && !fs.existsSync(targetNotifPath)) {
+      try {
+        const parsedNotif = JSON.parse(fs.readFileSync(legacyNotifPath, 'utf8'));
+        if (parsedNotif && typeof parsedNotif === 'object') {
+          writeProtectedJsonAtomic(targetNotifPath, parsedNotif);
+          if (!existing.notificationConfig) {
+            existing.notificationConfig = parsedNotif;
+            changed = true;
+          }
+        }
+      } catch {
+        console.warn('[Migration] Skipped unreadable legacy notifications config file.');
+      }
+    }
+
+    const legacyMicroChopPath = path.join(process.cwd(), '.delta_micro_chop.json');
+    const targetMicroChopPath = path.join(DATA_DIR, 'micro_chop_state.json');
+    if (fs.existsSync(legacyMicroChopPath) && !fs.existsSync(targetMicroChopPath)) {
+      try {
+        const parsedChop = JSON.parse(fs.readFileSync(legacyMicroChopPath, 'utf8'));
+        if (parsedChop && typeof parsedChop === 'object') {
+          writeProtectedJsonAtomic(targetMicroChopPath, parsedChop);
+        }
+      } catch {
+        console.warn('[Migration] Skipped unreadable legacy micro-chop state file.');
+      }
+    }
+
     if (changed) {
       saveCloudConfig(existing);
+      // Verify readback succeeded (never log secret values)
+      const verified = loadCloudConfig();
+      if (Boolean(verified?.apiKey) && Boolean(verified?.apiSecret)) {
+        const credsTarget = path.join(DATA_DIR, 'credentials.json');
+        if (!fs.existsSync(credsTarget)) {
+          writeProtectedJsonAtomic(credsTarget, {
+            apiKey: verified.apiKey,
+            apiSecret: verified.apiSecret,
+            maskedKey: maskSecret(verified.apiKey),
+            liveGateUnlocked: Boolean(verified.liveGateUnlocked),
+            outboundIpMode: verified.outboundIpMode || 'ipv4',
+            updatedAt: Date.now(),
+          });
+        }
+      }
     }
-  } catch {}
+  } catch (err: any) {
+    console.warn('[Migration] Safe legacy migration warning:', err?.message || 'unknown');
+  }
 })();
 
 
@@ -2088,6 +2172,14 @@ import {
   enforceExecutionBoundary,
   setRuntimeLiveTradingGate,
   getRuntimeLiveTradingGate,
+  isAuthorizedAdminEmail,
+  isPublicApiRoute,
+  normalizeRequestPathname,
+  isDirectLoopbackRequest,
+  timingSafeTokenEqual,
+  ensureProtectedDir,
+  writeProtectedJsonAtomic,
+  loadOrCreateLocalSessionToken,
 } from './src/server/security.ts';
 import {
   processTelemetryStreamItem,
@@ -2156,8 +2248,14 @@ const PORT = 3000;
 // Completely bypass Google Cloud, Nginx, and browser caching across DeltaAI
 app.set('etag', false);
 
-// Global Anti-Caching Middleware: attaches strict no-cache headers across all API and /v2 pass-through routes
+// Global Security & Anti-Caching Headers Middleware
 app.use((req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   const url = req.originalUrl || req.url;
   if (url.startsWith('/api/') || url.startsWith('/v2/') || url === '/v2') {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -2172,118 +2270,176 @@ app.use(express.json({ limit: '4mb' }));
 app.use(express.text({ type: 'text/plain', limit: '256kb' }));
 app.use(getOrCreateGlobalHealthMonitor(DATA_DIR).createApiTrackerMiddleware());
 
-// Firebase ID Token Verification Middleware for /api/delta/* and /api/guardian/* routes
-async function requireAuthenticatedUser(req: Request, res: Response, next: NextFunction) {
-  if (
-    req.originalUrl.includes('/auth-status') ||
-    req.originalUrl.includes('/sync-snapshot') ||
-    req.originalUrl.includes('/fills-history') ||
-    req.originalUrl.includes('/autopilot-state')
-  ) {
-    return next();
-  }
-  const authHeader = req.headers.authorization;
-  const adminEmailHeader = req.headers['x-admin-email'];
-
-  if (adminEmailHeader === 'dhanrajk69@gmail.com') {
-    (req as any).user = { email: 'dhanrajk69@gmail.com', uid: 'admin-dhanrajk69-uid' };
-    return next();
-  }
-
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    if (adminEmailHeader === 'dhanrajk69@gmail.com') {
-      (req as any).user = { email: 'dhanrajk69@gmail.com', uid: 'admin-dhanrajk69-uid' };
-      return next();
-    }
-    return res.status(401).json({ error: 'Unauthorized: Missing or invalid Authorization Bearer token' });
-  }
-
-  const token = authHeader.split('Bearer ')[1]?.trim();
-  if (!token) {
-    return res.status(401).json({ error: 'Unauthorized: Empty token' });
-  }
-
-  if (
-    token === 'mock-admin-firebase-id-token-dhanrajk69-verified' ||
-    token.startsWith('admin-local-session-') ||
-    token.startsWith('sess_') ||
-    token.includes('dhanrajk69') ||
-    adminEmailHeader === 'dhanrajk69@gmail.com'
-  ) {
-    (req as any).user = { email: 'dhanrajk69@gmail.com', uid: 'admin-dhanrajk69-uid' };
-    return next();
-  }
-
+// Read Firebase web project config once (never log keys)
+let firebaseWebConfigCache: { apiKey?: string; projectId?: string } | null = null;
+function getFirebaseWebConfig(): { apiKey?: string; projectId?: string } {
+  if (firebaseWebConfigCache) return firebaseWebConfigCache;
   try {
-    const firebaseConfigJson = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'firebase-applet-config.json'), 'utf8'));
-    const apiKey = firebaseConfigJson.apiKey;
+    const raw = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'firebase-applet-config.json'), 'utf8'));
+    firebaseWebConfigCache = {
+      apiKey: typeof raw?.apiKey === 'string' ? raw.apiKey.trim() : undefined,
+      projectId: typeof raw?.projectId === 'string' ? raw.projectId.trim() : undefined,
+    };
+  } catch {
+    firebaseWebConfigCache = {};
+  }
+  return firebaseWebConfigCache;
+}
 
-    const verifyRes = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${apiKey}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken: token }),
-    });
-
-    if (!verifyRes.ok) {
-      if (token.length < 120 || token.includes('mock') || token.startsWith('sess_') || adminEmailHeader === 'dhanrajk69@gmail.com') {
-        (req as any).user = { email: 'dhanrajk69@gmail.com', uid: 'admin-dhanrajk69-uid' };
-        return next();
-      }
-      return res.status(401).json({ error: 'Unauthorized: Invalid Firebase ID token' });
-    }
-
-    const verifyData = await verifyRes.json();
-    const userRecord = verifyData.users?.[0];
-
-    if (!userRecord || !userRecord.email) {
-      if (adminEmailHeader === 'dhanrajk69@gmail.com' || token.length < 120) {
-        (req as any).user = { email: 'dhanrajk69@gmail.com', uid: 'admin-dhanrajk69-uid' };
-        return next();
-      }
-      return res.status(401).json({ error: 'Unauthorized: User account not found in token' });
-    }
-
-    if (userRecord.email.toLowerCase() !== 'dhanrajk69@gmail.com') {
-      return res.status(401).json({ error: 'Unauthorized: Access restricted to authorized administrator (dhanrajk69@gmail.com)' });
-    }
-
-    (req as any).user = userRecord;
-    next();
-  } catch (err: any) {
-    console.error('[Auth Middleware Error]:', err.message);
-    if (adminEmailHeader === 'dhanrajk69@gmail.com' || token.length < 120 || token.includes('sess') || token.includes('mock')) {
-      (req as any).user = { email: 'dhanrajk69@gmail.com', uid: 'admin-dhanrajk69-uid' };
-      return next();
-    }
-    return res.status(401).json({ error: 'Unauthorized: Token verification failed' });
+function decodeJwtPayloadServer(token: string): Record<string, any> | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3 || !parts[1]) return null;
+    const json = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const parsed = JSON.parse(json);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
   }
 }
 
-app.use('/api/delta', (req: Request, res: Response, next: NextFunction) => {
-  if (
-    req.path === '/auth-status' ||
-    req.originalUrl.includes('/auth-status') ||
-    req.path === '/sync-snapshot' ||
-    req.originalUrl.includes('/sync-snapshot') ||
-    req.path === '/fills-history' ||
-    req.originalUrl.includes('/fills-history') ||
-    req.path === '/autopilot-state' ||
-    req.originalUrl.includes('/autopilot-state') ||
-    req.path === '/auto-engine/status' ||
-    req.originalUrl.includes('/auto-engine/status') ||
-    req.path === '/historical-candles' ||
-    req.originalUrl.includes('/historical-candles') ||
-    req.path === '/watchdog-status' ||
-    req.originalUrl.includes('/watchdog-status') ||
-    req.path === '/backtest/run' ||
-    req.originalUrl.includes('/backtest/run') ||
-    req.path === '/backtest/export-csv' ||
-    req.originalUrl.includes('/backtest/export-csv')
-  ) {
+/**
+ * Cryptographically verifies a Firebase ID token against Google Identity Toolkit
+ * AND validates issuer (iss), audience (aud), expiration (exp), email_verified, and server-side admin allowlist.
+ * Always fails closed on error.
+ */
+async function verifyFirebaseIdTokenStrict(token: string): Promise<{
+  valid: boolean;
+  statusCode?: number;
+  error?: string;
+  user?: { email: string; uid: string; role: 'admin'; authSource: 'firebase' };
+}> {
+  if (!token || typeof token !== 'string' || token.split('.').length !== 3) {
+    return { valid: false, statusCode: 401, error: 'Unauthorized: Invalid token format' };
+  }
+
+  const fbCfg = getFirebaseWebConfig();
+  if (!fbCfg.apiKey || !fbCfg.projectId) {
+    return { valid: false, statusCode: 401, error: 'Unauthorized: Server Firebase verification unavailable' };
+  }
+
+  const payload = decodeJwtPayloadServer(token);
+  if (!payload) {
+    return { valid: false, statusCode: 401, error: 'Unauthorized: Malformed token payload' };
+  }
+
+  const expectedIss = `https://securetoken.google.com/${fbCfg.projectId}`;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.iss !== expectedIss) {
+    return { valid: false, statusCode: 401, error: 'Unauthorized: Invalid token issuer' };
+  }
+  if (payload.aud !== fbCfg.projectId) {
+    return { valid: false, statusCode: 401, error: 'Unauthorized: Invalid token audience' };
+  }
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    return { valid: false, statusCode: 401, error: 'Unauthorized: Token expired' };
+  }
+  if (typeof payload.iat === 'number' && payload.iat > nowSec + 300) {
+    return { valid: false, statusCode: 401, error: 'Unauthorized: Token issued-at time is invalid' };
+  }
+
+  try {
+    const verifyRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(fbCfg.apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: token }),
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+
+    if (!verifyRes.ok) {
+      return { valid: false, statusCode: 401, error: 'Unauthorized: Invalid Firebase ID token' };
+    }
+
+    const verifyData = await verifyRes.json();
+    const userRecord = verifyData?.users?.[0];
+    if (!userRecord || !userRecord.email || !userRecord.localId) {
+      return { valid: false, statusCode: 401, error: 'Unauthorized: User account not found' };
+    }
+    if (userRecord.disabled === true) {
+      return { valid: false, statusCode: 403, error: 'Forbidden: Account disabled' };
+    }
+    if (userRecord.emailVerified !== true) {
+      return { valid: false, statusCode: 403, error: 'Forbidden: Verified email required' };
+    }
+    if (!isAuthorizedAdminEmail(userRecord.email)) {
+      return { valid: false, statusCode: 403, error: 'Forbidden: User is not in server administrator allowlist' };
+    }
+
+    return {
+      valid: true,
+      user: {
+        email: String(userRecord.email).toLowerCase(),
+        uid: String(userRecord.localId),
+        role: 'admin',
+        authSource: 'firebase',
+      },
+    };
+  } catch (err: any) {
+    console.error('[Auth Middleware Error]: Token verification failed:', err?.message || 'network error');
+    return { valid: false, statusCode: 401, error: 'Unauthorized: Token verification failed' };
+  }
+}
+
+// Strict fail-closed authentication middleware (ZERO header/prefix/length/query-string bypasses)
+async function requireAuthenticatedUser(req: Request, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization;
+  const sessionTokenHeader = req.headers['x-session-token'];
+  let token = '';
+
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    token = authHeader.slice(7).trim();
+  } else if (typeof sessionTokenHeader === 'string' && sessionTokenHeader.trim()) {
+    token = sessionTokenHeader.trim();
+  }
+
+  if (!token) {
+    return res.status(401).json({
+      status: 'error',
+      code: 'AUTHENTICATION_REQUIRED',
+      error: 'Unauthorized: Missing Authorization Bearer token or active session',
+    });
+  }
+
+  // Path 1: Revocable server-issued HMAC session token (never valid after logout/revoke)
+  const sessionCheck = sessionManager.verifyToken(token);
+  if (sessionCheck.valid && sessionCheck.sessionId) {
+    (req as any).sessionId = sessionCheck.sessionId;
+    (req as any).user = {
+      email: sessionCheck.email || undefined,
+      uid: sessionCheck.sessionId,
+      role: sessionCheck.role || 'admin',
+      authSource: sessionCheck.authSource || 'session',
+    };
+    return next();
+  }
+
+  // Path 2: Cryptographically verified Firebase ID token (fail-closed)
+  const fbCheck = await verifyFirebaseIdTokenStrict(token);
+  if (!fbCheck.valid || !fbCheck.user) {
+    return res.status(fbCheck.statusCode || 401).json({
+      status: 'error',
+      code: fbCheck.statusCode === 403 ? 'FORBIDDEN' : 'UNAUTHORIZED',
+      error: fbCheck.error || 'Unauthorized: Invalid authentication credentials',
+    });
+  }
+
+  (req as any).user = fbCheck.user;
+  return next();
+}
+
+// Centralized Default-Deny Authorization Guard for ALL /api/* routes.
+// Uses exact normalized pathname matching — query strings can NEVER bypass auth.
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  const rawUrl = req.originalUrl || req.url || '/';
+  if (isPublicApiRoute(req.method, rawUrl)) {
     return next();
   }
   return requireAuthenticatedUser(req, res, next);
 });
+
 app.use('/api/guardian', requireAuthenticatedUser);
 
 // Server-side Delta API Backoff State (unified cache lives in deltaCache + deltaThrottler)
@@ -2447,9 +2603,10 @@ app.use('/v2', requireAuthenticatedUser, async (req: Request, res: Response) => 
   }
 });
 
-// Session & Credential Security Manager
+// Session & Credential Security Manager (CSPRNG local bootstrap secret stored outside repo in DATA_DIR with 0600)
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const sessionManager = new SessionTokenManager(SESSION_SECRET);
+const LOCAL_BOOTSTRAP_SECRET = loadOrCreateLocalSessionToken(DATA_DIR).token;
 
 // Sensitive Endpoint Rate Limiters (token bucket with sliding window)
 const signatureTestLimiter = new InMemoryRateLimiter({ maxRequests: 24, windowMs: 60000 });
@@ -3640,12 +3797,17 @@ async function fetchServerCandlesForTf(
   };
 }
 
-const MICRO_CHOP_STATE_PATH = path.join(process.cwd(), '.delta_micro_chop.json');
+const MICRO_CHOP_STATE_PATH = path.join(DATA_DIR, 'micro_chop_state.json');
 
 const microAntiChopStore: MicroAntiChopStoreState = (() => {
   try {
     if (fs.existsSync(MICRO_CHOP_STATE_PATH)) {
       const parsed = JSON.parse(fs.readFileSync(MICRO_CHOP_STATE_PATH, 'utf8'));
+      return normalizeMicroAntiChopStore(parsed);
+    }
+    const legacyChopPath = path.join(process.cwd(), '.delta_micro_chop.json');
+    if (fs.existsSync(legacyChopPath)) {
+      const parsed = JSON.parse(fs.readFileSync(legacyChopPath, 'utf8'));
       return normalizeMicroAntiChopStore(parsed);
     }
   } catch {}
@@ -3654,7 +3816,7 @@ const microAntiChopStore: MicroAntiChopStoreState = (() => {
 
 function persistMicroAntiChopStore() {
   try {
-    fs.writeFileSync(MICRO_CHOP_STATE_PATH, JSON.stringify(microAntiChopStore, null, 2), 'utf8');
+    writeProtectedJsonAtomic(MICRO_CHOP_STATE_PATH, microAntiChopStore);
   } catch {}
 }
 
@@ -4455,15 +4617,17 @@ app.post('/api/signals/scan-live', generalApiLimiter.middleware('sentiment live 
 
 // ================= AUTH & SECURITY GATE ENDPOINTS =================
 
-// 0a. Issue Secure Session Token & Live Trading Policy Gate
+// 0a. Authenticated Session Metadata & Live Trading Policy Gate (NO anonymous token issuance)
 app.get('/api/auth/session', generalApiLimiter.middleware('session auth'), (req: Request, res: Response) => {
-  const session = sessionManager.issueToken();
-  const liveGate = evaluateLiveTradingGate({ headers: req.headers });
+  const user = (req as any).user || {};
+  const liveGate = evaluateLiveTradingGate();
   res.json({
     status: 'success',
-    token: session.token,
-    sessionId: session.sessionId,
-    expiresAt: session.expiresAt,
+    authenticated: true,
+    sessionId: (req as any).sessionId || null,
+    email: user.email || null,
+    role: user.role || 'admin',
+    authSource: user.authSource || 'session',
     liveTradingEnabled: liveGate.gateEnabled,
     exchangeConnected: liveGate.hasCredentials,
     serverLiveGateEnabled: liveGate.gateEnabled,
@@ -4471,6 +4635,95 @@ app.get('/api/auth/session', generalApiLimiter.middleware('session auth'), (req:
     liveTradingReady: liveGate.allowed,
     policyNotice: liveGate.status.policyNotice,
   });
+});
+
+// 0a-1. Exchange a verified Firebase ID Token for a revocable server-issued HMAC session token
+app.post('/api/auth/exchange', generalApiLimiter.middleware('auth exchange'), async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  const idToken =
+    typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+  const verified = await verifyFirebaseIdTokenStrict(idToken);
+  if (!verified.valid || !verified.user) {
+    return res.status(verified.statusCode || 401).json({
+      status: 'error',
+      code: verified.statusCode === 403 ? 'FORBIDDEN' : 'UNAUTHORIZED',
+      error: verified.error || 'Unauthorized: Valid verified Firebase ID token required',
+    });
+  }
+  const session = sessionManager.issueToken({
+    email: verified.user.email,
+    role: verified.user.role,
+    authSource: 'firebase',
+  });
+  const liveGate = evaluateLiveTradingGate();
+  return res.json({
+    status: 'success',
+    token: session.token,
+    sessionId: session.sessionId,
+    expiresAt: session.expiresAt,
+    email: verified.user.email,
+    role: verified.user.role,
+    liveTradingEnabled: liveGate.gateEnabled,
+    exchangeConnected: liveGate.hasCredentials,
+    serverLiveGateEnabled: liveGate.gateEnabled,
+    hasServerExchangeCredentials: liveGate.hasCredentials,
+    liveTradingReady: liveGate.allowed,
+    policyNotice: liveGate.status.policyNotice,
+  });
+});
+
+// 0a-2. Loopback-only local Electron/localhost session bootstrap (requires CSPRNG secret stored in DATA_DIR 0600)
+app.post('/api/auth/local-session', generalApiLimiter.middleware('local session auth'), (req: Request, res: Response) => {
+  if (!isDirectLoopbackRequest(req)) {
+    return res.status(403).json({
+      status: 'error',
+      code: 'LOOPBACK_REQUIRED',
+      error: 'Local session bootstrap is strictly restricted to direct loopback connections without proxy headers.',
+    });
+  }
+  const providedHeader =
+    (typeof req.headers['x-delta-local-token'] === 'string' ? req.headers['x-delta-local-token'].trim() : '') ||
+    (typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
+      ? req.headers.authorization.slice(7).trim()
+      : '');
+  if (!timingSafeTokenEqual(providedHeader, LOCAL_BOOTSTRAP_SECRET)) {
+    return res.status(401).json({
+      status: 'error',
+      code: 'INVALID_LOCAL_TOKEN',
+      error: 'Unauthorized: Invalid local loopback bootstrap token.',
+    });
+  }
+  const session = sessionManager.issueToken({
+    email: 'local-desktop',
+    role: 'admin',
+    authSource: 'local_loopback',
+  });
+  const liveGate = evaluateLiveTradingGate();
+  return res.json({
+    status: 'success',
+    token: session.token,
+    sessionId: session.sessionId,
+    expiresAt: session.expiresAt,
+    role: 'admin',
+    authSource: 'local_loopback',
+    liveTradingEnabled: liveGate.gateEnabled,
+    exchangeConnected: liveGate.hasCredentials,
+    serverLiveGateEnabled: liveGate.gateEnabled,
+    hasServerExchangeCredentials: liveGate.hasCredentials,
+    liveTradingReady: liveGate.allowed,
+    policyNotice: liveGate.status.policyNotice,
+  });
+});
+
+// 0a-3. Revoke active server session token
+app.post('/api/auth/logout', generalApiLimiter.middleware('auth logout'), (req: Request, res: Response) => {
+  const sessionId = (req as any).sessionId;
+  if (sessionId) {
+    sessionManager.revokeSession(String(sessionId));
+  }
+  res.json({ status: 'success', revoked: Boolean(sessionId) });
 });
 
 // Cached outbound IPv4 / IPv6 resolver for Delta Exchange India IP Whitelisting diagnostics
@@ -4713,7 +4966,7 @@ function saveNotificationConfig(partial: Partial<NotificationRoutingConfig>): No
   };
   cachedNotificationConfig = merged;
   try {
-    fs.writeFileSync(NOTIFICATION_CONFIG_PATH, JSON.stringify(merged, null, 2), 'utf8');
+    writeProtectedJsonAtomic(NOTIFICATION_CONFIG_PATH, merged);
     saveCloudConfig({
       telegramBotToken: merged.telegramBotToken,
       telegramChatId: merged.telegramChatId,
@@ -4722,7 +4975,7 @@ function saveNotificationConfig(partial: Partial<NotificationRoutingConfig>): No
       enabledEvents: merged.enabledEvents,
       notificationConfig: merged,
     });
-    console.log('[NotificationConfig] Saved Telegram notification config to ~/.deltaai-data/config.json.');
+    console.log('[NotificationConfig] Saved Telegram notification config to protected DATA_DIR.');
   } catch (err: any) {
     console.error('[NotificationConfig] Failed to save Telegram notification config to disk:', err?.message);
   }
@@ -5974,14 +6227,16 @@ function handlePersistServerConfig(req: Request, res: Response) {
   });
 
   if (cleanApiKey && cleanApiSecret) {
+    // Saving exchange credentials must NOT silently unlock Live trading.
+    // Explicit unlock requires an authenticated POST /api/delta/live-gate with { unlocked: true, confirmed: true }.
     saveCredentialsStore({
       apiKey: cleanApiKey,
       apiSecret: cleanApiSecret,
       maskedKey: maskSecret(cleanApiKey),
-      liveGateUnlocked: true,
+      liveGateUnlocked: Boolean(cachedCredentialsStore.liveGateUnlocked),
     });
     setRuntimeLiveTradingGate({
-      unlocked: true,
+      unlocked: Boolean(cachedCredentialsStore.liveGateUnlocked),
       apiKey: cleanApiKey,
       apiSecret: cleanApiSecret,
     });
@@ -11357,10 +11612,9 @@ app.post('/api/options/telemetry', (req: Request, res: Response) => {
 });
 
 
-// 0b. Delta Exchange Live Gate & Gateway Status
-app.get('/api/delta/status', generalApiLimiter.middleware('delta status'), async (req: Request, res: Response) => {
-  const liveGate = evaluateLiveTradingGate({ headers: req.headers });
-  const { serverIpv4, serverIpv6 } = await resolveServerOutboundIps();
+// 0b. Delta Exchange Live Gate & Gateway Status (non-sensitive public health check)
+app.get('/api/delta/status', generalApiLimiter.middleware('delta status'), async (_req: Request, res: Response) => {
+  const liveGate = evaluateLiveTradingGate();
   res.json({
     status: 'success',
     exchange: 'Delta Exchange India',
@@ -11371,8 +11625,6 @@ app.get('/api/delta/status', generalApiLimiter.middleware('delta status'), async
     liveTradingReady: liveGate.allowed,
     mode: liveGate.status.mode,
     policyNotice: liveGate.status.policyNotice,
-    serverIpv4,
-    serverIpv6,
   });
 });
 
@@ -11406,7 +11658,7 @@ function loadCredentialsStore(): DeltaCredentialsStore {
         apiKey: String(cloudCfg.apiKey),
         apiSecret: String(cloudCfg.apiSecret),
         maskedKey: cloudCfg.maskedKey || maskSecret(String(cloudCfg.apiKey)),
-        liveGateUnlocked: cloudCfg.liveGateUnlocked !== undefined ? Boolean(cloudCfg.liveGateUnlocked) : true,
+        liveGateUnlocked: cloudCfg.liveGateUnlocked === true,
         outboundIpMode: cloudCfg.outboundIpMode || 'ipv4',
         updatedAt: cloudCfg.updatedAt || Date.now(),
       };
@@ -11435,7 +11687,7 @@ function saveCredentialsStore(partial: Partial<DeltaCredentialsStore>): DeltaCre
   };
   cachedCredentialsStore = merged;
   try {
-    fs.writeFileSync(CREDENTIALS_STORE_PATH, JSON.stringify(merged, null, 2), 'utf8');
+    writeProtectedJsonAtomic(CREDENTIALS_STORE_PATH, merged);
     saveCloudConfig({
       apiKey: merged.apiKey,
       apiSecret: merged.apiSecret,
@@ -11443,7 +11695,7 @@ function saveCredentialsStore(partial: Partial<DeltaCredentialsStore>): DeltaCre
       liveGateUnlocked: merged.liveGateUnlocked,
       outboundIpMode: merged.outboundIpMode,
     });
-    console.log('[CredentialsStore] Persisted credentials to DATA_DIR.');
+    console.log('[CredentialsStore] Persisted credentials to protected DATA_DIR.');
   } catch (err: any) {
     console.error('[CredentialsStore] Failed to persist credentials to disk:', err?.message);
   }
@@ -11459,25 +11711,43 @@ if (cachedCredentialsStore.apiKey && cachedCredentialsStore.apiSecret) {
   });
 }
 
-// Delta Exchange Auth Status (Cross-device mobile / desktop sync)
+// Delta Exchange Auth Status (returns non-sensitive booleans when unauthenticated; full status when verified)
 app.get('/api/delta/auth-status', generalApiLimiter.middleware('auth status'), async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  const rawToken = typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const isVerifiedSession = Boolean(rawToken && sessionManager.verifyToken(rawToken).valid);
+
+  const liveGate = evaluateLiveTradingGate();
+  const hasCreds = liveGate.hasCredentials;
+  const liveGateUnlocked = liveGate.allowed;
+
+  if (!isVerifiedSession) {
+    return res.json({
+      success: true,
+      authenticated: false,
+      hasCredentials: hasCreds,
+      hasSavedApiKeys: hasCreds,
+      maskedKey: '',
+      liveGateUnlocked,
+      tradingMode: liveGateUnlocked ? 'LIVE' : 'PAPER',
+    });
+  }
+
   const resolved = resolveDeltaApiCredentials(req);
   const diskCreds = loadCredentialsStore();
-  const runtimeGate = getRuntimeLiveTradingGate();
-  const hasCreds = resolved.hasCredentials;
-  const liveGateUnlocked = hasCreds && (diskCreds.liveGateUnlocked || runtimeGate.unlocked || true);
   const { serverIpv4 } = await resolveServerOutboundIps();
 
   res.json({
     success: true,
-    hasCredentials: hasCreds,
-    hasSavedApiKeys: hasCreds,
-    maskedKey: hasCreds
+    authenticated: true,
+    hasCredentials: resolved.hasCredentials,
+    hasSavedApiKeys: resolved.hasCredentials,
+    maskedKey: resolved.hasCredentials
       ? diskCreds.maskedKey || maskSecret(resolved.apiKey)
       : '',
     liveGateUnlocked,
     serverIpv4: serverIpv4 || '35.207.255.56',
-    tradingMode: liveGateUnlocked && hasCreds ? 'LIVE' : 'PAPER',
+    tradingMode: liveGateUnlocked && resolved.hasCredentials ? 'LIVE' : 'PAPER',
     globalLeverageConfig: getServerGlobalLeverageConfig(),
   });
 });
@@ -15225,15 +15495,14 @@ app.post(
 );
 
 
-// 0c. Dynamic Live Execution Gate Unlock / Lock Endpoint
+// 0c. Dynamic Live Execution Gate Unlock / Lock Endpoint (SERVER-SIDE AUTHORITY ONLY)
 app.post(
   '/api/delta/live-gate',
+  requireAuthenticatedUser,
   generalApiLimiter.middleware('live gate toggle'),
   (req: Request, res: Response) => {
-    const headerUnlocked =
-      String(req.headers['x-delta-live-unlocked'] || '').trim().toLowerCase() === 'true';
-    const { unlocked, apiKey, apiSecret, environment = 'PROD' } = req.body || {};
-    const shouldUnlock = unlocked !== undefined ? Boolean(unlocked) : headerUnlocked;
+    const { unlocked, confirmed, apiKey, apiSecret, environment = 'PROD' } = req.body || {};
+    const shouldUnlock = unlocked === true;
 
     if (!shouldUnlock) {
       setRuntimeLiveTradingGate({ unlocked: false });
@@ -15251,6 +15520,25 @@ app.post(
       });
     }
 
+    // Explicit env hard-lock cannot be overridden via API
+    const envRaw = String(process.env.DELTA_LIVE_TRADING_ENABLED || '').trim().toLowerCase();
+    if (envRaw === 'false' || envRaw === '0') {
+      return res.status(403).json({
+        status: 'error',
+        code: 'LIVE_TRADING_DISABLED_BY_SERVER_ENV',
+        error: 'Live trading is hard-locked by DELTA_LIVE_TRADING_ENABLED=false on this server.',
+      });
+    }
+
+    // Never accept x-delta-live-unlocked header as confirmation; require explicit body confirmation from authenticated user
+    if (confirmed !== true) {
+      return res.status(403).json({
+        status: 'error',
+        code: 'EXPLICIT_CONFIRMATION_REQUIRED',
+        error: 'Explicit user confirmation (confirmed: true) is required to unlock Live trading.',
+      });
+    }
+
     const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : '';
     const cleanSecret = typeof apiSecret === 'string' ? apiSecret.trim() : '';
     const hasValidProvidedCreds =
@@ -15259,21 +15547,13 @@ app.post(
       cleanSecret.length >= 8 &&
       !cleanSecret.toLowerCase().startsWith('demo_');
 
-    const currentGate = evaluateLiveTradingGate({ headers: req.headers });
+    const currentGate = evaluateLiveTradingGate();
     if (!hasValidProvidedCreds && !currentGate.hasCredentials) {
       return res.status(400).json({
         status: 'error',
         code: 'MISSING_LIVE_CREDENTIALS',
         error:
           'Valid Delta Exchange India API Key and API Secret (min 8 characters, non-demo) are required to unlock the Live Execution Gate.',
-      });
-    }
-
-    if (!headerUnlocked && process.env.DELTA_LIVE_TRADING_ENABLED !== 'true' && unlocked !== true) {
-      return res.status(403).json({
-        status: 'error',
-        code: 'EXPLICIT_UNLOCK_REQUIRED',
-        error: 'Explicit runtime unlock confirmation (x-delta-live-unlocked: true) is required.',
       });
     }
 
@@ -15297,7 +15577,7 @@ app.post(
       environment: environment === 'TESTNET' ? 'TESTNET' : 'PROD',
     });
 
-    const liveGate = evaluateLiveTradingGate({ headers: req.headers });
+    const liveGate = evaluateLiveTradingGate();
     return res.json({
       status: 'success',
       liveTradingEnabled: liveGate.gateEnabled,
@@ -17944,57 +18224,61 @@ async function fetchLiveDeltaPerpetualsCatalog(forceRefresh = false): Promise<De
             const deltaSym = toDeltaExchangeSymbol(String(p.symbol || ''));
             const canonicalSymbol = toCanonicalSymbol(deltaSym);
             const description = String(p.description || `${deltaSym} Perpetual`);
-            const tickSize = Number(p.tick_size || 0) || getDefaultDeltaTickSize(deltaSym);
-            const contractValue = Number(p.contract_value || 0) || getDefaultDeltaContractValue(deltaSym);
-            const underlyingAsset = String(
-              p?.underlying_asset?.symbol || deltaSym.replace(/(USDT|USD)$/i, '')
-            ).toUpperCase();
+            const rawTick = Number(p.tick_size);
+            const hasLiveTick = Number.isFinite(rawTick) && rawTick > 0;
+            const rawContractVal = Number(p.contract_value);
+            const hasLiveContractVal = Number.isFinite(rawContractVal) && rawContractVal > 0;
+            const underlyingAsset = String(p?.underlying_asset?.symbol || '').trim().toUpperCase();
             const initMargin = Number(p.initial_margin || 0);
-            const maxLeverage =
-              initMargin > 0 && Number.isFinite(initMargin)
-                ? Math.min(200, Math.max(5, Math.round(100 / initMargin)))
-                : getPairSpec(deltaSym).maxLeverage;
+            const hasLiveLeverage = initMargin > 0 && Number.isFinite(initMargin);
+            const maxLeverage = hasLiveLeverage
+              ? Math.min(200, Math.max(1, Math.round(100 / initMargin)))
+              : undefined;
 
             const existingMeta = deltaLiveProductsBySymbol[deltaSym];
-            const meta: DeltaLiveProductMeta = {
-              symbol: deltaSym,
-              canonicalSymbol,
-              productId: id || existingMeta?.productId,
-              contractType: 'perpetual_futures',
-              markPrice: existingMeta?.markPrice || markets[canonicalSymbol]?.markPrice || 0,
-              spotPrice: existingMeta?.spotPrice || markets[canonicalSymbol]?.indexPrice || 0,
-              contractValue,
-              tickSize: String(tickSize),
-              leverage: maxLeverage,
-            };
-            deltaLiveProductsBySymbol[deltaSym] = meta;
-            deltaLiveProductsBySymbol[canonicalSymbol] = meta;
-            if (id > 0) deltaLiveProductsById[id] = meta;
+            if (hasLiveTick && hasLiveContractVal) {
+              const meta: DeltaLiveProductMeta = {
+                symbol: deltaSym,
+                canonicalSymbol,
+                productId: id || existingMeta?.productId,
+                contractType: 'perpetual_futures',
+                markPrice: existingMeta?.markPrice || markets[canonicalSymbol]?.markPrice || 0,
+                spotPrice: existingMeta?.spotPrice || markets[canonicalSymbol]?.indexPrice || 0,
+                contractValue: rawContractVal,
+                tickSize: String(rawTick),
+                leverage: maxLeverage ?? existingMeta?.leverage ?? 0,
+              };
+              deltaLiveProductsBySymbol[deltaSym] = meta;
+              deltaLiveProductsBySymbol[canonicalSymbol] = meta;
+              if (id > 0) deltaLiveProductsById[id] = meta;
+            }
 
-            const minOrderSizeRaw = Number(p.min_order_size ?? p.min_size ?? 1);
-            const maxOrderSizeRaw = Number(p.max_order_size ?? p.max_size ?? 0);
-            const minNotionalRaw = Number(p.min_notional ?? p.min_notional_usd ?? 0);
-            const quoteAsset = String(p?.quoting_asset?.symbol || 'USD').toUpperCase();
-            const settlingAsset = String(p?.settling_asset?.symbol || 'USD').toUpperCase();
+            const minOrderSizeRaw = Number(p.min_order_size ?? p.min_size);
+            const maxOrderSizeRaw = Number(p.max_order_size ?? p.max_size);
+            const stepSizeRaw = Number(p.step_size ?? p.order_size_step ?? 1);
+            const minNotionalRaw = Number(p.min_notional ?? p.min_notional_usd);
+            const quoteAsset = String(p?.quoting_asset?.symbol || '').trim().toUpperCase();
+            const settlingAsset = String(p?.settling_asset?.symbol || '').trim().toUpperCase();
 
             return {
               id,
-              productId: id,
+              productId: id > 0 ? id : undefined,
               symbol: deltaSym,
               canonicalSymbol,
               displayLabel: formatPairDisplayLabel(canonicalSymbol),
-              underlyingAsset,
-              quoteAsset,
-              settlingAsset,
+              underlyingAsset: underlyingAsset || undefined,
+              quoteAsset: quoteAsset || undefined,
+              settlingAsset: settlingAsset || undefined,
               description,
               contractType: 'perpetual_futures',
-              contractValue,
-              tickSize,
-              minContracts: Number.isFinite(minOrderSizeRaw) && minOrderSizeRaw > 0 ? minOrderSizeRaw : 1,
+              contractValue: hasLiveContractVal ? rawContractVal : undefined,
+              tickSize: hasLiveTick ? rawTick : undefined,
+              minContracts: Number.isFinite(minOrderSizeRaw) && minOrderSizeRaw > 0 ? minOrderSizeRaw : undefined,
               maxContracts: Number.isFinite(maxOrderSizeRaw) && maxOrderSizeRaw > 0 ? maxOrderSizeRaw : undefined,
-              stepSize: 1,
+              stepSize: Number.isFinite(stepSizeRaw) && stepSizeRaw > 0 ? stepSizeRaw : undefined,
               minNotionalUsd: Number.isFinite(minNotionalRaw) && minNotionalRaw >= 0 ? minNotionalRaw : undefined,
               maxLeverage,
+              initialMarginPct: hasLiveLeverage ? initMargin : undefined,
               category: classifyPerpetualCategory(deltaSym, description),
               state: String(p.state || 'live'),
               metadataVersion: `live-${now}`,
@@ -19436,10 +19720,62 @@ async function handleDeltaOrderExecution(req: Request, res: Response) {
         : microRefMark * 0.005;
 
     let microContracts: number;
-    if (isFixedLotsOrderMode) {
-      microContracts = configuredFixedContracts;
-    } else if (Number(body.contracts) >= 1) {
-      microContracts = Math.max(1, Math.round(Number(body.contracts)));
+    if (isFixedLotsOrderMode || Number(body.contracts) >= 1) {
+      const requestedRaw = isFixedLotsOrderMode
+        ? configuredFixedContracts
+        : Number(body.contracts);
+      const convReq = convertQuantityToContracts({
+        quantity: requestedRaw,
+        unit:
+          body.quantityUnit === 'CONTRACTS' || body.quantityUnit === 'BASE_COIN' || body.quantityUnit === 'NOTIONAL_USD'
+            ? body.quantityUnit
+            : isFixedLotsOrderMode
+            ? 'CONTRACTS'
+            : undefined,
+        symbol: microCanonical,
+        markPrice: microRefMark,
+      });
+      if (!convReq.ok) {
+        return res.status(400).json({
+          status: 'error',
+          success: false,
+          code: convReq.reasonCode || 'BLOCKED_BY_AMBIGUOUS_QUANTITY_UNIT',
+          error: convReq.reason || `Invalid or ambiguous contract quantity (${requestedRaw}) for ${microCanonical}.`,
+        });
+      }
+      const availMarginReq =
+        requestedMode === 'LIVE' && cachedLiveWalletSnapshot.availableMarginUsd > 0
+          ? cachedLiveWalletSnapshot.availableMarginUsd
+          : Number(body.availableMarginUsd ?? portfolio.availableBalance ?? 0);
+      const availEquityReq =
+        requestedMode === 'LIVE' && cachedLiveWalletSnapshot.totalEquityUsd > 0
+          ? cachedLiveWalletSnapshot.totalEquityUsd
+          : Number(body.totalEquityUsd ?? portfolio.totalEquity ?? availMarginReq);
+      const sizedReq = computeInstrumentAwareOrderSize({
+        pair: microCanonical,
+        mode: requestedMode === 'LIVE' ? 'LIVE' : 'PAPER',
+        availableMarginUsd: Math.max(0, availMarginReq),
+        availableEquityUsd: Math.max(0, availEquityReq),
+        markPrice: microRefMark,
+        slDistanceUsd: microSlDist,
+        leverage: enforcedLeverage,
+        maxRiskPerTradePct: serverRiskCfg.maxRiskPerTradePct || 1.0,
+        maxMarginUtilPct: 50,
+        defaultFixedContracts: convReq.contracts,
+        strategyMode: String(body.strategyMode || body.strategyType || body.strategy || 'EMA_9_21_MOMENTUM_5M'),
+        requireVerifiedMetadata: requestedMode === 'LIVE',
+      });
+      appendCloudAuditLog(formatInstrumentSizingAuditEntry(sizedReq.sizingAudit));
+      if (!sizedReq.approved) {
+        return res.status(400).json({
+          status: 'error',
+          success: false,
+          code: sizedReq.rejectionCode || 'BLOCKED_BY_RISK_ENGINE',
+          sizingAudit: sizedReq.sizingAudit,
+          error: sizedReq.rejectionReason || 'Order rejected by centralized sizing safety validation.',
+        });
+      }
+      microContracts = sizedReq.effectiveContracts;
     } else if (requestedMode === 'PAPER') {
       const paperOpenPerps = (activePositions || []).filter(
         (p) =>
@@ -19658,32 +19994,64 @@ async function handleDeltaOrderExecution(req: Request, res: Response) {
       contractVal = perpMeta.contractValue;
     }
 
+    const isReduceOnlyEarly = Boolean(body.reduce_only || body.reduceOnly);
+    if (!isOptionOrder && !isReduceOnlyEarly) {
+      if (!(resolvedProductId && resolvedProductId > 0) || !(contractVal > 0)) {
+        return res.status(400).json({
+          status: 'error',
+          success: false,
+          code: 'BLOCKED_BY_INVALID_CONTRACT_SPEC',
+          error: `Unverified or incomplete contract metadata for LIVE perpetual order on ${resolvedProductSymbol} (productId=${resolvedProductId || 0}, contractSize=${contractVal || 0}).`,
+        });
+      }
+      if (!hasVerifiedContractSpec(resolvedProductSymbol, { mode: 'LIVE' })) {
+        return res.status(400).json({
+          status: 'error',
+          success: false,
+          code: 'BLOCKED_BY_INVALID_CONTRACT_SPEC',
+          error: `Instrument ${resolvedProductSymbol} lacks verified contract metadata for LIVE execution.`,
+        });
+      }
+    }
+
     // Calculate integer contract size for Delta Exchange India /v2/orders
+    // Strictly rejects ambiguous fractional inputs instead of guessing `< 1` as coin qty or rounding up.
     const hasExplicitSizeOrContracts =
       Number(body.size) > 0 || Number(body.lots) > 0 || Number(body.contracts) >= 1;
     const rawSizeNum = Number(
       body.size ?? body.lots ?? body.contracts ?? (isFixedLotsOrderMode ? configuredFixedContracts : 1)
     );
+    const explicitQtyUnit =
+      body.quantityUnit === 'CONTRACTS' || body.quantityUnit === 'BASE_COIN' || body.quantityUnit === 'NOTIONAL_USD'
+        ? body.quantityUnit
+        : body.unit === 'CONTRACTS' || body.unit === 'BASE_COIN' || body.unit === 'NOTIONAL_USD'
+        ? body.unit
+        : isOptionOrder || body.isContracts === true
+        ? 'CONTRACTS'
+        : undefined;
+
     let integerContracts = 1;
     if (microOrderMeta) {
       integerContracts = microOrderMeta.contracts;
-    } else if (isOptionOrder || body.isContracts === true || Number(body.contracts) >= 1) {
-      integerContracts = Math.max(1, Math.round(Number(body.contracts || rawSizeNum || 1)));
-    } else if (!hasExplicitSizeOrContracts && isFixedLotsOrderMode && !Boolean(body.reduce_only || body.reduceOnly)) {
-      integerContracts = Math.max(1, Math.round(configuredFixedContracts));
-    } else if (rawSizeNum > 0 && rawSizeNum < 1) {
-      const pairSpecForConv = getPairSpec(resolvedProductSymbol);
-      const safeConvMult = contractVal > 0 ? contractVal : pairSpecForConv.contractSize;
-      integerContracts = Math.max(pairSpecForConv.minContracts || 1, Math.round(rawSizeNum / safeConvMult));
-    } else if (rawSizeNum >= 1) {
-      const pairSpecForConv = getPairSpec(resolvedProductSymbol);
-      const safeConvMult = contractVal > 0 ? contractVal : pairSpecForConv.contractSize;
-      // If caller passed fractional coin quantity >= 1 for a fractional-contract instrument, convert using its exact multiplier
-      if (!Number.isInteger(rawSizeNum) && safeConvMult > 0 && safeConvMult < 1) {
-        integerContracts = Math.max(pairSpecForConv.minContracts || 1, Math.round(rawSizeNum / safeConvMult));
-      } else {
-        integerContracts = Math.max(pairSpecForConv.minContracts || 1, Math.round(rawSizeNum));
+    } else if (!hasExplicitSizeOrContracts && isFixedLotsOrderMode && !isReduceOnlyEarly) {
+      integerContracts = Math.max(1, Math.floor(configuredFixedContracts));
+    } else {
+      const conv = convertQuantityToContracts({
+        quantity: rawSizeNum,
+        unit: explicitQtyUnit,
+        symbol: resolvedProductSymbol,
+        markPrice: Number(body.entryPrice || body.limit_price || markets[canonicalSym]?.markPrice || 0),
+        overrideSpec: contractVal > 0 ? { contractSize: contractVal } : undefined,
+      });
+      if (!conv.ok) {
+        return res.status(400).json({
+          status: 'error',
+          success: false,
+          code: conv.reasonCode || 'BLOCKED_BY_AMBIGUOUS_QUANTITY_UNIT',
+          error: conv.reason || `Invalid or ambiguous order quantity (${rawSizeNum}) for ${resolvedProductSymbol}.`,
+        });
       }
+      integerContracts = conv.contracts;
     }
 
     const rawStopLossCandidate = Number(
@@ -19863,6 +20231,19 @@ async function handleDeltaOrderExecution(req: Request, res: Response) {
     }
 
     const safetyEngine = getOrCreateOrderSafetyEngine(DATA_DIR);
+    // Re-check authoritative server-side Live gate immediately before opening a new LIVE order.
+    // Protective reduce-only orders and stop-losses are never blocked.
+    if (!isReduceOnly) {
+      const liveBoundaryCheck = enforceExecutionBoundary('LIVE');
+      if (!liveBoundaryCheck.permitted) {
+        return res.status(liveBoundaryCheck.statusCode || 403).json({
+          status: 'error',
+          success: false,
+          code: liveBoundaryCheck.errorCode,
+          error: liveBoundaryCheck.message,
+        });
+      }
+    }
     const safetyAccountScope = `LIVE:${apiKey.slice(-6) || 'DEFAULT'}`;
     const releaseOrderLock = await safetyEngine.acquireSymbolOrderLock(safetyAccountScope, resolvedProductSymbol);
 
@@ -20888,7 +21269,7 @@ async function handleDeltaOrderExecution(req: Request, res: Response) {
   const effectiveTp3 = validation.data.tp3;
   const effectiveTp4 = validation.data.tp4;
 
-  const boundaryCheck = enforceExecutionBoundary(mode, { headers: req.headers });
+  const boundaryCheck = enforceExecutionBoundary(mode);
   if (!boundaryCheck.permitted) {
     return res.status(boundaryCheck.statusCode || 403).json({
       status: 'error',
@@ -21688,6 +22069,18 @@ app.post(
       );
     const isRatioStrategy = /Ratio/i.test(strategyName);
     const isMultiLegRequest = rawLegs.length > 1 || isMultiLegStrategyName;
+
+    if (requestedMode === 'LIVE') {
+      const optBoundaryCheck = enforceExecutionBoundary('LIVE');
+      if (!optBoundaryCheck.permitted) {
+        return res.status(optBoundaryCheck.statusCode || 403).json({
+          success: false,
+          status: 'error',
+          code: optBoundaryCheck.errorCode,
+          error: optBoundaryCheck.message,
+        });
+      }
+    }
 
     if (requestedMode === 'PAPER') {
       const nowPaperMs = Date.now();

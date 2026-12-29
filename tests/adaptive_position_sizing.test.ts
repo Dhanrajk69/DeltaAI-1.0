@@ -374,10 +374,10 @@ test('8. Authoritative sizing formula returns 50/75/100/100 when all limits perm
     }
   }
 
-  // Scenario B: Strategy defaults (50/75/100/100) are NOT overwritten by riskBudget / slDistance.
+  // Scenario B: Mandatory safety hierarchy — tight risk budget ALWAYS clamps below strategy default (50 lots).
   // $1,000 equity @ 10x, BTCUSD @ $50,000 -> 50% margin cap = $500 / $5 = 100 cts.
-  // Even though 1% risk budget ($10) allows ~16 cts, default 50 lots MUST be preserved & riskPermittedQty audited.
-  const preservedDefault = computeInstrumentAwareOrderSize({
+  // 1% risk budget ($10) allows ~16 cts (< 50), so risk cap MUST govern by default.
+  const riskClampedDefault = computeInstrumentAwareOrderSize({
     pair: 'BTCUSD',
     mode: 'PAPER',
     availableMarginUsd: 1000,
@@ -390,11 +390,12 @@ test('8. Authoritative sizing formula returns 50/75/100/100 when all limits perm
     defaultFixedContracts: 50,
     strategyMode: 'EMA_9_21_MOMENTUM_5M',
   });
-  assert.equal(preservedDefault.approved, true);
-  assert.equal(preservedDefault.effectiveContracts, 50);
-  assert.equal(preservedDefault.wasSafetyClamped, false);
-  assert.equal(preservedDefault.limitingFactor, 'FIXED_OVERRIDE');
-  assert.ok(preservedDefault.riskContracts < 50 && preservedDefault.riskContracts >= 1);
+  assert.equal(riskClampedDefault.approved, true);
+  assert.ok(riskClampedDefault.effectiveContracts < 50 && riskClampedDefault.effectiveContracts >= 1);
+  assert.equal(riskClampedDefault.effectiveContracts, riskClampedDefault.riskContracts);
+  assert.equal(riskClampedDefault.limitingFactor, 'RISK');
+  assert.equal(riskClampedDefault.wasSafetyClamped, true);
+  assert.ok(riskClampedDefault.clampReason && riskClampedDefault.clampReason.includes('RISK'));
 
   // Explicit opt-in enforceRiskCap: true still enforces RISK cap when requested.
   const riskReduced = computeInstrumentAwareOrderSize({

@@ -104,7 +104,6 @@ export async function fetchMobileNotificationConfig(sessionToken?: string | null
   try {
     const res = await fetch('/api/notifications/config', {
       headers: {
-        'x-admin-email': 'dhanrajk69@gmail.com',
         ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
       },
     });
@@ -139,7 +138,6 @@ export async function saveMobileNotificationConfig(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-admin-email': 'dhanrajk69@gmail.com',
         ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
       },
       body: JSON.stringify(config),
@@ -170,7 +168,6 @@ export async function dispatchMobileAlert(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-admin-email': 'dhanrajk69@gmail.com',
         ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
       },
       body: JSON.stringify(payload),

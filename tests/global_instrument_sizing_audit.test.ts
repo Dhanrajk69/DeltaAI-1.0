@@ -8,6 +8,11 @@ import {
   floorQuantityToStep,
   resolveStrategyDefaultFixedLots,
   hasVerifiedContractSpec,
+  registerDynamicPairSpecs,
+  convertQuantityToContracts,
+  normalizeContractsInput,
+  getPairSpec,
+  validateContractSpec,
 } from '../src/utils/pairSpecs';
 import {
   DELTA_PERPETUAL_CONTRACT_MAP,
@@ -113,10 +118,11 @@ test('Scenarios 2-4: Risk, margin, and exposure caps reduce quantities consisten
     const px = REFERENCE_PRICES[pair];
     const spec = PAIR_SPECS[pair];
 
-    // Scenario 2a: Default mode — riskPermittedQty is audited but does NOT overwrite/shrink strategy default (100 cts)
+    // Scenario 2a: Mandatory safety hierarchy — risk cap ALWAYS reduces below default (100 cts)
+    // even if a legacy caller passes enforceRiskCap: false (bypass attempt is ignored & audited).
     const notionalPerCt = px * spec.contractSize;
     const eqForRiskReduction = Math.max(20, +(notionalPerCt * 0.6 * 100).toFixed(2));
-    const defaultPreserved = computeInstrumentAwareOrderSize({
+    const bypassAttempt = computeInstrumentAwareOrderSize({
       pair,
       strategyMode: 'SMC_FVG_SWEEP',
       mode: 'PAPER',
@@ -127,13 +133,21 @@ test('Scenarios 2-4: Risk, margin, and exposure caps reduce quantities consisten
       leverage: 10,
       maxRiskPerTradePct: 1.0,
       maxMarginUtilPct: 50,
+      enforceRiskCap: false,
     });
-    assert.equal(defaultPreserved.approved, true, `${pair} default must be preserved over risk budget`);
-    assert.equal(defaultPreserved.effectiveContracts, 100, `${pair} must keep SMC FVG default 100 lots`);
-    assert.equal(defaultPreserved.wasSafetyClamped, false);
-    assert.ok(defaultPreserved.sizingAudit.riskPermittedQty < 100, `${pair} riskPermittedQty must still be audited`);
+    assert.equal(bypassAttempt.sizingAudit.riskCapBypassAttempted, true, `${pair} bypass attempt must be audited`);
+    if (bypassAttempt.approved) {
+      assert.ok(bypassAttempt.effectiveContracts < 100, `${pair} risk cap must NEVER be bypassed by enforceRiskCap=false`);
+      assert.equal(bypassAttempt.limitingFactor, 'RISK');
+      assert.equal(bypassAttempt.wasSafetyClamped, true);
+      assert.ok(bypassAttempt.sizingAudit.reasonCodes?.includes('CLAMPED_BY_RISK_LIMIT'));
+      assert.equal(bypassAttempt.sizingAudit.bindingConstraint, 'CLAMPED_BY_RISK_LIMIT');
+    } else {
+      assert.equal(bypassAttempt.rejectionCode, 'RISK_CAP');
+      assert.ok(bypassAttempt.sizingAudit.reasonCodes?.includes('BLOCKED_BY_RISK_ENGINE'));
+    }
 
-    // Scenario 2b: Explicit opt-in enforceRiskCap: true still reduces below default when requested
+    // Scenario 2b: Explicit enforceRiskCap: true enforces identical RISK cap cleanly
     const riskRes = computeInstrumentAwareOrderSize({
       pair,
       strategyMode: 'SMC_FVG_SWEEP',
@@ -147,8 +161,10 @@ test('Scenarios 2-4: Risk, margin, and exposure caps reduce quantities consisten
       maxMarginUtilPct: 50,
       enforceRiskCap: true,
     });
+    assert.equal(riskRes.approved, bypassAttempt.approved);
+    assert.equal(riskRes.effectiveContracts, bypassAttempt.effectiveContracts);
     if (riskRes.approved) {
-      assert.ok(riskRes.effectiveContracts < 100, `${pair} risk cap should reduce below 100 when enforceRiskCap=true`);
+      assert.ok(riskRes.effectiveContracts < 100, `${pair} risk cap should reduce below 100`);
       assert.equal(riskRes.limitingFactor, 'RISK');
       assert.ok(riskRes.clampReason?.includes('RISK'));
     } else {
@@ -236,8 +252,25 @@ test('Scenarios 6-7: Rejects minimum quantity and minimum notional violations cl
   });
   assert.equal(minQtyFail.approved, false);
   assert.equal(minQtyFail.effectiveContracts, 0);
-  assert.equal(minQtyFail.rejectionCode, 'MARGIN_CAP');
+  assert.equal(minQtyFail.rejectionCode, 'RISK_CAP');
+  assert.ok(minQtyFail.sizingAudit.reasonCodes?.includes('BLOCKED_BY_RISK_ENGINE'));
   assert.equal(formatInstrumentSizingAuditEntry(minQtyFail.sizingAudit).status, 'REJECTED');
+
+  // Margin-only min-quantity rejection (high equity so risk passes, tiny margin fails)
+  const marginMinFail = computeInstrumentAwareOrderSize({
+    pair: 'BTCUSD',
+    strategyMode: 'EMA_9_21_MOMENTUM_5M',
+    mode: 'LIVE',
+    availableMarginUsd: 2,
+    availableEquityUsd: 10000,
+    markPrice: 90000,
+    slDistanceUsd: 500,
+    leverage: 10,
+    maxRiskPerTradePct: 1.0,
+  });
+  assert.equal(marginMinFail.approved, false);
+  assert.equal(marginMinFail.rejectionCode, 'MARGIN_CAP');
+  assert.ok(marginMinFail.sizingAudit.reasonCodes?.includes('BLOCKED_BY_MINIMUM_QUANTITY'));
 
   // Scenario 7: minNotional violation
   const minNotionalFail = computeInstrumentAwareOrderSize({
@@ -351,7 +384,7 @@ test('Scenarios 10-12: Leverage scaling, account balance scaling, and strict Pap
   assert.ok(lowLev.effectiveContracts < highLev.effectiveContracts);
   assert.equal(highLev.effectiveContracts, 66); // ($50 * 20) / $15 = 66 cts
 
-  // Scenario 11: Balance scaling via MARGIN constraint ($500 vs $25,000)
+  // Scenario 11: Balance scaling under mandatory risk & margin hierarchy ($500 vs $25,000)
   const smallBal = computeInstrumentAwareOrderSize({
     pair: 'ETHUSD',
     strategyMode: 'SMC_FVG_SWEEP',
@@ -374,8 +407,8 @@ test('Scenarios 10-12: Leverage scaling, account balance scaling, and strict Pap
     leverage: 10,
     maxRiskPerTradePct: 1.0,
   });
-  assert.equal(smallBal.effectiveContracts, 83); // ($250 margin cap @ 10x) / $30 notional per ct = 83 cts
-  assert.equal(smallBal.limitingFactor, 'MARGIN');
+  assert.equal(smallBal.effectiveContracts, smallBal.riskContracts); // Risk cap ($5 budget) is tighter than margin cap (83 cts)
+  assert.equal(smallBal.limitingFactor, 'RISK');
   assert.ok(smallBal.effectiveContracts < largeBal.effectiveContracts);
   assert.equal(largeBal.effectiveContracts, 100);
 
@@ -408,4 +441,140 @@ test('Scenarios 10-12: Leverage scaling, account balance scaling, and strict Pap
   assert.ok(live.effectiveContracts < paper.effectiveContracts);
   assert.equal(paper.sizingAudit.contractMultiplier, 0.1);
   assert.equal(live.sizingAudit.contractMultiplier, 0.1);
+});
+
+test('Scenario 13 (Part 4): Dynamic instrument registration validates completeness, rejects PAPER_SIMULATION in LIVE, and isolates invalid instruments', () => {
+  const now = Date.now();
+  registerDynamicPairSpecs([
+    {
+      productId: 99001,
+      symbol: 'DYNAOKUSD',
+      underlyingAsset: 'DYNAOK',
+      quoteAsset: 'USD',
+      settlingAsset: 'USD',
+      contractValue: 0.05,
+      tickSize: 0.01,
+      minContracts: 1,
+      maxContracts: 20000,
+      stepSize: 1,
+      minNotionalUsd: 0.5,
+      maxLeverage: 50,
+      metadataUpdatedAt: now,
+    },
+    {
+      // Missing contractValue, tickSize, productId, minContracts, maxContracts, stepSize, maxLeverage
+      symbol: 'DYNBADUSD',
+      metadataUpdatedAt: now,
+    },
+    {
+      productId: 99003,
+      symbol: 'DYNSIMUSD',
+      underlyingAsset: 'DYNSIM',
+      quoteAsset: 'USD',
+      settlingAsset: 'USD',
+      contractValue: 0.1,
+      tickSize: 0.01,
+      minContracts: 1,
+      maxContracts: 5000,
+      stepSize: 1,
+      maxLeverage: 20,
+      metadataSource: 'PAPER_SIMULATION',
+      metadataUpdatedAt: now,
+    },
+  ]);
+
+  const goodSpec = getPairSpec('DYNAOKUSD');
+  assert.equal(goodSpec.metadataSource, 'DELTA_LIVE_CATALOG');
+  assert.equal(goodSpec.metadataComplete, true);
+  assert.equal(goodSpec.contractSize, 0.05);
+  assert.equal(hasVerifiedContractSpec('DYNAOKUSD', { mode: 'LIVE', requireProductId: true }), true);
+
+  const badSpec = getPairSpec('DYNBADUSD');
+  assert.equal(badSpec.metadataSource, 'UNKNOWN_UNVERIFIED');
+  assert.equal(badSpec.metadataComplete, false);
+  assert.equal(badSpec.contractSize, 0); // Must NEVER silently assume 1
+  assert.equal(hasVerifiedContractSpec('DYNBADUSD', { mode: 'LIVE' }), false);
+
+  // Valid dynamic instrument still succeeds in LIVE while bad instrument fails closed
+  const goodRes = computeInstrumentAwareOrderSize({
+    pair: 'DYNAOKUSD',
+    strategyMode: 'EMA_9_21_MOMENTUM_5M',
+    mode: 'LIVE',
+    availableMarginUsd: 10000,
+    availableEquityUsd: 10000,
+    markPrice: 100,
+    slDistanceUsd: 1,
+    leverage: 10,
+    requireVerifiedMetadata: true,
+    requireProductId: true,
+    nowMs: now,
+  });
+  assert.equal(goodRes.approved, true);
+  assert.equal(goodRes.effectiveContracts, 50);
+
+  const badRes = computeInstrumentAwareOrderSize({
+    pair: 'DYNBADUSD',
+    strategyMode: 'EMA_9_21_MOMENTUM_5M',
+    mode: 'LIVE',
+    availableMarginUsd: 10000,
+    availableEquityUsd: 10000,
+    markPrice: 100,
+    slDistanceUsd: 1,
+    leverage: 10,
+    requireVerifiedMetadata: true,
+    nowMs: now,
+  });
+  assert.equal(badRes.approved, false);
+  assert.ok(badRes.sizingAudit.reasonCodes?.includes('BLOCKED_BY_INVALID_CONTRACT_SPEC'));
+
+  // PAPER_SIMULATION metadata allowed in PAPER, strictly blocked in LIVE
+  const simCheckLive = validateContractSpec(getPairSpec('DYNSIMUSD'), { mode: 'LIVE', requireVerifiedMetadata: true, nowMs: now });
+  assert.equal(simCheckLive.valid, false);
+  assert.equal(simCheckLive.reasonCode, 'BLOCKED_BY_INVALID_CONTRACT_SPEC');
+
+  const simCheckPaper = validateContractSpec(getPairSpec('DYNSIMUSD'), { mode: 'PAPER', requireVerifiedMetadata: false, nowMs: now });
+  assert.equal(simCheckPaper.valid, true);
+
+  // Clean up test dynamic specs so SUPPORTED_PERP_PAIRS stays untouched for any subsequent checks
+  for (const sym of ['DYNAOKUSD', 'DYNBADUSD', 'DYNSIMUSD']) {
+    delete PAIR_SPECS[sym];
+    const idx = SUPPORTED_PERP_PAIRS.indexOf(sym);
+    if (idx !== -1) SUPPORTED_PERP_PAIRS.splice(idx, 1);
+  }
+});
+
+test('Scenario 14 (Part 5): Explicit quantity-unit conversion rejects ambiguous fractional inputs and never rounds upward', () => {
+  // Ambiguous fractional input without explicit unit MUST be rejected
+  const ambig = convertQuantityToContracts({ quantity: 0.034, symbol: 'BTCUSD' });
+  assert.equal(ambig.ok, false);
+  assert.equal(ambig.reasonCode, 'BLOCKED_BY_AMBIGUOUS_QUANTITY_UNIT');
+
+  // Explicit BASE_COIN converts with exact contractSize (0.001 BTC/ct) and floors (never rounds 34.9 up to 35)
+  const coinFloor = convertQuantityToContracts({ quantity: 0.0349, unit: 'BASE_COIN', symbol: 'BTCUSD' });
+  assert.equal(coinFloor.ok, true);
+  assert.equal(coinFloor.contracts, 34);
+  assert.equal(coinFloor.originalQuantity, 0.0349);
+  assert.equal(coinFloor.inputUnit, 'BASE_COIN');
+  assert.ok(coinFloor.roundingAdjustment < 0);
+
+  // Explicit BASE_COIN below minimum contract rejects cleanly (never rounds 0.9 up to 1)
+  const belowMin = convertQuantityToContracts({ quantity: 0.0009, unit: 'BASE_COIN', symbol: 'BTCUSD' });
+  assert.equal(belowMin.ok, false);
+  assert.equal(belowMin.reasonCode, 'BLOCKED_BY_MINIMUM_QUANTITY');
+
+  // Explicit NOTIONAL_USD converts via markPrice * contractSize and floors
+  const notional = convertQuantityToContracts({
+    quantity: 4599,
+    unit: 'NOTIONAL_USD',
+    symbol: 'BTCUSD',
+    markPrice: 90000, // $90 per ct -> 4599 / 90 = 51.1 -> 51 cts
+  });
+  assert.equal(notional.ok, true);
+  assert.equal(notional.contracts, 51);
+
+  // normalizeContractsInput no longer converts 0.01 < 1 into 10 cts without explicit unit
+  const safeNorm = normalizeContractsInput(0.01, 'BTCUSD', 7);
+  assert.equal(safeNorm, 7);
+  const explicitCoinNorm = normalizeContractsInput(0.01, 'BTCUSD', 7, 'BASE_COIN');
+  assert.equal(explicitCoinNorm, 10);
 });

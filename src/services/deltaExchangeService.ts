@@ -1431,14 +1431,13 @@ export async function submitDeltaOrder(
 ): Promise<DeltaOrderDispatchResult> {
   const mode = String(payload.mode || 'LIVE').toUpperCase();
   try {
-    const res = await fetch('/api/delta/orders', {
+    const res = await authFetch('/api/delta/orders', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Cache-Control': 'no-cache, no-store, must-revalidate, proxy-revalidate',
         Pragma: 'no-cache',
         Expires: '0',
-        'x-delta-live-unlocked': 'true',
         ...(mode === 'LIVE' ? buildDeltaCredentialHeaders(creds) : {}),
         ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
       },
@@ -1665,7 +1664,6 @@ export async function executeDeltaOptionsStrategy(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-delta-live-unlocked': 'true',
         ...(mode === 'LIVE' ? buildDeltaCredentialHeaders(creds) : {}),
         ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
       },
@@ -1874,7 +1872,6 @@ export async function closeDeltaOptionsBasket(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-delta-live-unlocked': 'true',
         ...(mode === 'LIVE' ? buildDeltaCredentialHeaders(creds) : {}),
         ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
       },
@@ -2004,7 +2001,6 @@ export async function recoverOptionsBasketExit(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-delta-live-unlocked': 'true',
         ...(payload.mode !== 'PAPER' ? buildDeltaCredentialHeaders(creds) : {}),
       },
       body: JSON.stringify(payload),
@@ -2180,7 +2176,6 @@ export async function cancelLegacyDeltaOptionStopLosses(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-delta-live-unlocked': 'true',
         ...(mode === 'LIVE' ? buildDeltaCredentialHeaders(creds) : {}),
         ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
       },

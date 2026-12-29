@@ -176,7 +176,6 @@ export const CloudVmStorageCard: React.FC<CloudVmStorageCardProps> = ({
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
-          'x-admin-email': 'dhanrajk69@gmail.com',
         },
         body: JSON.stringify({ enabled: nextEnabled }),
       });
@@ -212,7 +211,6 @@ export const CloudVmStorageCard: React.FC<CloudVmStorageCardProps> = ({
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
-          'x-admin-email': 'dhanrajk69@gmail.com',
         },
       });
       const data = await res.json().catch(() => null);

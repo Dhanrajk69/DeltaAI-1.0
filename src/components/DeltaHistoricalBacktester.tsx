@@ -305,7 +305,6 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
     try {
       const res = await fetch(`/api/delta/watchdog-status?_t=${Date.now()}`, {
         cache: 'no-store',
-        headers: { 'x-admin-email': 'dhanrajk69@gmail.com' },
       });
       if (res.ok) {
         const json = await res.json();
@@ -346,7 +345,6 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'x-admin-email': 'dhanrajk69@gmail.com',
             },
             body: JSON.stringify({
               symbol,
@@ -378,7 +376,6 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'x-admin-email': 'dhanrajk69@gmail.com',
             },
             body: JSON.stringify({
               symbol,
@@ -450,7 +447,6 @@ export const DeltaHistoricalBacktester: React.FC<DeltaHistoricalBacktesterProps>
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-admin-email': 'dhanrajk69@gmail.com',
         },
         body: JSON.stringify({
           symbol: targetSummary.symbol,

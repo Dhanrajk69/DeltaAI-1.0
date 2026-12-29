@@ -247,7 +247,6 @@ function toRiskSettingsObject(cfg: CapitalAllocationConfig): RiskSettings {
 function getAuthHeadersForConfigSync(): Record<string, string> {
   return {
     'Content-Type': 'application/json',
-    'x-admin-email': 'dhanrajk69@gmail.com',
   };
 }
 

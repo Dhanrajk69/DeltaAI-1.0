@@ -158,7 +158,6 @@ export const PaSniperPerformancePanel: React.FC<PaSniperPerformancePanelProps> =
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-admin-email': 'dhanrajk69@gmail.com',
         },
         body: JSON.stringify({
           symbol,

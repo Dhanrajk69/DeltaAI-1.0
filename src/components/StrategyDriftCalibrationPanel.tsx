@@ -172,7 +172,6 @@ export const StrategyDriftCalibrationPanel: React.FC<StrategyDriftCalibrationPan
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-admin-email': 'dhanrajk69@gmail.com',
         },
         body: JSON.stringify({
           symbol: btSymbol,

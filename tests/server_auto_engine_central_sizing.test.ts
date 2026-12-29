@@ -62,7 +62,7 @@ test('ServerAutoEngine: resolveCentralizedServerOrderSize applies 50/75/100/100 
           markPrice,
           slDistanceUsd: markPrice * 0.01,
           leverage: Math.min(10, spec.maxLeverage),
-          maxRiskPerTradePct: 0.5, // intentionally tight to verify riskBudget never shrinks defaults
+          maxRiskPerTradePct: 1.0, // $1,000 risk budget permits all 50/75/100/100 defaults
           maxMarginUtilPct: 50,
         });
         assert.equal(res.approved, true, `${mode} ${pair} ${s.id}`);
@@ -78,6 +78,26 @@ test('ServerAutoEngine: resolveCentralizedServerOrderSize applies 50/75/100/100 
   }
 });
 
+test('ServerAutoEngine: tight risk budget strictly clamps resolveCentralizedServerOrderSize below strategy default', () => {
+  const res = resolveCentralizedServerOrderSize({
+    symbol: 'BTCUSD',
+    strategyMode: 'SMC_FVG_SWEEP',
+    mode: 'LIVE',
+    availableMarginUsd: 10_000,
+    availableEquityUsd: 1_000,
+    markPrice: 90_000,
+    slDistanceUsd: 900,
+    leverage: 10,
+    maxRiskPerTradePct: 0.5, // $5 risk budget -> strictly < 100 cts
+    maxMarginUtilPct: 50,
+  });
+  assert.equal(res.approved, true);
+  assert.ok(res.contracts < 100 && res.contracts >= 1);
+  assert.equal(res.limitingFactor, 'RISK');
+  assert.equal(res.auditEntry.status, 'CLAMPED');
+  assert.ok(res.sizingResult.sizingAudit.reasonCodes?.includes('CLAMPED_BY_RISK_LIMIT'));
+});
+
 test('ServerAutoEngine: openPositions dynamically deduct margin & exposure across mixed instruments', () => {
   // Equity = $2,000, 50% margin cap = $1,000.
   // Open ETHUSD 100 cts @ $3,000 (mult 0.01 -> 1 ETH -> $3,000 notional -> $300 margin @ 10x)
@@ -85,7 +105,8 @@ test('ServerAutoEngine: openPositions dynamically deduct margin & exposure acros
   // Total margin used = $600 -> Remaining margin under 50% cap = $400.
   // New BTCUSD $50 SWING @ $90,000 (mult 0.001 -> $90 notional -> $9 margin/ct @ 10x).
   // Remaining $400 / $9 = 44 cts (clamped from 100 default strictly by MARGIN!).
-  const res = resolveCentralizedServerOrderSize({
+  // 1) With tight default risk budget on $2,000 equity (0.5% = $10), RISK clamps tighter than MARGIN (44 cts)
+  const riskTight = resolveCentralizedServerOrderSize({
     symbol: 'BTCUSD',
     strategyMode: 'UNIFIED_MTF_PULLBACK',
     mode: 'PAPER',
@@ -100,18 +121,64 @@ test('ServerAutoEngine: openPositions dynamically deduct margin & exposure acros
       { symbol: 'SOLUSD', contracts: 200, entryPrice: 150, leverage: 10 },
     ],
   });
+  assert.equal(riskTight.approved, true);
+  assert.equal(riskTight.currentMarginUsedUsd, 600);
+  assert.equal(riskTight.existingExposureUsd, 6000);
+  assert.equal(riskTight.contracts, riskTight.sizingResult.riskContracts);
+  assert.ok(riskTight.contracts < 44);
+  assert.equal(riskTight.limitingFactor, 'RISK');
+  assert.equal(riskTight.auditEntry.status, 'CLAMPED');
 
-  assert.equal(res.approved, true);
-  assert.equal(res.currentMarginUsedUsd, 600);
-  assert.equal(res.existingExposureUsd, 6000);
-  assert.equal(res.contracts, 44);
-  assert.equal(res.limitingFactor, 'MARGIN');
-  assert.equal(res.auditEntry.status, 'CLAMPED');
+  // 2) When remaining margin cap ($800 - $600 = $200 -> 22 cts) is tighter than anti-whipsaw 1% risk (40 cts), MARGIN binds cleanly
+  const marginTight = resolveCentralizedServerOrderSize({
+    symbol: 'BTCUSD',
+    strategyMode: 'UNIFIED_MTF_PULLBACK',
+    mode: 'PAPER',
+    availableMarginUsd: 1_400,
+    availableEquityUsd: 2_000,
+    markPrice: 90_000,
+    slDistanceUsd: 100,
+    leverage: 10,
+    maxRiskPerTradePct: 1.0,
+    maxMarginUtilPct: 40,
+    openPositions: [
+      { symbol: 'ETHUSD', contracts: 100, entryPrice: 3_000, leverage: 10 },
+      { symbol: 'SOLUSD', contracts: 200, entryPrice: 150, leverage: 10 },
+    ],
+  });
+  assert.equal(marginTight.approved, true);
+  assert.equal(marginTight.currentMarginUsedUsd, 600);
+  assert.equal(marginTight.existingExposureUsd, 6000);
+  assert.equal(marginTight.contracts, 22);
+  assert.equal(marginTight.limitingFactor, 'MARGIN');
+  assert.equal(marginTight.auditEntry.status, 'CLAMPED');
 });
 
 test('ServerAutoEngine: fixed_lots override obeys pair-specific request while still enforcing margin safety & LIVE metadata verification', () => {
-  // fixed_lots requests 120 cts on BTCUSD, margin permits 100 cts @ 10x ($900/$9)
+  // fixed_lots requests 120 cts on BTCUSD; equity $20k permits > 120 risk cts, margin $1,800 @ 50% cap permits 100 cts @ 10x
   const clampedFixed = resolveCentralizedServerOrderSize({
+    symbol: 'BTCUSD',
+    strategyMode: 'EMA_9_21_MOMENTUM_5M',
+    mode: 'PAPER',
+    lotConfig: {
+      capitalAllocationMode: 'fixed_lots',
+      lotSizeByPair: { BTCUSD: 120 },
+    },
+    availableMarginUsd: 1_800,
+    availableEquityUsd: 20_000,
+    markPrice: 90_000,
+    slDistanceUsd: 900,
+    leverage: 10,
+    maxRiskPerTradePct: 1.0,
+    maxMarginUtilPct: 50,
+  });
+  assert.equal(clampedFixed.isFixedLotsOverride, true);
+  assert.equal(clampedFixed.defaultRequestedLots, 120);
+  assert.equal(clampedFixed.contracts, 100);
+  assert.equal(clampedFixed.limitingFactor, 'MARGIN');
+
+  // Same fixed_lots request with tight equity ($1,800) MUST clamp to RISK (< 100 cts)
+  const riskClampedFixed = resolveCentralizedServerOrderSize({
     symbol: 'BTCUSD',
     strategyMode: 'EMA_9_21_MOMENTUM_5M',
     mode: 'PAPER',
@@ -126,10 +193,8 @@ test('ServerAutoEngine: fixed_lots override obeys pair-specific request while st
     leverage: 10,
     maxMarginUtilPct: 50,
   });
-  assert.equal(clampedFixed.isFixedLotsOverride, true);
-  assert.equal(clampedFixed.defaultRequestedLots, 120);
-  assert.equal(clampedFixed.contracts, 100);
-  assert.equal(clampedFixed.limitingFactor, 'MARGIN');
+  assert.equal(riskClampedFixed.limitingFactor, 'RISK');
+  assert.ok(riskClampedFixed.contracts < 100 && riskClampedFixed.contracts >= 1);
 
   // Unknown unverified symbol in LIVE mode fails closed
   const unverifiedLive = resolveCentralizedServerOrderSize({
@@ -147,7 +212,7 @@ test('ServerAutoEngine: fixed_lots override obeys pair-specific request while st
   assert.equal(unverifiedLive.rejectionCode, 'INVALID_CONTRACT_METADATA');
 });
 
-test('Orchestrator: preserveRequestedContracts keeps 50/75/100/100 defaults without shrinking via riskMaxContracts, while keeping kill-switch & margin guards active', () => {
+test('Orchestrator: preserveRequestedContracts can NEVER override a lower Risk Engine quantity, while acting as upper bound when smaller', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deltaai-central-sizing-'));
   try {
     const hub = getOrCreateReliabilityHub(tmpDir);
@@ -246,15 +311,27 @@ test('Orchestrator: preserveRequestedContracts keeps 50/75/100/100 defaults with
       nowMs: now,
     };
 
-    // With preserveRequestedContracts: true, 100 default cts is preserved (NOT shrunk to ~16 cts)
-    const preserved = authorizeCentralTradeExecution({
+    // Even with preserveRequestedContracts: true, 100 requested cts MUST be clamped down to riskValidation.recommendedContracts
+    const clampedByRisk = authorizeCentralTradeExecution({
       ...baseReq,
       requestedContracts: 100,
       preserveRequestedContracts: true,
     });
-    assert.equal(preserved.authorized, true, preserved.reason);
-    assert.equal(preserved.approvedContracts, 100);
-    assert.ok(preserved.riskValidation && preserved.riskValidation.recommendedContracts < 100);
+    assert.equal(clampedByRisk.authorized, true, clampedByRisk.reason);
+    assert.ok(clampedByRisk.riskValidation && clampedByRisk.riskValidation.recommendedContracts < 100);
+    assert.equal(clampedByRisk.approvedContracts, clampedByRisk.riskValidation!.recommendedContracts);
+
+    // Lower requestedContracts (e.g. 5 cts < risk recommended) still acts as upper bound
+    const boundedByDefault = authorizeCentralTradeExecution({
+      ...baseReq,
+      tradeId: 'trade-test-upper',
+      signalId: 'sig-test-upper',
+      requestedContracts: 5,
+      preserveRequestedContracts: true,
+      conflictGuard: { ...baseReq.conflictGuard, signalId: 'sig-test-upper' },
+    });
+    assert.equal(boundedByDefault.authorized, true, boundedByDefault.reason);
+    assert.equal(boundedByDefault.approvedContracts, 5);
 
     // Kill switch still blocks even when preserveRequestedContracts: true
     const killed = authorizeCentralTradeExecution({

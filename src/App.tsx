@@ -3,6 +3,9 @@ import {
   auth,
   googleProvider,
   getAuthToken,
+  authFetch,
+  exchangeFirebaseTokenForSession,
+  revokeServerSession,
 } from './services/firebaseClient';
 import { signInWithPopup, signInWithRedirect, getRedirectResult, signOut, onAuthStateChanged, User } from 'firebase/auth';
 
@@ -3985,47 +3988,65 @@ function AppContent() {
     trailingStopOffsetPct,
   } = useGlobalTrading();
 
-  const [authUser, setAuthUser] = useState<User | null>({
-    uid: 'admin-dhanrajk69-uid',
-    email: 'dhanrajk69@gmail.com',
-    displayName: 'Dhanraj K (Admin)',
-    getIdToken: async () => 'mock-admin-firebase-id-token-dhanrajk69-verified',
-  } as any);
-  const [isAuthLoading, setIsAuthLoading] = useState<boolean>(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
   const [authError, setAuthError] = useState<string>('');
 
   useEffect(() => {
+    let active = true;
+    const handleExpired = () => {
+      if (!active) return;
+      setAuthError('Session expired. Please sign in again to continue.');
+      setAuthUser(null);
+    };
+    window.addEventListener('deltaai:auth-expired', handleExpired);
+
     getRedirectResult(auth)
-      .then((result) => {
+      .then(async (result) => {
         if (result?.user) {
           const email = result.user.email || '';
           if (email.toLowerCase() !== 'dhanrajk69@gmail.com') {
-            signOut(auth);
-            setAuthError('Access restricted to authorized administrator (dhanrajk69@gmail.com).');
+            await revokeServerSession();
+            await signOut(auth);
+            if (active) setAuthError('Access restricted to authorized administrator.');
           }
         }
       })
       .catch(() => {});
 
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (!active) return;
       if (user) {
-        setAuthUser(user);
+        try {
+          const idToken = await user.getIdToken();
+          const exchanged = await exchangeFirebaseTokenForSession(idToken);
+          if (!active) return;
+          if (!exchanged.ok) {
+            setAuthError(exchanged.error || 'Server rejected authentication token.');
+            await signOut(auth).catch(() => {});
+            setAuthUser(null);
+          } else {
+            setAuthError('');
+            setAuthUser(user);
+          }
+        } catch (err: any) {
+          if (active) {
+            setAuthError(err?.message || 'Unable to verify authentication session.');
+            setAuthUser(null);
+          }
+        }
+      } else {
+        await revokeServerSession();
+        setAuthUser(null);
       }
       setIsAuthLoading(false);
     });
-    return () => unsubscribe();
-  }, []);
-
-  const handleAdminBypassLogin = () => {
-    setAuthError('');
-    const adminUser = {
-      uid: 'admin-dhanrajk69-uid',
-      email: 'dhanrajk69@gmail.com',
-      displayName: 'Dhanraj K (Admin)',
-      getIdToken: async () => 'mock-admin-firebase-id-token-dhanrajk69-verified',
+    return () => {
+      active = false;
+      window.removeEventListener('deltaai:auth-expired', handleExpired);
+      unsubscribe();
     };
-    setAuthUser(adminUser as any);
-  };
+  }, []);
 
   const handleGoogleSignIn = async () => {
     setAuthError('');
@@ -4344,9 +4365,8 @@ function AppContent() {
           }
         }
         try {
-          const cfgRes = await fetch('/api/delta/server-config', {
+          const cfgRes = await authFetch('/api/delta/server-config', {
             headers: {
-              'x-admin-email': 'dhanrajk69@gmail.com',
               ...(resolvedToken ? { Authorization: `Bearer ${resolvedToken}` } : {}),
             },
           });
@@ -5439,9 +5459,8 @@ function AppContent() {
       if (isSnapshotInFlight) return;
       isSnapshotInFlight = true;
       try {
-        const res = await fetch(`/api/delta/sync-snapshot?_t=${Date.now()}`, {
+        const res = await authFetch(`/api/delta/sync-snapshot?_t=${Date.now()}`, {
           headers: {
-            'x-admin-email': 'dhanrajk69@gmail.com',
             ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
             ...(apiCredentials.apiKey && !isMaskedPlaceholderCredential(apiCredentials.apiKey)
               ? { 'x-delta-api-key': apiCredentials.apiKey, 'x-delta-api-secret': apiCredentials.apiSecret }
@@ -6639,11 +6658,10 @@ function AppContent() {
       ? '/api/delta/v2/orders'
       : '/api/delta/orders';
 
-    const res = await fetch(orderEndpoint, {
+    const res = await authFetch(orderEndpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-delta-live-unlocked': serverLiveGateEnabled || isLiveApiAuthenticated ? 'true' : 'false',
         ...(orderMode === 'LIVE' ? buildDeltaCredentialHeaders(apiCredentials) : {}),
         ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {}),
       },
@@ -7856,16 +7874,7 @@ function AppContent() {
                 className="w-full btn-delta-lg btn-toggle-active font-mono"
               >
                 <Sparkles className="w-4 h-4 text-[#38BDF8]" />
-                <span>Sign in with Google (dhanrajk69@gmail.com)</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleAdminBypassLogin}
-                className="w-full btn-delta-lg btn-primary font-mono"
-              >
-                <ShieldCheck className="w-4 h-4" />
-                <span>Quick Admin Sign-In (dhanrajk69@gmail.com)</span>
+                <span>Sign in with Google (Authorized Admin)</span>
               </button>
 
               <div className="text-center text-[10px] text-[#94A3B8] font-mono">
@@ -8552,7 +8561,6 @@ function AppContent() {
                 method: 'POST',
                 headers: {
                   'Content-Type': 'application/json',
-                  'x-admin-email': 'dhanrajk69@gmail.com',
                   ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
                   ...(apiCredentials.apiKey && !isMaskedPlaceholderCredential(apiCredentials.apiKey)
                     ? { 'x-delta-api-key': apiCredentials.apiKey, 'x-delta-api-secret': apiCredentials.apiSecret }

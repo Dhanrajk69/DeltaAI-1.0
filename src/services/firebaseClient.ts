@@ -26,7 +26,21 @@ export const googleProvider = new GoogleAuthProvider();
 export { signInWithPopup, signInWithRedirect, fbSignOut, onAuthStateChanged };
 export type { User };
 
+// In-memory server session token ONLY (never stored in localStorage/sessionStorage and never hardcoded)
+let activeServerSessionToken: string | null = null;
+
+export function setActiveSessionToken(token: string | null): void {
+  activeServerSessionToken = token && token.trim().length > 0 ? token.trim() : null;
+}
+
+export function getActiveSessionToken(): string | null {
+  return activeServerSessionToken;
+}
+
 export async function getAuthToken(): Promise<string | null> {
+  if (activeServerSessionToken) {
+    return activeServerSessionToken;
+  }
   const user = auth.currentUser;
   if (!user) return null;
   try {
@@ -37,57 +51,108 @@ export async function getAuthToken(): Promise<string | null> {
 }
 
 /**
- * Automatically attach Firebase ID token to all /api/delta/* and /api/guardian/* fetch requests
- * using Object.defineProperty to bypass getter-only window.fetch constraints.
+ * Exchanges a verified Firebase ID token for a revocable server-issued session token.
+ * Fails closed and clears in-memory session on error.
  */
-if (typeof window !== 'undefined') {
+export async function exchangeFirebaseTokenForSession(idToken: string): Promise<{
+  ok: boolean;
+  token?: string;
+  sessionId?: string;
+  expiresAt?: number;
+  email?: string;
+  error?: string;
+  liveGate?: Record<string, any>;
+}> {
+  if (!idToken || typeof idToken !== 'string') {
+    return { ok: false, error: 'Missing Firebase ID token' };
+  }
   try {
-    const originalFetch = window.fetch.bind(window);
-    Object.defineProperty(window, 'fetch', {
-      value: async function (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
-        const url = typeof input === 'string' ? input : input.toString();
-        if (url.includes('/api/delta/') || url.includes('/api/guardian/') || url.includes('/v2/')) {
-          const token = (await getAuthToken()) || 'admin-local-session-dhanrajk69';
-          init.cache = init.cache || 'no-store';
-          init.headers = {
-            'x-admin-email': 'dhanrajk69@gmail.com',
-            'Cache-Control': 'no-cache, no-store, must-revalidate, proxy-revalidate',
-            'Pragma': 'no-cache',
-            'Expires': '0',
-            ...(init.headers || {}),
-            'Authorization': `Bearer ${token}`,
-          };
-        }
-        return originalFetch(input, init);
+    const res = await fetch('/api/auth/exchange', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
       },
-      writable: true,
-      configurable: true,
     });
-  } catch (err) {
-    console.warn('Failed to patch window.fetch:', err);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.token) {
+      setActiveSessionToken(null);
+      return { ok: false, error: data?.error || `Authentication failed (HTTP ${res.status})` };
+    }
+    setActiveSessionToken(String(data.token));
+    return {
+      ok: true,
+      token: String(data.token),
+      sessionId: data.sessionId,
+      expiresAt: data.expiresAt,
+      email: data.email,
+      liveGate: data,
+    };
+  } catch (err: any) {
+    setActiveSessionToken(null);
+    return { ok: false, error: err?.message || 'Unable to contact authentication server' };
+  }
+}
+
+export async function revokeServerSession(): Promise<void> {
+  const tok = activeServerSessionToken;
+  setActiveSessionToken(null);
+  if (!tok) return;
+  try {
+    await fetch('/api/auth/logout', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        Authorization: `Bearer ${tok}`,
+      },
+    });
+  } catch {
+    // Best-effort server revocation
   }
 }
 
 /**
- * Authenticated fetch wrapper that automatically attaches Firebase ID token or admin session token
- * to /api/delta/*, /api/guardian/*, and /v2/* requests with strict cache: 'no-store' bypass.
+ * Authenticated fetch wrapper that attaches a verified Firebase ID token or
+ * server-issued in-memory session token to protected API requests.
+ * Never injects hardcoded fallback tokens, admin email headers, or Live unlock headers.
  */
 export async function authFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
-  const url = typeof input === 'string' ? input : input.toString();
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
   const headers = new Headers(init.headers || {});
 
-  if (url.includes('/api/delta/') || url.includes('/api/guardian/') || url.includes('/v2/')) {
-    const token = (await getAuthToken()) || 'admin-local-session-dhanrajk69';
-    headers.set('x-admin-email', 'dhanrajk69@gmail.com');
-    headers.set('Authorization', `Bearer ${token}`);
+  const isApiRequest =
+    url.startsWith('/api/') ||
+    url.includes('/api/') ||
+    url.startsWith('/v2/') ||
+    url.includes('/v2/');
+
+  if (isApiRequest) {
+    // Strip any accidental caller-supplied spoofed identity/unlock headers
+    headers.delete('x-admin-email');
+    headers.delete('x-delta-live-unlocked');
+
+    if (!headers.has('Authorization')) {
+      const token = await getAuthToken();
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+    }
     headers.set('Cache-Control', 'no-cache, no-store, must-revalidate, proxy-revalidate');
     headers.set('Pragma', 'no-cache');
     headers.set('Expires', '0');
   }
 
-  return fetch(input, {
+  const response = await fetch(input, {
     cache: 'no-store',
     ...init,
     headers,
   });
+
+  if (response.status === 401 && isApiRequest && typeof window !== 'undefined') {
+    setActiveSessionToken(null);
+    window.dispatchEvent(new CustomEvent('deltaai:auth-expired', { detail: { url, status: 401 } }));
+  }
+
+  return response;
 }
