@@ -38,12 +38,27 @@ import {
 import {
   evaluateUnifiedEmaSlopeReadout,
   evaluateUnifiedGates,
+  hasOpenPerpetualForSymbol,
   resolveUnifiedMicroGate01Direction,
 } from './utils/unifiedConfluence';
 import {
   normalizeStrategyContextId,
   resolveEffectiveDailyRiskCap,
 } from './utils/strategyContext';
+import {
+  MODE_STORAGE_KEYS,
+  readModeJson,
+  writeModeJson,
+  resetPaperLocalStoragePartition,
+  resetPaperDailyGuardLocalStorage,
+  markGlobalPositionSuppressed,
+  clearGlobalPositionSuppressed,
+  isGlobalPositionSuppressed,
+  dispatchPositionClosedEvent,
+  dedupeClosedTrades,
+  getCurrent5mBarCloseTs,
+  recordManualCloseBarCooldown,
+} from './utils/modeStorage';
 import { OrderForm } from './components/OrderForm';
 import { TradingDashboard } from './components/TradingDashboard';
 import { ProDeskTerminal } from './components/ProDeskTerminal';
@@ -52,9 +67,7 @@ import { StrategyEngine } from './components/StrategyEngine';
 import { OptionsStrategyEngine } from './components/OptionsStrategyEngine';
 import { AiCommandCentre } from './components/AiCommandCentre';
 import { RiskManager } from './components/RiskManager';
-import { PositionsTable } from './components/PositionsTable';
 import { PerformanceAnalytics } from './components/PerformanceAnalytics';
-import { ReliabilityMonitoringHub } from './components/ReliabilityMonitoringHub';
 import { SettingsModal } from './components/SettingsModal';
 import { NotificationCenter } from './components/NotificationCenter';
 import { WebSocketRadarModal } from './components/WebSocketRadarModal';
@@ -71,6 +84,7 @@ import {
   announceStopLossHit,
   announcePartialProfitBooked,
   announceLadderStageUpdate,
+  buildVoiceAlertDedupeKey,
   speakVoiceAlert,
   formatVoiceSymbol,
   formatVoicePrice,
@@ -96,7 +110,7 @@ import {
 import { PortalPopover } from './components/PortalPopover';
 import { DeltaAiCopilotDrawer } from './components/DeltaAiCopilotDrawer';
 import { DELTA_NAV_ITEMS, DeltaNavId, resolveActiveNavId } from './config/navigation';
-import { ShieldAlert, ShieldCheck, AlertTriangle, X, Flame, Crosshair, Key, Check, Copy, Volume2, VolumeX, Bot, Zap, Sparkles, History, ChevronDown, Clock, TrendingUp, TrendingDown, MoveRight, Brain, LineChart, Bell, BellRing, RefreshCw, Info, Unlock, LayoutDashboard, Sliders, Cpu, Menu, BarChart3 } from 'lucide-react';
+import { ShieldAlert, ShieldCheck, AlertTriangle, X, Flame, Crosshair, Key, Check, Copy, Volume2, VolumeX, Bot, Zap, Sparkles, History, ChevronDown, Clock, TrendingUp, TrendingDown, MoveRight, Brain, LineChart, Bell, BellRing, RefreshCw, Info, Unlock, LayoutDashboard, Sliders, Menu, BarChart3 } from 'lucide-react';
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
 import { copyToClipboard } from './utils/clipboardUtils';
 import { dispatchMobileAlert } from './services/notificationService';
@@ -477,7 +491,7 @@ const ConvictionTelemetryStrip: React.FC<{
 
         <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
           <span className="text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
-            CAMARILLA
+            TREND &amp; S/R
           </span>
           <span className="text-[#38BDF8]">{camDisplay}</span>
         </div>
@@ -684,7 +698,6 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
     voiceEnabled,
     setVoiceEnabled,
     selectedVoice,
-    speakMessage,
   } = useVoiceAlerts();
 
   const activeBarStrategyId = normalizeStrategyContextId(
@@ -777,9 +790,9 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
   }, [sniperEngine?.candles5m, signalSide]);
 
   const crtAnalysis = useMemo(() => {
-    const raw1H = sniperEngine?.candles1H || [];
+    const raw1H = sniperEngine?.candles1h || [];
     return detectCandleRangeTheorySweeps(raw1H);
-  }, [sniperEngine?.candles1H]);
+  }, [sniperEngine?.candles1h]);
 
   const hasCrtConfluence = useMemo(() => {
     if (!crtAnalysis.activeEvent || !activeMatchingFvg) return false;
@@ -874,10 +887,11 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
       strategyMode: activeBarStrategyId,
       candles5m: sniperEngine?.candles5m,
       candles15m: sniperEngine?.candles15m,
-      candles1h: sniperEngine?.candles1H,
+      candles1h: sniperEngine?.candles1h,
+      candles4h: sniperEngine?.candles4h,
       cpr5mWidthPct: live5mCprWidth > 0 ? live5mCprWidth : null,
-      adx14: unifiedAdxBar > 0 ? unifiedAdxBar : null,
-      atr5m: Number(curSig?.camarilla?.atr5m || 0) || null,
+      adx14: activeBarStrategyId === 'PA_SNIPER_25' ? null : (unifiedAdxBar > 0 ? unifiedAdxBar : null),
+      atr5m: activeBarStrategyId === 'PA_SNIPER_25' ? null : (Number(curSig?.camarilla?.atr5m || 0) || null),
       markPrice: liveMarkPrice,
       side: signalSide,
       entryPrice: liveSetupState.entryPrice,
@@ -893,7 +907,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
       configuredMaxRiskPct: maxRiskPerTradePct,
       isAuthReady: tradingMode === 'PAPER' || !isLiveUnverified,
       isFeedHealthy: true,
-      camarilla: curSig?.camarilla
+      camarilla: activeBarStrategyId !== 'PA_SNIPER_25' && curSig?.camarilla
         ? {
             l3: Number(curSig.camarilla.l3 || 0),
             l4: Number(curSig.camarilla.l4 || 0),
@@ -906,7 +920,8 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
             cprWidthPct: Number(curSig.camarilla.cprWidthPct || 0),
           }
         : null,
-      camSnapbackEval: curSig?.camarillaSnapback,
+      camSnapbackEval: activeBarStrategyId === 'PA_SNIPER_25' ? null : curSig?.camarillaSnapback,
+      precomputedPaEval: curSig?.paSniper ?? null,
       htfBelow1hEma50: isBelow1hEma50,
       hasBearish1hCrt,
       crt1hBias: (srvGate?.crt1hBias || rc?.crt1hBias || null) as any,
@@ -932,7 +947,8 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
     activeSymbol,
     sniperEngine?.candles5m,
     sniperEngine?.candles15m,
-    sniperEngine?.candles1H,
+    sniperEngine?.candles1h,
+    sniperEngine?.candles4h,
     sniperEngine?.currentSignal,
     sniperEngine?.regimeRouter?.adx,
     sniperEngine?.pairCooldowns,
@@ -1239,7 +1255,13 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
   const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastAlertedGradeAKeyRef = useRef<string | null>(null);
 
-  const { playGradeASignalAlert, previewGradeASignalAlert } = useSoundEffects();
+  const prevSignalReadyKeyRef = useRef<string | null>(null);
+
+  const {
+    effectiveMuted: barAudioMuted,
+    playGradeASignalAlert,
+    previewGradeASignalAlert,
+  } = useSoundEffects();
   const { prefs: gradeAAlertPrefs } = useGradeAAlertPrefs();
 
   const triggerGradeASignalAlert = useCallback(
@@ -1252,6 +1274,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
       entryPrice?: number;
       sourceLabel?: string;
       timeframe?: string;
+      barCloseTime?: number | string;
       gatesPassedCount?: number;
       totalGates?: number;
     }) => {
@@ -1261,7 +1284,10 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
           ? gradeCode === 'A+'
           : gradeCode === 'A+' || gradeCode === 'A';
       if (!meetsThreshold) return;
-      if (!gradeAAlertPrefs.soundEnabled && !gradeAAlertPrefs.toastEnabled) return;
+      const shouldSpeakVoice = voiceEnabled && !barAudioMuted;
+      if (!gradeAAlertPrefs.soundEnabled && !gradeAAlertPrefs.toastEnabled && !shouldSpeakVoice) {
+        return;
+      }
 
       // Suppress automatically when 2R Daily Circuit Breaker is tripped or Auto-Pilot is locked
       const isCircuitBreakerTripped = Boolean(
@@ -1275,24 +1301,40 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
       );
       if (isCircuitBreakerTripped || isAutoPilotLocked) return;
 
-      // Require confirmed 7/7 gates passed (closed-candle readiness) before firing Grade A setup alert
+      // Evaluate confirmed gate readiness across unified strategy gates, active signal checks, or explicit dispatch flags
       const riskChecks = sniperEngine?.currentSignal?.riskChecks;
+      const currentSignalAllPassed = Boolean(
+        riskChecks?.allPassed ||
+          sniperEngine?.currentSignal?.allGatesPassed ||
+          allGatesPassedBar
+      );
+      const defaultTotalGates = unifiedGatesBar.totalCount || 7;
       const gatesPassed =
         typeof params.gatesPassedCount === 'number'
           ? params.gatesPassedCount
-          : riskChecks?.allPassed
-          ? 7
-          : 0;
-      const totalGates = params.totalGates ?? 7;
+          : currentSignalAllPassed
+          ? defaultTotalGates
+          : unifiedGatesBar.passedCount;
+      const totalGates = params.totalGates ?? defaultTotalGates;
       if (gatesPassed < totalGates) return;
 
       const tf = params.timeframe || '5m';
-      const title = `Grade ${gradeCode} Setup Ready (7/7 Gates) · ${params.symbol} ${params.direction}`;
+      const resolvedBarTs =
+        typeof params.barCloseTime === 'number' && params.barCloseTime > 0
+          ? params.barCloseTime
+          : sniperEngine?.currentSignal?.timestamp ||
+            correlatedSignal?.timestamp ||
+            getCandleOpenTimestamp(Date.now(), tf);
+      const candleTs =
+        typeof resolvedBarTs === 'number'
+          ? getCandleOpenTimestamp(resolvedBarTs, tf)
+          : resolvedBarTs;
+      const title = `Grade ${gradeCode} Setup Ready (${gatesPassed}/${totalGates} Gates) · ${params.symbol} ${params.direction}`;
       const entryPart =
         params.entryPrice && params.entryPrice > 0
           ? ` @ ${currencyPrefix}${params.entryPrice.toLocaleString()}`
           : '';
-      const message = `Closed-candle ${gradeCode} ${params.direction} setup passed 7/7 Risk Gates (${Math.round(
+      const message = `Closed-candle ${gradeCode} ${params.direction} setup passed ${gatesPassed}/${totalGates} Risk Gates (${Math.round(
         params.convictionPct
       )}% conviction${entryPart}${params.sourceLabel ? ` · ${params.sourceLabel}` : ''}).`;
 
@@ -1305,7 +1347,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
         timeframe: tf,
         direction: params.direction,
         entryPrice: params.entryPrice,
-        candleOpenTimestamp: getCandleOpenTimestamp(Date.now(), tf),
+        candleOpenTimestamp: typeof candleTs === 'number' ? candleTs : getCandleOpenTimestamp(Date.now(), tf),
         gatesPassedCount: gatesPassed,
         totalGates,
         isCircuitBreakerTripped,
@@ -1321,8 +1363,38 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
       if (gradeAAlertPrefs.toastEnabled && onSendNotification) {
         onSendNotification(title, message, 'AI', { bypassWhitelist: true });
       }
+      if (shouldSpeakVoice) {
+        const shortSym = formatVoiceSymbol(params.symbol);
+        const priceSpeech =
+          params.entryPrice && params.entryPrice > 0 ? ` at ${formatVoicePrice(params.entryPrice)}` : '';
+        const voiceDedupeKey = buildVoiceAlertDedupeKey({
+          mode: tradingMode,
+          symbol: shortSym,
+          alertType: 'GRADE_A_SIGNAL',
+          direction: params.direction,
+          barCloseTime: params.barCloseTime || candleTs,
+          signalId: params.dedupeKey,
+        });
+        speakVoiceAlert(
+          `Grade ${gradeCode} ${params.direction === 'SHORT' ? 'Short' : 'Long'} signal ready on ${shortSym}${priceSpeech}.`,
+          { eventKey: voiceDedupeKey, mode: tradingMode, urgent: true }
+        );
+      }
     },
-    [gradeAAlertPrefs, playGradeASignalAlert, onSendNotification, currencyPrefix, sniperEngine]
+    [
+      gradeAAlertPrefs,
+      voiceEnabled,
+      barAudioMuted,
+      playGradeASignalAlert,
+      onSendNotification,
+      currencyPrefix,
+      sniperEngine,
+      correlatedSignal?.timestamp,
+      tradingMode,
+      allGatesPassedBar,
+      unifiedGatesBar.totalCount,
+      unifiedGatesBar.passedCount,
+    ]
   );
 
   const handleTestGradeAAlert = useCallback(
@@ -1365,10 +1437,12 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
   useLiveFuturesAutoExecution();
 
   useEffect(() => {
+    const readyStateKey = `${currentSignalKey}:${allGatesPassedBar ? 'READY' : 'WAIT'}`;
     // Initial mount subtle entry animation
     if (isFirstMountRef.current) {
       isFirstMountRef.current = false;
       prevSignalKeyRef.current = currentSignalKey;
+      prevSignalReadyKeyRef.current = readyStateKey;
       prevAutoPilotRef.current = isAutoSniperEnabled;
       prevDispatchedTopIdRef.current = dispatchedHistory[0]?.id ?? null;
       setAnimClass('anim-intelligence-entry-cyan');
@@ -1393,18 +1467,26 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
       return;
     }
 
-    // 2. Detect new signal identified transition (ignoring price ticks & standby transitions)
-    if (prevSignalKeyRef.current !== null && prevSignalKeyRef.current !== currentSignalKey) {
+    // 2. Detect genuine new signal arrival OR gate readiness transition (WAIT -> READY)
+    const signalChanged = prevSignalKeyRef.current !== null && prevSignalKeyRef.current !== currentSignalKey;
+    const prevWasReady = Boolean(prevSignalReadyKeyRef.current?.endsWith(':READY'));
+    const gateBecameReady =
+      allGatesPassedBar &&
+      !prevWasReady &&
+      prevSignalReadyKeyRef.current !== null &&
+      prevSignalReadyKeyRef.current !== readyStateKey;
+    prevSignalReadyKeyRef.current = readyStateKey;
+
+    if (signalChanged || gateBecameReady) {
       prevSignalKeyRef.current = currentSignalKey;
       if (!currentSignal?.isStandby && !isMicro15StandbyNoGate) {
         const isLong = signalSide === 'LONG';
-        const nextAnim = isLong ? 'anim-intelligence-entry-emerald' : 'anim-intelligence-entry-rose';
-        setAnimClass(nextAnim);
-        setAnimKey((prev) => prev + 1);
-        triggerSignalDirectionPulse(signalSide);
-
         const activeSym = currentSignal?.symbol || correlatedSignal?.symbol || activeSymbol || 'BTCUSDT';
         const activeConviction = Number(currentSignal?.confidence) || aiMatrixScore.convictionPct || 0;
+        const totalGates = unifiedGatesBar.totalCount || 7;
+        const passedGates = allGatesPassedBar ? totalGates : unifiedGatesBar.passedCount;
+        const stableBarTs = currentSignal?.timestamp || correlatedSignal?.timestamp || signalTimestampDisplay;
+
         triggerGradeASignalAlert({
           dedupeKey: currentSignalKey,
           symbol: activeSym,
@@ -1413,30 +1495,45 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
           convictionPct: activeConviction,
           entryPrice: entryVal,
           sourceLabel: 'AI Matrix Engine',
+          barCloseTime: stableBarTs,
+          gatesPassedCount: passedGates,
+          totalGates,
         });
 
-        const entryFmt = entryVal > 0 ? `$${entryVal.toLocaleString()}` : '';
-        setTransitionBadge({
-          text: `NEW SIGNAL: ${signalSide} ${entryFmt ? `@ ${entryFmt}` : ''}`.trim(),
-          type: isLong ? 'signal-long' : 'signal-short',
-        });
-        if (badgeTimerRef.current) clearTimeout(badgeTimerRef.current);
-        badgeTimerRef.current = setTimeout(() => {
-          setTransitionBadge(null);
-        }, 3500);
+        if (signalChanged) {
+          const nextAnim = isLong ? 'anim-intelligence-entry-emerald' : 'anim-intelligence-entry-rose';
+          setAnimClass(nextAnim);
+          setAnimKey((prev) => prev + 1);
+          triggerSignalDirectionPulse(signalSide);
+
+          const entryFmt = entryVal > 0 ? `$${entryVal.toLocaleString()}` : '';
+          setTransitionBadge({
+            text: `NEW SIGNAL: ${signalSide} ${entryFmt ? `@ ${entryFmt}` : ''}`.trim(),
+            type: isLong ? 'signal-long' : 'signal-short',
+          });
+          if (badgeTimerRef.current) clearTimeout(badgeTimerRef.current);
+          badgeTimerRef.current = setTimeout(() => {
+            setTransitionBadge(null);
+          }, 3500);
+        }
       }
     }
   }, [
     currentSignalKey,
+    allGatesPassedBar,
+    unifiedGatesBar.passedCount,
+    unifiedGatesBar.totalCount,
     isAutoSniperEnabled,
     signalSide,
     entryVal,
     currentSignal,
+    isMicro15StandbyNoGate,
     correlatedSignal?.symbol,
+    correlatedSignal?.timestamp,
+    signalTimestampDisplay,
     activeSymbol,
     aiMatrixScore.grade,
     aiMatrixScore.convictionPct,
-    speakMessage,
     dispatchedHistory,
     triggerSignalDirectionPulse,
     triggerGradeASignalAlert,
@@ -1464,6 +1561,9 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
         convictionPct: latest.confidencePct ?? aiMatrixScore.convictionPct ?? 0,
         entryPrice: latest.entryPrice,
         sourceLabel: latest.strategy || 'AI Command',
+        barCloseTime: latest.timestamp,
+        gatesPassedCount: latest.riskGatesPassed ? 7 : 0,
+        totalGates: 7,
       });
     }
   }, [dispatchedHistory, triggerSignalDirectionPulse, triggerGradeASignalAlert, activeSymbol, aiMatrixScore.convictionPct]);
@@ -2781,7 +2881,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
             Route
           </span>
           <span className="text-[11px] font-bold tabular-nums text-right whitespace-nowrap truncate">
-            {liveSetupState.cprTargetRoute} ({liveSetupState.cpr5mWidthPct.toFixed(2)}%)
+            {liveSetupState.cprTargetRoute}
           </span>
         </div>
 
@@ -3002,9 +3102,6 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
             >
               <History className={`w-3.5 h-3.5 ${hasUnreadGradeASignal ? 'text-[#10B981]' : 'text-[#38BDF8]'}`} />
               <span>Signals</span>
-              <span className="text-[10px] font-mono-numbers tabular-nums text-[#38BDF8] font-bold">
-                ({recentHistoricalSignals.length})
-              </span>
               {hasUnreadGradeASignal && !isSignalsOpen && (
                 <span className="relative inline-flex rounded-full h-2 w-2 bg-[#10B981]" aria-label="New Grade A signal" />
               )}
@@ -3322,10 +3419,10 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
               !isHydrated
                 ? 'btn-secondary opacity-70 cursor-not-allowed'
                 : isLiveUnverified
-                ? 'btn-secondary'
+                ? 'btn-secondary text-slate-400'
                 : isAutoSniperEnabled
-                ? 'btn-toggle-active border-[#23324B] bg-[#1B283E] text-[#10B981]'
-                : 'btn-secondary'
+                ? 'bg-[#064E3B]/55 hover:bg-[#064E3B]/75 border border-[#10B981]/70 text-[#10B981] font-semibold shadow-none'
+                : 'btn-secondary text-slate-400'
             }`}
             title={
               !isHydrated
@@ -3346,13 +3443,7 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
               <>
                 <Bot className={`w-3.5 h-3.5 ${isAutoSniperEnabled && !isLiveUnverified ? 'text-[#10B981]' : 'text-[#94A3B8]'}`} />
                 <span>
-                  {isLiveUnverified
-                    ? 'Auto: Key Required'
-                    : isAutoSniperEnabled
-                    ? allGatesPassedBar
-                      ? `Auto: ON · ${unifiedGatesBar.passedCount}/${unifiedGatesBar.totalCount} READY`
-                      : `Auto: ON · ${unifiedGatesBar.passedCount}/${unifiedGatesBar.totalCount} WAIT`
-                    : 'Auto: OFF'}
+                  {isAutoSniperEnabled && !isLiveUnverified ? 'AUTO-PILOT: ON' : 'AUTO-PILOT: OFF'}
                 </span>
               </>
             )}
@@ -3392,13 +3483,6 @@ const TradingIntelligenceBar: React.FC<TradingIntelligenceBarProps> = React.memo
           >
             AI Command
           </button>
-            <button
-              type="button"
-              onClick={onNavigateToStrategies}
-              className="btn-delta-sm btn-primary"
-            >
-              Sniper Engine →
-            </button>
           </div>
         </div>
 
@@ -3691,7 +3775,11 @@ const SignalAndPositionLifecycleBridge: React.FC<SignalAndPositionLifecycleBridg
       }
       if (tradingMode !== 'PAPER') return;
       const matchingPos = posUpdate?.symbol
-        ? paperPositions.find((p) => p.symbol === posUpdate.symbol)
+        ? paperPositions.find(
+            (p) =>
+              p.symbol === posUpdate.symbol ||
+              normalizePairKey(p.symbol) === normalizePairKey(posUpdate.symbol)
+          )
         : undefined;
 
       if (matchingPos && posUpdate) {
@@ -3707,7 +3795,11 @@ const SignalAndPositionLifecycleBridge: React.FC<SignalAndPositionLifecycleBridg
       } else {
         const taggedClosedTrade = tagTradeWithMode(closedTrade, 'PAPER');
         const realised = taggedClosedTrade.realisedPnl || 0;
-        setPaperHistory((prev) => [taggedClosedTrade, ...filterTradesByMode(prev, 'PAPER')]);
+        setPaperHistory((prev) => {
+          const next = dedupeClosedTrades([taggedClosedTrade, ...filterTradesByMode(prev, 'PAPER')]).slice(0, 500);
+          writeModeJson(MODE_STORAGE_KEYS.tradeHistory('PAPER'), next);
+          return next;
+        });
         void persistModeTrade(taggedClosedTrade, 'PAPER');
         setPaperPortfolio((pf) => ({
           ...pf,
@@ -3770,9 +3862,16 @@ const SignalAndPositionLifecycleBridge: React.FC<SignalAndPositionLifecycleBridg
           clearLockedSignalForCooldown('SL', SIGNAL_SL_COOLDOWN_MS, pos.symbol);
           const estSlLossUsd = Math.abs((liveMark - pos.entryPrice) * (pos.size || 0));
           announceStopLossHit({
-            eventId: `${pos.id}:SL`,
+            eventId: buildVoiceAlertDedupeKey({
+              mode: tradingMode,
+              symbol: pos.symbol,
+              alertType: 'SL_HIT',
+              direction: pos.side,
+              orderId: pos.id,
+            }),
             pair: pos.symbol,
             lossUsd: estSlLossUsd,
+            mode: tradingMode,
           });
           addNotification(
             'Stop Loss Hit · Risk Protected',
@@ -3810,7 +3909,7 @@ const SignalAndPositionLifecycleBridge: React.FC<SignalAndPositionLifecycleBridg
         });
 
         if (ratchet.stopTightened && ratchet.intendedStopLoss > 0) {
-          const stageTag = `RATCHET_S${ratchet.highestStepReached}_${ratchet.intendedStopLoss}`;
+          const stageTag = `RATCHET_S${ratchet.highestStepReached}`;
           const key = `${pos.id}:${stageTag}`;
           if (!processedPosEventsRef.current.has(key)) {
             processedPosEventsRef.current.add(key);
@@ -3826,10 +3925,17 @@ const SignalAndPositionLifecycleBridge: React.FC<SignalAndPositionLifecycleBridg
                 ? 'STEP 02 — FIRST PROFIT LOCK'
                 : 'STEP 01 — FEE-BUFFERED BE / ARM';
             announceLadderStageUpdate({
-              eventId: key,
+              eventId: buildVoiceAlertDedupeKey({
+                mode: tradingMode,
+                symbol: pos.symbol,
+                alertType: `LADDER_STEP_${ratchet.highestStepReached}`,
+                direction: pos.side,
+                orderId: pos.id,
+              }),
               pair: pos.symbol,
               stepLabel: stageTitle,
               newStopLoss: ratchet.intendedStopLoss,
+              mode: tradingMode,
             });
             addNotification(
               `${stageTitle} · Full-Position Ratchet`,
@@ -3874,17 +3980,10 @@ function AppContent() {
     normalisationCountdownLabel,
     deactivateAndResetKillSwitch,
     autoPilotByPair,
+    autoPilotBySymbol,
     toggleAutoPilotForPair,
     trailingStopOffsetPct,
   } = useGlobalTrading();
-
-  const isKillSwitchOrCircuitActive = Boolean(
-    globalKillSwitchActive ||
-    controlState.killSwitchActive ||
-    globalCircuitBreakerTripped ||
-    controlState.threeSlLocked ||
-    (controlState.consecutiveSlCount && controlState.consecutiveSlCount >= 3)
-  );
 
   const [authUser, setAuthUser] = useState<User | null>({
     uid: 'admin-dhanrajk69-uid',
@@ -3949,9 +4048,64 @@ function AppContent() {
   const isAuthorizedAdmin = Boolean(authUser && authUser.email?.toLowerCase() === 'dhanrajk69@gmail.com');
 
   const [currentTab, setCurrentTab] = useState<string>('dashboard');
+  const currentTabRef = useRef<string>(currentTab);
+  currentTabRef.current = currentTab;
+
+  useEffect(() => {
+    const onNavigateTab = (ev: Event) => {
+      const targetTab = (ev as CustomEvent)?.detail?.tab;
+      if (typeof targetTab === 'string' && targetTab.trim()) {
+        setCurrentTab(targetTab.trim());
+      }
+    };
+    const replayDashboardDeepLink = (ev: Event) => {
+      const detail = ((ev as CustomEvent)?.detail || {}) as Record<string, any>;
+      if (detail.__replayed) return;
+      if (currentTabRef.current !== 'dashboard') {
+        setCurrentTab('dashboard');
+        setTimeout(() => {
+          window.dispatchEvent(
+            new CustomEvent(ev.type, {
+              detail: { ...detail, __replayed: true },
+            })
+          );
+        }, 90);
+      }
+    };
+    window.addEventListener('delta-navigate-tab', onNavigateTab);
+    window.addEventListener('delta-open-unified-audit', replayDashboardDeepLink);
+    window.addEventListener('delta-open-execution-integrity', replayDashboardDeepLink);
+    window.addEventListener('delta-open-daily-guard', replayDashboardDeepLink);
+    return () => {
+      window.removeEventListener('delta-navigate-tab', onNavigateTab);
+      window.removeEventListener('delta-open-unified-audit', replayDashboardDeepLink);
+      window.removeEventListener('delta-open-execution-integrity', replayDashboardDeepLink);
+      window.removeEventListener('delta-open-daily-guard', replayDashboardDeepLink);
+    };
+  }, []);
+
+  const [marketsRiskSubview, setMarketsRiskSubview] = useState<'risk' | 'markets'>('risk');
+  useEffect(() => {
+    if (currentTab === 'markets') setMarketsRiskSubview('markets');
+    else if (currentTab === 'risk') setMarketsRiskSubview('risk');
+  }, [currentTab]);
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(false);
   const [isCopilotOpen, setIsCopilotOpen] = useState<boolean>(false);
-  const [isLivePulseOpen, setIsLivePulseOpen] = useState<boolean>(true);
+  const [isLivePulseOpen, setIsLivePulseOpen] = useState<boolean>(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        return window.localStorage.getItem('delta_pref_live_pulse_open') === 'true';
+      }
+    } catch {}
+    return false;
+  });
+  useEffect(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('delta_pref_live_pulse_open', isLivePulseOpen ? 'true' : 'false');
+      }
+    } catch {}
+  }, [isLivePulseOpen]);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
 
   const handleToggleSidebarCollapse = useCallback(() => {
@@ -3993,6 +4147,23 @@ function AppContent() {
     } catch {}
     return 'PAPER';
   });
+  const tradingModeEpochRef = useRef<number>(0);
+  const tradingModeRef = useRef<TradingMode>(tradingMode);
+  tradingModeRef.current = tradingMode;
+  const activeModeKillSwitchActive =
+    tradingMode === 'PAPER'
+      ? Boolean(controlState.killSwitchActive_paper)
+      : Boolean(controlState.killSwitchActive_live ?? controlState.killSwitchActive);
+
+  const isKillSwitchOrCircuitActive = Boolean(
+    activeModeKillSwitchActive ||
+    globalKillSwitchActive ||
+    globalCircuitBreakerTripped ||
+    (tradingMode === 'LIVE' &&
+      (controlState.threeSlLocked ||
+        (controlState.consecutiveSlCount && controlState.consecutiveSlCount >= 3)))
+  );
+
   const [selectedSymbol, setSelectedSymbol] = useState<string>('BTCUSDT');
 
   useEffect(() => {
@@ -4217,7 +4388,14 @@ function AppContent() {
     playFlashBeep,
     playVolatilitySpike,
     playVolatilityBreachChime,
+    playGradeASignalAlert,
   } = useSoundEffects(isAutoMutedByBreach);
+  const { prefs: appGradeAPrefs } = useGradeAAlertPrefs();
+  const sseSignalAudioRef = useRef({ playGradeASignalAlert, gradeASoundEnabled: appGradeAPrefs.soundEnabled });
+  sseSignalAudioRef.current = {
+    playGradeASignalAlert,
+    gradeASoundEnabled: appGradeAPrefs.soundEnabled,
+  };
 
   useEffect(() => {
     setGlobalAudioMuted(effectiveMuted);
@@ -4294,6 +4472,41 @@ function AppContent() {
         return [mapped, ...prev].slice(0, MAX_BELL_NOTIFICATIONS);
       });
 
+      const upperNotif = `${mapped.title} ${mapped.message}`.toUpperCase();
+      let toastActionLabel: string | undefined;
+      let toastOnAction: (() => void) | undefined;
+      if (upperNotif.includes('RECOVERY') || (upperNotif.includes('OPTION') && upperNotif.includes('LOCK'))) {
+        toastActionLabel = 'Open Options Lab';
+        toastOnAction = () => {
+          setCurrentTab('options-lab');
+        };
+      } else if (
+        mapped.type === 'RISK' &&
+        (upperNotif.includes('RECONCIL') ||
+          upperNotif.includes('DISCREPANCY') ||
+          upperNotif.includes('MISSING_PROTECTIVE_STOP') ||
+          upperNotif.includes('STOP LOSS'))
+      ) {
+        toastActionLabel = 'Reconcile Exchange';
+        toastOnAction = () => {
+          void fetch('/api/reliability/reconcile-now', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: tradingModeRef.current || 'LIVE' }),
+          }).catch(() => {});
+          window.dispatchEvent(new CustomEvent('delta-open-execution-integrity'));
+        };
+      } else if (mapped.type === 'RISK' && upperNotif.includes('DAILY') && upperNotif.includes('GUARD')) {
+        toastActionLabel = 'View Guard';
+        toastOnAction = () => {
+          window.dispatchEvent(
+            new CustomEvent('delta-open-daily-guard', {
+              detail: { mode: tradingModeRef.current, symbol: mapped.symbol },
+            })
+          );
+        };
+      }
+
       const toastItem: ToastItem = {
         id: mapped.id,
         title: mapped.macroBadge || mapped.title,
@@ -4301,6 +4514,8 @@ function AppContent() {
         type: mapped.type,
         timestamp: mapped.timestamp,
         durationMs: mapped.category === 'MACRO' ? 10_000 : TOAST_AUTO_DISMISS_MS,
+        actionLabel: toastActionLabel,
+        onAction: toastOnAction,
       };
       setActiveToasts((prev) => [toastItem, ...prev.filter((t) => t.id !== mapped.id)].slice(0, 3));
 
@@ -4309,6 +4524,8 @@ function AppContent() {
       if (!effectiveMuted) {
         if (mapped.type === 'RISK' || mapped.category === 'MACRO') {
           playAlert();
+        } else if (mapped.type === 'AI' && sseSignalAudioRef.current.gradeASoundEnabled) {
+          sseSignalAudioRef.current.playGradeASignalAlert();
         } else {
           playTradeFill();
         }
@@ -4316,9 +4533,17 @@ function AppContent() {
         const spokenPhrase = mapped.macroBadge
           ? `${mapped.macroBadge}. ${mapped.message.slice(0, 120)}`
           : `${mapped.title}. ${mapped.message.slice(0, 120)}`;
+        const sseMode = (mapped as any).mode || tradingModeRef.current;
         speakVoiceAlert(spokenPhrase, {
           urgent: mapped.severity === 'CRITICAL' || mapped.category === 'MACRO',
-          eventKey: `srv-tts:${mapped.id}`,
+          mode: sseMode,
+          eventKey: buildVoiceAlertDedupeKey({
+            mode: sseMode,
+            symbol: mapped.symbol || 'GLOBAL',
+            alertType: mapped.category || mapped.type || 'SERVER_ALERT',
+            barCloseTime: mapped.timestamp,
+            signalId: mapped.id,
+          }),
         });
       }
     },
@@ -4659,50 +4884,101 @@ function AppContent() {
   });
   const [paperPositions, setPaperPositions] = useState<Position[]>(() => {
     if (typeof window === 'undefined') return [];
+    const partitioned = readModeJson<Position[] | null>(MODE_STORAGE_KEYS.positions('PAPER'), null);
+    if (Array.isArray(partitioned)) {
+      return partitioned.filter((p: Position) => p.mode !== 'LIVE' && Math.abs(Number(p.size || 0)) > 0);
+    }
     try {
-      const saved = localStorage.getItem('deltaai_paper_positions');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed.filter((p: Position) => Math.abs(Number(p.size || 0)) > 0);
+      const legacy = localStorage.getItem('deltaai_paper_positions');
+      if (legacy) {
+        const parsed = JSON.parse(legacy);
+        if (Array.isArray(parsed)) {
+          const migrated = parsed
+            .filter((p: Position) => p.mode !== 'LIVE' && Math.abs(Number(p.size || 0)) > 0)
+            .map((p: Position) => ({ ...p, mode: 'PAPER' as const }));
+          writeModeJson(MODE_STORAGE_KEYS.positions('PAPER'), migrated);
+          return migrated;
+        }
       }
     } catch {}
     return [];
   });
-  const [paperHistory, setPaperHistory] = useState<ClosedTrade[]>([]);
+  const [paperHistory, setPaperHistory] = useState<ClosedTrade[]>(() => {
+    const saved = readModeJson<ClosedTrade[]>(MODE_STORAGE_KEYS.tradeHistory('PAPER'), []);
+    return Array.isArray(saved)
+      ? filterTradesByMode(saved, 'PAPER').map((t) => tagTradeWithMode(t, 'PAPER')).slice(0, 500)
+      : [];
+  });
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    try {
-      localStorage.setItem('deltaai_paper_positions', JSON.stringify(paperPositions));
-    } catch {}
+    writeModeJson(
+      MODE_STORAGE_KEYS.positions('PAPER'),
+      paperPositions.filter((p) => p.mode !== 'LIVE')
+    );
   }, [paperPositions]);
 
-  const closingPositionTrackerRef = useRef<Map<string, number>>(new Map());
-  const isPositionSuppressed = useCallback((p: Position): boolean => {
-    const now = Date.now();
-    const tracker = closingPositionTrackerRef.current;
-    for (const [key, ts] of tracker.entries()) {
-      if (now - ts > 5000) {
-        tracker.delete(key);
-        continue;
-      }
-      if (
-        p.id === key ||
-        p.symbol?.toUpperCase() === key.toUpperCase() ||
-        p.rawSymbol?.toUpperCase() === key.toUpperCase() ||
-        p.product_symbol?.toUpperCase() === key.toUpperCase() ||
-        matchesPositionIdentifier(p, key)
-      ) {
-        return true;
-      }
-    }
-    return false;
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    writeModeJson(
+      MODE_STORAGE_KEYS.tradeHistory('PAPER'),
+      filterTradesByMode(paperHistory, 'PAPER').slice(0, 500)
+    );
+  }, [paperHistory]);
+
+  const paperPositionsRequestIdRef = useRef<number>(0);
+  const marketFetchAbortRef = useRef<AbortController | null>(null);
+  const livePositionsRequestIdRef = useRef<number>(0);
+  const closingPositionKeysRef = useRef<Set<string>>(new Set());
+
+  const markPositionSuppressed = useCallback(
+    (mode: TradingMode, identifiers: Array<string | null | undefined>) => {
+      markGlobalPositionSuppressed(mode, identifiers);
+    },
+    []
+  );
+
+  const clearPositionSuppressed = useCallback(
+    (mode: TradingMode, identifiers: Array<string | null | undefined>) => {
+      clearGlobalPositionSuppressed(mode, identifiers);
+    },
+    []
+  );
+
+  const isPositionSuppressed = useCallback((p: Position, modeOverride?: TradingMode): boolean => {
+    return isGlobalPositionSuppressed(p, modeOverride);
   }, []);
 
   // Live India State (Never inherits Paper Demo balances, positions, or PnL)
   const [livePortfolio, setLivePortfolio] = useState<PortfolioData>(ZERO_LIVE_PORTFOLIO);
-  const [livePositions, setLivePositions] = useState<Position[]>([]);
-  const [liveHistory, setLiveHistory] = useState<ClosedTrade[]>([]);
+  const [livePositions, setLivePositions] = useState<Position[]>(() => {
+    const saved = readModeJson<Position[]>(MODE_STORAGE_KEYS.positions('LIVE'), []);
+    return Array.isArray(saved)
+      ? saved.filter((p: Position) => p.mode === 'LIVE' && Math.abs(Number(p.size || (p as any).contracts || 0)) > 0)
+      : [];
+  });
+  const [liveHistory, setLiveHistory] = useState<ClosedTrade[]>(() => {
+    const saved = readModeJson<ClosedTrade[]>(MODE_STORAGE_KEYS.tradeHistory('LIVE'), []);
+    return Array.isArray(saved)
+      ? filterTradesByMode(saved, 'LIVE').map((t) => tagTradeWithMode(t, 'LIVE')).slice(0, 2000)
+      : [];
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    writeModeJson(
+      MODE_STORAGE_KEYS.positions('LIVE'),
+      livePositions.filter((p) => p.mode === 'LIVE')
+    );
+  }, [livePositions]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    writeModeJson(
+      MODE_STORAGE_KEYS.tradeHistory('LIVE'),
+      filterTradesByMode(liveHistory, 'LIVE').slice(0, 2000)
+    );
+  }, [liveHistory]);
   const appBootTimestampRef = useRef<number>(Date.now());
   const [walletHydratedLive, setWalletHydratedLive] = useState(false);
   const [positionsHydratedLive, setPositionsHydratedLive] = useState(false);
@@ -4772,11 +5048,11 @@ function AppContent() {
   useEffect(() => {
     if (!isLiveApiAuthenticated) return;
     const liveOnly = (Array.isArray(portfolioCtxPositions) ? portfolioCtxPositions : []).filter(
-      (p) => Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
+      (p) => !isPositionSuppressed(p, 'LIVE') && Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
     );
     setLivePositions(liveOnly);
     setPositionsHydratedLive(true);
-  }, [portfolioCtxPositions, isLiveApiAuthenticated]);
+  }, [portfolioCtxPositions, isLiveApiAuthenticated, isPositionSuppressed]);
 
   useEffect(() => {
     if (!isLiveApiAuthenticated || !Array.isArray(portfolioCtxHistory) || portfolioCtxHistory.length === 0) return;
@@ -4827,13 +5103,14 @@ function AppContent() {
         return;
       }
 
+      const reqId = ++livePositionsRequestIdRef.current;
       const result = await refreshLiveWalletAndPositions(
         hasLocalCreds
           ? targetCreds
           : { apiKey: '****SERVER', apiSecret: '********', environment: 'PROD' },
         options?.forceRefresh ? { forceRefresh: true } : undefined
       );
-      if (!result) return;
+      if (!result || reqId !== livePositionsRequestIdRef.current) return;
 
       const { walletResponse, positionsResponse } = result;
       if (walletResponse.status === 'success' && walletResponse.wallet) {
@@ -4896,15 +5173,16 @@ function AppContent() {
         }
       }
 
+      if (reqId !== livePositionsRequestIdRef.current) return;
       if (positionsResponse.status === 'success' && Array.isArray(positionsResponse.positions)) {
         const activeOnly = positionsResponse.positions.filter(
-          (p) => !isPositionSuppressed(p) && Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
+          (p) => !isPositionSuppressed(p, 'LIVE') && Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
         );
         setLivePositions(activeOnly);
         setPositionsHydratedLive(true);
       }
     },
-    [apiCredentials, serverHasCredentials, isCheckingAuth, refreshLiveWalletAndPositions, addNotification, walletLastUpdated]
+    [apiCredentials, serverHasCredentials, isCheckingAuth, refreshLiveWalletAndPositions, addNotification, walletLastUpdated, isPositionSuppressed]
   );
 
   const syncTradingModeToBackend = useCallback((modeToSync: TradingMode) => {
@@ -4920,13 +5198,47 @@ function AppContent() {
 
   const handleSetTradingMode = useCallback(
     (newMode: TradingMode) => {
-      // Immediately clear previous mode's cached history before switching
+      const switchEpoch = ++tradingModeEpochRef.current;
+      // Abort any in-flight previous-mode polls and invalidate stale position/history requests
+      try {
+        marketFetchAbortRef.current?.abort();
+      } catch {}
+      paperPositionsRequestIdRef.current += 1;
+      livePositionsRequestIdRef.current += 1;
+
+      // Immediately clear previous-mode in-memory view state and load ONLY the target mode's partitioned slice
+      setPositions([]);
+      setHistory([]);
       if (newMode === 'PAPER') {
         setLiveHistory([]);
-        setPaperHistory([]);
+        setLivePositions([]);
+        const savedPaperHist = readModeJson<ClosedTrade[]>(MODE_STORAGE_KEYS.tradeHistory('PAPER'), []);
+        setPaperHistory(
+          Array.isArray(savedPaperHist)
+            ? filterTradesByMode(savedPaperHist, 'PAPER').map((t) => tagTradeWithMode(t, 'PAPER')).slice(0, 500)
+            : []
+        );
+        const savedPaperPos = readModeJson<Position[]>(MODE_STORAGE_KEYS.positions('PAPER'), []);
+        setPaperPositions(
+          Array.isArray(savedPaperPos)
+            ? savedPaperPos.filter((p) => p.mode !== 'LIVE' && Math.abs(Number(p.size || 0)) > 0)
+            : []
+        );
       } else {
         setPaperHistory([]);
-        setLiveHistory([]);
+        setPaperPositions([]);
+        const savedLiveHist = readModeJson<ClosedTrade[]>(MODE_STORAGE_KEYS.tradeHistory('LIVE'), []);
+        setLiveHistory(
+          Array.isArray(savedLiveHist)
+            ? filterTradesByMode(savedLiveHist, 'LIVE').map((t) => tagTradeWithMode(t, 'LIVE')).slice(0, 2000)
+            : []
+        );
+        const savedLivePos = readModeJson<Position[]>(MODE_STORAGE_KEYS.positions('LIVE'), []);
+        setLivePositions(
+          Array.isArray(savedLivePos)
+            ? savedLivePos.filter((p) => p.mode === 'LIVE' && Math.abs(Number(p.size || (p as any).contracts || 0)) > 0)
+            : []
+        );
       }
       setTradingMode(newMode);
       try {
@@ -4937,6 +5249,8 @@ function AppContent() {
       } catch {}
       syncTradingModeToBackend(newMode);
       void fetchModeTrades(newMode).then((res) => {
+        // Drop delayed response if user already switched modes again
+        if (tradingModeEpochRef.current !== switchEpoch) return;
         if (!res.success || !Array.isArray(res.tradeHistory)) return;
         if (newMode === 'PAPER') {
           setPaperHistory(
@@ -4960,6 +5274,48 @@ function AppContent() {
     },
     [syncLiveAccountWallet, apiCredentials, syncTradingModeToBackend]
   );
+
+  const handleResetPaperData = useCallback(async () => {
+    let resetPayload: { dailyGuardResetAt?: number; dailyGuard?: unknown } | null = null;
+    try {
+      const resp = await fetch('/api/paper/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+      });
+      if (resp.ok) {
+        resetPayload = await resp.json().catch(() => null);
+      }
+    } catch {}
+    resetPaperLocalStoragePartition();
+    resetPaperDailyGuardLocalStorage(undefined, {
+      dailyGuardResetAt: resetPayload?.dailyGuardResetAt,
+      dailyGuard: resetPayload?.dailyGuard,
+    });
+    setPaperPositions([]);
+    setPaperHistory([]);
+    setPaperPortfolio({
+      totalEquity: 1000.0,
+      availableBalance: 1000.0,
+      marginUsed: 0.0,
+      initialCapital: 1000.0,
+      dailyPnl: 0.0,
+      dailyPnlPercent: 0.0,
+      realisedPnlTotal: 0.0,
+      unrealisedPnlTotal: 0.0,
+      tradesToday: 0,
+      winRate: 0.0,
+    });
+    if (tradingMode === 'PAPER') {
+      setPositions([]);
+      setHistory([]);
+      setBasePositionsPnl(0, 0);
+    }
+    addNotification(
+      'Paper Data Reset Complete',
+      'All Paper positions, Options legs, trade history, audit logs, daily guards, and cooldowns were cleared. Live data was untouched.',
+      'INFO'
+    );
+  }, [tradingMode, setPositions, setHistory, setBasePositionsPnl, addNotification]);
 
   // Hydrate partitioned Paper and Live trade histories strictly separated on boot / mode change
   useEffect(() => {
@@ -5124,6 +5480,7 @@ function AppContent() {
                     armedPairs: Array.isArray(data.serverEngineStatus?.armedPairs)
                       ? data.serverEngineStatus.armedPairs
                       : undefined,
+                    tradingMode: data.serverEngineStatus?.tradingMode || data.tradingMode,
                   },
                 })
               );
@@ -5193,7 +5550,7 @@ function AppContent() {
             }
             if (Array.isArray(data.positions)) {
               const activeOnly = data.positions.filter(
-                (p: Position) => !isPositionSuppressed(p) && Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
+                (p: Position) => !isPositionSuppressed(p, 'LIVE') && Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
               );
               setLivePositions(activeOnly);
               setPositionsHydratedLive(true);
@@ -5461,7 +5818,7 @@ function AppContent() {
     ) => {
       if (Array.isArray(e.detail?.activePositions)) {
         const activeOnly = e.detail.activePositions.filter(
-          (p) => !isPositionSuppressed(p) && Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
+          (p) => !isPositionSuppressed(p, 'LIVE') && Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
         );
         setLivePositions(activeOnly);
         setPositionsHydratedLive(true);
@@ -5480,14 +5837,14 @@ function AppContent() {
 
   useEffect(() => {
     const t = setTimeout(() => {
-      if (tradingMode === 'PAPER') {
-        setPositions(positions);
-        setHistory(history);
-      }
       if (tradingMode === 'LIVE' && !isLiveApiAuthenticated) {
+        setPositions([]);
+        setHistory([]);
         setBasePositionsPnl(0, 0);
         return;
       }
+      setPositions(positions);
+      setHistory(history);
       const baseUPnl = positions.reduce((acc, p) => acc + (p.unrealisedPnl || 0), 0);
       const baseRPnl = portfolio.realisedPnlTotal || 0;
       setBasePositionsPnl(baseUPnl, baseRPnl);
@@ -5918,13 +6275,23 @@ function AppContent() {
 
   // Fetch Markets & Paper Demo Portfolio - Strictly isolates Paper Demo state from Live Mode
   const fetchMarketData = useCallback(async () => {
+    const reqId = ++paperPositionsRequestIdRef.current;
+    try {
+      marketFetchAbortRef.current?.abort();
+    } catch {}
+    const controller = new AbortController();
+    marketFetchAbortRef.current = controller;
+
     try {
       const [mRes, pRes] = await Promise.all([
-        fetch('/api/delta/markets'),
-        fetch('/api/delta/portfolio'),
+        fetch('/api/delta/markets', { signal: controller.signal }),
+        fetch('/api/delta/portfolio', { signal: controller.signal }),
       ]);
       const mData = await mRes.json();
       const pData = await pRes.json();
+      if (reqId !== paperPositionsRequestIdRef.current || controller.signal.aborted) {
+        return;
+      }
 
       if (mData.data) {
         setMarkets((prev) => {
@@ -5958,11 +6325,16 @@ function AppContent() {
         });
       }
 
-      // Paper Demo state only: never overwrite Live India state with mock/simulated backend state
+      // Paper Demo state only: never overwrite Live India state or resurrect recently closed Paper positions
       if (pData.portfolio) setPaperPortfolio(pData.portfolio);
       if (pData.positions) {
         const paperOnlyPositions = (pData.positions as Position[])
-          .filter((pos) => pos.mode !== 'LIVE' && !['pos-1', 'pos-2', 'pos-3'].includes(pos.id))
+          .filter(
+            (pos) =>
+              pos.mode !== 'LIVE' &&
+              !['pos-1', 'pos-2', 'pos-3'].includes(pos.id) &&
+              !isPositionSuppressed(pos, 'PAPER')
+          )
           .map((pos: Position) => {
             const curMarket = latestMarketsRef.current[pos.symbol];
             if (
@@ -6006,17 +6378,15 @@ function AppContent() {
         setPaperHistory((prev) => {
           const serverIds = new Set(serverHistory.map((h) => h.id));
           const localOnlySniperTrades = filterTradesByMode(prev, 'PAPER').filter(
-            (h) => h.id.startsWith('th-sniper-') && !serverIds.has(h.id)
+            (h) => (h.id.startsWith('th-sniper-') || h.id.startsWith('th-local-') || h.id.startsWith('th-paper-kill-')) && !serverIds.has(h.id)
           );
-          return [...localOnlySniperTrades, ...serverHistory].sort(
-            (a, b) => (b.closedAt || 0) - (a.closedAt || 0)
-          );
+          return dedupeClosedTrades([...serverHistory, ...localOnlySniperTrades]).slice(0, 500);
         });
       }
     } catch {
-      // Offline fallback
+      // Aborted or offline fallback
     }
-  }, [normalizeSymbol]);
+  }, [normalizeSymbol, isPositionSuppressed]);
 
   // Poll market state every 5 seconds alongside live WebSocket feed
   useEffect(() => {
@@ -6284,6 +6654,8 @@ function AppContent() {
     if (!res.ok && !isFilledOrder) {
       const orderErr: any = new Error(data.error || data.message || 'Failed to place order');
       orderErr.code = data.code || data.error_code || undefined;
+      orderErr.state = data.state || undefined;
+      orderErr.httpStatus = res.status;
       orderErr.requiredAdditionalBalance =
         data.required_additional_balance ?? data.requiredAdditionalBalance ?? null;
       orderErr.availableBalance = data.available_balance ?? null;
@@ -6299,7 +6671,39 @@ function AppContent() {
       { symbol: payload.symbol }
     );
     if (data?.bracketWarning) {
-      addNotification('Live Order Filled · Bracket Warning', String(data.bracketWarning), 'RISK');
+      addNotification('Live Order Filled · Bracket Warning', String(data.bracketWarning), 'RISK', {
+        symbol: payload.symbol,
+        actionLabel: 'Reconcile Stops',
+        onAction: () => {
+          window.dispatchEvent(new CustomEvent('delta-open-execution-integrity'));
+        },
+      });
+    }
+    // Fresh order filled on this symbol -> immediately clear any prior close suppression so the new position displays right away
+    clearPositionSuppressed(orderMode, [
+      payload.symbol,
+      payload.canonicalSymbol,
+      order.symbol,
+      mappedPerp?.symbol,
+      mappedPerp?.canonicalSymbol,
+    ]);
+    if (orderMode === 'PAPER' && data?.position) {
+      const openedPaperPos: Position = {
+        ...data.position,
+        mode: 'PAPER',
+      };
+      const existingPaperList = readModeJson<Position[]>(MODE_STORAGE_KEYS.positions('PAPER'), paperPositions);
+      const safeExisting = Array.isArray(existingPaperList) ? existingPaperList : paperPositions;
+      const nextPaperList = [
+        openedPaperPos,
+        ...safeExisting.filter(
+          (p) =>
+            p.id !== openedPaperPos.id &&
+            normalizePairKey(p.symbol) !== normalizePairKey(openedPaperPos.symbol)
+        ),
+      ];
+      writeModeJson(MODE_STORAGE_KEYS.positions('PAPER'), nextPaperList);
+      setPaperPositions(nextPaperList);
     }
     fetchMarketData();
     if (orderMode === 'LIVE') {
@@ -6312,16 +6716,22 @@ function AppContent() {
     return data;
   };
 
-  // Close Position (Isolated by TradingMode, supports custom automated exit reasons & overrides)
-  const handleClosePosition = async (
+  // Unified Position Closer — routed from Positions drawer [Close], Chart close button, and Sniper exits.
+  // - PAPER mode: immediately removes from state + positions_paper + deltaai_paper_positions, appends to tradeHistory_paper,
+  //   aborts stale in-flight polls, and applies 5s suppression.
+  // - LIVE mode: keeps position visible while awaiting Express/Delta Exchange API confirmation (size === 0);
+  //   if exchange rejects, keeps position visible and shows the exact error message.
+  const closePositionById = async (
+    targetMode: TradingMode,
     positionId: string,
+    symbolHint?: string,
     reason?: string,
     overrides?: { exitPrice?: number; realisedPnl?: number }
-  ) => {
+  ): Promise<void> => {
     const cleanReason =
       typeof reason === 'string' && reason.trim()
         ? reason.trim()
-        : tradingMode === 'LIVE'
+        : targetMode === 'LIVE'
         ? 'Manual Close (Live)'
         : 'Manual Close (Paper Demo)';
 
@@ -6338,26 +6748,29 @@ function AppContent() {
             category,
             title,
             message,
+            mode: targetMode,
           },
         })
       );
     };
 
-    const rawIdentifier = String(positionId || '').trim();
+    const rawIdentifier = String(positionId || symbolHint || '').trim();
     if (!rawIdentifier) {
-      const msg = `[${tradingMode}] Close aborted: empty position identifier.`;
+      const msg = `[${targetMode}] Close aborted: empty position identifier.`;
       emitCloseAuditLog('CLOSE_FAILED', 'CLOSE POSITION FAILED', msg);
       addNotification('Close Position Alert', msg, 'RISK');
       return;
     }
 
-    const activePool = tradingMode === 'LIVE' ? livePositions : paperPositions;
+    const activePool = targetMode === 'LIVE' ? livePositions : paperPositions;
     const matchedTargetPos =
       activePool.find((p) => matchesPositionIdentifier(p, rawIdentifier)) ||
+      (symbolHint ? activePool.find((p) => matchesPositionIdentifier(p, symbolHint)) : null) ||
       positions.find(
         (p) =>
-          (tradingMode === 'PAPER' ? p.mode !== 'LIVE' : p.mode === 'LIVE') &&
-          matchesPositionIdentifier(p, rawIdentifier)
+          (targetMode === 'PAPER' ? p.mode !== 'LIVE' : p.mode === 'LIVE') &&
+          (matchesPositionIdentifier(p, rawIdentifier) ||
+            (symbolHint ? matchesPositionIdentifier(p, symbolHint) : false))
       ) ||
       null;
 
@@ -6367,6 +6780,8 @@ function AppContent() {
           rawSymbol: matchedTargetPos.rawSymbol || matchedTargetPos.product_symbol,
           product_id: matchedTargetPos.product_id,
         }
+      : symbolHint
+      ? { symbol: symbolHint }
       : undefined;
 
     const isTargetPos = (p: Position) =>
@@ -6379,246 +6794,325 @@ function AppContent() {
       matchedTargetPos?.rawSymbol ||
         matchedTargetPos?.product_symbol ||
         matchedTargetPos?.symbol ||
+        symbolHint ||
         rawIdentifier
     );
     const displaySymbol =
       matchedTargetPos?.rawSymbol || matchedTargetPos?.symbol || canonicalSymbol || rawIdentifier;
 
-    const tracker = closingPositionTrackerRef.current;
-    const trackingTimestamp = Date.now();
-    tracker.set(rawIdentifier, trackingTimestamp);
-    tracker.set(dispatchPositionId, trackingTimestamp);
-    if (canonicalSymbol) tracker.set(canonicalSymbol, trackingTimestamp);
-    if (displaySymbol) tracker.set(displaySymbol, trackingTimestamp);
-    if (matchedTargetPos) {
-      tracker.set(matchedTargetPos.id, trackingTimestamp);
-      if (matchedTargetPos.symbol) tracker.set(matchedTargetPos.symbol, trackingTimestamp);
-      if (matchedTargetPos.rawSymbol) tracker.set(matchedTargetPos.rawSymbol, trackingTimestamp);
-      if (matchedTargetPos.product_symbol) tracker.set(matchedTargetPos.product_symbol, trackingTimestamp);
-      const closeKey = resolvePositionCloseKey(matchedTargetPos);
-      if (closeKey) tracker.set(closeKey, trackingTimestamp);
-    }
+    const suppressionIds = [
+      rawIdentifier,
+      symbolHint,
+      dispatchPositionId,
+      canonicalSymbol,
+      displaySymbol,
+      matchedTargetPos?.id,
+      matchedTargetPos?.symbol,
+      matchedTargetPos?.rawSymbol,
+      matchedTargetPos?.product_symbol,
+      matchedTargetPos ? resolvePositionCloseKey(matchedTargetPos) : null,
+    ];
 
-    // Only close sniperEngine when triggered externally (no automated exit reason)
-    if (sniperEngine.activeTrade && !reason) {
-      const sniperCanonical = normalizeContractSymbol(sniperEngine.activeTrade.symbol);
-      const isSniperMatch =
-        sniperEngine.activeTrade.positionId === rawIdentifier ||
-        sniperEngine.activeTrade.positionId === dispatchPositionId ||
-        Boolean(canonicalSymbol && sniperCanonical && canonicalSymbol === sniperCanonical);
-      if (isSniperMatch) {
-        sniperEngine.closeActiveSniperTrade('Position Closed');
+    const inFlightCloseKey = `${targetMode}:${canonicalSymbol || dispatchPositionId}`;
+    if (closingPositionKeysRef.current.has(inFlightCloseKey)) {
+      return;
+    }
+    closingPositionKeysRef.current.add(inFlightCloseKey);
+
+    try {
+      // Clear Sniper activeTrade UI state without recursively invoking onClosePosition -> closePositionById again
+      if (sniperEngine.activeTrade) {
+        const sniperCanonical = normalizeContractSymbol(sniperEngine.activeTrade.symbol);
+        const isSniperMatch =
+          sniperEngine.activeTrade.positionId === rawIdentifier ||
+          sniperEngine.activeTrade.positionId === dispatchPositionId ||
+          Boolean(canonicalSymbol && sniperCanonical && canonicalSymbol === sniperCanonical);
+        if (isSniperMatch) {
+          sniperEngine.closeActiveSniperTrade(cleanReason, { skipRemoteClose: true });
+        }
       }
-    }
 
-    // Immediate optimistic closure for paper mode (updates both paperPositions AND shared positions)
-    if (tradingMode === 'PAPER') {
-      if (matchedTargetPos) {
-        const exitPx =
-          typeof overrides?.exitPrice === 'number' && overrides.exitPrice > 0
-            ? overrides.exitPrice
-            : matchedTargetPos.markPrice;
-        const computedPnl =
-          typeof overrides?.realisedPnl === 'number' && Number.isFinite(overrides.realisedPnl)
-            ? +overrides.realisedPnl.toFixed(2)
-            : +(
-                (matchedTargetPos.side === 'SHORT'
-                  ? matchedTargetPos.entryPrice - exitPx
-                  : exitPx - matchedTargetPos.entryPrice) *
-                Math.abs(Number(matchedTargetPos.size || 0))
-              ).toFixed(2);
-        const pctReturn =
-          matchedTargetPos.margin > 0
-            ? +((computedPnl / matchedTargetPos.margin) * 100).toFixed(2)
-            : matchedTargetPos.unrealisedPnlPercent;
-
-        const closedTradeEntry: ClosedTrade = {
-          id: `th-local-${Date.now()}`,
-          symbol: matchedTargetPos.symbol,
-          side: matchedTargetPos.side,
-          size: matchedTargetPos.size,
-          entryPrice: matchedTargetPos.entryPrice,
-          exitPrice: exitPx,
-          realisedPnl: computedPnl,
-          pnlPercent: pctReturn,
-          openedAt: matchedTargetPos.openedAt,
-          closedAt: Date.now(),
-          reason: cleanReason,
-          mode: 'PAPER',
-        };
-        const updatedHistory = [closedTradeEntry, ...paperHistory];
-        const winsCount = updatedHistory.filter((t) => (t.realisedPnl || 0) >= 0).length;
-        const computedWinRate =
-          updatedHistory.length > 0 ? +((winsCount / updatedHistory.length) * 100).toFixed(1) : 0;
+      // ─── PAPER MODE: Single authoritative backend delete (/api/positions/close) + deduped history + same-bar cooldown ───
+      if (targetMode === 'PAPER') {
+        const closeBarTs = getCurrent5mBarCloseTs();
+        markPositionSuppressed('PAPER', suppressionIds);
+        dispatchPositionClosedEvent('PAPER', suppressionIds);
+        if (canonicalSymbol || displaySymbol) {
+          recordManualCloseBarCooldown('PAPER', canonicalSymbol || displaySymbol, closeBarTs);
+        }
+        paperPositionsRequestIdRef.current += 1;
+        try {
+          marketFetchAbortRef.current?.abort();
+        } catch {}
 
         const nextPaperPositions = paperPositions.filter((p) => !isTargetPos(p));
         setPaperPositions(nextPaperPositions);
-        setPositions((prev) => prev.filter((p) => !isTargetPos(p)));
+        if (tradingMode === 'PAPER') {
+          setPositions((prev) => prev.filter((p) => !isTargetPos(p)));
+        }
+        writeModeJson(MODE_STORAGE_KEYS.positions('PAPER'), nextPaperPositions);
         try {
           localStorage.setItem('deltaai_paper_positions', JSON.stringify(nextPaperPositions));
         } catch {}
-        setPaperPortfolio((prev) => {
-          const newRealized = +(prev.realisedPnlTotal + computedPnl).toFixed(2);
-          const newDaily = +(prev.dailyPnl + computedPnl).toFixed(2);
-          const newMarginUsed = Math.max(
-            0,
-            +(prev.marginUsed - (matchedTargetPos.margin || 0)).toFixed(2)
-          );
-          const newAvail = +(
-            prev.availableBalance +
-            (matchedTargetPos.margin || 0) +
-            computedPnl
-          ).toFixed(2);
-          const newEquity = +(newAvail + newMarginUsed).toFixed(2);
-          return {
-            ...prev,
-            availableBalance: newAvail,
-            marginUsed: newMarginUsed,
-            realisedPnlTotal: newRealized,
-            dailyPnl: newDaily,
-            totalEquity: newEquity,
-            winRate: computedWinRate,
-          };
-        });
-        setPaperHistory(updatedHistory);
-        void persistModeTrade(closedTradeEntry, 'PAPER');
-        playTradeFill();
-        recordTradeLifecycleEvent(matchedTargetPos.symbol);
-        emitCloseAuditLog(
-          'POSITION_CLOSED',
-          'PAPER POSITION CLOSED',
-          `Closed ${displaySymbol} (${matchedTargetPos.side} ${matchedTargetPos.size}) @ $${exitPx.toLocaleString()} · PnL ${computedPnl >= 0 ? '+' : ''}$${computedPnl.toFixed(2)}.`
-        );
-        addNotification(
-          reason ? cleanReason : 'Position Closed',
-          `Paper demo position ${matchedTargetPos.symbol} closed @ $${exitPx.toLocaleString()} (PnL: ${computedPnl >= 0 ? '+' : ''}$${computedPnl.toFixed(2)}).`,
-          computedPnl < 0 ? 'RISK' : 'TRADE'
-        );
-      } else {
-        // Still clear any stale matching entry in UI state and log clearly
-        setPaperPositions((prev) => prev.filter((p) => !isTargetPos(p)));
-        setPositions((prev) => prev.filter((p) => !isTargetPos(p)));
-        emitCloseAuditLog(
-          'CLOSE_FAILED',
-          'CLOSE MATCH WARNING',
-          `[PAPER] No local position matched "${rawIdentifier}" (${canonicalSymbol}). Attempting server reconciliation.`
-        );
-      }
-    }
 
-    // Immediate optimistic removal for LIVE mode (with snapshot restore if server/exchange rejects)
-    const prevLivePositionsSnapshot = tradingMode === 'LIVE' ? livePositions : [];
-    const prevSharedPositionsSnapshot = tradingMode === 'LIVE' ? positions : [];
-    if (tradingMode === 'LIVE' && matchedTargetPos) {
-      setLivePositions((prev) => prev.filter((p) => !isTargetPos(p)));
-      setPositions((prev) => prev.filter((p) => !isTargetPos(p)));
-    }
-
-    try {
-      const res = await fetch('/api/delta/close-position', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {}),
-        },
-        body: JSON.stringify({
-          positionId: dispatchPositionId,
-          symbol: canonicalSymbol || undefined,
-          rawSymbol: matchedTargetPos?.rawSymbol || matchedTargetPos?.product_symbol || undefined,
-          product_id: matchedTargetPos?.product_id ?? undefined,
-          mode: tradingMode,
-          reason: cleanReason,
-          exitPrice: overrides?.exitPrice,
-          realisedPnl: overrides?.realisedPnl,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      const rawErrorMsg = String(data.error || data.message || '').toLowerCase();
-      const isAlreadyClosed =
-        Boolean(data.alreadyClosed) ||
-        rawErrorMsg.includes('already closed') ||
-        rawErrorMsg.includes('no_open_position') ||
-        rawErrorMsg.includes('not found') ||
-        rawErrorMsg.includes('size is 0') ||
-        rawErrorMsg.includes('size === 0') ||
-        rawErrorMsg.includes('inactive');
-
-      if (isAlreadyClosed) {
-        if (tradingMode === 'LIVE') {
-          setLivePositions((prev) => prev.filter((p) => !isTargetPos(p)));
-          setPositions((prev) => prev.filter((p) => !isTargetPos(p)));
-          emitCloseAuditLog(
-            'POSITION_CLOSED',
-            'POSITION RECONCILED',
-            `[LIVE] ${displaySymbol} was already closed on exchange. Removed from active list.`
-          );
-          addNotification(
-            'Position Reconciled',
-            data.message || 'Position was already closed on Delta Exchange. Cleared from active view.',
-            'INFO'
-          );
-        }
-      } else if (!res.ok) {
-        const failReason = data.error || data.message || `HTTP ${res.status}`;
-        if (tradingMode === 'LIVE') {
-          throw new Error(failReason);
-        } else {
+        let serverClosedRecord: ClosedTrade | null = null;
+        let serverPortfolio: PortfolioData | null = null;
+        let serverCloseOk = false;
+        let serverAlreadyClosed = false;
+        try {
+          const res = await fetch('/api/positions/close', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+            },
+            body: JSON.stringify({
+              positionId: dispatchPositionId,
+              symbol: canonicalSymbol || undefined,
+              rawSymbol: matchedTargetPos?.rawSymbol || matchedTargetPos?.product_symbol || undefined,
+              product_symbol: matchedTargetPos?.product_symbol || matchedTargetPos?.rawSymbol || canonicalSymbol || undefined,
+              product_id: matchedTargetPos?.product_id ?? undefined,
+              mode: 'PAPER',
+              reason: cleanReason,
+              exitPrice: overrides?.exitPrice,
+              realisedPnl: overrides?.realisedPnl,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok) {
+            serverCloseOk = true;
+            serverAlreadyClosed = Boolean(data?.alreadyClosed);
+            if (data?.closedRecord) {
+              serverClosedRecord = tagTradeWithMode(data.closedRecord as ClosedTrade, 'PAPER');
+            }
+            if (data?.portfolio) {
+              serverPortfolio = data.portfolio as PortfolioData;
+            }
+            if (Array.isArray(data?.positions)) {
+              const filteredServerPaper = (data.positions as Position[])
+                .filter((p) => p.mode !== 'LIVE' && !isPositionSuppressed(p, 'PAPER') && !isTargetPos(p))
+                .map((p) => ({ ...p, mode: 'PAPER' as TradingMode }));
+              setPaperPositions(filteredServerPaper);
+              writeModeJson(MODE_STORAGE_KEYS.positions('PAPER'), filteredServerPaper);
+              try {
+                localStorage.setItem('deltaai_paper_positions', JSON.stringify(filteredServerPaper));
+              } catch {}
+            }
+          } else {
+            emitCloseAuditLog(
+              'CLOSE_FAILED',
+              'PAPER SERVER SYNC FAILED',
+              `[PAPER] ${displaySymbol} close returned: ${data?.error || data?.message || `HTTP ${res.status}`}`
+            );
+          }
+        } catch (err: any) {
           emitCloseAuditLog(
             'CLOSE_FAILED',
             'PAPER SERVER SYNC FAILED',
-            `[PAPER] ${displaySymbol} closed locally, but server returned: ${failReason}`
+            `[PAPER] ${displaySymbol} close sync threw: ${err?.message || 'network error'}`
           );
         }
-      } else {
-        if (tradingMode === 'LIVE') {
-          setLivePositions((prev) => prev.filter((p) => !isTargetPos(p)));
-          setPositions((prev) => prev.filter((p) => !isTargetPos(p)));
+
+        if (serverClosedRecord) {
+          setPaperHistory((prev) => {
+            const next = dedupeClosedTrades([serverClosedRecord!, ...filterTradesByMode(prev, 'PAPER')]).slice(0, 500);
+            writeModeJson(MODE_STORAGE_KEYS.tradeHistory('PAPER'), next);
+            return next;
+          });
+          if (serverPortfolio) {
+            setPaperPortfolio(serverPortfolio);
+          }
           playTradeFill();
-          recordTradeLifecycleEvent(matchedTargetPos?.symbol || canonicalSymbol || rawIdentifier);
+          recordTradeLifecycleEvent(serverClosedRecord.symbol);
           emitCloseAuditLog(
             'POSITION_CLOSED',
-            'LIVE POSITION CLOSED',
-            `[LIVE] Closed ${displaySymbol} (id: ${dispatchPositionId}). ${data.message || ''}`.trim()
+            'PAPER POSITION CLOSED',
+            `Closed ${displaySymbol} (${serverClosedRecord.side} ${serverClosedRecord.size}) @ $${serverClosedRecord.exitPrice.toLocaleString()} · PnL ${serverClosedRecord.realisedPnl >= 0 ? '+' : ''}$${serverClosedRecord.realisedPnl.toFixed(2)}.`
           );
-          addNotification('Position Closed', data.message || 'Position closed successfully', 'TRADE');
+          addNotification(
+            cleanReason,
+            `Paper demo position ${serverClosedRecord.symbol} closed @ $${serverClosedRecord.exitPrice.toLocaleString()} (PnL: ${serverClosedRecord.realisedPnl >= 0 ? '+' : ''}$${serverClosedRecord.realisedPnl.toFixed(2)}).`,
+            serverClosedRecord.realisedPnl < 0 ? 'RISK' : 'TRADE'
+          );
+        } else if (matchedTargetPos && (!serverCloseOk || serverAlreadyClosed)) {
+          const exitPx =
+            typeof overrides?.exitPrice === 'number' && overrides.exitPrice > 0
+              ? overrides.exitPrice
+              : matchedTargetPos.markPrice;
+          const computedPnl =
+            typeof overrides?.realisedPnl === 'number' && Number.isFinite(overrides.realisedPnl)
+              ? +overrides.realisedPnl.toFixed(2)
+              : +(
+                  (matchedTargetPos.side === 'SHORT'
+                    ? matchedTargetPos.entryPrice - exitPx
+                    : exitPx - matchedTargetPos.entryPrice) *
+                  Math.abs(Number(matchedTargetPos.size || 0))
+                ).toFixed(2);
+          const pctReturn =
+            matchedTargetPos.margin > 0
+              ? +((computedPnl / matchedTargetPos.margin) * 100).toFixed(2)
+              : matchedTargetPos.unrealisedPnlPercent;
+          const fallbackRecord: ClosedTrade = {
+            id: `th-local-${matchedTargetPos.id}-${Date.now()}`,
+            positionId: matchedTargetPos.id,
+            barCloseTs: closeBarTs,
+            symbol: matchedTargetPos.symbol,
+            side: matchedTargetPos.side,
+            size: matchedTargetPos.size,
+            entryPrice: matchedTargetPos.entryPrice,
+            exitPrice: exitPx,
+            realisedPnl: computedPnl,
+            pnlPercent: pctReturn,
+            openedAt: matchedTargetPos.openedAt,
+            closedAt: Date.now(),
+            reason: cleanReason,
+            mode: 'PAPER',
+          };
+          setPaperHistory((prev) => {
+            const next = dedupeClosedTrades([fallbackRecord, ...filterTradesByMode(prev, 'PAPER')]).slice(0, 500);
+            writeModeJson(MODE_STORAGE_KEYS.tradeHistory('PAPER'), next);
+            return next;
+          });
+          if (!serverAlreadyClosed) {
+            void persistModeTrade(fallbackRecord, 'PAPER');
+          }
+          playTradeFill();
+          recordTradeLifecycleEvent(matchedTargetPos.symbol);
+          emitCloseAuditLog(
+            'POSITION_CLOSED',
+            'PAPER POSITION CLOSED',
+            `Closed ${displaySymbol} (${matchedTargetPos.side} ${matchedTargetPos.size}) @ $${exitPx.toLocaleString()} · PnL ${computedPnl >= 0 ? '+' : ''}$${computedPnl.toFixed(2)}.`
+          );
+          addNotification(
+            cleanReason,
+            `Paper demo position ${matchedTargetPos.symbol} closed @ $${exitPx.toLocaleString()} (PnL: ${computedPnl >= 0 ? '+' : ''}$${computedPnl.toFixed(2)}).`,
+            computedPnl < 0 ? 'RISK' : 'TRADE'
+          );
         }
+        return;
       }
-      fetchMarketData();
-    } catch (err: any) {
-      const errDetail = String(err?.message || 'Failed to close position on server');
-      const errMsg = errDetail.toLowerCase();
-      const isAlreadyClosed =
-        errMsg.includes('already closed') ||
-        errMsg.includes('no_open_position') ||
-        errMsg.includes('not found') ||
-        errMsg.includes('size is 0') ||
-        errMsg.includes('size === 0') ||
-        errMsg.includes('inactive');
 
-      if (isAlreadyClosed && tradingMode === 'LIVE') {
-        setLivePositions((prev) => prev.filter((p) => !isTargetPos(p)));
+    // ─── LIVE MODE: Await Express/Delta Exchange API confirmation (size === 0) BEFORE removing from UI ───
+    const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+      };
+      if (apiCredentials?.apiKey && apiCredentials?.apiSecret && apiCredentials.apiKey !== '****SERVER') {
+        headers['x-delta-api-key'] = apiCredentials.apiKey;
+        headers['x-delta-api-secret'] = apiCredentials.apiSecret;
+        if (apiCredentials.environment) headers['x-delta-env'] = apiCredentials.environment;
+      }
+
+      const res = await fetch('/api/positions/close', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          positionId: dispatchPositionId,
+          product_id: matchedTargetPos?.product_id ?? undefined,
+          product_symbol: matchedTargetPos?.rawSymbol || matchedTargetPos?.product_symbol || canonicalSymbol || undefined,
+          symbol: canonicalSymbol || undefined,
+          mode: 'LIVE',
+          reason: cleanReason,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      const rawErrorMsg = String(data.error || data.message || '');
+      const lowerErrorMsg = rawErrorMsg.toLowerCase();
+      const isAlreadyClosed =
+        Boolean(data.alreadyClosed) ||
+        lowerErrorMsg.includes('already closed') ||
+        lowerErrorMsg.includes('no_open_position') ||
+        lowerErrorMsg.includes('size is 0') ||
+        lowerErrorMsg.includes('size === 0');
+
+      if (!res.ok && !isAlreadyClosed) {
+        throw new Error(rawErrorMsg || `Delta Exchange close rejected (HTTP ${res.status})`);
+      }
+
+      if (data.verifiedSizeZero === false) {
+        throw new Error(
+          rawErrorMsg || `Delta Exchange still reports open size ${data.remainingSize} on ${displaySymbol}.`
+        );
+      }
+
+      // Exchange confirmed size === 0 (or already closed) -> suppress stale polls for 15s (exceeds 8s server cache) and finalize removal
+      markPositionSuppressed('LIVE', suppressionIds);
+      dispatchPositionClosedEvent('LIVE', suppressionIds);
+      livePositionsRequestIdRef.current += 1;
+      setLivePositions((prev) => {
+        const next = prev.filter((p) => !isTargetPos(p));
+        writeModeJson(MODE_STORAGE_KEYS.positions('LIVE'), next);
+        return next;
+      });
+      if (tradingMode === 'LIVE') {
         setPositions((prev) => prev.filter((p) => !isTargetPos(p)));
+      }
+
+      if (isAlreadyClosed) {
         emitCloseAuditLog(
           'POSITION_CLOSED',
           'POSITION RECONCILED',
-          `[LIVE] ${displaySymbol} was already closed on exchange. Removed from active list.`
+          `[LIVE] ${displaySymbol} confirmed closed on exchange (size === 0).`
         );
         addNotification(
           'Position Reconciled',
-          'Position was already closed on Delta Exchange. Cleared from active view.',
+          data.message || `Live position ${displaySymbol} is already closed on Delta Exchange.`,
           'INFO'
         );
       } else {
-        // Restore LIVE positions if close actually failed so open real-money risk is never hidden
-        if (tradingMode === 'LIVE' && matchedTargetPos) {
-          setLivePositions(prevLivePositionsSnapshot);
-          setPositions(prevSharedPositionsSnapshot);
-        }
-        const logMsg = `[${tradingMode}] Failed to close ${displaySymbol} (id: ${dispatchPositionId}): ${errDetail}`;
-        emitCloseAuditLog('CLOSE_FAILED', 'CLOSE POSITION FAILED', logMsg);
-        addNotification('Close Position Alert', errDetail, 'RISK');
+        playTradeFill();
+        recordTradeLifecycleEvent(matchedTargetPos?.symbol || canonicalSymbol || rawIdentifier);
+        emitCloseAuditLog(
+          'POSITION_CLOSED',
+          'LIVE POSITION CLOSED',
+          `[LIVE] Closed ${displaySymbol} (id: ${dispatchPositionId}). ${data.message || ''}`.trim()
+        );
+        addNotification(
+          'Position Closed',
+          data.message || `Live position ${displaySymbol} closed on Delta Exchange.`,
+          'TRADE'
+        );
       }
+      void syncLiveAccountWallet(apiCredentials, { forceRefresh: true });
+    } catch (err: any) {
+      if (targetMode === 'LIVE') {
+        // Keep the LIVE position visible and surface the exact exchange error message!
+        clearPositionSuppressed('LIVE', suppressionIds);
+        const errDetail = String(err?.message || 'Failed to close position on Delta Exchange');
+        const logMsg = `[LIVE] Close rejected for ${displaySymbol} (id: ${dispatchPositionId}): ${errDetail}`;
+        emitCloseAuditLog('CLOSE_FAILED', 'LIVE CLOSE REJECTED', logMsg);
+        addNotification('Live Close Rejected', errDetail, 'RISK', {
+          symbol: displaySymbol,
+          actionLabel: 'Reconcile Exchange',
+          onAction: () => {
+            void fetch('/api/reliability/reconcile-now', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ mode: 'LIVE' }),
+            }).catch(() => {});
+            window.dispatchEvent(new CustomEvent('delta-open-execution-integrity'));
+          },
+        });
+      }
+      throw err;
+    } finally {
+      closingPositionKeysRef.current.delete(inFlightCloseKey);
     }
+  };
+
+  // Backwards-compatible wrapper used by PositionsTable, ProDeskTerminal, InteractiveChart, RiskManager & Sniper Engine
+  const handleClosePosition = async (
+    positionId: string,
+    reason?: string,
+    overrides?: { exitPrice?: number; realisedPnl?: number; symbol?: string }
+  ) => {
+    await closePositionById(
+      tradingMode,
+      positionId,
+      overrides?.symbol,
+      reason,
+      overrides
+    );
   };
 
   // Dynamic Ratchet Stop Loss Update (Stage 1 Break-Even & Stage 2+ Monotonic Trail)
@@ -6759,8 +7253,9 @@ function AppContent() {
     }
   };
 
-  // Trigger Emergency Kill Switch
+  // Trigger Emergency Kill Switch (Strictly Mode-Isolated: PAPER NEVER touches Live)
   const handleKillSwitch = async () => {
+    const modeAtClick: TradingMode = tradingMode;
     playKillSwitch();
     queueAnalyticsEvent(
       {
@@ -6768,100 +7263,178 @@ function AppContent() {
         eventId: `kill-switch-ui-${Date.now()}`,
         type: 'KILL_SWITCH',
         category: 'KILL_SWITCH',
-        title: 'EMERGENCY KILL SWITCH TRIGGERED',
-        description: `User triggered Emergency Kill Switch in ${tradingMode} mode. Flattening all live positions, cancelling orders, and locking kill switch.`,
-        mode: tradingMode,
+        title: `[${modeAtClick}] EMERGENCY KILL SWITCH TRIGGERED`,
+        description:
+          modeAtClick === 'PAPER'
+            ? 'User triggered Paper Kill Switch. Closing simulated Paper positions and pausing Paper Auto-Pilot only. Live account untouched.'
+            : 'User triggered Live Emergency Kill Switch. Flattening all Live positions, cancelling Live orders, and locking Live kill switch.',
+        mode: modeAtClick,
       },
       true
     );
-    sniperEngine.closeActiveSniperTrade('Emergency Kill Switch');
+    sniperEngine.closeActiveSniperTrade(`Emergency Kill Switch (${modeAtClick})`, {
+      skipRemoteClose: modeAtClick === 'PAPER',
+    });
     sniperEngine.setIsAutoSniperEnabled?.(false);
     try {
-      localStorage.setItem('deltaai_perp_auto_mode', 'false');
-      localStorage.setItem('deltaai_sniper_autopilot_armed', 'false');
-      localStorage.setItem('deltaai_options_autopilot_armed', 'false');
-      localStorage.setItem('deltaai_auto_command_enabled', 'false');
+      const modeSuffix = modeAtClick === 'LIVE' ? 'live' : 'paper';
+      localStorage.setItem(`optionsAutopilotArmed_${modeSuffix}`, 'false');
+      localStorage.setItem(MODE_STORAGE_KEYS.killSwitch(modeAtClick), 'true');
+      localStorage.setItem(MODE_STORAGE_KEYS.sniperAutoPairs(modeAtClick), JSON.stringify({}));
     } catch {}
 
-    const activePool = tradingMode === 'LIVE' ? livePositions : paperPositions;
-    const tracker = closingPositionTrackerRef.current;
-    const now = Date.now();
-    for (const p of activePool) {
-      tracker.set(p.id, now);
-      if (p.symbol) tracker.set(p.symbol, now);
-      if (p.rawSymbol) tracker.set(p.rawSymbol, now);
-      if (p.product_symbol) tracker.set(p.product_symbol, now);
-      const closeKey = resolvePositionCloseKey(p);
-      if (closeKey) tracker.set(closeKey, now);
+    const activePool = modeAtClick === 'LIVE' ? livePositions : paperPositions;
+    const allKillIds = activePool.flatMap((p) => [p.id, p.symbol, p.rawSymbol, p.product_symbol, resolvePositionCloseKey(p)]);
+    markPositionSuppressed(modeAtClick, allKillIds);
+    dispatchPositionClosedEvent(modeAtClick, allKillIds);
+
+    if (modeAtClick === 'PAPER') {
+      paperPositionsRequestIdRef.current += 1;
+      try {
+        marketFetchAbortRef.current?.abort();
+      } catch {}
+
+      const nowMs = Date.now();
+      const closedBarTs = getCurrent5mBarCloseTs(nowMs);
+      const closedPaperEntries: ClosedTrade[] = activePool.map((p) => {
+        recordManualCloseBarCooldown('PAPER', p.symbol, closedBarTs);
+        const exitPx = p.markPrice || p.entryPrice;
+        const pnl = +Number(p.unrealisedPnl || 0).toFixed(2);
+        return {
+          id: `th-paper-kill-${nowMs}-${p.id}`,
+          positionId: String(p.id),
+          barCloseTs: closedBarTs,
+          symbol: p.symbol,
+          side: p.side,
+          size: p.size,
+          entryPrice: p.entryPrice,
+          exitPrice: exitPx,
+          realisedPnl: pnl,
+          pnlPercent: p.unrealisedPnlPercent || 0,
+          openedAt: p.openedAt,
+          closedAt: nowMs,
+          reason: 'Paper Kill Switch: Simulated liquidation to cash',
+          mode: 'PAPER',
+        };
+      });
+      if (closedPaperEntries.length > 0) {
+        const nextPaperHist = dedupeClosedTrades([...closedPaperEntries, ...filterTradesByMode(paperHistory, 'PAPER')]).slice(0, 500);
+        writeModeJson(MODE_STORAGE_KEYS.tradeHistory('PAPER'), nextPaperHist);
+        setPaperHistory(nextPaperHist);
+      }
+      setPaperPositions([]);
+      setPositions([]);
+      writeModeJson(MODE_STORAGE_KEYS.positions('PAPER'), []);
+      try {
+        localStorage.setItem('deltaai_paper_positions', JSON.stringify([]));
+      } catch {}
+
+      try {
+        const res = await fetch('/api/delta/emergency-close', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+          },
+          body: JSON.stringify({ activateKillSwitch: true, mode: 'PAPER', tradingMode: 'PAPER' }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Paper emergency close failed');
+        addNotification(
+          'PAPER KILL SWITCH ACTIVE',
+          data.message || `Closed ${closedPaperEntries.length} simulated Paper position(s) and paused Paper Auto-Pilot. Live positions untouched.`,
+          'RISK'
+        );
+      } catch (err: any) {
+        addNotification('Paper Kill Switch Notice', err?.message || 'Paper positions cleared locally. Live account untouched.', 'RISK');
+      }
+      setIsKillModalOpen(false);
+      return;
     }
 
+    // LIVE MODE ONLY below this line
     try {
       const res = await fetch('/api/delta/emergency-close', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {}),
+          ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
         },
-        body: JSON.stringify({ activateKillSwitch: true }),
+        body: JSON.stringify({ activateKillSwitch: true, mode: 'LIVE', tradingMode: 'LIVE' }),
       });
       const data = await res.json().catch(() => ({}));
-      if (tradingMode === 'PAPER') {
-        setPaperPositions([]);
-        try {
-          localStorage.setItem('deltaai_paper_positions', JSON.stringify([]));
-        } catch {}
-      } else {
-        setLivePositions([]);
-      }
+      if (!res.ok) throw new Error(data.error || 'Live emergency close failed');
+      livePositionsRequestIdRef.current += 1;
+      setLivePositions([]);
       setPositions([]);
-      if (!res.ok) throw new Error(data.error || 'Emergency close failed');
-      addNotification('EMERGENCY KILL SWITCH ACTIVE', data.message || 'All live positions flattened and orders cancelled on Delta Exchange India', 'RISK');
-      fetchMarketData();
+      writeModeJson(MODE_STORAGE_KEYS.positions('LIVE'), []);
+      addNotification(
+        'LIVE EMERGENCY KILL SWITCH ACTIVE',
+        data.message || 'All live positions flattened and orders cancelled on Delta Exchange India.',
+        'RISK'
+      );
+      void syncLiveAccountWallet(apiCredentials, { forceRefresh: true });
     } catch (err: any) {
-      addNotification('Emergency Kill Notice', err?.message || 'Emergency close executed', 'RISK');
+      addNotification('Live Emergency Kill Error', err?.message || 'Live emergency close failed — check Delta Exchange immediately.', 'RISK');
     }
     setIsKillModalOpen(false);
   };
 
-  // Flatten All Positions without triggering emergency kill / locking / disarming auto-pilot
+  // Flatten All Positions without triggering emergency kill / locking / disarming auto-pilot (Strictly Mode-Isolated)
   const flattenAllPositions = async () => {
+    const modeAtClick: TradingMode = tradingMode;
     playTradeFill();
-    const activePool = tradingMode === 'LIVE' ? livePositions : paperPositions;
-    const tracker = closingPositionTrackerRef.current;
-    const now = Date.now();
-    for (const p of activePool) {
-      tracker.set(p.id, now);
-      if (p.symbol) tracker.set(p.symbol, now);
-      if (p.rawSymbol) tracker.set(p.rawSymbol, now);
-      if (p.product_symbol) tracker.set(p.product_symbol, now);
-      const closeKey = resolvePositionCloseKey(p);
-      if (closeKey) tracker.set(closeKey, now);
-    }
+    const activePool = modeAtClick === 'LIVE' ? livePositions : paperPositions;
+    const allFlattenIds = activePool.flatMap((p) => [p.id, p.symbol, p.rawSymbol, p.product_symbol, resolvePositionCloseKey(p)]);
+    markPositionSuppressed(modeAtClick, allFlattenIds);
+    dispatchPositionClosedEvent(modeAtClick, allFlattenIds);
 
     try {
       const res = await fetch('/api/delta/emergency-close', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {}),
+          ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
         },
-        body: JSON.stringify({ activateKillSwitch: false }),
+        body: JSON.stringify({ activateKillSwitch: false, mode: modeAtClick, tradingMode: modeAtClick }),
       });
       const data = await res.json().catch(() => ({}));
-      if (tradingMode === 'PAPER') {
+      if (!res.ok) throw new Error(data.error || 'Close all positions failed');
+      if (modeAtClick === 'PAPER') {
+        const closeBarTs = getCurrent5mBarCloseTs();
+        for (const p of activePool) {
+          recordManualCloseBarCooldown('PAPER', p.rawSymbol || p.symbol, closeBarTs);
+        }
+        if (sniperEngine.activeTrade) {
+          sniperEngine.closeActiveSniperTrade('PAPER FLATTEN ALL', { skipRemoteClose: true });
+        }
+        paperPositionsRequestIdRef.current += 1;
         setPaperPositions([]);
+        setPositions([]);
+        writeModeJson(MODE_STORAGE_KEYS.positions('PAPER'), []);
         try {
           localStorage.setItem('deltaai_paper_positions', JSON.stringify([]));
         } catch {}
+        if (Array.isArray(data?.closedPositions) && data.closedPositions.length > 0) {
+          const serverClosed = (data.closedPositions as ClosedTrade[]).map((t) => tagTradeWithMode(t, 'PAPER'));
+          setPaperHistory((prev) => {
+            const next = dedupeClosedTrades([...serverClosed, ...filterTradesByMode(prev, 'PAPER')]).slice(0, 500);
+            writeModeJson(MODE_STORAGE_KEYS.tradeHistory('PAPER'), next);
+            return next;
+          });
+        }
+        addNotification('PAPER POSITIONS FLATTENED', data.message || 'All Paper positions closed. Live account untouched.', 'TRADE');
+        void fetchMarketData();
       } else {
+        livePositionsRequestIdRef.current += 1;
         setLivePositions([]);
+        setPositions([]);
+        writeModeJson(MODE_STORAGE_KEYS.positions('LIVE'), []);
+        addNotification('LIVE POSITIONS FLATTENED', data.message || 'All open Live positions closed successfully.', 'TRADE');
+        void syncLiveAccountWallet(apiCredentials, { forceRefresh: true });
       }
-      setPositions([]);
-      if (!res.ok) throw new Error(data.error || 'Close all positions failed');
-      addNotification('POSITIONS FLATTENED', data.message || 'All open positions closed successfully.', 'TRADE');
-      fetchMarketData();
     } catch (err: any) {
-      addNotification('Flatten Positions Notice', err?.message || 'Positions closed', 'TRADE');
+      addNotification('Flatten Positions Error', err?.message || 'Close all positions failed', 'RISK');
     }
   };
 
@@ -6930,12 +7503,13 @@ function AppContent() {
       terminal: 'Trading Desk · DeltaAI',
       strategies: 'Sniper Engine · DeltaAI',
       'options-lab': 'Options Lab · DeltaAI',
-      'ai-centre': 'AI Command · DeltaAI',
+      'ai-centre': 'AI Lab · DeltaAI',
       markets: 'Markets & Risk · DeltaAI',
-      'performance-dashboard': 'Performance Dashboard · DeltaAI',
-      performance: 'Analytics & PnL · DeltaAI',
-      positions: 'Positions & Fills · DeltaAI',
-      risk: 'Risk Settings · DeltaAI',
+      risk: 'Markets & Risk · DeltaAI',
+      'performance-dashboard': 'Analytics & Drift · DeltaAI',
+      performance: 'Analytics & Drift · DeltaAI',
+      intelligence: 'Analytics & Drift · DeltaAI',
+      positions: 'Analytics & Drift · DeltaAI',
     };
     document.title = titleByTab[currentTab] || 'DeltaAI - Institutional Crypto Trading Platform';
   }, [currentTab]);
@@ -7000,8 +7574,28 @@ function AppContent() {
       void persistModeTrade(taggedClosedTrade, 'PAPER');
 
       if (opts.isFullClose) {
-        setPaperPositions((prev) => prev.filter((p) => p.id !== pos.id));
-        setPaperHistory((prev) => [taggedClosedTrade, ...filterTradesByMode(prev, 'PAPER')]);
+        const closedIds = [pos.id, pos.symbol, pos.rawSymbol, (pos as any).product_symbol];
+        markPositionSuppressed('PAPER', closedIds);
+        dispatchPositionClosedEvent('PAPER', closedIds);
+        paperPositionsRequestIdRef.current += 1;
+        try {
+          marketFetchAbortRef.current?.abort();
+        } catch {}
+
+        recordManualCloseBarCooldown('PAPER', pos.symbol, getCurrent5mBarCloseTs());
+        setPaperPositions((prev) => {
+          const next = prev.filter((p) => p.id !== pos.id);
+          writeModeJson(MODE_STORAGE_KEYS.positions('PAPER'), next);
+          try {
+            localStorage.setItem('deltaai_paper_positions', JSON.stringify(next));
+          } catch {}
+          return next;
+        });
+        setPaperHistory((prev) => {
+          const next = dedupeClosedTrades([taggedClosedTrade, ...filterTradesByMode(prev, 'PAPER')]).slice(0, 500);
+          writeModeJson(MODE_STORAGE_KEYS.tradeHistory('PAPER'), next);
+          return next;
+        });
         setPaperPortfolio((pf) => {
           const newMargin = Math.max(0, +(pf.marginUsed - (pos.margin || 0)).toFixed(2));
           const newAvail = +(pf.availableBalance + (pos.margin || 0) + realised).toFixed(2);
@@ -7021,8 +7615,8 @@ function AppContent() {
         const nextSize = Math.max(0.001, +(pos.size - closedQty).toFixed(4));
         const nextMargin = Math.max(0.01, +(pos.margin - releasedMargin).toFixed(2));
 
-        setPaperPositions((prev) =>
-          prev.map((p) =>
+        setPaperPositions((prev) => {
+          const next = prev.map((p) =>
             p.id === pos.id
               ? {
                   ...p,
@@ -7035,10 +7629,19 @@ function AppContent() {
                   feeBufferBe: opts.feeBufferBe ?? p.feeBufferBe,
                 }
               : p
-          )
-        );
+          );
+          writeModeJson(MODE_STORAGE_KEYS.positions('PAPER'), next);
+          try {
+            localStorage.setItem('deltaai_paper_positions', JSON.stringify(next));
+          } catch {}
+          return next;
+        });
 
-        setPaperHistory((prev) => [taggedClosedTrade, ...filterTradesByMode(prev, 'PAPER')]);
+        setPaperHistory((prev) => {
+          const next = dedupeClosedTrades([taggedClosedTrade, ...filterTradesByMode(prev, 'PAPER')]).slice(0, 500);
+          writeModeJson(MODE_STORAGE_KEYS.tradeHistory('PAPER'), next);
+          return next;
+        });
         setPaperPortfolio((pf) => {
           const newMargin = Math.max(0, +(pf.marginUsed - releasedMargin).toFixed(2));
           const newAvail = +(pf.availableBalance + releasedMargin + realised).toFixed(2);
@@ -7064,6 +7667,10 @@ function AppContent() {
           },
           body: JSON.stringify({
             positionId: pos.id,
+            symbol: pos.symbol || undefined,
+            rawSymbol: pos.rawSymbol || (pos as any).product_symbol || undefined,
+            product_id: pos.product_id ?? undefined,
+            mode: 'PAPER',
             reason: closedTrade.reason,
             partialSize: opts.isFullClose ? undefined : opts.partialSize,
             exitPrice: closedTrade.exitPrice,
@@ -7075,12 +7682,14 @@ function AppContent() {
             feeBufferBe: opts.feeBufferBe,
           }),
         });
-        fetchMarketData();
+        if (!opts.isFullClose) {
+          fetchMarketData();
+        }
       } catch {
         // Optimistic local state preserved
       }
     },
-    [tradingMode, sessionToken, playTradeFill, fetchMarketData]
+    [tradingMode, sessionToken, playTradeFill, fetchMarketData, markPositionSuppressed]
   );
 
   const handleSniperRecordClosedTrade = useCallback(
@@ -7114,11 +7723,12 @@ function AppContent() {
     isExchangeHydrated,
     appBootTimestamp: appBootTimestampRef.current,
     externalAutoMode: Boolean(autoPilotByPair[normalizePairKey(selectedSymbol)]),
+    autoPilotBySymbol,
     onToggleExternalAuto: (val) => {
       void toggleAutoPilotForPair(selectedSymbol, val);
     },
-    killSwitchActive: controlState.killSwitchActive,
-    threeSlLocked: controlState.threeSlLocked,
+    killSwitchActive: activeModeKillSwitchActive,
+    threeSlLocked: tradingMode === 'LIVE' ? controlState.threeSlLocked : false,
     allowCounterTrendScalps: controlState.allowCounterTrendScalps,
     externalSniperStrategyMode: controlState.sniperStrategyMode,
     onSetExternalSniperStrategyMode: (mode) => {
@@ -7370,6 +7980,7 @@ function AppContent() {
             'INFO'
           );
         }}
+        onResetPaperData={handleResetPaperData}
         onOpenCopilot={() => setIsCopilotOpen((prev) => !prev)}
         isCopilotOpen={isCopilotOpen}
         isLivePulseOpen={isLivePulseOpen}
@@ -7378,7 +7989,7 @@ function AppContent() {
 
       {/* Collapsible / Dismissible LIVE PULSE Ticker Drawer */}
       {isLivePulseOpen && currentTab !== 'markets' && (
-        <div className="relative w-full min-w-0 max-w-full border-b border-[#23324B] bg-[#060B14] flex items-center">
+        <div className="relative w-full min-w-0 max-w-full border-b border-[#1E2C42] bg-[#09101D] flex items-center">
           <div className="flex-1 min-w-0">
             <FlashLiveStream
               markets={markets}
@@ -7403,7 +8014,7 @@ function AppContent() {
             onClick={() => setIsLivePulseOpen(false)}
             aria-label="Dismiss Live Pulse Ticker"
             title="Dismiss Live Pulse Ticker"
-            className="shrink-0 h-8 px-2.5 text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#141E30] transition cursor-pointer"
+            className="shrink-0 h-8 w-8 inline-flex items-center justify-center border-l border-[#1E2C42] text-[#64748B] hover:text-[#E2E8F0] hover:bg-[#141E30] transition-colors cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -7420,12 +8031,17 @@ function AppContent() {
             <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2.5 font-mono-numbers">
               <span className="font-extrabold uppercase tracking-wider text-[#F87171] flex items-center gap-1.5">
                 <span className="inline-block w-2 h-2 rounded-full bg-[#F87171]" />
-                KILL SWITCH &amp; 24H CIRCUIT BREAKER ACTIVE
+                {tradingMode === 'PAPER'
+                  ? 'PAPER KILL SWITCH ACTIVE'
+                  : 'LIVE KILL SWITCH & 24H CIRCUIT BREAKER ACTIVE'}
               </span>
               <span className="text-[#F87171]/90 text-[11px]">
                 {globalCircuitBreakerReason ||
-                  (controlState.threeSlLocked || controlState.consecutiveSlCount >= 3
+                  (tradingMode === 'LIVE' &&
+                  (controlState.threeSlLocked || controlState.consecutiveSlCount >= 3)
                     ? '3 Consecutive Stop-Loss Hits (3-SL Session Lock)'
+                    : tradingMode === 'PAPER'
+                    ? 'Paper Auto-Pilot paused. Live account and positions are untouched.'
                     : 'Auto-pilot halted to protect capital & prevent drawdown.')}
               </span>
             </div>
@@ -7688,16 +8304,8 @@ function AppContent() {
                   tradingMode={tradingMode}
                   liveTradingEnabled={Boolean((serverLiveGateEnabled || isLiveApiAuthenticated) && !isLiveUnverified)}
                   hasActivePosition={
-                    positions.some((p) => {
-                      const sym = String(p.rawSymbol || p.symbol || '').trim().toUpperCase();
-                      const cType = String(p.contract_type || '').trim().toLowerCase();
-                      return (
-                        cType !== 'call_options' &&
-                        cType !== 'put_options' &&
-                        !sym.startsWith('C-') &&
-                        !sym.startsWith('P-')
-                      );
-                    }) || Boolean(sniperEngine.activeTrade)
+                    hasOpenPerpetualForSymbol(positions, selectedSymbol, tradingMode) ||
+                    Boolean(sniperEngine.activeTrade)
                   }
                   apiCredentials={apiCredentials}
                   sessionToken={sessionToken}
@@ -7714,7 +8322,17 @@ function AppContent() {
                       const tpPart = res.tpPrice ? ` Target ${formatVoicePrice(res.tpPrice)}.` : '';
                       speakVoiceAlert(
                         `Sniper ${dirWord} executed on ${shortSym}${entryPart}.${slPart}${tpPart}`,
-                        `auto-order:${res.order_id || res.symbol}:${res.side}`
+                        {
+                          mode: tradingMode,
+                          urgent: true,
+                          eventKey: buildVoiceAlertDedupeKey({
+                            mode: tradingMode,
+                            symbol: res.symbol || 'BTCUSDT',
+                            alertType: 'EXECUTION_FILL',
+                            direction: res.side === 'buy' ? 'LONG' : 'SHORT',
+                            orderId: res.order_id || `${res.symbol}:${res.side}`,
+                          }),
+                        }
                       );
                       addNotification(
                         'Live Auto-Pilot Bracket Order Executed',
@@ -7725,7 +8343,14 @@ function AppContent() {
                       addNotification(
                         'Live Auto-Pilot Order Rejected',
                         `Delta /v2/orders rejected ${res.symbol}: ${res.error || res.state}`,
-                        'RISK'
+                        'RISK',
+                        {
+                          symbol: res.symbol,
+                          actionLabel: 'View Integrity',
+                          onAction: () => {
+                            window.dispatchEvent(new CustomEvent('delta-open-execution-integrity'));
+                          },
+                        }
                       );
                     }
                   }}
@@ -7759,6 +8384,8 @@ function AppContent() {
                 currencyPrefix={currencyPrefix}
                 exchangeRate={exchangeRate}
                 wsStatus={wsStatus}
+                wsLatency={wsLatency}
+                lastTickTimestamp={lastTickTimestamp}
                 activeSymbolGap={activeSymbolGap}
                 volatility24h={volatilityAssetMetrics.find((m) => m.symbol === selectedSymbol)?.compositeVolatility24h}
                 newsRadarData={newsRadarData}
@@ -7791,41 +8418,6 @@ function AppContent() {
               />
             </>
           )}
-
-        {currentTab === 'markets' && (
-          <MarketCentre
-            markets={markets}
-            selectedSymbol={selectedSymbol}
-            onSelectSymbol={(sym) => {
-              setSelectedSymbol(sym);
-              setCurrentTab('dashboard');
-            }}
-            currencyPrefix={currencyPrefix}
-            exchangeRate={exchangeRate}
-            wsStatus={wsStatus}
-            wsLatency={wsLatency}
-            openWsModal={handleOpenWsModal}
-            livePulseNode={
-              <FlashLiveStream
-                markets={markets}
-                positions={positions}
-                portfolio={portfolio}
-                tradingMode={tradingMode}
-                selectedSymbol={selectedSymbol}
-                currencyPrefix={currencyPrefix}
-                exchangeRate={exchangeRate}
-                newsRadarData={newsRadarData}
-                wsLatency={wsLatency}
-                lastTickTimestamp={lastTickTimestamp}
-                onSelectBulletin={handleSelectBulletin}
-                onOpenNewsRadar={handleOpenNewsRadarModal}
-                soundAlertsEnabled={!effectiveMuted}
-                onToggleSound={handleToggleGeneralSound}
-                sniperEngine={sniperEngine}
-              />
-            }
-          />
-        )}
 
         {/* Dedicated Perpetuals Sniper Engine Page */}
         <div className={currentTab === 'strategies' ? 'block w-full min-w-0' : 'hidden'}>
@@ -7879,42 +8471,54 @@ function AppContent() {
 
 
         {currentTab === 'ai-centre' && (
-          <AiCommandCentre
-            analysis={aiAnalysis}
-            isLoading={isAiLoading}
-            onRefreshAnalysis={refreshAiAnalysis}
-            selectedSymbol={selectedSymbol}
-            onSelectSymbol={setSelectedSymbol}
-            markets={markets}
-            onApplyTradeCard={handleApplyTradeCard}
-            onSyncToIntelligence={(tradeCard) => {
-              const bias = latestDirectionalBiasRef.current;
-              const unifiedAction: 'BUY_LONG' | 'SELL_SHORT' =
-                bias === 'BEARISH' ? 'SELL_SHORT' : bias === 'BULLISH' ? 'BUY_LONG' : tradeCard.action;
-              setSelectedSymbol(tradeCard.symbol);
-              addNotification(
-                'Trading Intelligence Synchronized',
-                `Institutional Command Signal for ${unifiedAction} on ${tradeCard.symbol} linked into Trading Intelligence Engine. Targets T1-T4 primed.`,
-                'AI'
-              );
-              setCurrentTab('strategies');
-            }}
-            onLogAudit={sniperEngine.addLog}
-            onSendNotification={addNotification}
-            currencyPrefix={currencyPrefix}
-            exchangeRate={exchangeRate}
-            positions={positions}
-            portfolio={portfolio}
-            lastTickTimestamp={lastTickTimestamp}
-            lastCandleTimestamp={lastCandleTimestamp}
-            sniperEngine={sniperEngine}
-            tradingMode={tradingMode}
-            isLiveApiAuthenticated={isLiveApiAuthenticated}
-            activeSymbolGap={activeSymbolGap}
-          />
+          <div className="space-y-4">
+            <div>
+              <h1 className="text-lg font-bold tracking-tight text-[#F8FAFC]">AI Lab</h1>
+              <p className="text-xs text-[#94A3B8]">
+                Multi-agent trade thesis command &amp; Trading Intelligence analysis
+              </p>
+            </div>
+
+            <AiCommandCentre
+              analysis={aiAnalysis}
+              isLoading={isAiLoading}
+              onRefreshAnalysis={refreshAiAnalysis}
+              selectedSymbol={selectedSymbol}
+              onSelectSymbol={setSelectedSymbol}
+              markets={markets}
+              onApplyTradeCard={handleApplyTradeCard}
+              onSyncToIntelligence={(tradeCard) => {
+                const bias = latestDirectionalBiasRef.current;
+                const unifiedAction: 'BUY_LONG' | 'SELL_SHORT' =
+                  bias === 'BEARISH' ? 'SELL_SHORT' : bias === 'BULLISH' ? 'BUY_LONG' : tradeCard.action;
+                setSelectedSymbol(tradeCard.symbol);
+                addNotification(
+                  'Trading Intelligence Synchronized',
+                  `Institutional Command Signal for ${unifiedAction} on ${tradeCard.symbol} linked into Trading Intelligence Engine. Targets T1-T4 primed.`,
+                  'AI'
+                );
+                setCurrentTab('strategies');
+              }}
+              onLogAudit={sniperEngine.addLog}
+              onSendNotification={addNotification}
+              currencyPrefix={currencyPrefix}
+              exchangeRate={exchangeRate}
+              positions={positions}
+              portfolio={portfolio}
+              lastTickTimestamp={lastTickTimestamp}
+              lastCandleTimestamp={lastCandleTimestamp}
+              sniperEngine={sniperEngine}
+              tradingMode={tradingMode}
+              isLiveApiAuthenticated={isLiveApiAuthenticated}
+              activeSymbolGap={activeSymbolGap}
+            />
+          </div>
         )}
 
-        {(currentTab === 'performance' || currentTab === 'performance-dashboard') && (
+        {(currentTab === 'performance' ||
+          currentTab === 'performance-dashboard' ||
+          currentTab === 'intelligence' ||
+          currentTab === 'positions') && (
           <PerformanceAnalytics
             portfolio={portfolio}
             history={history}
@@ -7925,8 +8529,18 @@ function AppContent() {
             markets={markets}
             selectedSymbol={selectedSymbol}
             isLiveApiAuthenticated={isLiveApiAuthenticated}
-            defaultSection={currentTab === 'performance-dashboard' ? 'EXECUTIVE' : 'ANALYTICS'}
+            defaultSection={
+              currentTab === 'performance-dashboard'
+                ? 'EXECUTIVE'
+                : currentTab === 'intelligence'
+                  ? 'DRIFT'
+                  : currentTab === 'positions'
+                    ? 'POSITIONS'
+                    : 'ANALYTICS'
+            }
             onNavigateToDesk={() => setCurrentTab('dashboard')}
+            onClosePosition={handleClosePosition}
+            onAutoHedge={handleAutoHedge}
             spotSignalSide={
               sniperEngine.currentSignal?.signal === 'SHORT'
                 ? 'SHORT'
@@ -7978,72 +8592,108 @@ function AppContent() {
           />
         )}
 
-        {currentTab === 'risk' && (
-          <RiskManager
-            initialTab={riskManagerInitialTab}
-            portfolio={portfolio}
-            positions={positions}
-            riskSettings={riskSettings}
-            onUpdateRiskSettings={handleUpdateRiskSettings}
-            onTriggerKillSwitch={handleKillSwitch}
-            onTriggerAutoHedge={handleAutoHedge}
-            currencyPrefix={currencyPrefix}
-            exchangeRate={exchangeRate}
-            markets={markets}
-            volatilityAssetMetrics={volatilityAssetMetrics}
-            tradingMode={tradingMode}
-            onExecuteOrder={handleExecuteOrder}
-            onClosePosition={handleClosePosition}
-            onSendNotification={addNotification}
-            onNavigateToStrategies={() => {
-              setCurrentTab('strategies');
-              const t1 = setTimeout(() => {
-                uiTimersRef.current.delete(t1);
-                const el = document.getElementById('ai-signal-validator');
-                if (el) {
-                  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                  el.classList.add('ring-2', 'ring-[#38BDF8]');
-                  const t2 = setTimeout(() => {
-                    uiTimersRef.current.delete(t2);
-                    el.classList.remove('ring-2', 'ring-[#38BDF8]');
-                  }, 3000);
-                  uiTimersRef.current.add(t2);
+        {(currentTab === 'risk' || currentTab === 'markets') && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="text-lg font-bold tracking-tight text-[#F8FAFC]">Markets &amp; Risk</h1>
+                <p className="text-xs text-[#94A3B8]">
+                  Capital allocation, guardrails, market scanners &amp; real-time catalyst feed
+                </p>
+              </div>
+              <div className="segmented-track" role="tablist" aria-label="Markets and Risk workspace switcher">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={marketsRiskSubview === 'risk'}
+                  onClick={() => setMarketsRiskSubview('risk')}
+                  className={marketsRiskSubview === 'risk' ? 'segmented-tab-active' : 'segmented-tab'}
+                >
+                  Risk &amp; Allocation
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={marketsRiskSubview === 'markets'}
+                  onClick={() => setMarketsRiskSubview('markets')}
+                  className={marketsRiskSubview === 'markets' ? 'segmented-tab-active' : 'segmented-tab'}
+                >
+                  Markets &amp; Catalysts
+                </button>
+              </div>
+            </div>
+
+            {marketsRiskSubview === 'risk' ? (
+              <RiskManager
+                initialTab={riskManagerInitialTab}
+                portfolio={portfolio}
+                positions={positions}
+                riskSettings={riskSettings}
+                onUpdateRiskSettings={handleUpdateRiskSettings}
+                onTriggerKillSwitch={handleKillSwitch}
+                onTriggerAutoHedge={handleAutoHedge}
+                currencyPrefix={currencyPrefix}
+                exchangeRate={exchangeRate}
+                markets={markets}
+                volatilityAssetMetrics={volatilityAssetMetrics}
+                tradingMode={tradingMode}
+                onExecuteOrder={handleExecuteOrder}
+                onClosePosition={handleClosePosition}
+                onSendNotification={addNotification}
+                onNavigateToStrategies={() => {
+                  setCurrentTab('strategies');
+                  const t1 = setTimeout(() => {
+                    uiTimersRef.current.delete(t1);
+                    const el = document.getElementById('ai-signal-validator');
+                    if (el) {
+                      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                      el.classList.add('ring-2', 'ring-[#38BDF8]');
+                      const t2 = setTimeout(() => {
+                        uiTimersRef.current.delete(t2);
+                        el.classList.remove('ring-2', 'ring-[#38BDF8]');
+                      }, 3000);
+                      uiTimersRef.current.add(t2);
+                    }
+                  }, 150);
+                  uiTimersRef.current.add(t1);
+                }}
+              />
+            ) : (
+              <MarketCentre
+                markets={markets}
+                selectedSymbol={selectedSymbol}
+                onSelectSymbol={(sym) => {
+                  setSelectedSymbol(sym);
+                  setCurrentTab('dashboard');
+                }}
+                currencyPrefix={currencyPrefix}
+                exchangeRate={exchangeRate}
+                wsStatus={wsStatus}
+                wsLatency={wsLatency}
+                openWsModal={handleOpenWsModal}
+                onSendNotification={addNotification}
+                livePulseNode={
+                  <FlashLiveStream
+                    markets={markets}
+                    positions={positions}
+                    portfolio={portfolio}
+                    tradingMode={tradingMode}
+                    selectedSymbol={selectedSymbol}
+                    currencyPrefix={currencyPrefix}
+                    exchangeRate={exchangeRate}
+                    newsRadarData={newsRadarData}
+                    wsLatency={wsLatency}
+                    lastTickTimestamp={lastTickTimestamp}
+                    onSelectBulletin={handleSelectBulletin}
+                    onOpenNewsRadar={handleOpenNewsRadarModal}
+                    soundAlertsEnabled={!effectiveMuted}
+                    onToggleSound={handleToggleGeneralSound}
+                    sniperEngine={sniperEngine}
+                  />
                 }
-              }, 150);
-              uiTimersRef.current.add(t1);
-            }}
-          />
-        )}
-
-        {currentTab === 'intelligence' && (
-          <ReliabilityMonitoringHub
-            defaultSection="intelligence"
-            closedTrades={history}
-            positions={positions}
-            portfolio={portfolio}
-            consecutiveLosses={controlState.consecutiveSlCount}
-            startingEquityUsd={portfolio.totalEquity || 1000}
-            tradingMode={tradingMode}
-            markets={markets}
-            defaultSymbol={selectedSymbol || 'BTCUSDT'}
-            activeStrategyConfig={{
-              sniperStrategyMode: controlState.sniperStrategyMode,
-              autoRegimeEnabled: controlState.autoRegimeEnabled,
-              strategyTargets: controlState.strategyTargets,
-            }}
-          />
-        )}
-
-        {currentTab === 'positions' && (
-          <PositionsTable
-            positions={positions}
-            history={history}
-            onClosePosition={handleClosePosition}
-            onAutoHedge={handleAutoHedge}
-            tradingMode={tradingMode}
-            currencyPrefix={currencyPrefix}
-            exchangeRate={exchangeRate}
-          />
+              />
+            )}
+          </div>
         )}
       </main>
       </div>
@@ -8056,7 +8706,7 @@ function AppContent() {
             <div className="panel-delta-header border-[#23324B]">
               <div className="panel-delta-title text-[#F87171]">
                 <ShieldAlert className="w-4 h-4 text-[#F87171] shrink-0" />
-                <span>Confirm Kill Switch</span>
+                <span>Confirm {tradingMode === 'PAPER' ? 'Paper' : 'Live'} Kill Switch</span>
               </div>
               <button
                 type="button"
@@ -8070,12 +8720,24 @@ function AppContent() {
 
             <div className="panel-delta-body space-y-3 text-xs text-[#E2E8F0]">
               <p>
-                Triggering the emergency Kill Switch will immediately:
+                {tradingMode === 'PAPER'
+                  ? 'Triggering the Paper Kill Switch will ONLY affect simulated Paper state (Live positions and orders remain untouched):'
+                  : 'Triggering the Live emergency Kill Switch will immediately act on Delta Exchange India:'}
               </p>
               <ul className="list-disc pl-5 space-y-1 font-mono-numbers text-[#F87171]">
-                <li>Cancel all active open limit and stop orders</li>
-                <li>Market close all {positions.length} active positions immediately</li>
-                <li>Halt automated strategies and reset exposure to cash</li>
+                {tradingMode === 'PAPER' ? (
+                  <>
+                    <li>Close all {positions.length} simulated Paper position(s) immediately</li>
+                    <li>Pause Paper Auto-Pilot and lock Paper Kill Switch</li>
+                    <li>Never touch Live positions, orders, or Auto-Pilot</li>
+                  </>
+                ) : (
+                  <>
+                    <li>Cancel all active Live open limit and stop orders</li>
+                    <li>Market close all {positions.length} Live active positions immediately</li>
+                    <li>Halt Live automated strategies and lock Live Kill Switch</li>
+                  </>
+                )}
               </ul>
               <div className="p-2.5 bg-[#0E1626] border border-[#23324B] rounded-md text-[11px] text-[#F87171]">
                 Unrealised PnL at liquidation: ${portfolio.unrealisedPnlTotal.toFixed(2)}
@@ -8307,23 +8969,23 @@ function AppContent() {
               },
             },
             {
-              id: 'ai-centre' as const,
-              label: 'AI',
-              icon: Cpu,
-              active: activeNavId === 'ai-centre' && !isSidebarOpen,
-              onClick: () => {
-                setIsSidebarOpen(false);
-                handleDeltaNavSelect('ai-centre');
-              },
-            },
-            {
               id: 'performance' as const,
-              label: 'PnL',
+              label: 'Analytics',
               icon: BarChart3,
               active: isPnlActive && !isSidebarOpen,
               onClick: () => {
                 setIsSidebarOpen(false);
                 handleDeltaNavSelect('performance');
+              },
+            },
+            {
+              id: 'risk' as const,
+              label: 'Risk',
+              icon: ShieldCheck,
+              active: activeNavId === 'risk' && !isSidebarOpen,
+              onClick: () => {
+                setIsSidebarOpen(false);
+                handleDeltaNavSelect('risk');
               },
             },
           ];
@@ -8379,11 +9041,16 @@ function AppContent() {
         sniperCurrentSignal={sniperEngine.currentSignal}
         sniperActiveTrade={sniperEngine.activeTrade}
         controlState={{
-          killSwitchActive: controlState.killSwitchActive,
-          threeSlLocked: controlState.threeSlLocked,
+          killSwitchActive: activeModeKillSwitchActive,
+          threeSlLocked: tradingMode === 'LIVE' ? controlState.threeSlLocked : false,
           sniperStrategyMode: controlState.sniperStrategyMode,
           autoExecuteEnabled: Boolean(autoPilotByPair[normalizePairKey(selectedSymbol)]),
         }}
+        unifiedGates={sniperEngine.currentSignal?.unifiedGatesResult ?? null}
+        wsStatus={wsStatus}
+        wsLatency={wsLatency}
+        wsLastTickTimestamp={lastTickTimestamp}
+        wsLastCandleTimestamp={lastCandleTimestamp}
       />
 
       {/* Offline Mode Indicator */}

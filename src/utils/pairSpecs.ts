@@ -1,14 +1,27 @@
+export type PairSpecMetadataSource = 'STATIC_VERIFIED' | 'DELTA_LIVE_CATALOG' | 'UNKNOWN_UNVERIFIED';
+
 export interface PairSpec {
   pair: string; // Canonical Delta Exchange India pair key (alias of symbol, e.g. BTCUSD, PAXGUSD, NVDAXUSD)
   symbol: string; // Delta Exchange India symbol (e.g. BTCUSD, PAXGUSD, NVDAXUSD, MSTRBUSD)
   canonicalSymbol: string; // App canonical symbol (e.g. BTCUSDT, PAXGUSDT, NVDAXUSD, MSTRBUSD)
   baseAsset: string;
+  quoteAsset?: string; // Quote currency (e.g. USD)
+  settlingAsset?: string; // Settlement currency (e.g. USD)
+  contractDenomination?: string; // Human-readable denomination (e.g. "0.001 BTC / contract")
+  productId?: number; // Verified Delta Exchange India product_id (undefined until known)
   contractSize: number; // Underlying asset units per 1 Delta contract (contract_value)
   tickSize: number; // Exchange price increment
   decimals: number; // Price display precision
-  minContracts: number;
+  minContracts: number; // Minimum exchange order quantity
+  maxContracts?: number; // Maximum exchange order quantity
+  stepSize?: number; // Quantity step size (1 integer contract for Delta perps/options)
+  qtyPrecision?: number; // Decimal precision derived from stepSize
+  minNotionalUsd?: number; // Minimum notional order value in USD
   maxLeverage: number;
   category?: PerpetualCategory;
+  metadataSource?: PairSpecMetadataSource;
+  metadataVersion?: string;
+  metadataUpdatedAt?: number;
 }
 
 export type PerpetualCategory = 'TOP_CRYPTO' | 'COMMODITIES' | 'US_STOCKS_RWA' | 'CRYPTO';
@@ -39,6 +52,49 @@ export const DEAD_CHOP_ADX_VETO_THRESHOLD = 15.0; // Strict dead-chop veto: 15m 
 export const DEFAULT_MAX_DAILY_PERP_TRADES = 3; // Max 3 automated perpetual entries per UTC day
 export const DEFAULT_MAX_CONSECUTIVE_LOSSES = 2; // Halt automated perpetual entries for rest of UTC day after 2 consecutive SL hits
 export const MIN_AI_COMMAND_CONVICTION_SCORE = 75; // Minimum AI Command conviction score (>= 75) required for perpetual auto-entries
+
+export const STRATEGY_DEFAULT_FIXED_LOTS = {
+  EMA_9_21_MOMENTUM_5M: 50,
+  PA_SNIPER_25: 75,
+  CAMARILLA_SNAPBACK_25: 75,
+  UNIFIED_MTF_PULLBACK: 100,
+  SMC_FVG_SWEEP: 100,
+} as const;
+
+export function resolveStrategyDefaultFixedLots(strategyMode?: string | null): number {
+  const raw = String(strategyMode || '').trim().toUpperCase();
+  if (!raw) return STRATEGY_DEFAULT_FIXED_LOTS.EMA_9_21_MOMENTUM_5M;
+  if (raw === 'SMC_FVG_SWEEP' || raw === 'SMC_FVG' || raw.includes('SMC') || raw.includes('FVG')) {
+    return STRATEGY_DEFAULT_FIXED_LOTS.SMC_FVG_SWEEP;
+  }
+  if (
+    raw === 'UNIFIED_MTF_PULLBACK' ||
+    raw === 'SWING_50' ||
+    raw === 'STANDARD_50' ||
+    raw === 'TIER_50' ||
+    raw === 'MICRO_50' ||
+    raw.includes('SWING') ||
+    raw.includes('50')
+  ) {
+    return STRATEGY_DEFAULT_FIXED_LOTS.UNIFIED_MTF_PULLBACK;
+  }
+  if (
+    raw === 'PA_SNIPER_25' ||
+    raw === 'CAMARILLA_SNAPBACK_25' ||
+    raw === 'SNAP_25' ||
+    raw === 'PA_SNIPER' ||
+    raw === 'TIER_25' ||
+    raw === 'MICRO_25' ||
+    raw.includes('PA_SNIPER') ||
+    raw.includes('PA SNIPER') ||
+    raw.includes('CAMARILLA') ||
+    raw.includes('SNAP') ||
+    raw.includes('25')
+  ) {
+    return STRATEGY_DEFAULT_FIXED_LOTS.PA_SNIPER_25;
+  }
+  return STRATEGY_DEFAULT_FIXED_LOTS.EMA_9_21_MOMENTUM_5M;
+}
 
 export const TOP_CRYPTO_BASES = new Set([
   'BTC',
@@ -218,264 +274,400 @@ export function getTickDecimals(tickSize: number): number {
 
 export const deriveDecimalsFromTickSize = getTickDecimals;
 
+export const STATIC_PAIR_SPECS_METADATA_VERSION = 'static-v2';
+export const DEFAULT_MAX_MARKET_DATA_AGE_MS = 120_000;
+export const DEFAULT_MAX_METADATA_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours
+
+/**
+ * Floors a raw quantity strictly to the instrument's stepSize using scaled integer math
+ * to prevent IEEE-754 floating-point drift (e.g. 0.3 / 0.1 === 2.9999999999999996).
+ */
+export function floorQuantityToStep(rawQty: number, stepSize = 1): {
+  roundedQty: number;
+  roundingAdjustment: number;
+  qtyPrecision: number;
+} {
+  if (!Number.isFinite(rawQty) || rawQty <= 0) {
+    return {
+      roundedQty: 0,
+      roundingAdjustment: 0,
+      qtyPrecision: getTickDecimals(stepSize > 0 ? stepSize : 1),
+    };
+  }
+  const safeStep = Number.isFinite(stepSize) && stepSize > 0 ? stepSize : 1;
+  const qtyPrecision = getTickDecimals(safeStep);
+  const scale = Math.pow(10, Math.min(8, Math.max(0, qtyPrecision)));
+  const scaledQty = Math.floor(rawQty * scale + 1e-9);
+  const scaledStep = Math.max(1, Math.round(safeStep * scale));
+  const stepped = Math.floor(scaledQty / scaledStep) * scaledStep;
+  const roundedQty = Number((stepped / scale).toFixed(qtyPrecision));
+  const roundingAdjustment = Number((roundedQty - rawQty).toFixed(Math.min(8, qtyPrecision + 6)));
+  return { roundedQty, roundingAdjustment, qtyPrecision };
+}
+
+/**
+ * Ensures every PAIR_SPECS entry carries complete default exchange metadata fields.
+ */
+function hydrateStaticSpecDefaults(raw: PairSpec, productId?: number, maxContracts = 50000): PairSpec {
+  const stepSize = Number.isFinite(Number(raw.stepSize)) && Number(raw.stepSize) > 0 ? Number(raw.stepSize) : 1;
+  return {
+    ...raw,
+    quoteAsset: raw.quoteAsset || 'USD',
+    settlingAsset: raw.settlingAsset || 'USD',
+    contractDenomination: raw.contractDenomination || `${raw.contractSize} ${raw.baseAsset} / contract`,
+    productId: productId ?? raw.productId,
+    stepSize,
+    qtyPrecision: raw.qtyPrecision ?? getTickDecimals(stepSize),
+    maxContracts: raw.maxContracts ?? maxContracts,
+    minNotionalUsd: raw.minNotionalUsd ?? 0.1,
+    metadataSource: raw.metadataSource || 'STATIC_VERIFIED',
+    metadataVersion: raw.metadataVersion || STATIC_PAIR_SPECS_METADATA_VERSION,
+    metadataUpdatedAt: raw.metadataUpdatedAt,
+  };
+}
+
 export const PAIR_SPECS: Record<string, PairSpec> = {
   // Core Top Crypto Perpetuals
-  BTCUSD: {
-    pair: 'BTCUSD',
-    symbol: 'BTCUSD',
-    canonicalSymbol: 'BTCUSDT',
-    baseAsset: 'BTC',
-    contractSize: 0.001,
-    tickSize: 0.5,
-    decimals: 1,
-    minContracts: 1,
-    maxLeverage: 200,
-    category: 'TOP_CRYPTO',
-  },
-  ETHUSD: {
-    pair: 'ETHUSD',
-    symbol: 'ETHUSD',
-    canonicalSymbol: 'ETHUSDT',
-    baseAsset: 'ETH',
-    contractSize: 0.01,
-    tickSize: 0.05,
-    decimals: 2,
-    minContracts: 1,
-    maxLeverage: 200,
-    category: 'TOP_CRYPTO',
-  },
-  SOLUSD: {
-    pair: 'SOLUSD',
-    symbol: 'SOLUSD',
-    canonicalSymbol: 'SOLUSDT',
-    baseAsset: 'SOL',
-    contractSize: 0.1,
-    tickSize: 0.01,
-    decimals: 2,
-    minContracts: 1,
-    maxLeverage: 100,
-    category: 'TOP_CRYPTO',
-  },
-  XRPUSD: {
-    pair: 'XRPUSD',
-    symbol: 'XRPUSD',
-    canonicalSymbol: 'XRPUSDT',
-    baseAsset: 'XRP',
-    contractSize: 1,
-    tickSize: 0.0001,
-    decimals: 4,
-    minContracts: 1,
-    maxLeverage: 100,
-    category: 'TOP_CRYPTO',
-  },
-  BNBUSD: {
-    pair: 'BNBUSD',
-    symbol: 'BNBUSD',
-    canonicalSymbol: 'BNBUSDT',
-    baseAsset: 'BNB',
-    contractSize: 0.01,
-    tickSize: 0.05,
-    decimals: 2,
-    minContracts: 1,
-    maxLeverage: 100,
-    category: 'TOP_CRYPTO',
-  },
-  DOGEUSD: {
-    pair: 'DOGEUSD',
-    symbol: 'DOGEUSD',
-    canonicalSymbol: 'DOGEUSDT',
-    baseAsset: 'DOGE',
-    contractSize: 10,
-    tickSize: 0.00001,
-    decimals: 5,
-    minContracts: 1,
-    maxLeverage: 100,
-    category: 'TOP_CRYPTO',
-  },
-  ADAUSD: {
-    pair: 'ADAUSD',
-    symbol: 'ADAUSD',
-    canonicalSymbol: 'ADAUSDT',
-    baseAsset: 'ADA',
-    contractSize: 1,
-    tickSize: 0.0001,
-    decimals: 4,
-    minContracts: 1,
-    maxLeverage: 100,
-    category: 'TOP_CRYPTO',
-  },
-  AVAXUSD: {
-    pair: 'AVAXUSD',
-    symbol: 'AVAXUSD',
-    canonicalSymbol: 'AVAXUSDT',
-    baseAsset: 'AVAX',
-    contractSize: 0.1,
-    tickSize: 0.001,
-    decimals: 3,
-    minContracts: 1,
-    maxLeverage: 100,
-    category: 'TOP_CRYPTO',
-  },
-  SUIUSD: {
-    pair: 'SUIUSD',
-    symbol: 'SUIUSD',
-    canonicalSymbol: 'SUIUSDT',
-    baseAsset: 'SUI',
-    contractSize: 1,
-    tickSize: 0.0001,
-    decimals: 4,
-    minContracts: 1,
-    maxLeverage: 100,
-    category: 'TOP_CRYPTO',
-  },
-  LINKUSD: {
-    pair: 'LINKUSD',
-    symbol: 'LINKUSD',
-    canonicalSymbol: 'LINKUSDT',
-    baseAsset: 'LINK',
-    contractSize: 0.1,
-    tickSize: 0.001,
-    decimals: 3,
-    minContracts: 1,
-    maxLeverage: 100,
-    category: 'TOP_CRYPTO',
-  },
-  TONUSD: {
-    pair: 'TONUSD',
-    symbol: 'TONUSD',
-    canonicalSymbol: 'TONUSDT',
-    baseAsset: 'TON',
-    contractSize: 1,
-    tickSize: 0.0001,
-    decimals: 4,
-    minContracts: 1,
-    maxLeverage: 100,
-    category: 'TOP_CRYPTO',
-  },
-  LTCUSD: {
-    pair: 'LTCUSD',
-    symbol: 'LTCUSD',
-    canonicalSymbol: 'LTCUSDT',
-    baseAsset: 'LTC',
-    contractSize: 0.01,
-    tickSize: 0.01,
-    decimals: 2,
-    minContracts: 1,
-    maxLeverage: 100,
-    category: 'TOP_CRYPTO',
-  },
+  BTCUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'BTCUSD',
+      symbol: 'BTCUSD',
+      canonicalSymbol: 'BTCUSDT',
+      baseAsset: 'BTC',
+      contractSize: 0.001,
+      tickSize: 0.5,
+      decimals: 1,
+      minContracts: 1,
+      maxLeverage: 200,
+      category: 'TOP_CRYPTO',
+    },
+    27,
+    100000
+  ),
+  ETHUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'ETHUSD',
+      symbol: 'ETHUSD',
+      canonicalSymbol: 'ETHUSDT',
+      baseAsset: 'ETH',
+      contractSize: 0.01,
+      tickSize: 0.05,
+      decimals: 2,
+      minContracts: 1,
+      maxLeverage: 200,
+      category: 'TOP_CRYPTO',
+    },
+    3136,
+    100000
+  ),
+  SOLUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'SOLUSD',
+      symbol: 'SOLUSD',
+      canonicalSymbol: 'SOLUSDT',
+      baseAsset: 'SOL',
+      contractSize: 0.1,
+      tickSize: 0.01,
+      decimals: 2,
+      minContracts: 1,
+      maxLeverage: 100,
+      category: 'TOP_CRYPTO',
+    },
+    13965,
+    50000
+  ),
+  XRPUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'XRPUSD',
+      symbol: 'XRPUSD',
+      canonicalSymbol: 'XRPUSDT',
+      baseAsset: 'XRP',
+      contractSize: 1,
+      tickSize: 0.0001,
+      decimals: 4,
+      minContracts: 1,
+      maxLeverage: 100,
+      category: 'TOP_CRYPTO',
+    },
+    13966,
+    50000
+  ),
+  BNBUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'BNBUSD',
+      symbol: 'BNBUSD',
+      canonicalSymbol: 'BNBUSDT',
+      baseAsset: 'BNB',
+      contractSize: 0.01,
+      tickSize: 0.05,
+      decimals: 2,
+      minContracts: 1,
+      maxLeverage: 100,
+      category: 'TOP_CRYPTO',
+    },
+    undefined,
+    50000
+  ),
+  DOGEUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'DOGEUSD',
+      symbol: 'DOGEUSD',
+      canonicalSymbol: 'DOGEUSDT',
+      baseAsset: 'DOGE',
+      contractSize: 10,
+      tickSize: 0.00001,
+      decimals: 5,
+      minContracts: 1,
+      maxLeverage: 100,
+      category: 'TOP_CRYPTO',
+    },
+    13967,
+    50000
+  ),
+  ADAUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'ADAUSD',
+      symbol: 'ADAUSD',
+      canonicalSymbol: 'ADAUSDT',
+      baseAsset: 'ADA',
+      contractSize: 1,
+      tickSize: 0.0001,
+      decimals: 4,
+      minContracts: 1,
+      maxLeverage: 100,
+      category: 'TOP_CRYPTO',
+    },
+    undefined,
+    50000
+  ),
+  AVAXUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'AVAXUSD',
+      symbol: 'AVAXUSD',
+      canonicalSymbol: 'AVAXUSDT',
+      baseAsset: 'AVAX',
+      contractSize: 0.1,
+      tickSize: 0.001,
+      decimals: 3,
+      minContracts: 1,
+      maxLeverage: 100,
+      category: 'TOP_CRYPTO',
+    },
+    13968,
+    50000
+  ),
+  SUIUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'SUIUSD',
+      symbol: 'SUIUSD',
+      canonicalSymbol: 'SUIUSDT',
+      baseAsset: 'SUI',
+      contractSize: 1,
+      tickSize: 0.0001,
+      decimals: 4,
+      minContracts: 1,
+      maxLeverage: 100,
+      category: 'TOP_CRYPTO',
+    },
+    undefined,
+    50000
+  ),
+  LINKUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'LINKUSD',
+      symbol: 'LINKUSD',
+      canonicalSymbol: 'LINKUSDT',
+      baseAsset: 'LINK',
+      contractSize: 0.1,
+      tickSize: 0.001,
+      decimals: 3,
+      minContracts: 1,
+      maxLeverage: 100,
+      category: 'TOP_CRYPTO',
+    },
+    undefined,
+    50000
+  ),
+  TONUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'TONUSD',
+      symbol: 'TONUSD',
+      canonicalSymbol: 'TONUSDT',
+      baseAsset: 'TON',
+      contractSize: 1,
+      tickSize: 0.0001,
+      decimals: 4,
+      minContracts: 1,
+      maxLeverage: 100,
+      category: 'TOP_CRYPTO',
+    },
+    undefined,
+    50000
+  ),
+  LTCUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'LTCUSD',
+      symbol: 'LTCUSD',
+      canonicalSymbol: 'LTCUSDT',
+      baseAsset: 'LTC',
+      contractSize: 0.01,
+      tickSize: 0.01,
+      decimals: 2,
+      minContracts: 1,
+      maxLeverage: 100,
+      category: 'TOP_CRYPTO',
+    },
+    undefined,
+    50000
+  ),
 
   // Commodities / Gold Perpetuals
-  PAXGUSD: {
-    pair: 'PAXGUSD',
-    symbol: 'PAXGUSD',
-    canonicalSymbol: 'PAXGUSDT',
-    baseAsset: 'PAXG',
-    contractSize: 0.001,
-    tickSize: 0.1,
-    decimals: 2,
-    minContracts: 1,
-    maxLeverage: 100,
-    category: 'COMMODITIES',
-  },
+  PAXGUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'PAXGUSD',
+      symbol: 'PAXGUSD',
+      canonicalSymbol: 'PAXGUSDT',
+      baseAsset: 'PAXG',
+      contractSize: 0.001,
+      tickSize: 0.1,
+      decimals: 2,
+      minContracts: 1,
+      maxLeverage: 100,
+      category: 'COMMODITIES',
+    },
+    13969,
+    50000
+  ),
 
   // US Stocks (RWA) Perpetuals on Delta Exchange India
-  NVDAXUSD: {
-    pair: 'NVDAXUSD',
-    symbol: 'NVDAXUSD',
-    canonicalSymbol: 'NVDAXUSD',
-    baseAsset: 'NVDAX',
-    contractSize: 0.01,
-    tickSize: 0.01,
-    decimals: 2,
-    minContracts: 1,
-    maxLeverage: 20,
-    category: 'US_STOCKS_RWA',
-  },
-  TSLAXUSD: {
-    pair: 'TSLAXUSD',
-    symbol: 'TSLAXUSD',
-    canonicalSymbol: 'TSLAXUSD',
-    baseAsset: 'TSLAX',
-    contractSize: 0.01,
-    tickSize: 0.01,
-    decimals: 2,
-    minContracts: 1,
-    maxLeverage: 20,
-    category: 'US_STOCKS_RWA',
-  },
-  AAPLXUSD: {
-    pair: 'AAPLXUSD',
-    symbol: 'AAPLXUSD',
-    canonicalSymbol: 'AAPLXUSD',
-    baseAsset: 'AAPLX',
-    contractSize: 0.01,
-    tickSize: 0.01,
-    decimals: 2,
-    minContracts: 1,
-    maxLeverage: 20,
-    category: 'US_STOCKS_RWA',
-  },
-  AMZNXUSD: {
-    pair: 'AMZNXUSD',
-    symbol: 'AMZNXUSD',
-    canonicalSymbol: 'AMZNXUSD',
-    baseAsset: 'AMZNX',
-    contractSize: 0.01,
-    tickSize: 0.01,
-    decimals: 2,
-    minContracts: 1,
-    maxLeverage: 20,
-    category: 'US_STOCKS_RWA',
-  },
-  GOOGLXUSD: {
-    pair: 'GOOGLXUSD',
-    symbol: 'GOOGLXUSD',
-    canonicalSymbol: 'GOOGLXUSD',
-    baseAsset: 'GOOGLX',
-    contractSize: 0.01,
-    tickSize: 0.01,
-    decimals: 2,
-    minContracts: 1,
-    maxLeverage: 20,
-    category: 'US_STOCKS_RWA',
-  },
-  METAXUSD: {
-    pair: 'METAXUSD',
-    symbol: 'METAXUSD',
-    canonicalSymbol: 'METAXUSD',
-    baseAsset: 'METAX',
-    contractSize: 0.01,
-    tickSize: 0.01,
-    decimals: 2,
-    minContracts: 1,
-    maxLeverage: 20,
-    category: 'US_STOCKS_RWA',
-  },
-  COINXUSD: {
-    pair: 'COINXUSD',
-    symbol: 'COINXUSD',
-    canonicalSymbol: 'COINXUSD',
-    baseAsset: 'COINX',
-    contractSize: 0.01,
-    tickSize: 0.01,
-    decimals: 2,
-    minContracts: 1,
-    maxLeverage: 20,
-    category: 'US_STOCKS_RWA',
-  },
-  MSTRBUSD: {
-    pair: 'MSTRBUSD',
-    symbol: 'MSTRBUSD',
-    canonicalSymbol: 'MSTRBUSD',
-    baseAsset: 'MSTRB',
-    contractSize: 0.01,
-    tickSize: 0.01,
-    decimals: 2,
-    minContracts: 1,
-    maxLeverage: 20,
-    category: 'US_STOCKS_RWA',
-  },
+  NVDAXUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'NVDAXUSD',
+      symbol: 'NVDAXUSD',
+      canonicalSymbol: 'NVDAXUSD',
+      baseAsset: 'NVDAX',
+      contractSize: 0.01,
+      tickSize: 0.01,
+      decimals: 2,
+      minContracts: 1,
+      maxLeverage: 20,
+      category: 'US_STOCKS_RWA',
+    },
+    undefined,
+    25000
+  ),
+  TSLAXUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'TSLAXUSD',
+      symbol: 'TSLAXUSD',
+      canonicalSymbol: 'TSLAXUSD',
+      baseAsset: 'TSLAX',
+      contractSize: 0.01,
+      tickSize: 0.01,
+      decimals: 2,
+      minContracts: 1,
+      maxLeverage: 20,
+      category: 'US_STOCKS_RWA',
+    },
+    undefined,
+    25000
+  ),
+  AAPLXUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'AAPLXUSD',
+      symbol: 'AAPLXUSD',
+      canonicalSymbol: 'AAPLXUSD',
+      baseAsset: 'AAPLX',
+      contractSize: 0.01,
+      tickSize: 0.01,
+      decimals: 2,
+      minContracts: 1,
+      maxLeverage: 20,
+      category: 'US_STOCKS_RWA',
+    },
+    undefined,
+    25000
+  ),
+  AMZNXUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'AMZNXUSD',
+      symbol: 'AMZNXUSD',
+      canonicalSymbol: 'AMZNXUSD',
+      baseAsset: 'AMZNX',
+      contractSize: 0.01,
+      tickSize: 0.01,
+      decimals: 2,
+      minContracts: 1,
+      maxLeverage: 20,
+      category: 'US_STOCKS_RWA',
+    },
+    undefined,
+    25000
+  ),
+  GOOGLXUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'GOOGLXUSD',
+      symbol: 'GOOGLXUSD',
+      canonicalSymbol: 'GOOGLXUSD',
+      baseAsset: 'GOOGLX',
+      contractSize: 0.01,
+      tickSize: 0.01,
+      decimals: 2,
+      minContracts: 1,
+      maxLeverage: 20,
+      category: 'US_STOCKS_RWA',
+    },
+    undefined,
+    25000
+  ),
+  METAXUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'METAXUSD',
+      symbol: 'METAXUSD',
+      canonicalSymbol: 'METAXUSD',
+      baseAsset: 'METAX',
+      contractSize: 0.01,
+      tickSize: 0.01,
+      decimals: 2,
+      minContracts: 1,
+      maxLeverage: 20,
+      category: 'US_STOCKS_RWA',
+    },
+    undefined,
+    25000
+  ),
+  COINXUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'COINXUSD',
+      symbol: 'COINXUSD',
+      canonicalSymbol: 'COINXUSD',
+      baseAsset: 'COINX',
+      contractSize: 0.01,
+      tickSize: 0.01,
+      decimals: 2,
+      minContracts: 1,
+      maxLeverage: 20,
+      category: 'US_STOCKS_RWA',
+    },
+    undefined,
+    25000
+  ),
+  MSTRBUSD: hydrateStaticSpecDefaults(
+    {
+      pair: 'MSTRBUSD',
+      symbol: 'MSTRBUSD',
+      canonicalSymbol: 'MSTRBUSD',
+      baseAsset: 'MSTRB',
+      contractSize: 0.01,
+      tickSize: 0.01,
+      decimals: 2,
+      minContracts: 1,
+      maxLeverage: 20,
+      category: 'US_STOCKS_RWA',
+    },
+    undefined,
+    25000
+  ),
 };
 
 export const SUPPORTED_PERP_PAIRS: string[] = [
@@ -527,21 +719,33 @@ export const DEFAULT_LOT_SIZE_BY_PAIR: Record<string, number> = {
 };
 
 export interface DynamicPairSpecInput {
+  id?: number;
+  productId?: number;
   symbol: string;
   canonicalSymbol?: string;
   underlyingAsset?: string;
+  quoteAsset?: string;
+  settlingAsset?: string;
   contractValue?: number;
   tickSize?: number | string;
+  minContracts?: number;
+  maxContracts?: number;
+  stepSize?: number;
+  minNotionalUsd?: number;
   maxLeverage?: number;
   description?: string;
+  metadataVersion?: string;
+  metadataUpdatedAt?: number;
 }
 
 /**
  * Hydrates PAIR_SPECS dynamically from live Delta Exchange India `/v2/products` responses
- * so every active perpetual gets accurate contract_value, tick_size, decimals, and category.
+ * so every active perpetual gets accurate productId, contract_value, tick_size, step_size,
+ * max/min order quantity, decimals, and metadata provenance timestamp/version.
  */
 export function registerDynamicPairSpecs(products: DynamicPairSpecInput[]): void {
   if (!Array.isArray(products)) return;
+  const nowMs = Date.now();
   for (const item of products) {
     if (!item?.symbol) continue;
     const deltaKey = toDeltaExchangeSymbol(item.symbol);
@@ -562,22 +766,52 @@ export function registerDynamicPairSpecs(products: DynamicPairSpecInput[]): void
       : toAppCanonicalSymbol(deltaKey);
     const baseAsset =
       String(item.underlyingAsset || existing?.baseAsset || deltaKey.replace(/(USDT|USD)$/i, '')).toUpperCase();
+    const quoteAsset = String(item.quoteAsset || existing?.quoteAsset || 'USD').toUpperCase();
+    const settlingAsset = String(item.settlingAsset || existing?.settlingAsset || 'USD').toUpperCase();
     const maxLeverage =
       Number.isFinite(Number(item.maxLeverage)) && Number(item.maxLeverage) > 0
         ? Number(item.maxLeverage)
         : existing?.maxLeverage ?? (isUsStockRwaSymbol(deltaKey, item.description) ? 20 : 50);
+    const parsedPid = Number(item.productId ?? item.id ?? 0);
+    const productId = Number.isFinite(parsedPid) && parsedPid > 0 ? Math.floor(parsedPid) : existing?.productId;
+    const parsedMin = Number(item.minContracts);
+    const minContracts = Number.isFinite(parsedMin) && parsedMin > 0 ? parsedMin : existing?.minContracts ?? 1;
+    const parsedMax = Number(item.maxContracts);
+    const maxContracts =
+      Number.isFinite(parsedMax) && parsedMax >= minContracts ? parsedMax : existing?.maxContracts ?? 50000;
+    const parsedStep = Number(item.stepSize);
+    const stepSize = Number.isFinite(parsedStep) && parsedStep > 0 ? parsedStep : existing?.stepSize ?? 1;
+    const parsedMinNotional = Number(item.minNotionalUsd);
+    const minNotionalUsd =
+      Number.isFinite(parsedMinNotional) && parsedMinNotional >= 0
+        ? parsedMinNotional
+        : existing?.minNotionalUsd ?? 0.1;
+    const updatedAt = Number.isFinite(Number(item.metadataUpdatedAt)) && Number(item.metadataUpdatedAt) > 0
+      ? Number(item.metadataUpdatedAt)
+      : nowMs;
 
     PAIR_SPECS[deltaKey] = {
       pair: deltaKey,
       symbol: deltaKey,
       canonicalSymbol,
       baseAsset,
+      quoteAsset,
+      settlingAsset,
+      contractDenomination: `${contractSize} ${baseAsset} / contract`,
+      productId,
       contractSize,
       tickSize,
       decimals: getTickDecimals(tickSize),
-      minContracts: existing?.minContracts ?? 1,
+      minContracts,
+      maxContracts,
+      stepSize,
+      qtyPrecision: getTickDecimals(stepSize),
+      minNotionalUsd,
       maxLeverage,
       category: classifyPerpetualCategory(deltaKey, item.description),
+      metadataSource: 'DELTA_LIVE_CATALOG',
+      metadataVersion: item.metadataVersion || `live-${updatedAt}`,
+      metadataUpdatedAt: updatedAt,
     };
 
     if (!SUPPORTED_PERP_PAIRS.includes(deltaKey)) {
@@ -587,6 +821,19 @@ export function registerDynamicPairSpecs(products: DynamicPairSpecInput[]): void
       DEFAULT_LOT_SIZE_BY_PAIR[deltaKey] = 10;
     }
   }
+}
+
+export function hasVerifiedContractSpec(symbol?: string): boolean {
+  const key = normalizePairSpecKey(symbol);
+  const spec = PAIR_SPECS[key];
+  if (!spec) return false;
+  return (
+    spec.metadataSource !== 'UNKNOWN_UNVERIFIED' &&
+    Number.isFinite(spec.contractSize) &&
+    spec.contractSize > 0 &&
+    Number.isFinite(spec.tickSize) &&
+    spec.tickSize > 0
+  );
 }
 
 /**
@@ -617,30 +864,49 @@ export function getPairSpec(symbol?: string): PairSpec {
       symbol: rawUpper,
       canonicalSymbol: rawUpper,
       baseAsset: underlying,
+      quoteAsset: 'USD',
+      settlingAsset: 'USD',
+      contractDenomination: `${optContractSize} ${underlying} / contract`,
       contractSize: optContractSize,
       tickSize: underlyingSpec?.tickSize ?? 0.1,
       decimals: underlyingSpec?.decimals ?? 2,
       minContracts: 1,
+      maxContracts: 50000,
+      stepSize: 1,
+      qtyPrecision: 0,
+      minNotionalUsd: 0,
       maxLeverage: 1,
       category: 'CRYPTO',
+      metadataSource: underlying === 'BTC' || underlying === 'ETH' || underlyingSpec ? 'STATIC_VERIFIED' : 'UNKNOWN_UNVERIFIED',
+      metadataVersion: underlyingSpec?.metadataVersion || STATIC_PAIR_SPECS_METADATA_VERSION,
+      metadataUpdatedAt: underlyingSpec?.metadataUpdatedAt,
     };
   }
 
   const key = normalizePairSpecKey(symbol);
   if (PAIR_SPECS[key]) return PAIR_SPECS[key];
 
-  const base = key.replace(/(USDT|USD)$/i, '') || 'BTC';
+  const base = key.replace(/(USDT|USD)$/i, '') || 'UNKNOWN';
   return {
     pair: key,
     symbol: key,
     canonicalSymbol: toAppCanonicalSymbol(key),
     baseAsset: base,
+    quoteAsset: 'USD',
+    settlingAsset: 'USD',
+    contractDenomination: `1 ${base} / contract (UNVERIFIED)`,
     contractSize: 1,
     tickSize: 0.01,
     decimals: 2,
     minContracts: 1,
+    maxContracts: 50000,
+    stepSize: 1,
+    qtyPrecision: 0,
+    minNotionalUsd: 0.1,
     maxLeverage: isUsStockRwaSymbol(key) ? 20 : 50,
     category: classifyPerpetualCategory(key),
+    metadataSource: 'UNKNOWN_UNVERIFIED',
+    metadataVersion: 'unknown-unverified',
   };
 }
 
@@ -730,17 +996,149 @@ export interface AutoRiskMarginContractsResult {
   requiredMarginUsd: number;
   marginUtilPct: number;
   projectedRiskUsd: number;
-  limitingFactor: 'RISK' | 'MARGIN' | 'MIN_ONE' | 'FIXED_OVERRIDE';
+  limitingFactor:
+    | 'RISK'
+    | 'MARGIN'
+    | 'EXPOSURE'
+    | 'LIQUIDITY'
+    | 'VOLATILITY'
+    | 'MIN_ONE'
+    | 'FIXED_OVERRIDE';
   /** True when even spec.minContracts (1) exceeds the configured equity risk budget */
   minQtyViolatesRiskLimit?: boolean;
   /** True when even spec.minContracts (1) exceeds available/capped margin */
   minQtyViolatesMarginLimit?: boolean;
+  /** True when even spec.minContracts (1) exceeds remaining portfolio exposure budget */
+  minQtyViolatesExposureLimit?: boolean;
+  /** True when even spec.minContracts (1) exceeds available order-book liquidity cap */
+  minQtyViolatesLiquidityLimit?: boolean;
   /** Worst-case loss in USD at Stop Loss including round-trip fees & GST */
   totalWorstCaseLossUsd?: number;
   /** Configured maximum acceptable risk budget in USD */
   maxAllowedRiskUsd?: number;
-  /** Non-null reason when trade must be rejected due to min-qty risk or margin breach */
+  /** Effective equity risk percentage after strategy multiplier & volatility scaling */
+  effectiveRiskPct?: number;
+  /** Strategy risk multiplier applied (<= 1.0, never exceeds TI ceiling) */
+  strategyRiskMultiplier?: number;
+  /** Volatility scaling factor applied (<= 1.0) */
+  volatilityScale?: number;
+  /** Maximum contracts allowed by remaining portfolio notional exposure cap */
+  exposureContracts?: number;
+  /** Maximum contracts allowed by order-book liquidity cap (when provided) */
+  liquidityContracts?: number;
+  /** Remaining portfolio notional exposure budget in USD */
+  remainingExposureBudgetUsd?: number;
+  /** Non-null reason when trade must be rejected due to min-qty risk, margin, exposure, or liquidity breach */
   rejectionReason?: string | null;
+  /** Strategy default fixed lot count used as base size prior to safety-guard clamping */
+  baseDefaultContracts?: number;
+  /** True when strategy default fixed lot count was clamped down by a hard safety guard */
+  wasSafetyClamped?: boolean;
+  /** Exact safety-guard clamp reason for Sniper Audit Log */
+  clampReason?: string | null;
+  /** Authoritative structured audit record for this sizing decision */
+  sizingAudit?: InstrumentSizingAuditRecord;
+  /** True when sizing passed metadata, staleness, min-qty, and min-notional checks */
+  approved?: boolean;
+  /** Structured rejection code when approved === false */
+  rejectionCode?: string | null;
+  /** Maximum contracts allowed by exchange maxContracts & liquidity caps */
+  exchangePermittedContracts?: number;
+  /** Raw quantity before step-size flooring */
+  rawQuantityBeforeRounding?: number;
+  /** Adjustment applied by step-size rounding (final - raw) */
+  roundingAdjustment?: number;
+}
+
+export interface InstrumentSizingAuditRecord {
+  symbol: string;
+  canonicalSymbol: string;
+  exchangeInstrumentId: number | null;
+  strategyId: string;
+  mode: 'PAPER' | 'LIVE';
+  defaultRequestedLots: number;
+  contractMultiplier: number;
+  contractDenomination: string;
+  convertedExchangeQty: number;
+  riskPermittedQty: number;
+  marginPermittedQty: number;
+  exposurePermittedQty: number | null;
+  exchangePermittedQty: number;
+  rawFinalQty: number;
+  finalQty: number;
+  roundingAdjustment: number;
+  stepSize: number;
+  qtyPrecision: number;
+  minContracts: number;
+  maxContracts: number;
+  minNotionalUsd: number;
+  notionalUsd: number;
+  requiredMarginUsd: number;
+  leverage: number;
+  availableMarginUsd: number;
+  availableEquityUsd: number;
+  projectedRiskUsd: number;
+  maxAllowedRiskUsd: number;
+  approved: boolean;
+  limitingFactor: string;
+  reductionReason: string | null;
+  rejectionCode: string | null;
+  metadataSource: PairSpecMetadataSource;
+  metadataVersion: string;
+  metadataTimestampMs: number | null;
+  marketDataTimestampMs: number | null;
+  timestamp: number;
+}
+
+export interface InstrumentAwareOrderSizeInput {
+  pair: string;
+  strategyMode?: string;
+  mode?: 'PAPER' | 'LIVE';
+  defaultFixedContracts?: number;
+  maxContracts?: number;
+  availableMarginUsd: number;
+  availableEquityUsd?: number;
+  markPrice: number;
+  slDistanceUsd: number;
+  atr14?: number;
+  leverage: number;
+  maxRiskPerTradePct?: number;
+  maxMarginUtilPct?: number;
+  strategyRiskMultiplier?: number;
+  volatilityScale?: number;
+  currentMarginUsedUsd?: number;
+  existingExposureUsd?: number;
+  maxPortfolioExposureUsd?: number;
+  maxLiquidityContracts?: number;
+  /** Optional explicit override spec for testing invalid/custom exchange specs */
+  overrideSpec?: Partial<PairSpec>;
+  /** Require metadataSource !== UNKNOWN_UNVERIFIED */
+  requireVerifiedMetadata?: boolean;
+  /** Timestamp of market mark price quote (ms); checked when provided */
+  marketDataTimestampMs?: number;
+  maxMarketDataAgeMs?: number;
+  /** Check spec.metadataUpdatedAt staleness when provided */
+  maxMetadataAgeMs?: number;
+  /** Reference clock for deterministic testing */
+  nowMs?: number;
+  /**
+   * When true, includes riskPermittedQuantity (riskBudget / slDistance) inside the min(...) cap.
+   * Defaults to FALSE in the authoritative sizing engine so strategy default lots (50/75/100/100)
+   * are respected first and only clamped by hard margin, exposure, liquidity, and exchange limits.
+   */
+  enforceRiskCap?: boolean;
+}
+
+export interface InstrumentAwareOrderSizeResult extends AutoRiskMarginContractsResult {
+  approved: boolean;
+  rejectionCode: string | null;
+  exchangePermittedContracts: number;
+  rawQuantityBeforeRounding: number;
+  roundingAdjustment: number;
+  stepSize: number;
+  qtyPrecision: number;
+  minNotionalUsd: number;
+  sizingAudit: InstrumentSizingAuditRecord;
 }
 
 /**
@@ -830,9 +1228,617 @@ export function computeLiveBidAskSpreadPct(
 }
 
 /**
+ * SINGLE AUTHORITATIVE INSTRUMENT-AWARE SIZING ENGINE
+ *
+ * Implements:
+ *   finalQuantity = floorToStep(min(
+ *     strategyDefaultQuantity,
+ *     marginPermittedQuantity,
+ *     exposurePermittedQuantity,
+ *     exchangePermittedQuantity
+ *   ))
+ *   (riskPermittedQuantity is always audited in sizingAudit.riskPermittedQty, and only
+ *   enters the min(...) clamp when a caller explicitly sets enforceRiskCap: true.)
+ *
+ * Validates:
+ * - Instrument contract metadata integrity (multiplier, tickSize, stepSize, min/max qty, minNotional)
+ * - Market data & metadata freshness when timestamps are supplied
+ * - Exact instrument contract multiplier conversion to exchange base quantity
+ * - Step-size flooring with exact rounding adjustment audit
+ * - Minimum quantity and minimum notional thresholds
+ * - Complete Paper/Live isolation via explicit mode tagging in sizingAudit
+ */
+export function computeInstrumentAwareOrderSize(
+  params: InstrumentAwareOrderSizeInput
+): InstrumentAwareOrderSizeResult {
+  const nowMs =
+    typeof params.nowMs === 'number' && Number.isFinite(params.nowMs) && params.nowMs > 0
+      ? params.nowMs
+      : Date.now();
+  const mode: 'PAPER' | 'LIVE' = params.mode === 'LIVE' ? 'LIVE' : 'PAPER';
+  const strategyId = String(params.strategyMode || '').trim() || 'EMA_9_21_MOMENTUM_5M';
+  const pair = normalizePairSpecKey(params.pair);
+  const baseSpec = getPairSpec(pair);
+  const spec: PairSpec = params.overrideSpec ? { ...baseSpec, ...params.overrideSpec } : baseSpec;
+
+  const contractSize = Number(spec.contractSize);
+  const tickSize = Number(spec.tickSize);
+  const stepSize = Number(spec.stepSize ?? 1);
+  const minContracts = Number(spec.minContracts ?? 1);
+  const maxContracts = Number(spec.maxContracts ?? 50000);
+  const minNotionalUsd = Number(spec.minNotionalUsd ?? 0.1);
+  const metadataSource: PairSpecMetadataSource = spec.metadataSource || 'UNKNOWN_UNVERIFIED';
+  const metadataVersion = spec.metadataVersion || 'unknown-unverified';
+  const metadataTimestampMs =
+    typeof spec.metadataUpdatedAt === 'number' && Number.isFinite(spec.metadataUpdatedAt) && spec.metadataUpdatedAt > 0
+      ? spec.metadataUpdatedAt
+      : null;
+  const marketDataTimestampMs =
+    typeof params.marketDataTimestampMs === 'number' &&
+    Number.isFinite(params.marketDataTimestampMs) &&
+    params.marketDataTimestampMs > 0
+      ? params.marketDataTimestampMs
+      : null;
+
+  const rawDefaultCandidate =
+    typeof params.defaultFixedContracts === 'number' &&
+    Number.isFinite(params.defaultFixedContracts) &&
+    params.defaultFixedContracts > 0
+      ? params.defaultFixedContracts
+      : resolveStrategyDefaultFixedLots(strategyId);
+  const requestedDefaultLots = Math.max(
+    minContracts > 0 ? minContracts : 1,
+    Math.floor(rawDefaultCandidate)
+  );
+  const hasMaxContractsCap =
+    typeof params.maxContracts === 'number' &&
+    Number.isFinite(params.maxContracts) &&
+    params.maxContracts > 0;
+  const callerMaxCap = hasMaxContractsCap ? Number(params.maxContracts) : Infinity;
+
+  const availMargin =
+    Number.isFinite(params.availableMarginUsd) && params.availableMarginUsd > 0
+      ? Number(params.availableMarginUsd)
+      : 0;
+  const rawEquity = Number(params.availableEquityUsd ?? 0);
+  const availEquity = Number.isFinite(rawEquity) && rawEquity > 0 ? rawEquity : availMargin;
+  const rawLev = Number(params.leverage);
+  const effLev =
+    Number.isFinite(rawLev) && rawLev > 0
+      ? Math.min(Math.max(1, spec.maxLeverage || 200), rawLev)
+      : 10;
+
+  const buildRejected = (
+    rejectionCode: string,
+    reason: string,
+    opts?: {
+      riskContracts?: number;
+      marginContracts?: number;
+      exposureContracts?: number;
+      exchangeContracts?: number;
+      liquidityContracts?: number;
+      remainingExposureBudgetUsd?: number;
+      limitingFactor?: AutoRiskMarginContractsResult['limitingFactor'];
+      minQtyViolatesRiskLimit?: boolean;
+      minQtyViolatesMarginLimit?: boolean;
+      minQtyViolatesExposureLimit?: boolean;
+      minQtyViolatesLiquidityLimit?: boolean;
+      rawQty?: number;
+      roundingAdjustment?: number;
+      effectiveRiskPct?: number;
+      strategyRiskMultiplier?: number;
+      volatilityScale?: number;
+      maxAllowedRiskUsd?: number;
+    }
+  ): InstrumentAwareOrderSizeResult => {
+    const qtyPrecision = getTickDecimals(Number.isFinite(stepSize) && stepSize > 0 ? stepSize : 1);
+    const audit: InstrumentSizingAuditRecord = {
+      symbol: pair,
+      canonicalSymbol: spec.canonicalSymbol || toAppCanonicalSymbol(pair),
+      exchangeInstrumentId: spec.productId ?? null,
+      strategyId,
+      mode,
+      defaultRequestedLots: requestedDefaultLots,
+      contractMultiplier: Number.isFinite(contractSize) ? contractSize : 0,
+      contractDenomination: spec.contractDenomination || `${contractSize} ${spec.baseAsset} / contract`,
+      convertedExchangeQty: 0,
+      riskPermittedQty: Math.max(0, opts?.riskContracts ?? 0),
+      marginPermittedQty: Math.max(0, opts?.marginContracts ?? 0),
+      exposurePermittedQty: opts?.exposureContracts !== undefined ? Math.max(0, opts.exposureContracts) : null,
+      exchangePermittedQty: Math.max(0, opts?.exchangeContracts ?? 0),
+      rawFinalQty: opts?.rawQty ?? 0,
+      finalQty: 0,
+      roundingAdjustment: opts?.roundingAdjustment ?? 0,
+      stepSize: Number.isFinite(stepSize) && stepSize > 0 ? stepSize : 1,
+      qtyPrecision,
+      minContracts: Number.isFinite(minContracts) && minContracts > 0 ? minContracts : 1,
+      maxContracts: Number.isFinite(maxContracts) && maxContracts > 0 ? maxContracts : 0,
+      minNotionalUsd: Number.isFinite(minNotionalUsd) && minNotionalUsd >= 0 ? minNotionalUsd : 0,
+      notionalUsd: 0,
+      requiredMarginUsd: 0,
+      leverage: effLev,
+      availableMarginUsd: +availMargin.toFixed(2),
+      availableEquityUsd: +availEquity.toFixed(2),
+      projectedRiskUsd: 0,
+      maxAllowedRiskUsd: +(opts?.maxAllowedRiskUsd ?? 0).toFixed(4),
+      approved: false,
+      limitingFactor: opts?.limitingFactor ?? 'MIN_ONE',
+      reductionReason: reason,
+      rejectionCode,
+      metadataSource,
+      metadataVersion,
+      metadataTimestampMs,
+      marketDataTimestampMs,
+      timestamp: nowMs,
+    };
+    return {
+      pair,
+      effectiveContracts: 0,
+      riskContracts: Math.max(0, opts?.riskContracts ?? 0),
+      marginContracts: Math.max(0, opts?.marginContracts ?? 0),
+      coinQty: 0,
+      contractSize: Number.isFinite(contractSize) ? contractSize : 0,
+      baseAsset: spec.baseAsset,
+      notionalUsd: 0,
+      requiredMarginUsd: 0,
+      marginUtilPct: 0,
+      projectedRiskUsd: 0,
+      limitingFactor: opts?.limitingFactor ?? 'MIN_ONE',
+      minQtyViolatesRiskLimit: Boolean(opts?.minQtyViolatesRiskLimit),
+      minQtyViolatesMarginLimit: Boolean(opts?.minQtyViolatesMarginLimit),
+      minQtyViolatesExposureLimit: Boolean(opts?.minQtyViolatesExposureLimit),
+      minQtyViolatesLiquidityLimit: Boolean(opts?.minQtyViolatesLiquidityLimit),
+      totalWorstCaseLossUsd: 0,
+      maxAllowedRiskUsd: +(opts?.maxAllowedRiskUsd ?? 0).toFixed(4),
+      effectiveRiskPct: opts?.effectiveRiskPct ?? 0,
+      strategyRiskMultiplier: opts?.strategyRiskMultiplier ?? 1,
+      volatilityScale: opts?.volatilityScale ?? 1,
+      exposureContracts: opts?.exposureContracts,
+      liquidityContracts: opts?.liquidityContracts,
+      remainingExposureBudgetUsd: opts?.remainingExposureBudgetUsd,
+      rejectionReason: reason,
+      baseDefaultContracts: requestedDefaultLots,
+      wasSafetyClamped: true,
+      clampReason: reason,
+      approved: false,
+      rejectionCode,
+      exchangePermittedContracts: Math.max(0, opts?.exchangeContracts ?? 0),
+      rawQuantityBeforeRounding: opts?.rawQty ?? 0,
+      roundingAdjustment: opts?.roundingAdjustment ?? 0,
+      stepSize: Number.isFinite(stepSize) && stepSize > 0 ? stepSize : 1,
+      qtyPrecision,
+      minNotionalUsd: Number.isFinite(minNotionalUsd) && minNotionalUsd >= 0 ? minNotionalUsd : 0,
+      sizingAudit: audit,
+    };
+  };
+
+  // 1. Validate contract metadata integrity
+  if (
+    !Number.isFinite(contractSize) ||
+    contractSize <= 0 ||
+    !Number.isFinite(tickSize) ||
+    tickSize <= 0 ||
+    !Number.isFinite(stepSize) ||
+    stepSize <= 0 ||
+    !Number.isFinite(minContracts) ||
+    minContracts <= 0 ||
+    !Number.isFinite(maxContracts) ||
+    maxContracts < minContracts ||
+    (params.requireVerifiedMetadata && metadataSource === 'UNKNOWN_UNVERIFIED')
+  ) {
+    return buildRejected(
+      'INVALID_CONTRACT_METADATA',
+      `Invalid or unavailable contract metadata for ${pair} (source=${metadataSource}, contractSize=${contractSize}, tickSize=${tickSize}, stepSize=${stepSize}, min=${minContracts}, max=${maxContracts}).`
+    );
+  }
+
+  // 2. Validate market price & staleness guards
+  const rawMark = Number(params.markPrice);
+  if (!Number.isFinite(rawMark) || rawMark <= 0) {
+    return buildRejected(
+      'INVALID_MARKET_PRICE',
+      `Invalid or missing mark price (${params.markPrice}) for ${pair}.`
+    );
+  }
+  const safeMark = rawMark;
+
+  const maxMarketAgeMs = params.maxMarketDataAgeMs ?? DEFAULT_MAX_MARKET_DATA_AGE_MS;
+  if (marketDataTimestampMs !== null && nowMs - marketDataTimestampMs > maxMarketAgeMs) {
+    const ageSec = Math.round((nowMs - marketDataTimestampMs) / 1000);
+    return buildRejected(
+      'STALE_MARKET_DATA',
+      `Market data for ${pair} is stale (${ageSec}s old > max ${Math.round(maxMarketAgeMs / 1000)}s).`
+    );
+  }
+
+  const maxMetaAgeMs = params.maxMetadataAgeMs ?? DEFAULT_MAX_METADATA_AGE_MS;
+  if (
+    metadataTimestampMs !== null &&
+    params.maxMetadataAgeMs !== undefined &&
+    nowMs - metadataTimestampMs > maxMetaAgeMs
+  ) {
+    const ageSec = Math.round((nowMs - metadataTimestampMs) / 1000);
+    return buildRejected(
+      'STALE_INSTRUMENT_METADATA',
+      `Instrument metadata for ${pair} is stale (${ageSec}s old > max ${Math.round(maxMetaAgeMs / 1000)}s).`
+    );
+  }
+
+  // 3. Anti-whipsaw stop distance & risk/margin/exposure/exchange ceilings
+  const antiWhipsawFloor = computeAntiWhipsawMinSlDistance({
+    symbol: pair,
+    entryPrice: safeMark,
+    atr14: params.atr14,
+  }).minSlDistance;
+  const rawSlDist =
+    Number.isFinite(params.slDistanceUsd) && params.slDistanceUsd > 0
+      ? params.slDistanceUsd
+      : antiWhipsawFloor;
+  const safeSlDist = Math.max(rawSlDist, antiWhipsawFloor);
+
+  const baseRiskPct =
+    Number.isFinite(params.maxRiskPerTradePct) && (params.maxRiskPerTradePct ?? 0) > 0
+      ? Math.min(MAX_EQUITY_RISK_PER_TRADE_PCT, Number(params.maxRiskPerTradePct))
+      : DEFAULT_RISK_PER_TRADE_PCT;
+  const strategyRiskMultiplier =
+    Number.isFinite(params.strategyRiskMultiplier) && (params.strategyRiskMultiplier ?? 0) > 0
+      ? Math.min(1.0, Math.max(0.1, Number(params.strategyRiskMultiplier)))
+      : 1.0;
+  const volatilityScale =
+    Number.isFinite(params.volatilityScale) && (params.volatilityScale ?? 0) > 0
+      ? Math.min(1.0, Math.max(0.25, Number(params.volatilityScale)))
+      : 1.0;
+  const effectiveRiskPct = Math.min(
+    MAX_EQUITY_RISK_PER_TRADE_PCT,
+    +(baseRiskPct * strategyRiskMultiplier * volatilityScale).toFixed(4)
+  );
+  const marginCapPct =
+    Number.isFinite(params.maxMarginUtilPct) && (params.maxMarginUtilPct ?? 0) > 0
+      ? Math.min(90, Number(params.maxMarginUtilPct))
+      : 50;
+
+  const riskBudgetUsd = availEquity * (effectiveRiskPct / 100);
+  const currentMarginUsedUsd = Math.max(0, Number(params.currentMarginUsedUsd || 0));
+  const maxMarginBudgetUsd =
+    params.currentMarginUsedUsd !== undefined
+      ? Math.max(0, Math.min(availMargin, availEquity * (marginCapPct / 100) - currentMarginUsedUsd))
+      : availMargin * (marginCapPct / 100);
+
+  const feePerUnit = computeRoundTripFeePerUnit(safeMark, { isMakerEntry: true, isTakerStopExit: true });
+  const riskPerContractUsd = Math.max(1e-10, (safeSlDist + feePerUnit) * contractSize);
+  const notionalPerContractUsd = Math.max(1e-10, safeMark * contractSize);
+  const marginPerContractUsd = Math.max(1e-10, notionalPerContractUsd / effLev);
+
+  const riskPermittedQuantity =
+    riskBudgetUsd > 0 ? floorQuantityToStep(riskBudgetUsd / riskPerContractUsd, stepSize).roundedQty : 0;
+  const marginPermittedQuantity =
+    maxMarginBudgetUsd > 0
+      ? floorQuantityToStep(maxMarginBudgetUsd / marginPerContractUsd, stepSize).roundedQty
+      : 0;
+
+  const hasExposureCap =
+    (typeof params.maxPortfolioExposureUsd === 'number' &&
+      Number.isFinite(params.maxPortfolioExposureUsd) &&
+      params.maxPortfolioExposureUsd > 0) ||
+    (typeof params.existingExposureUsd === 'number' &&
+      Number.isFinite(params.existingExposureUsd) &&
+      params.existingExposureUsd > 0);
+  const existingExposureUsd = Math.max(0, Number(params.existingExposureUsd || 0));
+  const maxPortfolioExposureUsd =
+    typeof params.maxPortfolioExposureUsd === 'number' &&
+    Number.isFinite(params.maxPortfolioExposureUsd) &&
+    params.maxPortfolioExposureUsd > 0
+      ? params.maxPortfolioExposureUsd
+      : availEquity * effLev * (marginCapPct / 100);
+  const remainingExposureBudgetUsd = hasExposureCap
+    ? Math.max(0, maxPortfolioExposureUsd - existingExposureUsd)
+    : undefined;
+  const exposurePermittedQuantity =
+    hasExposureCap && remainingExposureBudgetUsd !== undefined
+      ? floorQuantityToStep(remainingExposureBudgetUsd / notionalPerContractUsd, stepSize).roundedQty
+      : undefined;
+
+  const hasLiquidityCap =
+    typeof params.maxLiquidityContracts === 'number' &&
+    Number.isFinite(params.maxLiquidityContracts) &&
+    params.maxLiquidityContracts >= 0;
+  const liquidityContracts = hasLiquidityCap
+    ? floorQuantityToStep(Number(params.maxLiquidityContracts), stepSize).roundedQty
+    : undefined;
+
+  const rawExchangeCap = Math.min(maxContracts, liquidityContracts ?? Infinity, callerMaxCap);
+  const exchangePermittedQuantity = floorQuantityToStep(rawExchangeCap, stepSize).roundedQty;
+
+  const enforceRiskCap = params.enforceRiskCap === true;
+
+  // 4. Authoritative formula:
+  //    finalQuantity = min(strategyDefaultQuantity, margin, exposure, exchange)
+  //    (riskPermittedQuantity is audited only unless enforceRiskCap === true)
+  const bounds: Array<{
+    tag: 'DEFAULT' | 'RISK' | 'MARGIN' | 'EXPOSURE' | 'LIQUIDITY' | 'EXCHANGE';
+    raw: number;
+    stepped: number;
+  }> = [
+    { tag: 'DEFAULT', raw: requestedDefaultLots, stepped: floorQuantityToStep(requestedDefaultLots, stepSize).roundedQty },
+    { tag: 'MARGIN', raw: maxMarginBudgetUsd > 0 ? maxMarginBudgetUsd / marginPerContractUsd : 0, stepped: marginPermittedQuantity },
+  ];
+  if (enforceRiskCap) {
+    bounds.push({
+      tag: 'RISK',
+      raw: riskBudgetUsd > 0 ? riskBudgetUsd / riskPerContractUsd : 0,
+      stepped: riskPermittedQuantity,
+    });
+  }
+  if (exposurePermittedQuantity !== undefined) {
+    bounds.push({
+      tag: 'EXPOSURE',
+      raw: (remainingExposureBudgetUsd ?? 0) / notionalPerContractUsd,
+      stepped: exposurePermittedQuantity,
+    });
+  }
+  if (liquidityContracts !== undefined && liquidityContracts <= maxContracts) {
+    bounds.push({
+      tag: 'LIQUIDITY',
+      raw: Number(params.maxLiquidityContracts),
+      stepped: liquidityContracts,
+    });
+  }
+  bounds.push({
+    tag: 'EXCHANGE',
+    raw: Math.min(maxContracts, callerMaxCap),
+    stepped: floorQuantityToStep(Math.min(maxContracts, callerMaxCap), stepSize).roundedQty,
+  });
+
+  let tightest = bounds[0];
+  for (let i = 1; i < bounds.length; i++) {
+    if (bounds[i].raw < tightest.raw) {
+      tightest = bounds[i];
+    }
+  }
+
+  const rawFinalQty = tightest.raw;
+  const { roundedQty: finalQty, roundingAdjustment, qtyPrecision } = floorQuantityToStep(
+    rawFinalQty,
+    stepSize
+  );
+
+  const minQtyViolatesRiskLimit = enforceRiskCap && riskPermittedQuantity < minContracts;
+  const minQtyViolatesMarginLimit = marginPermittedQuantity < minContracts;
+  const minQtyViolatesExposureLimit =
+    exposurePermittedQuantity !== undefined && exposurePermittedQuantity < minContracts;
+  const minQtyViolatesLiquidityLimit =
+    liquidityContracts !== undefined && liquidityContracts < minContracts;
+
+  // 5. Reject cleanly if finalQuantity < minContracts
+  if (finalQty < minContracts) {
+    const code = minQtyViolatesRiskLimit
+      ? 'RISK_CAP'
+      : minQtyViolatesMarginLimit
+      ? 'MARGIN_CAP'
+      : minQtyViolatesExposureLimit
+      ? 'EXPOSURE_CAP'
+      : minQtyViolatesLiquidityLimit
+      ? 'LIQUIDITY_CAP'
+      : 'MIN_QUANTITY_VIOLATION';
+    const minNotionalAtOne = +(minContracts * notionalPerContractUsd).toFixed(2);
+    const minRiskAtOne = +(minContracts * riskPerContractUsd).toFixed(2);
+    const minMarginAtOne = +(minContracts * marginPerContractUsd).toFixed(2);
+    const reason = minQtyViolatesRiskLimit
+      ? `Minimum quantity (${minContracts} ${pair} contract, multiplier=${contractSize}) worst-case loss $${minRiskAtOne.toFixed(2)} exceeds max risk limit $${riskBudgetUsd.toFixed(2)} (${effectiveRiskPct.toFixed(2)}% of $${availEquity.toFixed(2)} equity).`
+      : minQtyViolatesMarginLimit
+      ? `Minimum quantity (${minContracts} ${pair} contract, multiplier=${contractSize}) margin $${minMarginAtOne.toFixed(2)} exceeds remaining margin cap $${maxMarginBudgetUsd.toFixed(2)}.`
+      : minQtyViolatesExposureLimit
+      ? `Minimum quantity (${minContracts} ${pair} contract, multiplier=${contractSize}) notional $${minNotionalAtOne.toFixed(2)} exceeds remaining exposure budget $${(remainingExposureBudgetUsd ?? 0).toFixed(2)}.`
+      : minQtyViolatesLiquidityLimit
+      ? `Minimum quantity (${minContracts} ${pair} contract) exceeds liquidity cap (${liquidityContracts ?? 0} ct).`
+      : `Computed quantity ${finalQty} for ${pair} is below exchange minimum ${minContracts} ct.`;
+    return buildRejected(code, reason, {
+      riskContracts: riskPermittedQuantity,
+      marginContracts: marginPermittedQuantity,
+      exposureContracts: exposurePermittedQuantity,
+      exchangeContracts: exchangePermittedQuantity,
+      liquidityContracts,
+      remainingExposureBudgetUsd:
+        remainingExposureBudgetUsd !== undefined ? +remainingExposureBudgetUsd.toFixed(2) : undefined,
+      limitingFactor: 'MIN_ONE',
+      minQtyViolatesRiskLimit,
+      minQtyViolatesMarginLimit,
+      minQtyViolatesExposureLimit,
+      minQtyViolatesLiquidityLimit,
+      rawQty: rawFinalQty,
+      roundingAdjustment,
+      effectiveRiskPct,
+      strategyRiskMultiplier,
+      volatilityScale,
+      maxAllowedRiskUsd: riskBudgetUsd,
+    });
+  }
+
+  // 6. Validate minimum notional
+  const coinQty = +(finalQty * contractSize).toFixed(8);
+  const notionalUsd = +(coinQty * safeMark).toFixed(2);
+  if (minNotionalUsd > 0 && notionalUsd < minNotionalUsd) {
+    return buildRejected(
+      'MIN_NOTIONAL_VIOLATION',
+      `Order notional $${notionalUsd.toFixed(2)} for ${finalQty} ${pair} ct (${coinQty} ${spec.baseAsset}) is below exchange minimum notional $${minNotionalUsd.toFixed(2)}.`,
+      {
+        riskContracts: riskPermittedQuantity,
+        marginContracts: marginPermittedQuantity,
+        exposureContracts: exposurePermittedQuantity,
+        exchangeContracts: exchangePermittedQuantity,
+        liquidityContracts,
+        remainingExposureBudgetUsd:
+          remainingExposureBudgetUsd !== undefined ? +remainingExposureBudgetUsd.toFixed(2) : undefined,
+        limitingFactor: 'MIN_ONE',
+        rawQty: rawFinalQty,
+        roundingAdjustment,
+        effectiveRiskPct,
+        strategyRiskMultiplier,
+        volatilityScale,
+        maxAllowedRiskUsd: riskBudgetUsd,
+      }
+    );
+  }
+
+  const requiredMarginUsd = +(notionalUsd / effLev).toFixed(2);
+  const marginUtilPct = availMargin > 0 ? +((requiredMarginUsd / availMargin) * 100).toFixed(1) : 0;
+  const projectedRiskUsd = +(coinQty * safeSlDist).toFixed(2);
+  const totalWorstCaseLossUsd = +(finalQty * riskPerContractUsd).toFixed(4);
+  const maxAllowedRiskUsd = +riskBudgetUsd.toFixed(4);
+
+  const limitingFactor: AutoRiskMarginContractsResult['limitingFactor'] =
+    tightest.tag === 'DEFAULT' || tightest.tag === 'EXCHANGE'
+      ? 'FIXED_OVERRIDE'
+      : tightest.tag === 'RISK' && volatilityScale < 1.0
+      ? 'VOLATILITY'
+      : tightest.tag;
+
+  const wasSafetyClamped = finalQty < requestedDefaultLots;
+  let clampReason: string | null = null;
+  if (wasSafetyClamped) {
+    if (tightest.tag === 'RISK') {
+      clampReason = `${pair} default ${requestedDefaultLots} cts reduced to ${finalQty} cts (RISK: ${effectiveRiskPct.toFixed(2)}% budget $${riskBudgetUsd.toFixed(2)} / $${riskPerContractUsd.toFixed(4)} per ct at multiplier ${contractSize})`;
+    } else if (tightest.tag === 'MARGIN') {
+      const reqMargin = +(requestedDefaultLots * marginPerContractUsd).toFixed(2);
+      clampReason = `${pair} default ${requestedDefaultLots} cts reduced to ${finalQty} cts (MARGIN: required $${reqMargin.toFixed(2)} exceeds ${marginCapPct}% cap $${maxMarginBudgetUsd.toFixed(2)} at ${effLev}x)`;
+    } else if (tightest.tag === 'EXPOSURE') {
+      const reqNotional = +(requestedDefaultLots * notionalPerContractUsd).toFixed(2);
+      clampReason = `${pair} default ${requestedDefaultLots} cts reduced to ${finalQty} cts (EXPOSURE: required $${reqNotional.toFixed(2)} exceeds remaining exposure $${(remainingExposureBudgetUsd ?? 0).toFixed(2)})`;
+    } else if (tightest.tag === 'LIQUIDITY') {
+      clampReason = `${pair} default ${requestedDefaultLots} cts reduced to ${finalQty} cts (LIQUIDITY: exceeds liquidity cap ${liquidityContracts ?? 0} cts)`;
+    } else if (tightest.tag === 'EXCHANGE') {
+      clampReason = `${pair} default ${requestedDefaultLots} cts reduced to ${finalQty} cts (EXCHANGE: maxContracts=${maxContracts})`;
+    } else if (Math.abs(roundingAdjustment) > 0) {
+      clampReason = `${pair} default ${requestedDefaultLots} cts rounded down to ${finalQty} cts (STEP_SIZE=${stepSize})`;
+    }
+  }
+
+  const sizingAudit: InstrumentSizingAuditRecord = {
+    symbol: pair,
+    canonicalSymbol: spec.canonicalSymbol || toAppCanonicalSymbol(pair),
+    exchangeInstrumentId: spec.productId ?? null,
+    strategyId,
+    mode,
+    defaultRequestedLots: requestedDefaultLots,
+    contractMultiplier: contractSize,
+    contractDenomination: spec.contractDenomination || `${contractSize} ${spec.baseAsset} / contract`,
+    convertedExchangeQty: coinQty,
+    riskPermittedQty: riskPermittedQuantity,
+    marginPermittedQty: marginPermittedQuantity,
+    exposurePermittedQty: exposurePermittedQuantity !== undefined ? exposurePermittedQuantity : null,
+    exchangePermittedQty: exchangePermittedQuantity,
+    rawFinalQty: +rawFinalQty.toFixed(8),
+    finalQty,
+    roundingAdjustment,
+    stepSize,
+    qtyPrecision,
+    minContracts,
+    maxContracts,
+    minNotionalUsd,
+    notionalUsd,
+    requiredMarginUsd,
+    leverage: effLev,
+    availableMarginUsd: +availMargin.toFixed(2),
+    availableEquityUsd: +availEquity.toFixed(2),
+    projectedRiskUsd,
+    maxAllowedRiskUsd,
+    approved: true,
+    limitingFactor,
+    reductionReason: clampReason,
+    rejectionCode: null,
+    metadataSource,
+    metadataVersion,
+    metadataTimestampMs,
+    marketDataTimestampMs,
+    timestamp: nowMs,
+  };
+
+  return {
+    pair,
+    effectiveContracts: finalQty,
+    riskContracts: riskPermittedQuantity,
+    marginContracts: marginPermittedQuantity,
+    coinQty,
+    contractSize,
+    baseAsset: spec.baseAsset,
+    notionalUsd,
+    requiredMarginUsd,
+    marginUtilPct,
+    projectedRiskUsd,
+    limitingFactor,
+    minQtyViolatesRiskLimit,
+    minQtyViolatesMarginLimit,
+    minQtyViolatesExposureLimit,
+    minQtyViolatesLiquidityLimit,
+    totalWorstCaseLossUsd,
+    maxAllowedRiskUsd,
+    effectiveRiskPct,
+    strategyRiskMultiplier,
+    volatilityScale,
+    exposureContracts: exposurePermittedQuantity,
+    liquidityContracts,
+    remainingExposureBudgetUsd:
+      remainingExposureBudgetUsd !== undefined ? +remainingExposureBudgetUsd.toFixed(2) : undefined,
+    rejectionReason: null,
+    baseDefaultContracts: requestedDefaultLots,
+    wasSafetyClamped,
+    clampReason,
+    approved: true,
+    rejectionCode: null,
+    exchangePermittedContracts: exchangePermittedQuantity,
+    rawQuantityBeforeRounding: +rawFinalQty.toFixed(8),
+    roundingAdjustment,
+    stepSize,
+    qtyPrecision,
+    minNotionalUsd,
+    sizingAudit,
+  };
+}
+
+/**
+ * Formats an authoritative sizing audit record for Sniper Audit Log / server logs.
+ */
+export function formatInstrumentSizingAuditEntry(audit: InstrumentSizingAuditRecord): {
+  type: string;
+  category: string;
+  title: string;
+  message: string;
+  symbol: string;
+  status: string;
+  blockCode: string | null;
+  reason: string | null;
+  mode: 'PAPER' | 'LIVE';
+  metadata: InstrumentSizingAuditRecord;
+  timestamp: number;
+} {
+  const status = !audit.approved
+    ? 'REJECTED'
+    : audit.finalQty < audit.defaultRequestedLots
+    ? 'CLAMPED'
+    : 'APPROVED';
+  const title = `[SIZING:${status}] ${audit.mode} ${audit.symbol}${audit.exchangeInstrumentId ? ` (#${audit.exchangeInstrumentId})` : ''} ${audit.defaultRequestedLots}→${audit.finalQty} cts`;
+  const message =
+    audit.reductionReason ||
+    `${audit.strategyId} · mult=${audit.contractMultiplier} ${audit.contractDenomination} · exQty=${audit.convertedExchangeQty} · limits[risk=${audit.riskPermittedQty}, margin=${audit.marginPermittedQty}, exp=${audit.exposurePermittedQty ?? '∞'}, ex=${audit.exchangePermittedQty}] · round=${audit.roundingAdjustment} · meta=${audit.metadataVersion}`;
+  return {
+    type: status === 'APPROVED' ? 'LOT_SIZE_SIZED' : status === 'CLAMPED' ? 'LOT_SIZE_CLAMPED' : 'LOT_SIZE_REJECTED',
+    category: 'AUTO_PILOT',
+    title,
+    message,
+    symbol: audit.symbol,
+    status,
+    blockCode: status === 'APPROVED' ? null : audit.rejectionCode || audit.limitingFactor,
+    reason: audit.reductionReason,
+    mode: audit.mode,
+    metadata: audit,
+    timestamp: audit.timestamp,
+  };
+}
+
+/**
  * Institutional Auto Risk-Margin sizing calculator shared by serverAutoEngine, server.ts,
- * and CapitalAllocationContext. Bounds contracts by BOTH hard <= 1.0% Max Equity Risk
- * (inversely scaled against widened SL distance) AND <= maxMarginUtilPct (50%).
+ * and CapitalAllocationContext. Delegates directly to the single authoritative
+ * `computeInstrumentAwareOrderSize` engine so there is zero duplicated sizing math.
  */
 export function computeAutoRiskMarginContracts(params: {
   pair: string;
@@ -844,88 +1850,71 @@ export function computeAutoRiskMarginContracts(params: {
   leverage: number;
   maxRiskPerTradePct?: number;
   maxMarginUtilPct?: number;
+  strategyRiskMultiplier?: number;
+  volatilityScale?: number;
+  currentMarginUsedUsd?: number;
+  existingExposureUsd?: number;
+  maxPortfolioExposureUsd?: number;
+  maxLiquidityContracts?: number;
+  maxContracts?: number;
+  defaultFixedContracts?: number;
+  strategyMode?: string;
+  mode?: 'PAPER' | 'LIVE';
+  overrideSpec?: Partial<PairSpec>;
+  requireVerifiedMetadata?: boolean;
+  marketDataTimestampMs?: number;
+  maxMarketDataAgeMs?: number;
+  maxMetadataAgeMs?: number;
+  nowMs?: number;
+  enforceRiskCap?: boolean;
 }): AutoRiskMarginContractsResult {
-  const pair = normalizePairSpecKey(params.pair);
-  const spec = getPairSpec(pair);
-  const safeMark = Number.isFinite(params.markPrice) && params.markPrice > 0 ? params.markPrice : 1;
-  const antiWhipsawFloor = computeAntiWhipsawMinSlDistance({
-    symbol: pair,
-    entryPrice: safeMark,
+  const hasExplicitDefault =
+    (typeof params.defaultFixedContracts === 'number' &&
+      Number.isFinite(params.defaultFixedContracts) &&
+      params.defaultFixedContracts > 0) ||
+    (typeof params.strategyMode === 'string' && params.strategyMode.trim().length > 0);
+
+  // Legacy callers that omit BOTH defaultFixedContracts and strategyMode size unconstrained by a default cap
+  // (using maxContracts if passed, or the instrument's exchange maxContracts) and preserve risk-cap enforcement.
+  // All strategy-default callers (defaultFixedContracts or strategyMode present) respect strategy default lots
+  // first and are clamped only by hard margin, exposure, liquidity, and exchange caps unless enforceRiskCap: true.
+  const specMax = getPairSpec(params.pair).maxContracts ?? 50000;
+  const effectiveDefault = hasExplicitDefault
+    ? params.defaultFixedContracts
+    : typeof params.maxContracts === 'number' && Number.isFinite(params.maxContracts) && params.maxContracts > 0
+    ? params.maxContracts
+    : specMax;
+  const enforceRiskCap =
+    typeof params.enforceRiskCap === 'boolean' ? params.enforceRiskCap : !hasExplicitDefault;
+
+  return computeInstrumentAwareOrderSize({
+    pair: params.pair,
+    strategyMode: params.strategyMode,
+    mode: params.mode,
+    defaultFixedContracts: effectiveDefault,
+    maxContracts: params.maxContracts,
+    availableMarginUsd: params.availableMarginUsd,
+    availableEquityUsd: params.availableEquityUsd,
+    markPrice: params.markPrice,
+    slDistanceUsd: params.slDistanceUsd,
     atr14: params.atr14,
-  }).minSlDistance;
-  const rawSlDist =
-    Number.isFinite(params.slDistanceUsd) && params.slDistanceUsd > 0
-      ? params.slDistanceUsd
-      : antiWhipsawFloor;
-  const safeSlDist = Math.max(rawSlDist, antiWhipsawFloor);
-  const effLev = Number.isFinite(params.leverage) && params.leverage > 0 ? params.leverage : 10;
-  const availMargin = Number.isFinite(params.availableMarginUsd) && params.availableMarginUsd > 0 ? params.availableMarginUsd : 0;
-  const rawEquity = Number(params.availableEquityUsd ?? 0);
-  const availEquity: number =
-    Number.isFinite(rawEquity) && rawEquity > 0 ? rawEquity : availMargin;
-  // Default 0.50% wallet equity 1R risk (hard ceiling 1.0%): wider SL scales contracts down inversely
-  const riskPct =
-    Number.isFinite(params.maxRiskPerTradePct) && (params.maxRiskPerTradePct ?? 0) > 0
-      ? Math.min(MAX_EQUITY_RISK_PER_TRADE_PCT, Number(params.maxRiskPerTradePct))
-      : DEFAULT_RISK_PER_TRADE_PCT;
-  const marginCapPct =
-    Number.isFinite(params.maxMarginUtilPct) && (params.maxMarginUtilPct ?? 0) > 0
-      ? Math.min(90, Number(params.maxMarginUtilPct))
-      : 50;
-
-  const riskBudgetUsd = availEquity * (riskPct / 100);
-  const maxMarginBudgetUsd = availMargin * (marginCapPct / 100);
-
-  const feePerUnit = computeRoundTripFeePerUnit(safeMark, { isMakerEntry: true, isTakerStopExit: true });
-  const riskPerContractUsd = Math.max(1e-8, (safeSlDist + feePerUnit) * spec.contractSize);
-  const marginPerContractUsd = Math.max(1e-8, (safeMark * spec.contractSize) / effLev);
-
-  const riskContracts = riskBudgetUsd > 0 ? Math.floor(riskBudgetUsd / riskPerContractUsd) : 0;
-  const marginContracts = maxMarginBudgetUsd > 0 ? Math.floor(maxMarginBudgetUsd / marginPerContractUsd) : 0;
-
-  const minBound = Math.min(riskContracts, marginContracts);
-  const minQtyViolatesRiskLimit = riskContracts < spec.minContracts;
-  const minQtyViolatesMarginLimit = marginContracts < spec.minContracts;
-  const effectiveContracts = Math.max(spec.minContracts, minBound);
-  const limitingFactor: 'RISK' | 'MARGIN' | 'MIN_ONE' =
-    minBound < spec.minContracts
-      ? 'MIN_ONE'
-      : riskContracts <= marginContracts
-      ? 'RISK'
-      : 'MARGIN';
-
-  const coinQty = computePairCoinQty(effectiveContracts, pair);
-  const notionalUsd = +(coinQty * safeMark).toFixed(2);
-  const requiredMarginUsd = +(notionalUsd / effLev).toFixed(2);
-  const marginUtilPct = availMargin > 0 ? +((requiredMarginUsd / availMargin) * 100).toFixed(1) : 0;
-  const projectedRiskUsd = +(coinQty * safeSlDist).toFixed(2);
-  const totalWorstCaseLossUsd = +(effectiveContracts * riskPerContractUsd).toFixed(4);
-  const maxAllowedRiskUsd = +riskBudgetUsd.toFixed(4);
-  const rejectionReason = minQtyViolatesRiskLimit
-    ? `Minimum quantity (${spec.minContracts} ${pair} contract) worst-case loss $${totalWorstCaseLossUsd.toFixed(2)} exceeds max risk limit $${maxAllowedRiskUsd.toFixed(2)} (${riskPct.toFixed(2)}% of $${availEquity.toFixed(2)} equity).`
-    : minQtyViolatesMarginLimit
-    ? `Minimum quantity (${spec.minContracts} ${pair} contract) margin $${requiredMarginUsd.toFixed(2)} exceeds margin cap $${maxMarginBudgetUsd.toFixed(2)}.`
-    : null;
-
-  return {
-    pair,
-    effectiveContracts,
-    riskContracts: Math.max(0, riskContracts),
-    marginContracts: Math.max(0, marginContracts),
-    coinQty,
-    contractSize: spec.contractSize,
-    baseAsset: spec.baseAsset,
-    notionalUsd,
-    requiredMarginUsd,
-    marginUtilPct,
-    projectedRiskUsd,
-    limitingFactor,
-    minQtyViolatesRiskLimit,
-    minQtyViolatesMarginLimit,
-    totalWorstCaseLossUsd,
-    maxAllowedRiskUsd,
-    rejectionReason,
-  };
+    leverage: params.leverage,
+    maxRiskPerTradePct: params.maxRiskPerTradePct,
+    maxMarginUtilPct: params.maxMarginUtilPct,
+    strategyRiskMultiplier: params.strategyRiskMultiplier,
+    volatilityScale: params.volatilityScale,
+    currentMarginUsedUsd: params.currentMarginUsedUsd,
+    existingExposureUsd: params.existingExposureUsd,
+    maxPortfolioExposureUsd: params.maxPortfolioExposureUsd,
+    maxLiquidityContracts: params.maxLiquidityContracts,
+    overrideSpec: params.overrideSpec,
+    requireVerifiedMetadata: params.requireVerifiedMetadata,
+    marketDataTimestampMs: params.marketDataTimestampMs,
+    maxMarketDataAgeMs: params.maxMarketDataAgeMs,
+    maxMetadataAgeMs: params.maxMetadataAgeMs,
+    nowMs: params.nowMs,
+    enforceRiskCap,
+  });
 }
 
 /**

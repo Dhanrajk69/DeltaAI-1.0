@@ -33,6 +33,7 @@ interface HeaderWalletProps {
   onNavigatePositions?: () => void;
   onRefreshWallet?: () => Promise<any> | void;
   onTopUpPaperWallet?: (amountUsd: number, mode?: 'ADD' | 'RESET') => void;
+  onResetPaperData?: () => Promise<void> | void;
 }
 
 export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
@@ -48,6 +49,7 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
   onNavigatePositions,
   onRefreshWallet,
   onTopUpPaperWallet,
+  onResetPaperData,
 }) => {
   const portfolioCtx = usePortfolio();
   const [localCurrency, setLocalCurrency] = useState<'USD' | 'INR'>(propCurrency || 'USD');
@@ -222,12 +224,14 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
   return (
     <>
       <div
-        className={`h-8 px-2.5 rounded border transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 select-none ${
+        className={`h-7 px-2.5 rounded border transition-all inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 select-none ${
           isLiveUnverified
-            ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+            ? 'bg-[#0E1626] border-[#F59E0B]/45 text-[#F59E0B]'
             : diagnosticError
             ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
-            : 'bg-[#141E30] border-[#23324B] text-[#E2E8F0]'
+            : tradingMode === 'LIVE'
+            ? 'bg-[#141E30] border-[#10B981]/45 text-[#E2E8F0]'
+            : 'bg-[#141E30] border-[#F59E0B]/40 text-[#E2E8F0]'
         }`}
       >
         {/* Main Wallet Popover Trigger */}
@@ -244,19 +248,19 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
               ? `Wallet Sync Diagnostic (${formattedDiag.label}) — Click for details`
               : `Wallet (${activeCurrency}) · Equity: ${formattedPrimaryEquity} · Position Value: ${formattedPositionValue} · Avail Margin: ${formattedPrimaryAvail}`
           }
-          className="flex items-center gap-1.5 cursor-pointer py-0.5 focus:outline-none shrink-0"
+          className="h-full inline-flex items-center gap-1.5 cursor-pointer focus:outline-none shrink-0"
         >
-          <span className="text-[11px] font-medium text-[#94A3B8]">
+          <span className="text-[11px] font-medium text-[#94A3B8] leading-none">
             Wallet
           </span>
-          <span className="font-mono tabular-nums text-[13px] font-bold text-[#E2E8F0] whitespace-nowrap">
+          <span className="font-mono tabular-nums text-[12px] font-bold text-[#E2E8F0] leading-none whitespace-nowrap">
             {formattedPrimaryEquity}
           </span>
           {activePositionsCount > 0 && (() => {
             const walletUpnlSentiment = getPnlSentiment(unrealisedPnlUsd);
             return (
               <span
-                className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#060B14] border border-[#23324B] font-mono tabular-nums text-[10.5px] font-semibold"
+                className="hidden sm:inline-flex items-center gap-1 h-[18px] px-1.5 rounded bg-[#060B14] border border-[#23324B] font-mono tabular-nums text-[10px] leading-none font-semibold"
               >
                 <span className="text-[#94A3B8]">{activePositionsCount}P</span>
                 <span className={walletUpnlSentiment.colorClass}>
@@ -280,7 +284,7 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
         align="right"
         role="dialog"
         ariaLabel="Account Wallet Overview"
-        className="w-[370px] panel-delta panel-delta-body text-[#E2E8F0]"
+        className="w-[min(370px,calc(100vw-16px))] panel-delta panel-delta-body text-[#E2E8F0]"
       >
           {/* Header Row with Segmented USD / INR Toggle */}
           <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#23324B]">
@@ -288,8 +292,8 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
               <div
                 className={`w-8 h-8 rounded-md border flex items-center justify-center shrink-0 ${
                   tradingMode === 'LIVE'
-                    ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
-                    : 'bg-[#1B283E] border-[#23324B] text-[#38BDF8]'
+                    ? 'bg-[#10B981]/15 border-[#10B981]/45 text-[#10B981]'
+                    : 'bg-[#F59E0B]/15 border-[#F59E0B]/45 text-[#F59E0B]'
                 }`}
               >
                 <Wallet className="w-4 h-4" />
@@ -531,6 +535,20 @@ export const HeaderWallet: React.FC<HeaderWalletProps> = React.memo(({
                   <span>Reset</span>
                 </button>
               </div>
+              {onResetPaperData && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void onResetPaperData();
+                    setIsOpen(false);
+                  }}
+                  title="Clears all Paper trade history, Paper positions, Paper options legs, Paper audit logs, counters, and cooldowns. Live data is never touched."
+                  className="w-full mt-1.5 h-7 px-2.5 rounded border border-[#F59E0B]/40 bg-[#F59E0B]/10 hover:bg-[#F59E0B]/20 text-[#FCD34D] text-[10.5px] font-semibold font-mono inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3 shrink-0" />
+                  <span>Reset Paper Data (Live Untouched)</span>
+                </button>
+              )}
             </div>
           )}
 

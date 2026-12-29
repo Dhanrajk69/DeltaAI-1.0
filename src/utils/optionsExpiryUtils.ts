@@ -18,6 +18,15 @@ export const OPTIONS_ROLL_FORWARD_DTE_DAYS = 2;
 export const OPTIONS_NO_SL_LABEL = 'SL: NONE (DEFINED RISK / EXPIRY)';
 export const OPTIONS_SINGLE_STRATEGY_LOCK_MSG = 'LOCKED: 1 ACTIVE STRATEGY IN PROGRESS — WAITING FOR EXIT/EXPIRY';
 
+export function formatOptionPerSymbolLockMsg(
+  symbol: string,
+  mode: 'PAPER' | 'LIVE' | string = 'PAPER'
+): string {
+  const sym = String(symbol || 'BTCUSD').trim().toUpperCase();
+  const modeLabel = String(mode || 'PAPER').trim().toUpperCase() === 'LIVE' ? 'LIVE' : 'PAPER';
+  return `Per-symbol lock: active ${sym} option already open in ${modeLabel} mode`;
+}
+
 export interface OptionsExpiryInfo {
   timestamp: number;
   dateStr: string;   // e.g. "17-NOV-2026"
@@ -655,6 +664,33 @@ export function mapPairToOptionsUnderlying(symbol?: string): OptionsUnderlyingAs
     .replace(/[^A-Z0-9]/g, '');
   if (clean.startsWith('ETH')) return 'ETH';
   return 'BTC';
+}
+
+/**
+ * Extract the clean base symbol from a trading pair (e.g., SOLUSDT -> SOL, BTCUSD -> BTC).
+ */
+export function extractPairBaseSymbol(symbol?: string): string {
+  const clean = String(symbol || 'BTCUSDT')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+  if (!clean) return 'BTC';
+  if (clean.endsWith('USDT') && clean.length > 4) return clean.slice(0, -4);
+  if (clean.endsWith('USDC') && clean.length > 4) return clean.slice(0, -4);
+  if (clean.endsWith('USD') && clean.length > 3) return clean.slice(0, -3);
+  return clean;
+}
+
+/**
+ * Strictly resolve Delta Exchange India options support for the active UI pair:
+ * BTC* -> 'BTC', ETH* -> 'ETH', all other pairs (SOL, AVAX, XRP, DOGE, etc.) -> null.
+ * Never falls back silently to BTC for unsupported pairs.
+ */
+export function resolveSupportedOptionsUnderlying(symbol?: string): OptionsUnderlyingAsset | null {
+  const base = extractPairBaseSymbol(symbol);
+  if (base === 'BTC') return 'BTC';
+  if (base === 'ETH') return 'ETH';
+  return null;
 }
 
 /**
@@ -1853,6 +1889,288 @@ export function selectLiveDebitSpreadFromChain(params: {
     maxLegSpreadPct: maxLegSpreadPct >= 999 ? 0 : maxLegSpreadPct,
     liquidityGuardPassed: usedStrictLiquidity && maxLegSpreadPct <= maxSpreadPct,
     legs,
+    fetchedAt: nowMs,
+  };
+}
+
+export interface LiveSingleLegOptionSetup {
+  strategyName: 'Long Call' | 'Long Put';
+  underlying: 'BTC' | 'ETH';
+  expiryDdMmYy: string;
+  expiryDisplay: string;
+  spotPrice: number;
+  contractMultiplier: number;
+  lots: number;
+  walletEquityUsd: number;
+  riskPercent: number;
+  maxRiskBudgetUsd: number;
+  entryPremium: number;
+  maxDefinedLossUsd: number;
+  oneLotMaxLossUsd: number;
+  actualRiskPctOfBalance: number;
+  exceedsTwoPctForOneLot: boolean;
+  exceedsSelectedCapForOneLot: boolean;
+  canExecute: boolean;
+  blockReason: string | null;
+  breakevenPrice: number;
+  strike: number;
+  delta: number;
+  maxLegSpreadPct: number;
+  liquidityGuardPassed: boolean;
+  suggestedStopLossPct: number;
+  suggestedStopPremium: number;
+  suggestedTwoRTargetPremium: number;
+  suggestedTwoRTargetProfitUsd: number;
+  fullDefinedTwoRTargetPremium: number;
+  fullDefinedTwoRProfitUsd: number;
+  recommendedPremiumRoiTargetPct: number;
+  leg: {
+    role: 'LONG_PRIMARY';
+    label: string;
+    symbol: string;
+    productId?: number;
+    optionType: 'CALL' | 'PUT';
+    action: 'BUY';
+    strike: number;
+    delta: number;
+    markPrice: number;
+    bestBid: number;
+    bestAsk: number;
+    midPrice: number;
+    bidAskSpreadPct: number;
+    openInterest: number;
+    netMarginRequiredUsd: number;
+    limitPrice: number;
+    contracts: number;
+    contractValue: number;
+  };
+  fetchedAt: number;
+}
+
+/**
+ * Selects a liquid single-leg Long Call or Long Put from live Delta Exchange India option chain
+ * using exact contractMultiplier from the feed and automatic 1%-2% risk-based integer lot sizing.
+ */
+export function selectLiveSingleLegOptionFromChain(params: {
+  tickers: LiveOptionChainTicker[];
+  underlying: OptionsUnderlyingAsset;
+  strategyName: 'Long Call' | 'Long Put';
+  preferredExpiryDdMmYy?: string;
+  accountBalanceUsd?: number;
+  riskPercent?: number;
+  fallbackSpotPrice?: number;
+  maxBidAskSpreadPct?: number;
+  nowMs?: number;
+}): LiveSingleLegOptionSetup | null {
+  const underlying = params.underlying === 'ETH' ? 'ETH' : 'BTC';
+  const isLongCall = params.strategyName === 'Long Call';
+  const targetContractType: 'call_options' | 'put_options' = isLongCall ? 'call_options' : 'put_options';
+  const optionType: 'CALL' | 'PUT' = isLongCall ? 'CALL' : 'PUT';
+  const nowMs = params.nowMs ?? Date.now();
+  const maxSpreadPct = params.maxBidAskSpreadPct ?? OPTIONS_LAB_CPR_THRESHOLDS.maxBidAskSpreadPct;
+
+  const defaultMult = underlying === 'ETH' ? 0.01 : 0.001;
+  const validTickers = (params.tickers || []).filter((t) => {
+    if (!t || t.underlying !== underlying) return false;
+    if (t.contractType !== targetContractType) return false;
+    if (!Number.isFinite(t.strikePrice) || t.strikePrice <= 0) return false;
+    if (!t.expiryDdMmYy || !/^\d{6}$/.test(t.expiryDdMmYy)) return false;
+    const expMs = parseDdMmYyToUtcMs(t.expiryDdMmYy);
+    const hoursLeft = (expMs - nowMs) / 3_600_000;
+    return hoursLeft >= OPTIONS_ZERO_DTE_MIN_HOURS && Number(t.markPrice || 0) > 0;
+  });
+  if (validTickers.length === 0) return null;
+
+  const spotFromFeed = validTickers.find((t) => Number(t.spotPrice || 0) > 0)?.spotPrice || 0;
+  const spotPrice = spotFromFeed > 0 ? spotFromFeed : Number(params.fallbackSpotPrice || 0);
+  if (spotPrice <= 0) return null;
+
+  const byExpiry = new Map<string, LiveOptionChainTicker[]>();
+  for (const t of validTickers) {
+    const list = byExpiry.get(t.expiryDdMmYy) || [];
+    list.push(t);
+    byExpiry.set(t.expiryDdMmYy, list);
+  }
+
+  const resolvedTarget = resolveOptionsLabTargetExpiry(nowMs);
+  const minAllowedUtcMs = resolvedTarget.isZeroDte
+    ? nowMs + OPTIONS_ZERO_DTE_MIN_HOURS * 3_600_000
+    : resolvedTarget.expiry.timestamp - 3_600_000;
+
+  const candidateExpiries = Array.from(byExpiry.keys())
+    .map((exp) => {
+      const utcMs = parseDdMmYyToUtcMs(exp);
+      return { exp, utcMs, hoursLeft: (utcMs - nowMs) / 3_600_000 };
+    })
+    .filter((item) => item.hoursLeft >= OPTIONS_ZERO_DTE_MIN_HOURS && item.utcMs >= minAllowedUtcMs)
+    .sort((a, b) => a.utcMs - b.utcMs);
+
+  let chosenExpiry = '';
+  let usedStrictLiquidity = true;
+  const desiredExpiryCode = params.preferredExpiryDdMmYy || resolvedTarget.targetDdMmYy;
+  if (desiredExpiryCode && byExpiry.has(desiredExpiryCode)) {
+    const prefUtcMs = parseDdMmYyToUtcMs(desiredExpiryCode);
+    const prefHoursLeft = (prefUtcMs - nowMs) / 3_600_000;
+    const prefList = byExpiry.get(desiredExpiryCode)!.filter((t) => isOptionTickerLiquid(t, maxSpreadPct));
+    if (prefHoursLeft >= OPTIONS_ZERO_DTE_MIN_HOURS && prefUtcMs >= minAllowedUtcMs && prefList.length > 0) {
+      chosenExpiry = desiredExpiryCode;
+    }
+  }
+  if (!chosenExpiry) {
+    for (const item of candidateExpiries) {
+      const list = byExpiry.get(item.exp)!.filter((t) => isOptionTickerLiquid(t, maxSpreadPct));
+      if (list.length > 0) {
+        chosenExpiry = item.exp;
+        break;
+      }
+    }
+  }
+  if (!chosenExpiry) {
+    const anyQuotesExist = validTickers.some((t) => Number(t.bestBid || 0) > 0 && Number(t.bestAsk || 0) > 0);
+    if (anyQuotesExist) return null;
+    usedStrictLiquidity = false;
+    for (const item of candidateExpiries) {
+      if ((byExpiry.get(item.exp) || []).length > 0) {
+        chosenExpiry = item.exp;
+        break;
+      }
+    }
+  }
+  if (!chosenExpiry) return null;
+
+  const pool = usedStrictLiquidity
+    ? byExpiry.get(chosenExpiry)!.filter((t) => isOptionTickerLiquid(t, maxSpreadPct))
+    : byExpiry.get(chosenExpiry)!;
+  if (pool.length === 0) return null;
+
+  // Prefer delta near ~0.50 (0.42–0.58 band first), else strike closest to spotPrice
+  let selected: LiveOptionChainTicker | null = null;
+  let bestDeltaDiff = Number.POSITIVE_INFINITY;
+  for (const strictBand of [true, false]) {
+    for (const t of pool) {
+      const absD = Math.abs(Number(t.delta));
+      if (!Number.isFinite(absD) || absD <= 0.1 || absD >= 0.85) continue;
+      if (strictBand && (absD < 0.42 || absD > 0.58)) continue;
+      const diff = Math.abs(absD - 0.5);
+      if (diff < bestDeltaDiff) {
+        bestDeltaDiff = diff;
+        selected = t;
+      }
+    }
+    if (selected) break;
+  }
+  if (!selected) {
+    selected = [...pool].sort(
+      (a, b) => Math.abs(a.strikePrice - spotPrice) - Math.abs(b.strikePrice - spotPrice)
+    )[0];
+  }
+  if (!selected) return null;
+
+  const midPrice = computeOptionMidPrice(selected);
+  const entryPremium = midPrice > 0 ? midPrice : +selected.markPrice.toFixed(2);
+  const mult = selected.contractValue > 0 ? selected.contractValue : defaultMult;
+  const walletEquityUsd = Math.max(0, Number(params.accountBalanceUsd || 0));
+
+  const riskPercent = Math.min(2, Math.max(1, Number(params.riskPercent ?? 1) || 1));
+  const maxRiskBudgetUsd = +(walletEquityUsd * (riskPercent / 100)).toFixed(2);
+  const twoPctCapUsd = walletEquityUsd * 0.02;
+  const riskPerContractUsd = +(entryPremium * mult).toFixed(6);
+  const rawLots =
+    walletEquityUsd > 0 && riskPerContractUsd > 0
+      ? Math.floor((walletEquityUsd * (riskPercent / 100)) / riskPerContractUsd)
+      : 0;
+  const oneLotMaxLossUsd = +riskPerContractUsd.toFixed(2);
+  const exceedsTwoPctForOneLot =
+    walletEquityUsd <= 0 || riskPerContractUsd <= 0 || riskPerContractUsd > twoPctCapUsd + 1e-6;
+  const exceedsSelectedCapForOneLot =
+    walletEquityUsd <= 0 || riskPerContractUsd <= 0 || rawLots < 1;
+
+  let blockReason: string | null = null;
+  if (walletEquityUsd <= 0) {
+    blockReason = 'Insufficient active account balance for single-leg lot sizing.';
+  } else if (riskPerContractUsd <= 0) {
+    blockReason = 'Valid option entry premium and contract multiplier are required.';
+  } else if (exceedsTwoPctForOneLot) {
+    blockReason = 'Risk exceeds 2% cap for 1 lot';
+  } else if (rawLots < 1) {
+    blockReason = `Risk exceeds ${riskPercent.toFixed(1)}% cap for 1 lot ($${riskPerContractUsd.toFixed(2)} > $${maxRiskBudgetUsd.toFixed(2)}). Increase risk cap up to 2% or select a lower-premium strike.`;
+  }
+
+  const canExecute = !exceedsTwoPctForOneLot && !exceedsSelectedCapForOneLot && rawLots >= 1;
+  const maxDefinedLossUsd = +(rawLots * riskPerContractUsd).toFixed(2);
+  const rrRiskBaseUsd = +(Math.max(1, rawLots) * riskPerContractUsd).toFixed(2);
+  const actualRiskPctOfBalance =
+    walletEquityUsd > 0 ? +((maxDefinedLossUsd / walletEquityUsd) * 100).toFixed(2) : 0;
+
+  const suggestedStopLossPct = 50;
+  const suggestedStopPremium = +(entryPremium * 0.5).toFixed(2);
+  const suggestedTwoRTargetPremium = +(entryPremium * 2).toFixed(2);
+  const suggestedTwoRTargetProfitUsd = +rrRiskBaseUsd.toFixed(2);
+  const fullDefinedTwoRTargetPremium = +(entryPremium * 3).toFixed(2);
+  const fullDefinedTwoRProfitUsd = +(rrRiskBaseUsd * 2).toFixed(2);
+
+  const legSpread = computeOptionBidAskSpreadPct(selected);
+  const normalizedSpread = legSpread >= 999 ? 0 : +legSpread.toFixed(2);
+  const breakevenPrice = isLongCall
+    ? +(selected.strikePrice + entryPremium).toFixed(2)
+    : +(selected.strikePrice - entryPremium).toFixed(2);
+
+  const expMs = parseDdMmYyToUtcMs(chosenExpiry);
+  const expDateStr = formatExpiryDate(new Date(expMs));
+  const dte = calculateDte(expMs, nowMs);
+  const expiryDisplay = formatExpiryWithDte(expDateStr, dte);
+
+  return {
+    strategyName: params.strategyName,
+    underlying,
+    expiryDdMmYy: chosenExpiry,
+    expiryDisplay,
+    spotPrice,
+    contractMultiplier: mult,
+    lots: rawLots,
+    walletEquityUsd: +walletEquityUsd.toFixed(2),
+    riskPercent: +riskPercent.toFixed(2),
+    maxRiskBudgetUsd,
+    entryPremium: +entryPremium.toFixed(2),
+    maxDefinedLossUsd,
+    oneLotMaxLossUsd,
+    actualRiskPctOfBalance,
+    exceedsTwoPctForOneLot,
+    exceedsSelectedCapForOneLot,
+    canExecute,
+    blockReason,
+    breakevenPrice,
+    strike: selected.strikePrice,
+    delta: Number.isFinite(selected.delta) ? +selected.delta.toFixed(3) : isLongCall ? 0.5 : -0.5,
+    maxLegSpreadPct: normalizedSpread,
+    liquidityGuardPassed: usedStrictLiquidity && normalizedSpread <= maxSpreadPct,
+    suggestedStopLossPct,
+    suggestedStopPremium,
+    suggestedTwoRTargetPremium,
+    suggestedTwoRTargetProfitUsd,
+    fullDefinedTwoRTargetPremium,
+    fullDefinedTwoRProfitUsd,
+    recommendedPremiumRoiTargetPct: 200,
+    leg: {
+      role: 'LONG_PRIMARY',
+      label: `Long ${optionType === 'CALL' ? 'Call' : 'Put'} (${(selected.delta || (isLongCall ? 0.5 : -0.5)).toFixed(2)}Δ)`,
+      symbol: selected.symbol,
+      productId: selected.productId,
+      optionType,
+      action: 'BUY',
+      strike: selected.strikePrice,
+      delta: Number.isFinite(selected.delta) ? +selected.delta.toFixed(3) : isLongCall ? 0.5 : -0.5,
+      markPrice: +selected.markPrice.toFixed(2),
+      bestBid: +selected.bestBid.toFixed(2),
+      bestAsk: +selected.bestAsk.toFixed(2),
+      midPrice: +midPrice.toFixed(2),
+      bidAskSpreadPct: normalizedSpread,
+      openInterest: Number(selected.openInterest || 0),
+      netMarginRequiredUsd: maxDefinedLossUsd > 0 ? maxDefinedLossUsd : oneLotMaxLossUsd,
+      limitPrice: midPrice > 0 ? +midPrice.toFixed(2) : +selected.bestAsk.toFixed(2),
+      contracts: rawLots,
+      contractValue: mult,
+    },
     fetchedAt: nowMs,
   };
 }

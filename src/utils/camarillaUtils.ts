@@ -513,7 +513,7 @@ export function classifyDualTimeframeCprRegime(params: {
     ? computeEmaFromCloses(effectiveCloses, 20, ref)
     : formatCamarillaPrice(vwapApprox + (ref - vwapApprox) * 0.24, ref);
 
-  const isNarrow5mCpr = cpr5m.widthPct > 0 && cpr5m.widthPct < 0.25;
+  const isNarrow5mCpr = cpr5m.widthPct > 0 && cpr5m.widthPct < 0.40;
   const isWide4hCpr = cpr4h.widthPct >= 0.45 || (dailyCprWidthRatio !== undefined && dailyCprWidthRatio >= 0.0045);
 
   const regimeRouterMode: DualTimeframeCprClassification['regimeRouterMode'] =

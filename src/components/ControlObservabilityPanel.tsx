@@ -154,7 +154,7 @@ export const ControlObservabilityPanel: React.FC<ControlObservabilityPanelProps>
   const [health, setHealth] = useState<SystemHealthReport | null>(null);
   const [parity, setParity] = useState<LivePaperParityReport | null>(null);
   const [alerts, setAlerts] = useState<IntelligenceAlert[]>([]);
-  const [loading, setLoading] = useState<boolean>(false);
+  const [isManualProbing, setIsManualProbing] = useState<boolean>(false);
   const [severityFilter, setSeverityFilter] = useState<'ALL' | 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'>('ALL');
   const [showAcknowledged, setShowAcknowledged] = useState<boolean>(false);
   const [backupJsonInput, setBackupJsonInput] = useState<string>('');
@@ -162,8 +162,8 @@ export const ControlObservabilityPanel: React.FC<ControlObservabilityPanelProps>
   const [backupBusy, setBackupBusy] = useState<boolean>(false);
   const [authorizeRestore, setAuthorizeRestore] = useState<boolean>(false);
 
-  const fetchAll = useCallback(async () => {
-    setLoading(true);
+  const fetchAll = useCallback(async (manual = false) => {
+    if (manual) setIsManualProbing(true);
     try {
       const [hRes, pRes, aRes] = await Promise.all([
         fetch('/api/control/system-health', { headers: { 'Cache-Control': 'no-store' } }),
@@ -185,14 +185,15 @@ export const ControlObservabilityPanel: React.FC<ControlObservabilityPanelProps>
     } catch {
       // keep previous real reading
     } finally {
-      setLoading(false);
+      if (manual) setIsManualProbing(false);
     }
   }, []);
 
   useEffect(() => {
-    void fetchAll();
+    void fetchAll(true);
     const t = setInterval(() => {
-      void fetchAll();
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void fetchAll(false);
     }, 10_000);
     return () => clearInterval(t);
   }, [fetchAll]);
@@ -234,6 +235,8 @@ export const ControlObservabilityPanel: React.FC<ControlObservabilityPanelProps>
         URL.revokeObjectURL(url);
         setBackupJsonInput(pretty);
         onActionMessage?.(`Exported sanitized ${tradingMode} config backup (SHA-256 verified, zero credentials).`);
+      } else {
+        onActionMessage?.(json?.error || `Backup export failed (HTTP ${res.status}).`);
       }
     } catch {
       onActionMessage?.('Backup export failed.');
@@ -318,11 +321,11 @@ export const ControlObservabilityPanel: React.FC<ControlObservabilityPanelProps>
             )}
             <button
               type="button"
-              onClick={() => void fetchAll()}
-              disabled={loading}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#0E1626] border border-[#23324B] text-[11px] text-slate-200 hover:border-slate-500 transition-colors cursor-pointer"
+              onClick={() => void fetchAll(true)}
+              disabled={isManualProbing}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#0E1626] border border-[#23324B] text-[11px] text-slate-200 hover:border-slate-500 transition-colors cursor-pointer disabled:opacity-60"
             >
-              <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-3 h-3 ${isManualProbing ? 'animate-spin' : ''}`} />
               <span>Probe</span>
             </button>
           </div>
@@ -601,7 +604,10 @@ export const ControlObservabilityPanel: React.FC<ControlObservabilityPanelProps>
               </div>
             ))}
             {backupValidation.warnings.map((w, idx) => (
-              <div key={idx} className="text-[11px] text-[#FBBF24]">⚠ {w}</div>
+              <div key={idx} className="text-[11px] text-[#FBBF24] flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>{w}</span>
+              </div>
             ))}
           </div>
         )}

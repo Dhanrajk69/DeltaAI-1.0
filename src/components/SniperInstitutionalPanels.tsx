@@ -35,6 +35,12 @@ export interface SniperModeBarProps {
   onSelectAutoRegime: () => void;
   onSelectStrategy: (mode: SniperStrategyMode) => void;
   compact?: boolean;
+  feasibilityByStrategy?: Partial<
+    Record<
+      SniperStrategyMode,
+      { status: 'FEASIBLE' | 'EXTENDED' | 'INFEASIBLE'; summary?: string }
+    >
+  >;
 }
 
 const MODE_BUTTONS: Array<{
@@ -50,10 +56,10 @@ const MODE_BUTTONS: Array<{
     hint: '5m EMA9/21 + CPR Scalp (AUTO band: ADX 18–25 inclusive)',
   },
   {
-    id: 'CAMARILLA_SNAPBACK_25',
-    label: '$25 SNAPBACK',
-    shortLabel: '$25 SNAP',
-    hint: '5m Camarilla L3/H3 Mean Reversion (AUTO band: ADX < 18)',
+    id: 'PA_SNIPER_25',
+    label: '$25 PA SNIPER',
+    shortLabel: '$25 PA',
+    hint: '4H/1H/15M/5M Pure Price Action (Liquidity Sweep + BOS/CHoCH + Displacement + FVG)',
   },
   {
     id: 'UNIFIED_MTF_PULLBACK',
@@ -75,12 +81,15 @@ export const SniperModeBar: React.FC<SniperModeBarProps> = ({
   onSelectAutoRegime,
   onSelectStrategy,
   compact = false,
+  feasibilityByStrategy,
 }) => {
-  const heightCls = compact ? 'min-h-[32px] py-1 px-2 text-[10.5px]' : 'min-h-[44px] sm:min-h-[34px] py-1.5 px-2.5 text-[11px]';
+  const heightCls = compact
+    ? 'min-h-[26px] py-0.5 px-1.5 text-[10px]'
+    : 'min-h-[40px] sm:min-h-[30px] py-1 px-2 text-[10.5px]';
 
   return (
     <div
-      className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#0E1626] border border-[#23324B] max-w-full"
+      className={`flex items-center ${compact ? 'flex-nowrap overflow-x-auto gap-0.5 p-0.5' : 'flex-wrap gap-1 p-1'} rounded-lg bg-[#0E1626] border border-[#23324B] max-w-full shrink-0`}
       role="tablist"
       aria-label="Sniper Engine Strategy Mode Bar"
       data-testid="sniper-mode-bar"
@@ -90,22 +99,32 @@ export const SniperModeBar: React.FC<SniperModeBarProps> = ({
         role="tab"
         aria-selected={autoRegimeEnabled}
         onClick={onSelectAutoRegime}
-        title="AUTO REGIME Router: ADX < 18 → $25 Snapback | 18–25 → $15 Micro | > 25 → $50 Swing (2 closed-bar confirmation + hysteresis + 15m min hold)"
-        className={`inline-flex items-center justify-center gap-1.5 rounded-md font-mono font-semibold uppercase tracking-wide border transition-colors whitespace-nowrap cursor-pointer ${heightCls} ${
+        title="AUTO REGIME Router: ADX < 18 → $25 PA SNIPER | 18–25 → $15 Micro | > 25 → $50 Swing (2 closed-bar confirmation + hysteresis + 15m min hold)"
+        className={`inline-flex items-center justify-center gap-1 rounded font-mono font-semibold uppercase tracking-wide border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${heightCls} ${
           autoRegimeEnabled
             ? 'bg-[#38BDF8] text-[#082F49] border-[#38BDF8]'
             : 'bg-[#141E30] text-[#94A3B8] border-[#23324B] hover:text-[#E2E8F0]'
         }`}
       >
-        <Compass className="w-3.5 h-3.5 shrink-0" />
+        <Compass className="w-3 h-3 shrink-0" />
         <span>AUTO REGIME</span>
       </button>
 
-      <span className="hidden sm:inline-block h-4 w-px bg-[#23324B] mx-0.5" aria-hidden="true" />
+      <span className="hidden sm:inline-block h-3.5 w-px bg-[#23324B] mx-0.5 shrink-0" aria-hidden="true" />
 
       {MODE_BUTTONS.map((btn) => {
         const isManualSelected = !autoRegimeEnabled && activeStrategyMode === btn.id;
         const isAutoRoutedTarget = autoRegimeEnabled && activeStrategyMode === btn.id;
+        const feas = feasibilityByStrategy?.[btn.id];
+        const feasDot =
+          feas?.status === 'FEASIBLE'
+            ? 'bg-[#10B981]'
+            : feas?.status === 'EXTENDED'
+            ? 'bg-[#F59E0B]'
+            : feas?.status === 'INFEASIBLE'
+            ? 'bg-[#F87171]'
+            : '';
+        const feasHint = feas ? ` | Target: ${feas.status}${feas.summary ? ` (${feas.summary})` : ''}` : '';
         return (
           <button
             key={btn.id}
@@ -113,8 +132,8 @@ export const SniperModeBar: React.FC<SniperModeBarProps> = ({
             role="tab"
             aria-selected={isManualSelected || isAutoRoutedTarget}
             onClick={() => onSelectStrategy(btn.id)}
-            title={`${btn.hint} — Click to manually override AUTO REGIME`}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-md font-mono font-semibold uppercase tracking-wide border transition-colors whitespace-nowrap cursor-pointer ${heightCls} ${
+            title={`${btn.hint}${feasHint} — Click to manually override AUTO REGIME`}
+            className={`inline-flex items-center justify-center gap-1 rounded font-mono font-semibold uppercase tracking-wide border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${heightCls} ${
               isManualSelected
                 ? 'bg-[#38BDF8] text-[#082F49] border-[#38BDF8]'
                 : isAutoRoutedTarget
@@ -122,9 +141,15 @@ export const SniperModeBar: React.FC<SniperModeBarProps> = ({
                 : 'bg-[#141E30] text-[#94A3B8] border-[#23324B] hover:text-[#E2E8F0]'
             }`}
           >
+            {feasDot && (
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${feasDot}`}
+                aria-label={`Target ${feas?.status}`}
+              />
+            )}
             <span>{compact ? btn.shortLabel : btn.label}</span>
             {isAutoRoutedTarget && (
-              <span className="text-[9px] font-mono font-bold text-[#38BDF8]">AUTO</span>
+              <span className="text-[8.5px] font-mono font-bold text-[#38BDF8]">AUTO</span>
             )}
           </button>
         );
@@ -169,7 +194,8 @@ const REGIME_PHASES: Array<{ id: MarketRegimePhase; band: string }> = [
 
 const STRATEGY_DISPLAY_NAME: Record<SniperStrategyMode, string> = {
   EMA_9_21_MOMENTUM_5M: '$15 MICRO',
-  CAMARILLA_SNAPBACK_25: '$25 SNAPBACK',
+  PA_SNIPER_25: '$25 PA SNIPER',
+  CAMARILLA_SNAPBACK_25: '$25 PA SNIPER',
   UNIFIED_MTF_PULLBACK: '$50 SWING',
   SMC_FVG_SWEEP: 'SMC FVG SWEEP',
 };

@@ -99,7 +99,7 @@ test('3. Milestones STEP 00..03 trigger 100% full exit when Extended Runner is O
     entryPrice: 80000,
     initialStopLoss: 79500,
     stopLoss: 79500,
-    markPrice: 80800,
+    markPrice: 81500, // +3.0R target reached
     size: 0.1,
     contracts: 100,
     symbol: 'BTCUSD',
@@ -107,7 +107,8 @@ test('3. Milestones STEP 00..03 trigger 100% full exit when Extended Runner is O
     strategyTargetsConfig: { ...DEFAULT_STRATEGY_TARGETS, fvgSweepUsd: 25, extendedRunnerEnabled: false },
     isTradeActive: true,
   });
-  assert.equal(ladderIntegrated.selectedTargetUsd, 25);
+  assert.equal(ladderIntegrated.targetExitPrice, 81500);
+  assert.equal(ladderIntegrated.selectedTargetUsd, 150);
   assert.equal(ladderIntegrated.shouldTriggerFullTargetExit, true);
   assert.ok(ladderIntegrated.netProfitBreakdown);
 });

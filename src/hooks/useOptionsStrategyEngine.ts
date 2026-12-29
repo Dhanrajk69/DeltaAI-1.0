@@ -60,6 +60,7 @@ import {
   computeOptionsPayoffMetrics,
   DEFAULT_OPTIONS_EMERGENCY_POLICY,
   evaluateStrategyEmergencyRisk,
+  resolveAuthoritativeBasketMarginUsd,
 } from '../utils/optionsStrategyPayoffEngine';
 import {
   computeStrategyGreeksReport,
@@ -69,6 +70,17 @@ import {
 import { usePortfolio } from '../context/PortfolioContext';
 import { useCapitalAllocation } from '../context/CapitalAllocationContext';
 import { useAiMatrixCorrelation } from '../context/AiMatrixCorrelationContext';
+import {
+  MODE_STORAGE_KEYS,
+  PAPER_DATA_RESET_EVENT,
+  getPartitionedStorageKey,
+  readModeJson,
+  writeModeJson,
+  normalizeAutoSymbolKey,
+  getOptionPositionUnderlying,
+  readPerSymbolBoolMap,
+  writePerSymbolBool,
+} from '../utils/modeStorage';
 import {
   computeCamarillaLevels,
   computeCprRegime,
@@ -90,7 +102,7 @@ import {
   POST_SL_COOLDOWN_BARS,
 } from '../utils/backtestEngine';
 import { formatAssetNameForSpeech } from './useVoiceAlerts';
-import { speakVoiceAlert } from '../utils/voiceAlert';
+import { speakVoiceAlert, buildVoiceAlertDedupeKey, VoiceAlertOptions } from '../utils/voiceAlert';
 import {
   evaluateInstitutionalBtcSniper,
   evaluateIntradaySniperStrategy,
@@ -112,7 +124,6 @@ import {
   calculateExactDteDays,
   getNextSafeMinDteExpiry,
   evaluateOptionsLabCprRouting,
-  computeOptionsBasketMidMtm,
   OPTIONS_LAB_CPR_THRESHOLDS,
   OptionsLabCprRoutingResult,
   resolveOptionsLabTargetExpiry,
@@ -120,10 +131,89 @@ import {
   OPTIONS_ZERO_DTE_MIN_HOURS,
   OPTIONS_NO_SL_LABEL,
   OPTIONS_SINGLE_STRATEGY_LOCK_MSG,
+  formatOptionPerSymbolLockMsg,
 } from '../utils/optionsExpiryUtils';
+import {
+  hasOpenOptionForSymbol,
+  formatPerSymbolLockConflictMessage,
+} from '../utils/unifiedConfluence';
 import { generateOptionsStrategyGroupId } from '../utils/optionsStrategyGrouper';
 import { OPTIONS_LAB_CONTEXT } from '../utils/strategyContext';
 import { useGlobalTrading } from '../context/GlobalTradingContext';
+import {
+  SINGLE_LEG_DEFAULT_RISK_PCT,
+  clampSingleLegRiskPercent,
+  calculateSingleLegRiskSizing,
+  validateSingleLegOptionOrder,
+  isSingleLegOptionStrategy,
+  type SingleLegRiskSizingResult,
+} from '../utils/optionsSingleLeg';
+import {
+  evaluateOptionsAutoPilotState,
+  OPTIONS_AUTOPILOT_BOOT_GUARD_MS,
+  type OptionsAutoPilotBlockStage,
+  type OptionsAutoPilotEvaluation,
+  type OptionsAutoPilotGateEvaluationInput,
+} from '../utils/optionsAutoPilotState';
+
+export interface LiveChainTelemetryInput {
+  underlying?: string;
+  strategyName?: OptionStrategyName;
+  ironCondor?: {
+    underlying: string;
+    expiryDisplay: string;
+    expiryDdMmYy: string;
+    expiryTimestampMs?: number;
+    lots: number;
+    maxDefinedLossUsd: number;
+    netCreditUsd: number;
+    maxLegSpreadPct: number;
+    liquidityGuardPassed: boolean;
+    spotPrice: number;
+    fetchedAt: number;
+    legs: OptionLeg[];
+  } | null;
+  debitSpread?: {
+    strategyName: 'Bull Call Spread' | 'Bear Put Spread';
+    underlying: string;
+    expiryDisplay: string;
+    expiryDdMmYy: string;
+    expiryTimestampMs?: number;
+    lots: number;
+    maxDefinedLossUsd: number;
+    maxLegSpreadPct: number;
+    liquidityGuardPassed: boolean;
+    spotPrice: number;
+    fetchedAt: number;
+    legs: OptionLeg[];
+  } | null;
+  singleLeg?: {
+    strategyName: 'Long Call' | 'Long Put';
+    underlying: string;
+    expiryDisplay: string;
+    expiryDdMmYy: string;
+    expiryTimestampMs?: number;
+    lots: number;
+    maxDefinedLossUsd: number;
+    canExecute: boolean;
+    blockReason: string | null;
+    maxLegSpreadPct: number;
+    liquidityGuardPassed: boolean;
+    spotPrice: number;
+    fetchedAt: number;
+    legs: OptionLeg[];
+  } | null;
+  chainError?: string | null;
+  isLoading?: boolean;
+}
+
+export interface ExecuteStrategyResult {
+  ok: boolean;
+  stage?: OptionsAutoPilotBlockStage;
+  error?: string;
+  strategyGroupId?: string;
+  legsCount?: number;
+}
 
 const OPTION_CONTRACT_SYMBOL_REGEX = /^(?:C|P)-[A-Z0-9]+-/i;
 const OPTION_RECONCILE_GRACE_MS = 20_000; // 20-second post-fill grace period before any CLOSED_EXCHANGE_SYNC check
@@ -766,99 +856,270 @@ export function useOptionsStrategyEngine({
     return availableBalance > 0 ? availableBalance : 0;
   }, [isLiveUnverified, ctxAvailableMargin, ctxAvailableBalance, availableBalance]);
 
+  const sanitizeRestoredPaperOptionPosition = (
+    pos: OptionStrategyPosition
+  ): OptionStrategyPosition => {
+    if (!pos || pos.mode === 'LIVE' || !Array.isArray(pos.legs) || pos.legs.length === 0) return pos;
+    if (pos.legs.some((l) => l.pnlSource === 'EXCHANGE_LIVE')) return pos;
+    const fixedLegs = pos.legs.map((leg) => {
+      const cVal = resolveOptionContractValue(leg.symbol || pos.symbol, leg.contractValue);
+      const entry = Number(leg.premiumEntry ?? leg.entryPremium ?? 0);
+      const mark = Number(leg.premiumCurrent ?? leg.markPremium ?? entry);
+      const legPnl =
+        leg.action === 'BUY'
+          ? (mark - entry) * leg.contracts * cVal
+          : (entry - mark) * leg.contracts * cVal;
+      return {
+        ...leg,
+        contractValue: cVal,
+        pnlUsd: +legPnl.toFixed(4),
+        unrealisedPnlUsd: +legPnl.toFixed(4),
+      };
+    });
+    const totalLegMtm = +fixedLegs.reduce((s, l) => s + Number(l.unrealisedPnlUsd ?? 0), 0).toFixed(2);
+    return {
+      ...pos,
+      legs: fixedLegs,
+      unrealisedPnlUsd: totalLegMtm,
+    };
+  };
+
   const [selectedStrategyName, setSelectedStrategyName] = useState<OptionStrategyName>('Bull Call Spread');
-  const [activePosition, setActivePosition] = useState<OptionStrategyPosition | null>(null);
+  const [activePosition, setActivePosition] = useState<OptionStrategyPosition | null>(() => {
+    const saved = readModeJson<OptionStrategyPosition | null>(MODE_STORAGE_KEYS.optionsLegs(tradingMode), null);
+    if (!saved || saved.status !== 'ACTIVE') return null;
+    if (saved.mode && saved.mode !== tradingMode) return null;
+    return tradingMode === 'PAPER' ? sanitizeRestoredPaperOptionPosition(saved) : saved;
+  });
+  const activePositionHydrationSkipRef = useRef<TradingMode>(tradingMode);
+  useEffect(() => {
+    if (activePositionHydrationSkipRef.current !== tradingMode) {
+      activePositionHydrationSkipRef.current = tradingMode;
+      const saved = readModeJson<OptionStrategyPosition | null>(MODE_STORAGE_KEYS.optionsLegs(tradingMode), null);
+      const validSaved =
+        saved && saved.status === 'ACTIVE' && (!saved.mode || saved.mode === tradingMode)
+          ? tradingMode === 'PAPER'
+            ? sanitizeRestoredPaperOptionPosition(saved)
+            : saved
+          : null;
+      setActivePosition(validSaved);
+      setLiveExchangeOptionLegs([]);
+      setLiveExchangePositionsCount(0);
+      setLiveExchangeFeesAndCashflowsUsd(0);
+      return;
+    }
+    if (activePosition && activePosition.status === 'ACTIVE') {
+      const tagged = { ...activePosition, mode: tradingMode };
+      writeModeJson(MODE_STORAGE_KEYS.optionsLegs(tradingMode), tagged);
+    } else {
+      writeModeJson(MODE_STORAGE_KEYS.optionsLegs(tradingMode), null);
+    }
+  }, [activePosition, tradingMode]);
   const [targetBasis, setTargetBasis] = useState<OptionProfitTargetBasis>('PCT_OF_MAX_PROFIT');
   const [alternativeTargetValue, setAlternativeTargetValue] = useState<number | null>(null);
+  const [previewSingleLegSymbol, setPreviewSingleLegSymbol] = useState<string | null>(null);
+  const [singleLegRiskPercentState, setSingleLegRiskPercentState] = useState<number>(() =>
+    clampSingleLegRiskPercent(
+      readModeJson<number>(MODE_STORAGE_KEYS.optionsSingleLegRiskPct(tradingMode), SINGLE_LEG_DEFAULT_RISK_PCT)
+    )
+  );
+  const isSingleLegSelected = isSingleLegOptionStrategy(selectedStrategyName);
+
+  useEffect(() => {
+    const savedRisk = readModeJson<number>(
+      MODE_STORAGE_KEYS.optionsSingleLegRiskPct(tradingMode),
+      SINGLE_LEG_DEFAULT_RISK_PCT
+    );
+    setSingleLegRiskPercentState(clampSingleLegRiskPercent(savedRisk));
+  }, [tradingMode]);
+
+  const setSingleLegRiskPercent = useCallback(
+    (nextRiskPct: number) => {
+      const clamped = clampSingleLegRiskPercent(nextRiskPct);
+      setSingleLegRiskPercentState(clamped);
+      writeModeJson(MODE_STORAGE_KEYS.optionsSingleLegRiskPct(tradingMode), clamped);
+    },
+    [tradingMode]
+  );
+
+  // Long Call has unbounded max upside, so PCT_OF_MAX_PROFIT is inapplicable; default Long Call / Long Put to 200% Premium ROI (1:2 R:R)
+  useEffect(() => {
+    if (isSingleLegSelected && targetBasis === 'PCT_OF_MAX_PROFIT') {
+      setTargetBasis('PREMIUM_ROI_PCT');
+      setAlternativeTargetValue((prev) => (prev && prev > 0 ? prev : 200));
+    }
+  }, [isSingleLegSelected, targetBasis]);
+
   const [emergencyPolicy, setEmergencyPolicy] = useState<OptionsEmergencyRiskPolicy>(DEFAULT_OPTIONS_EMERGENCY_POLICY);
   const [optionsLockSnapshot, setOptionsLockSnapshot] = useState<PersistedOptionsLockSnapshot | null>(null);
+  const [optionsLocksByKey, setOptionsLocksByKey] = useState<Record<string, PersistedOptionsLockSnapshot>>({});
+  const [liveExchangeOptionPosList, setLiveExchangeOptionPosList] = useState<any[]>([]);
   const [optionsAnalytics, setOptionsAnalytics] = useState<OptionsPerformanceAnalytics | null>(null);
   const [optionsTradeDnaHistory, setOptionsTradeDnaHistory] = useState<OptionsTradeDnaRecord[]>([]);
   const [aiAnalystReport, setAiAnalystReport] = useState<OptionsAiAnalystReport | null>(null);
   const [isLoadingAiAnalyst, setIsLoadingAiAnalyst] = useState<boolean>(false);
   const [isRecoveringExit, setIsRecoveringExit] = useState<boolean>(false);
   const [auditLogs, setAuditLogs] = useState<OptionAuditLog[]>([]);
+  const fetchOptionsAuditLogs = useCallback(
+    async (mode: TradingMode = tradingMode) => {
+      try {
+        const r = await fetch(`/api/delta/audit-logs?mode=${mode}`, {
+          headers: { 'x-admin-email': 'dhanrajk69@gmail.com' },
+        });
+        if (!r.ok) return;
+        const data = await r.json();
+        if (!data?.logs || !Array.isArray(data.logs)) return;
+        const optLogs: OptionAuditLog[] = data.logs
+          .filter((l: any) => {
+            const isOpt =
+              l?.engine === 'OPTIONS' ||
+              l?.category === 'OPTIONS_LAB' ||
+              String(l?.id || '').startsWith('opt-log-') ||
+              String(l?.type || '').toUpperCase().startsWith('OPTIONS_') ||
+              String(l?.strategyGroupId || l?.groupId || '').startsWith('optgrp-');
+            if (!isOpt) return false;
+            return mode === 'PAPER' ? l.mode === 'PAPER' : l.mode !== 'PAPER';
+          })
+          .map((l: any) => {
+            const rawType = String(l?.type || 'EXECUTION').toUpperCase();
+            const normalizedType: OptionAuditLog['type'] =
+              rawType === 'EXECUTION' || rawType === 'OPTIONS_CPR_PAPER_DEPLOYED' || rawType === 'OPTIONS_CPR_LIVE_DEPLOYED'
+                ? 'EXECUTION'
+                : rawType === 'EXIT' || rawType.includes('CLOSED')
+                ? 'EXIT'
+                : rawType === 'ROLL'
+                ? 'ROLL'
+                : rawType === 'PROFIT_LOCK'
+                ? 'PROFIT_LOCK'
+                : rawType === 'RISK_TRIGGER' || rawType.includes('ORPHAN') || rawType.includes('ERROR') || rawType.includes('BLOCKED')
+                ? 'RISK_TRIGGER'
+                : 'EXECUTION';
+            const groupId = String(l?.strategyGroupId || l?.groupId || '').trim();
+            const rawDesc = String(l?.description || l?.message || '').trim();
+            const description =
+              groupId && !rawDesc.includes(groupId)
+                ? `${rawDesc}${rawDesc ? ' · ' : ''}group=${groupId}`
+                : rawDesc;
+            return {
+              id: String(l?.id || `opt-log-${Number(l?.timestamp || Date.now())}`),
+              timestamp: Number(l?.timestamp || Date.now()),
+              type: normalizedType,
+              title: String(l?.title || 'Options Audit Event'),
+              description,
+              ...(groupId ? ({ strategyGroupId: groupId, groupId } as any) : {}),
+              ...({ mode: mode === 'PAPER' ? 'PAPER' : 'LIVE' } as any),
+            };
+          })
+          .sort((a: any, b: any) => Number(b.timestamp || 0) - Number(a.timestamp || 0))
+          .slice(0, 50);
+        setAuditLogs(optLogs);
+      } catch {}
+    },
+    [tradingMode]
+  );
+
   useEffect(() => {
     let mounted = true;
     // Immediately clear previous mode's audit logs on [Paper] <-> [Live] switch
     setAuditLogs([]);
-    fetch(`/api/delta/audit-logs?mode=${tradingMode}`, { headers: { 'x-admin-email': 'dhanrajk69@gmail.com' } })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (mounted && data?.logs && Array.isArray(data.logs)) {
-          const optLogs = data.logs
-            .filter((l: any) => {
-              const isOpt = l.engine === 'OPTIONS' || String(l.id || '').startsWith('opt-log-');
-              if (!isOpt) return false;
-              return tradingMode === 'PAPER'
-                ? l.mode === 'PAPER'
-                : l.mode !== 'PAPER';
-            })
-            .slice(0, 50);
-          if (optLogs.length > 0) {
-            setAuditLogs(optLogs.sort((a: any, b: any) => Number(b.timestamp || 0) - Number(a.timestamp || 0)).slice(0, 50));
-          }
-        }
-      })
-      .catch(() => {});
+    const load = () => {
+      if (mounted) void fetchOptionsAuditLogs(tradingMode);
+    };
+    load();
+    const timer = setInterval(load, 10_000);
     return () => {
       mounted = false;
+      clearInterval(timer);
     };
-  }, [tradingMode]);
+  }, [tradingMode, fetchOptionsAuditLogs]);
 
-  const addAuditLog = useCallback((type: OptionAuditLog['type'], title: string, description: string) => {
-    const newLog: OptionAuditLog = {
-      id: `opt-log-${tradingMode === 'PAPER' ? 'paper-' : ''}${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      timestamp: Date.now(),
-      type,
-      title,
-      description,
-      ...( { mode: tradingMode } as any ),
-    };
-    setAuditLogs((prev) => [newLog, ...prev.slice(0, 49)]);
-    queueAnalyticsEvent({
-      kind: 'AUDIT_EVENT',
-      id: newLog.id,
-      eventId: newLog.id,
-      timestampMs: newLog.timestamp,
-      type: newLog.type,
-      category: newLog.type,
-      title: `[OPTIONS] ${newLog.title}`,
-      description: newLog.description,
-      symbol: selectedSymbol,
-      mode: tradingMode,
-    });
-  }, [selectedSymbol, tradingMode]);
+  const addAuditLog = useCallback(
+    (
+      type: OptionAuditLog['type'],
+      title: string,
+      description: string,
+      meta?: { id?: string; strategyGroupId?: string; groupId?: string }
+    ) => {
+      const groupId = meta?.strategyGroupId || meta?.groupId;
+      const resolvedDesc =
+        groupId && !description.includes(groupId)
+          ? `${description} (group=${groupId})`
+          : description;
+      const newLog: OptionAuditLog = {
+        id:
+          meta?.id ||
+          `opt-log-${tradingMode === 'PAPER' ? 'paper-' : ''}${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: Date.now(),
+        type,
+        title,
+        description: resolvedDesc,
+        ...(groupId ? ({ strategyGroupId: groupId, groupId } as any) : {}),
+        ...({ mode: tradingMode } as any),
+      };
+      setAuditLogs((prev) => [newLog, ...prev.filter((l) => l.id !== newLog.id)].slice(0, 50));
+      queueAnalyticsEvent({
+        kind: 'AUDIT_EVENT',
+        id: newLog.id,
+        eventId: newLog.id,
+        timestampMs: newLog.timestamp,
+        type: newLog.type,
+        category: 'OPTIONS_LAB',
+        title: `[OPTIONS] ${newLog.title}`,
+        description: newLog.description,
+        symbol: selectedSymbol,
+        mode: tradingMode,
+      });
+    },
+    [selectedSymbol, tradingMode]
+  );
   const [isExecuting, setIsExecuting] = useState(false);
   const hasUserArmedInSessionRef = useRef<boolean>(true);
   const mountTimestampSecRef = useRef<number>(Math.floor(Date.now() / 1000));
-  const [isAutoPilotEnabled, setIsAutoPilotEnabledState] = useState<boolean>(() => {
-    if (typeof externalAutoPilotArmed === 'boolean') {
-      return externalAutoPilotArmed;
-    }
-    try {
-      if (typeof window !== 'undefined') {
-        return localStorage.getItem('deltaai_options_autopilot_armed') === 'true';
-      }
-    } catch {}
-    return false;
-  });
+  const normalizedSymbolKey = useMemo(() => normalizeAutoSymbolKey(selectedSymbol), [selectedSymbol]);
+  const [autoPilotBySymbol, setAutoPilotBySymbol] = useState<Record<string, boolean>>(() =>
+    readPerSymbolBoolMap('optionsAutoPilotBySymbol', tradingMode)
+  );
+  const [autoCprBySymbol, setAutoCprBySymbol] = useState<Record<string, boolean>>(() =>
+    readPerSymbolBoolMap('optionsAutoCprBySymbol', tradingMode)
+  );
+  const isAutoPilotEnabled = Boolean(autoPilotBySymbol[normalizedSymbolKey]);
+  const isAutoCprEnabled = Boolean(autoCprBySymbol[normalizedSymbolKey]);
+  const effectiveAutoPilotArmed = Boolean(!isLiveUnverified && (isAutoPilotEnabled || isAutoCprEnabled));
   const disarmReasonRef = useRef<string | null>(null);
+  const [liveChainTelemetry, setLiveChainTelemetry] = useState<LiveChainTelemetryInput | null>(null);
+  const updateLiveChainTelemetry = useCallback((next: LiveChainTelemetryInput) => {
+    setLiveChainTelemetry(next);
+  }, []);
+  const [lastDispatchBlock, setLastDispatchBlock] = useState<{
+    stage: OptionsAutoPilotBlockStage;
+    reason: string;
+    timestampMs: number;
+  } | null>(null);
+  const [recentExecution, setRecentExecution] = useState<{
+    mode: TradingMode;
+    strategyName: string;
+    legsCount: number;
+    timestampMs: number;
+  } | null>(null);
+  const [bootGuardReleaseTick, setBootGuardReleaseTick] = useState<number>(0);
 
-  // Sync authoritative server state & ONLY auto-disarm on explicit Kill Switch or 3-SL Lock
+  // Immediately reload per-symbol maps when switching between Paper and Live modes
+  useEffect(() => {
+    setAutoPilotBySymbol(readPerSymbolBoolMap('optionsAutoPilotBySymbol', tradingMode));
+    setAutoCprBySymbol(readPerSymbolBoolMap('optionsAutoCprBySymbol', tradingMode));
+    setLastDispatchBlock(null);
+  }, [tradingMode]);
+
+  // ONLY auto-disarm active mode's maps on explicit Kill Switch or 3-SL Lock (never touch the other mode)
   useEffect(() => {
     if (killSwitchActive || threeSlLocked) {
-      setIsAutoPilotEnabledState(false);
+      setAutoPilotBySymbol({});
+      setAutoCprBySymbol({});
       disarmReasonRef.current = killSwitchActive ? 'Kill Switch Active' : '3-SL Lock Active';
-      try {
-        localStorage.setItem('deltaai_options_autopilot_armed', 'false');
-      } catch {}
-      return;
+      writeModeJson(MODE_STORAGE_KEYS.optionsAutoPilotBySymbol(tradingMode), {});
+      writeModeJson(MODE_STORAGE_KEYS.optionsAutoCprBySymbol(tradingMode), {});
     }
-    if (typeof externalAutoPilotArmed === 'boolean') {
-      setIsAutoPilotEnabledState(externalAutoPilotArmed);
-    }
-  }, [externalAutoPilotArmed, killSwitchActive, threeSlLocked]);
+  }, [killSwitchActive, threeSlLocked, tradingMode]);
 
   const setIsAutoPilotEnabled = useCallback((enabled: boolean, reason?: string) => {
     if (enabled && (killSwitchActive || threeSlLocked)) {
@@ -872,44 +1133,139 @@ export function useOptionsStrategyEngine({
     if (!enabled && reason) {
       disarmReasonRef.current = reason;
     }
-    setIsAutoPilotEnabledState(enabled);
-    try {
-      localStorage.setItem('deltaai_options_autopilot_armed', enabled ? 'true' : 'false');
-    } catch {}
-    onToggleExternalAutoPilotRef.current?.(enabled);
+    const nextMap = writePerSymbolBool('optionsAutoPilotBySymbol', tradingMode, normalizedSymbolKey, enabled);
+    setAutoPilotBySymbol(nextMap);
+    const anyArmed = Object.values(nextMap).some(Boolean);
+    onToggleExternalAutoPilotRef.current?.(anyArmed);
     fetch('/api/control-state/toggle-auto', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
       body: JSON.stringify({
-        optionsAutoPilotArmed: enabled,
+        optionsAutoPilotArmed: anyArmed,
+        symbol: normalizedSymbolKey,
+        symbolArmed: enabled,
+        mode: tradingMode,
         clientLabel: 'options-lab',
       }),
     }).catch((err) => {
       console.warn('[AutoPilot] Failed to sync with control-state:', err);
     });
-  }, [killSwitchActive, threeSlLocked, onSendNotification]);
+  }, [killSwitchActive, threeSlLocked, onSendNotification, tradingMode, normalizedSymbolKey]);
 
-  // Max 3 trades per UTC day + 3-bar (45m on 15m chart) post-SL cooldown (in-memory only)
+  const setIsAutoCprEnabled = useCallback((enabled: boolean) => {
+    if (enabled && (killSwitchActive || threeSlLocked)) {
+      const lockMsg = killSwitchActive
+        ? 'Kill Switch is active — deactivate Kill Switch before arming 24/7 Auto-CPR.'
+        : '3-SL Lock is active — reset the 3-SL lock before re-arming 24/7 Auto-CPR.';
+      onSendNotification('Options Auto-CPR Locked', lockMsg, 'RISK');
+      return;
+    }
+    const nextCprMap = writePerSymbolBool('optionsAutoCprBySymbol', tradingMode, normalizedSymbolKey, enabled);
+    setAutoCprBySymbol(nextCprMap);
+    fetch('/api/control-state/toggle-auto', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+      body: JSON.stringify({
+        autoThetaOptionsEnabled: Object.values(nextCprMap).some(Boolean),
+        symbol: normalizedSymbolKey,
+        symbolAutoCpr: enabled,
+        mode: tradingMode,
+        clientLabel: 'options-lab-cpr',
+      }),
+    }).catch((err) => {
+      console.warn('[AutoCPR] Failed to sync with control-state:', err);
+    });
+  }, [killSwitchActive, threeSlLocked, onSendNotification, tradingMode, normalizedSymbolKey]);
+
+  // Max 3 trades per UTC day + 3-bar (45m on 15m chart) post-SL cooldown (strictly partitioned by mode)
   const getOptTodayUtcStr = () => new Date().toISOString().slice(0, 10);
-  const [optUtcDayState, setOptUtcDayState] = useState<{ date: string; count: number }>(() => ({
-    date: getOptTodayUtcStr(),
-    count: 0,
-  }));
-  const [optPostSlCooldownUntilMs, setOptPostSlCooldownUntilMs] = useState<number>(0);
+  const optDailyTradesKey = getPartitionedStorageKey('optionsDailyTrades', tradingMode);
+  const optCooldownKey = getPartitionedStorageKey('optionsCooldown', tradingMode);
+  const [optUtcDayState, setOptUtcDayState] = useState<{ date: string; count: number }>(() => {
+    const today = getOptTodayUtcStr();
+    const saved = readModeJson<{ date?: string; count?: number } | null>(
+      getPartitionedStorageKey('optionsDailyTrades', tradingMode),
+      null
+    );
+    if (saved && saved.date === today && Number.isFinite(Number(saved.count))) {
+      return { date: today, count: Math.max(0, Math.floor(Number(saved.count))) };
+    }
+    return { date: today, count: 0 };
+  });
+  const [optPostSlCooldownUntilMs, setOptPostSlCooldownUntilMs] = useState<number>(() => {
+    const saved = readModeJson<{ cooldownUntilMs?: number } | null>(
+      getPartitionedStorageKey('optionsCooldown', tradingMode),
+      null
+    );
+    return Number.isFinite(Number(saved?.cooldownUntilMs)) ? Number(saved?.cooldownUntilMs) : 0;
+  });
 
   useEffect(() => {
-    setOptUtcDayState({ date: getOptTodayUtcStr(), count: 0 });
-    setOptPostSlCooldownUntilMs(0);
-  }, [tradingMode]);
+    const today = getOptTodayUtcStr();
+    const savedDay = readModeJson<{ date?: string; count?: number } | null>(optDailyTradesKey, null);
+    setOptUtcDayState(
+      savedDay && savedDay.date === today && Number.isFinite(Number(savedDay.count))
+        ? { date: today, count: Math.max(0, Math.floor(Number(savedDay.count))) }
+        : { date: today, count: 0 }
+    );
+    const savedCd = readModeJson<{ cooldownUntilMs?: number } | null>(optCooldownKey, null);
+    setOptPostSlCooldownUntilMs(
+      Number.isFinite(Number(savedCd?.cooldownUntilMs)) ? Number(savedCd?.cooldownUntilMs) : 0
+    );
+  }, [tradingMode, optDailyTradesKey, optCooldownKey]);
+
+  useEffect(() => {
+    writeModeJson(optCooldownKey, { cooldownUntilMs: optPostSlCooldownUntilMs });
+  }, [optCooldownKey, optPostSlCooldownUntilMs]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePaperReset = () => {
+      // Strictly clear PAPER Options Lab state & locks regardless of active tab; NEVER touch LIVE
+      writeModeJson(MODE_STORAGE_KEYS.optionsLegs('PAPER'), null);
+      setOptionsLockSnapshot((prev) => (prev?.mode === 'PAPER' ? null : prev));
+      setOptionsLocksByKey((prev) => {
+        const next: Record<string, PersistedOptionsLockSnapshot> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (!k.startsWith('PAPER:') && v?.mode !== 'PAPER') {
+            next[k] = v;
+          }
+        }
+        return next;
+      });
+      if (tradingMode === 'PAPER') {
+        setActivePosition(null);
+        setArchivedPositions([]);
+        settledOrSyncedPositionIdsRef.current.clear();
+        cumulativeRealisedPnlRef.current = 0;
+        setSessionRealisedPnlUsd(0);
+        setOptionsPnl(0, 0);
+        setAuditLogs([]);
+        setRecentExecution(null);
+        setLastDispatchBlock(null);
+        setOptUtcDayState({ date: getOptTodayUtcStr(), count: 0 });
+        setOptPostSlCooldownUntilMs(0);
+        setAutoPilotBySymbol({});
+        setAutoCprBySymbol({});
+        setSingleLegRiskPercentState(SINGLE_LEG_DEFAULT_RISK_PCT);
+      }
+    };
+    window.addEventListener(PAPER_DATA_RESET_EVENT, handlePaperReset);
+    return () => window.removeEventListener(PAPER_DATA_RESET_EVENT, handlePaperReset);
+  }, [tradingMode, setOptionsPnl]);
 
   const utcDayTradesCount = optUtcDayState.date === getOptTodayUtcStr() ? optUtcDayState.count : 0;
   const incrementUtcDayTradeCount = useCallback(() => {
     const today = getOptTodayUtcStr();
-    setOptUtcDayState((prev) => ({
-      date: today,
-      count: (prev.date === today ? prev.count : 0) + 1,
-    }));
-  }, []);
+    setOptUtcDayState((prev) => {
+      const next = {
+        date: today,
+        count: (prev.date === today ? prev.count : 0) + 1,
+      };
+      writeModeJson(optDailyTradesKey, next);
+      return next;
+    });
+  }, [optDailyTradesKey]);
 
   const triggerOptPostSlCooldown = useCallback(() => {
     const until = Date.now() + POST_SL_COOLDOWN_BARS * 15 * 60 * 1000;
@@ -931,12 +1287,13 @@ export function useOptionsStrategyEngine({
   const nextAutoScanSecRef = useRef<number>(60);
 
   useEffect(() => {
-    if (isAutoPilotEnabled) {
+    if (effectiveAutoPilotArmed) {
       setArmedAtTimestamp(Date.now());
       setLastScanTimestamp(Date.now());
       nextAutoScanSecRef.current = 60;
       setNextAutoScanSec(60);
       setIsAnalyzingAutoPilot(true);
+      setLastDispatchBlock(null);
       confirmationTicksRef.current = 0;
       setConfirmationTicksCount(0);
       setFirstConfirmationTimestamp(0);
@@ -947,13 +1304,14 @@ export function useOptionsStrategyEngine({
     } else {
       setArmedAtTimestamp(0);
       setIsAnalyzingAutoPilot(false);
+      setLastDispatchBlock(null);
       confirmationTicksRef.current = 0;
       setConfirmationTicksCount(0);
       setFirstConfirmationTimestamp(0);
       nextAutoScanSecRef.current = 60;
       setNextAutoScanSec(60);
     }
-  }, [isAutoPilotEnabled]);
+  }, [effectiveAutoPilotArmed]);
 
 
   const [lastAutoExecutionAt, setLastAutoExecutionAt] = useState<number>(0);
@@ -1124,10 +1482,13 @@ export function useOptionsStrategyEngine({
     };
   }, [tradingMode, isLiveUnverified]);
 
-  const speakMessage = useCallback((text: string) => {
-    // Respect user voice setting and global Volatility Breach auto-mute
-    speakVoiceAlert(text);
-  }, []);
+  const speakMessage = useCallback(
+    (text: string, options?: VoiceAlertOptions) => {
+      // Respect user voice setting and global Volatility Breach auto-mute
+      speakVoiceAlert(text, { mode: tradingMode, ...(options || {}) });
+    },
+    [tradingMode]
+  );
 
   // Dynamic Options Expiry Cycles (Closest Friday, Next Friday, Monthly; refreshes across 12:00 UTC cutoff)
   const [expiryClockTick, setExpiryClockTick] = useState<number>(0);
@@ -1522,6 +1883,9 @@ export function useOptionsStrategyEngine({
     optionsLabCprRouting.regime === 'WIDE_RANGE' ? 'OPTIONS_LAB_CREDIT' : 'CAMARILLA_SNIPER';
 
   const institutionalResolvedStrategy: OptionStrategyName = useMemo(() => {
+    if (isSingleLegOptionStrategy(selectedStrategyName)) {
+      return selectedStrategyName;
+    }
     if (optionsLabCprRouting.recommendedStrategy) {
       return optionsLabCprRouting.recommendedStrategy;
     }
@@ -1531,10 +1895,13 @@ export function useOptionsStrategyEngine({
   const effectiveResolvedStrategy: OptionStrategyName = institutionalResolvedStrategy;
 
   useEffect(() => {
+    if (isSingleLegOptionStrategy(selectedStrategyName)) {
+      return;
+    }
     if (optionsLabCprRouting.recommendedStrategy) {
       setSelectedStrategyName(optionsLabCprRouting.recommendedStrategy);
     }
-  }, [optionsLabCprRouting.recommendedStrategy]);
+  }, [optionsLabCprRouting.recommendedStrategy, selectedStrategyName]);
 
   const deltaMarketStructure = useMemo<DeltaLiveMarketStructure>(() => {
     return getDeltaLiveMarketStructure(markPrice, curMarket, positions);
@@ -1907,7 +2274,17 @@ export function useOptionsStrategyEngine({
     const legType = activeAnnouncedStrategy.toLowerCase().includes('put') ? 'Put' : 'Call';
     const targetFormatted = targetStrike ? ` Target strike ${targetStrike.toLocaleString()} ${legType}.` : '';
 
-    speakMessage(`Options Lab ${activeAnnouncedStrategy} armed. Delta ${deltaFormatted}.${targetFormatted}`);
+    speakMessage(`Options Lab ${activeAnnouncedStrategy} armed. Delta ${deltaFormatted}.${targetFormatted}`, {
+      mode: tradingMode,
+      eventKey: buildVoiceAlertDedupeKey({
+        mode: tradingMode,
+        symbol: selectedSymbol,
+        alertType: 'OPTIONS_LAB_ARMED',
+        direction: signalOptionsCorrelation?.signalSide,
+        barCloseTime: signalOptionsCorrelation?.signalTimestamp,
+        signalId: activeAnnouncedStrategy,
+      }),
+    });
     addAuditLog(
       'GREEKS_ADAPT',
       '[SIGNAL_OPTIONS_SYNC]',
@@ -2033,8 +2410,47 @@ export function useOptionsStrategyEngine({
   }, [ctxTotalEquity, liveAvailableEquityUsd]);
 
   const maxNetDebitAllowedUsd = useMemo(() => {
+    if (isSingleLegSelected) {
+      return accountEquityForOptions > 0
+        ? +(accountEquityForOptions * (singleLegRiskPercentState / 100)).toFixed(2)
+        : 0;
+    }
     return accountEquityForOptions > 0 ? +(accountEquityForOptions * 0.01).toFixed(2) : 0;
-  }, [accountEquityForOptions]);
+  }, [accountEquityForOptions, isSingleLegSelected, singleLegRiskPercentState]);
+
+  const singleLegSizingPreview = useMemo<SingleLegRiskSizingResult>(() => {
+    const unit = getContractUnitValue(selectedSymbol);
+    const refSpot =
+      markPrice > 0
+        ? markPrice
+        : selectedSymbol.startsWith('BTC')
+        ? 85000
+        : selectedSymbol.startsWith('ETH')
+        ? 2500
+        : 100;
+    const strikeUnit = refSpot >= 10000 ? 250 : refSpot >= 1000 ? 25 : refSpot >= 50 ? 2 : 0.05;
+    const atmStrike = Math.round(refSpot / strikeUnit) * strikeUnit;
+    const optType: 'CALL' | 'PUT' = selectedStrategyName === 'Long Put' ? 'PUT' : 'CALL';
+    const realOpt = queryDeltaOptionMarket(markets, optType, atmStrike, selectedSymbol);
+    const estEntryPrem =
+      realOpt && realOpt.markPrice > 0
+        ? +realOpt.markPrice.toFixed(2)
+        : Math.max(1.0, +(refSpot * 0.014).toFixed(2));
+    return calculateSingleLegRiskSizing({
+      accountBalanceUsd: accountEquityForOptions,
+      riskPercent: singleLegRiskPercentState,
+      entryPremium: estEntryPrem,
+      contractMultiplier: unit,
+    });
+  }, [
+    accountEquityForOptions,
+    getContractUnitValue,
+    markets,
+    markPrice,
+    selectedStrategyName,
+    selectedSymbol,
+    singleLegRiskPercentState,
+  ]);
 
   const optionsSafeLotResolution = useMemo(() => {
     const unit = getContractUnitValue(selectedSymbol);
@@ -2283,6 +2699,13 @@ export function useOptionsStrategyEngine({
     const expiryInfo = customExpiry || fallbackExpiry || getClosestFridayExpiry();
     const expiryStr = expiryInfo.dateStr;
     const dteVal = expiryInfo.dte;
+    const underlyingCoin = extractOptionUnderlyingKey(selectedSymbol);
+    const contractMult = getContractUnitValue(selectedSymbol);
+    const expDateObj = new Date(expiryInfo.timestamp);
+    const ddStr = String(expDateObj.getUTCDate()).padStart(2, '0');
+    const mmStr = String(expDateObj.getUTCMonth() + 1).padStart(2, '0');
+    const yyStr = String(expDateObj.getUTCFullYear()).slice(-2);
+    const expiryCode = `${ddStr}${mmStr}${yyStr}`;
 
     // Helper to get realistic, symbol-scaled option premium
     const getPrem = (legType: 'CALL' | 'PUT', strike: number, isAtm: boolean, isFarOtm: boolean): number => {
@@ -2292,25 +2715,30 @@ export function useOptionsStrategyEngine({
         return +realOpt.markPrice.toFixed(2);
       }
       // 2. Proportional pricing according to underlying asset scale
-      const ratio = isAtm ? 0.0225 : isFarOtm ? 0.0035 : 0.0105;
+      const ratio = isAtm ? 0.015 : isFarOtm ? 0.0035 : 0.0105;
       return Math.max(1.0, +(basePrice * ratio).toFixed(2));
     };
 
     const buildRawLegs = (): OptionLeg[] => {
       switch (stratName) {
         case 'Long Call': {
-          const p = getPrem('CALL', atm + step, false, false);
+          const strike = atm;
+          const p = getPrem('CALL', strike, true, false);
           return [
             {
               id: 'leg-1',
+              symbol: `C-${underlyingCoin}-${strike}-${expiryCode}`,
               type: 'CALL',
               action: 'BUY',
-              strike: atm + step,
+              strike,
               expiry: expiryStr,
               dte: dteVal,
+              contractValue: contractMult,
               premiumEntry: p,
               premiumCurrent: p,
-              delta: 0.52,
+              entryPremium: p,
+              markPremium: p,
+              delta: 0.50,
               gamma: 0.00012,
               theta: -48.50,
               vega: 34.20,
@@ -2321,18 +2749,23 @@ export function useOptionsStrategyEngine({
         }
 
         case 'Long Put': {
-          const p = getPrem('PUT', atm - step, false, false);
+          const strike = atm;
+          const p = getPrem('PUT', strike, true, false);
           return [
             {
               id: 'leg-1',
+              symbol: `P-${underlyingCoin}-${strike}-${expiryCode}`,
               type: 'PUT',
               action: 'BUY',
-              strike: atm - step,
+              strike,
               expiry: expiryStr,
               dte: dteVal,
+              contractValue: contractMult,
               premiumEntry: p,
               premiumCurrent: p,
-              delta: -0.48,
+              entryPremium: p,
+              markPremium: p,
+              delta: -0.50,
               gamma: 0.00011,
               theta: -46.20,
               vega: 33.10,
@@ -2346,8 +2779,8 @@ export function useOptionsStrategyEngine({
           // Defined-risk debit spread: ~0.50–0.55 delta long leg + ~0.25–0.30 delta short leg
           const longStrike = atm;
           const shortStrike = atm + step * 2;
-          const expiry = intradayMode ? deltaMarketStructure.nextDailyExpiryDateStr : expiryStr;
-          const dte = intradayMode ? 1 : dteVal;
+          const expiry = expiryStr;
+          const dte = dteVal;
 
           const p1 = getPrem('CALL', longStrike, true, false);
           const p2 = getPrem('CALL', shortStrike, false, false);
@@ -2391,8 +2824,8 @@ export function useOptionsStrategyEngine({
           // Defined-risk debit spread: ~0.50–0.55 delta long leg + ~0.25–0.30 delta short leg
           const longStrike = atm;
           const shortStrike = atm - step * 2;
-          const expiry = intradayMode ? deltaMarketStructure.nextDailyExpiryDateStr : expiryStr;
-          const dte = intradayMode ? 1 : dteVal;
+          const expiry = expiryStr;
+          const dte = dteVal;
 
           const p1 = getPrem('PUT', longStrike, true, false);
           const p2 = getPrem('PUT', shortStrike, false, false);
@@ -2438,8 +2871,8 @@ export function useOptionsStrategyEngine({
           const longStrike = virginPutWall
             ? (shortStrike - step * 2)
             : (intradayCalibration?.strikes?.longPutStrike || (shortStrike - step * 2));
-          const expiry = intradayMode ? deltaMarketStructure.nextDailyExpiryDateStr : expiryStr;
-          const dte = intradayMode ? 1 : dteVal;
+          const expiry = expiryStr;
+          const dte = dteVal;
 
           const pShort = getPrem('PUT', shortStrike, false, false);
           const pLong = getPrem('PUT', longStrike, false, true);
@@ -2486,8 +2919,8 @@ export function useOptionsStrategyEngine({
           const longStrike = virginCallWall
             ? (shortStrike + step * 2)
             : (intradayCalibration?.strikes?.longCallStrike || (shortStrike + step * 2));
-          const expiry = intradayMode ? deltaMarketStructure.nextDailyExpiryDateStr : expiryStr;
-          const dte = intradayMode ? 1 : dteVal;
+          const expiry = expiryStr;
+          const dte = dteVal;
 
           const pShort = getPrem('CALL', shortStrike, false, false);
           const pLong = getPrem('CALL', longStrike, false, true);
@@ -2621,8 +3054,8 @@ export function useOptionsStrategyEngine({
             || (intradayMode && intradayCalibration?.strikes?.shortPutStrike
               ? intradayCalibration.strikes.shortPutStrike
               : atm - step);
-          const expiry = intradayMode ? deltaMarketStructure.nextDailyExpiryDateStr : expiryStr;
-          const dte = intradayMode ? 1 : dteVal;
+          const expiry = expiryStr;
+          const dte = dteVal;
 
           const p1 = getPrem('CALL', callStrike, false, false);
           const p2 = getPrem('PUT', putStrike, false, false);
@@ -2996,16 +3429,19 @@ export function useOptionsStrategyEngine({
   // ═══════════════════════════════════════════════════════════
   const liveOptionPositions = useMemo(
     () =>
-      (Array.isArray(positions) ? positions : []).filter((p) => {
-        const sym = String(p.rawSymbol || p.symbol || '').toUpperCase();
-        const isOpt =
-          p.contract_type === 'call_options' ||
-          p.contract_type === 'put_options' ||
-          sym.startsWith('C-') ||
-          sym.startsWith('P-');
-        return isOpt && !isExpiredOptionRecord(p);
-      }),
-    [positions]
+      tradingMode !== 'LIVE'
+        ? []
+        : (Array.isArray(positions) ? positions : []).filter((p) => {
+            if (p.mode && p.mode !== 'LIVE') return false;
+            const sym = String(p.rawSymbol || p.symbol || '').toUpperCase();
+            const isOpt =
+              p.contract_type === 'call_options' ||
+              p.contract_type === 'put_options' ||
+              sym.startsWith('C-') ||
+              sym.startsWith('P-');
+            return isOpt && !isExpiredOptionRecord(p);
+          }),
+    [positions, tradingMode]
   );
 
   const [liveExchangeOptionLegs, setLiveExchangeOptionLegs] = useState<DeltaLiveOptionPnlLeg[]>([]);
@@ -3155,19 +3591,25 @@ export function useOptionsStrategyEngine({
   }, [tradingMode, isLiveUnverified]);
 
   useEffect(() => {
-    if (isLiveUnverified) return;
+    if (tradingMode !== 'LIVE' || isLiveUnverified) return;
 
-    // If PortfolioContext reconciled 0 option positions AND liveExchangeOptionLegs is empty,
-    // or if PortfolioContext authoritative positions dropped an option leg, reconcile strictly against live exchange state
+    // Scope live option hydration strictly to the active underlying so BTC and ETH Options Lab
+    // run independently without cross-contaminating display legs or locks.
+    const selectedOptPositions = liveOptionPositions.filter((p) =>
+      hasOpenOptionForSymbol([p], selectedSymbol, 'LIVE', 'LIVE')
+    );
+    const selectedExchangeOptionLegs = liveExchangeOptionLegs.filter((l) =>
+      hasOpenOptionForSymbol([l], selectedSymbol, 'LIVE', 'LIVE')
+    );
     const authoritativeOptSymbols = new Set(
-      liveOptionPositions.map((p) =>
+      selectedOptPositions.map((p) =>
         String(p.product_symbol || p.rawSymbol || p.symbol || '').trim().toUpperCase()
       )
     );
     const filteredExchangeLegs =
-      liveOptionPositions.length === 0 && exchangeSyncReady
-        ? liveExchangeOptionLegs.filter((l) => Math.abs(Number(l.size ?? l.contracts ?? 0)) > 0)
-        : liveExchangeOptionLegs.filter((l) => {
+      selectedOptPositions.length === 0 && exchangeSyncReady
+        ? selectedExchangeOptionLegs.filter((l) => Math.abs(Number(l.size ?? l.contracts ?? 0)) > 0)
+        : selectedExchangeOptionLegs.filter((l) => {
             const sym = String(l.product_symbol || l.symbol || '').trim().toUpperCase();
             return authoritativeOptSymbols.size === 0 || authoritativeOptSymbols.has(sym);
           });
@@ -3175,7 +3617,7 @@ export function useOptionsStrategyEngine({
     const rawExchangeSourceLegs =
       filteredExchangeLegs.length > 0
         ? filteredExchangeLegs
-        : liveOptionPositions.map((p) => {
+        : selectedOptPositions.map((p) => {
             const sym = String(p.product_symbol || p.rawSymbol || p.symbol || '').trim().toUpperCase();
             const isShort = p.side === 'SHORT' || Number(p.signedSize ?? p.size ?? 0) < 0;
             const contractsCount = Math.max(1, Math.round(Math.abs(p.contracts || p.size || 1)));
@@ -3399,9 +3841,34 @@ export function useOptionsStrategyEngine({
       };
     });
 
-    // Infer strategy name from hydrated live option legs
-    let inferredStrategy: OptionStrategyName = selectedStrategyName;
-    if (hydratedLegs.length === 2) {
+    const matchKnownStrategy = (raw?: string | null): OptionStrategyName | null => {
+      if (!raw || typeof raw !== 'string') return null;
+      const lower = raw.trim().toLowerCase();
+      if (!lower) return null;
+      const found = ALL_OPTION_STRATEGIES.find(
+        (s) => s.name.toLowerCase() === lower || lower.includes(s.name.toLowerCase())
+      );
+      return found ? found.name : null;
+    };
+
+    const authoritativeGroupStrategy: OptionStrategyName | null =
+      matchKnownStrategy(optionsLockSnapshot?.activeStrategyName) ||
+      hydratedLegs
+        .map((l) => matchKnownStrategy(l.strategyGroupName))
+        .find((s): s is OptionStrategyName => s !== null) ||
+      null;
+
+    // Infer strategy name from hydrated live option legs (preserving authoritative group/lock name over heuristics)
+    let inferredStrategy: OptionStrategyName = authoritativeGroupStrategy || selectedStrategyName;
+    if (hydratedLegs.length >= 3) {
+      const shortCalls = hydratedLegs.filter((l) => l.type === 'CALL' && l.action === 'SELL');
+      const shortPuts = hydratedLegs.filter((l) => l.type === 'PUT' && l.action === 'SELL');
+      const isIronButterfly =
+        shortCalls.length === 1 &&
+        shortPuts.length === 1 &&
+        shortCalls[0].strike === shortPuts[0].strike;
+      inferredStrategy = isIronButterfly ? 'Iron Butterfly' : 'Iron Condor';
+    } else if (!authoritativeGroupStrategy && hydratedLegs.length === 2) {
       const [l1, l2] = hydratedLegs;
       if (l1.type === 'CALL' && l2.type === 'CALL') {
         const buyLeg = l1.action === 'BUY' ? l1 : l2;
@@ -3411,33 +3878,49 @@ export function useOptionsStrategyEngine({
             ? 'Bear Call Spread'
             : 'Bull Call Spread';
       } else if (l1.type === 'PUT' && l2.type === 'PUT') {
-        inferredStrategy = 'Bear Put Spread';
+        const buyLeg = l1.action === 'BUY' ? l1 : l2;
+        const sellLeg = l1.action === 'SELL' ? l1 : l2;
+        inferredStrategy =
+          buyLeg.action === 'BUY' && sellLeg.action === 'SELL' && buyLeg.strike < sellLeg.strike
+            ? 'Bull Put Spread'
+            : 'Bear Put Spread';
       } else {
         const allSell = hydratedLegs.every((l) => l.action === 'SELL');
+        const allBuy = hydratedLegs.every((l) => l.action === 'BUY');
         const sameStrike = l1.strike === l2.strike;
-        inferredStrategy = allSell
-          ? sameStrike
-            ? 'Short Straddle'
-            : 'Short Strangle'
-          : sameStrike
-          ? 'Long Straddle'
-          : 'Long Strangle';
+        if (allSell) {
+          inferredStrategy = sameStrike ? 'Short Straddle' : 'Short Strangle';
+        } else if (allBuy) {
+          inferredStrategy = sameStrike ? 'Long Straddle' : 'Long Strangle';
+        } else {
+          inferredStrategy =
+            selectedStrategyName === 'Iron Condor' || selectedStrategyName === 'Iron Butterfly'
+              ? selectedStrategyName
+              : 'Iron Condor';
+        }
       }
-    } else if (hydratedLegs.length === 1) {
+    } else if (!authoritativeGroupStrategy && hydratedLegs.length === 1) {
       const only = hydratedLegs[0];
-      if (only.type === 'CALL') {
+      if (selectedStrategyName === 'Iron Condor' || selectedStrategyName === 'Iron Butterfly') {
+        inferredStrategy = selectedStrategyName;
+      } else if (only.type === 'CALL') {
         inferredStrategy = only.action === 'BUY' ? 'Long Call' : 'Covered Call';
       } else {
         inferredStrategy = only.action === 'BUY' ? 'Long Put' : 'Covered Put';
       }
-    } else if (hydratedLegs.length >= 3) {
-      inferredStrategy = 'Iron Condor';
     }
 
-    const template =
-      ALL_OPTION_STRATEGIES.find((s) => s.name === inferredStrategy) || ALL_OPTION_STRATEGIES[0];
-
     setActivePosition((prev) => {
+      const prevMatchedGroup = matchKnownStrategy(prev?.strategyGroupName || prev?.strategyName);
+      const resolvedInferredStrategy: OptionStrategyName =
+        hydratedLegs.length >= 3
+          ? inferredStrategy
+          : authoritativeGroupStrategy ||
+            (prevMatchedGroup === 'Iron Condor' || prevMatchedGroup === 'Iron Butterfly'
+              ? prevMatchedGroup
+              : inferredStrategy);
+      const template =
+        ALL_OPTION_STRATEGIES.find((s) => s.name === resolvedInferredStrategy) || ALL_OPTION_STRATEGIES[0];
       // Preserve verified execution metadata (orderId, tpOrderId, slOrderId, id) when syncing exchange updates
       const syncedLegs: OptionLeg[] = hydratedLegs.map((hl) => {
         const matchedPrev = prev?.legs?.find(
@@ -3502,7 +3985,7 @@ export function useOptionsStrategyEngine({
             acc +
             (l.action === 'SELL' ? (l.entryPremium ?? l.premiumEntry) : -(l.entryPremium ?? l.premiumEntry)) *
               l.contracts *
-              (l.contractValue || 0.001),
+              resolveOptionContractValue(l.symbol, l.contractValue),
           0
         )
         .toFixed(4);
@@ -3525,7 +4008,7 @@ export function useOptionsStrategyEngine({
       if (
         prev &&
         prev.id === nextResolvedId &&
-        prev.strategyName === inferredStrategy &&
+        prev.strategyName === resolvedInferredStrategy &&
         prev.symbol === selectedSymbol &&
         prev.underlyingPrice === liveUnderlyingSpot &&
         prev.unrealisedPnlUsd === exactTotalUpnlUsd &&
@@ -3548,11 +4031,11 @@ export function useOptionsStrategyEngine({
 
       const hydratedGroupId =
         prev?.strategyGroupId ||
-        generateOptionsStrategyGroupId(inferredStrategy, selectedSymbol, undefined, prev?.openedAt || exchangeSourceLegs[0]?.openedAt || Date.now()).strategyGroupId;
+        generateOptionsStrategyGroupId(resolvedInferredStrategy, selectedSymbol, undefined, prev?.openedAt || exchangeSourceLegs[0]?.openedAt || Date.now()).strategyGroupId;
       const groupedSyncedLegs = syncedLegs.map((l) => ({
         ...l,
         strategyGroupId: l.strategyGroupId || hydratedGroupId,
-        strategyGroupName: l.strategyGroupName || inferredStrategy,
+        strategyGroupName: l.strategyGroupName || resolvedInferredStrategy,
       }));
 
       const livePayoff = computeOptionsPayoffMetrics({
@@ -3579,9 +4062,9 @@ export function useOptionsStrategyEngine({
 
       return {
         id: nextResolvedId,
-        strategyName: inferredStrategy,
+        strategyName: resolvedInferredStrategy,
         strategyGroupId: hydratedGroupId,
-        strategyGroupName: inferredStrategy,
+        strategyGroupName: resolvedInferredStrategy,
         category: template.category,
         symbol: selectedSymbol,
         underlyingPrice: liveUnderlyingSpot,
@@ -3642,6 +4125,7 @@ export function useOptionsStrategyEngine({
     archiveAndClearOptionsPosition,
     setOptionsPnl,
     safeOptionsProfitTargetPct,
+    optionsLockSnapshot?.activeStrategyName,
   ]);
 
   // Live-sync editable All-Leg Profit Target % even while a strategy is open
@@ -3676,16 +4160,18 @@ export function useOptionsStrategyEngine({
 
       const pos = prev;
       // Calculate theoretical Black-Scholes premium for each leg in PAPER simulation mode
+      // Always apply each leg's authoritative Delta contract multiplier (`contractValue`)
       const updatedLegs: OptionLeg[] = pos.legs.map((leg) => {
         const livePrem = calculateLiveOptionPremium(leg, markPrice, pos.entryUnderlyingPrice);
         const priceShift = markPrice - pos.entryUnderlyingPrice;
-        const cVal = leg.contractValue || 1;
+        const cVal = resolveOptionContractValue(leg.symbol || pos.symbol, leg.contractValue);
         const legPnl =
           leg.action === 'BUY'
             ? (livePrem - leg.premiumEntry) * leg.contracts * cVal
             : (leg.premiumEntry - livePrem) * leg.contracts * cVal;
         return {
           ...leg,
+          contractValue: cVal,
           entryPremium: leg.premiumEntry,
           markPremium: livePrem,
           premiumCurrent: livePrem,
@@ -3698,24 +4184,23 @@ export function useOptionsStrategyEngine({
 
       const updatedGreeks = calculateGreeksSummary(updatedLegs);
 
-      // Compute updated profit percent
-      let currentPnl = pos.unrealisedPnlUsd;
+      // Compute exact contract-value-scaled basket MTM P&L directly from updated legs
+      const totalLegMtmUsd = updatedLegs.reduce(
+        (sum, leg) => sum + Number(leg.unrealisedPnlUsd ?? leg.pnlUsd ?? 0),
+        0
+      );
+      let currentPnl = +totalLegMtmUsd.toFixed(2);
       let profitPct = pos.currentProfitPercent;
 
       if (pos.category === 'ADVANCED' || pos.category === 'VOL_SELLING' || pos.category === 'INCOME') {
-        const totalCollected = pos.netPremiumCollectedOrPaid;
-        const currentCostToClose = updatedLegs.reduce((sum, leg) => {
-          return sum + (leg.action === 'SELL' ? leg.premiumCurrent * leg.contracts : -leg.premiumCurrent * leg.contracts);
-        }, 0);
-        currentPnl = +(totalCollected - currentCostToClose).toFixed(2);
         profitPct = pos.maxProfitUsd > 0 ? Math.min(100, Math.max(-100, Math.round((currentPnl / pos.maxProfitUsd) * 100))) : 0;
       } else {
-        const totalPaid = Math.abs(pos.netPremiumCollectedOrPaid);
-        const currentValue = updatedLegs.reduce((sum, leg) => {
-          return sum + (leg.action === 'BUY' ? leg.premiumCurrent * leg.contracts : -leg.premiumCurrent * leg.contracts);
+        const totalPaid = updatedLegs.reduce((sum, leg) => {
+          const cVal = resolveOptionContractValue(leg.symbol || pos.symbol, leg.contractValue);
+          return sum + (leg.action === 'BUY' ? leg.premiumEntry * leg.contracts * cVal : -leg.premiumEntry * leg.contracts * cVal);
         }, 0);
-        currentPnl = +(currentValue - totalPaid).toFixed(2);
-        profitPct = totalPaid > 0 ? Math.round((currentPnl / totalPaid) * 100) : 0;
+        const absPaid = Math.abs(totalPaid) > 0 ? Math.abs(totalPaid) : Math.abs(pos.netPremiumCollectedOrPaid);
+        profitPct = absPaid > 0 ? Math.round((currentPnl / absPaid) * 100) : 0;
       }
 
       // Check Rolling triggers
@@ -3728,170 +4213,20 @@ export function useOptionsStrategyEngine({
         rollingReason = `Strike $${challengedLeg.strike} under pressure (Delta ${challengedLeg.delta}). Roll evaluation advised.`;
       }
 
-      // Check Exit Rules per Strategy Specification:
-      // STRICT NO STOP LOSS on any option leg — ONLY simultaneous all-leg close when Combined Net Strategy PnL reaches Profit Target, else hold to expiry.
-      let newStatus = pos.status;
-      let exitReason: string | undefined;
-
-      const positionAgeSeconds = Math.max(0, Math.round((Date.now() - (pos.openedAt || Date.now())) / 1000));
-      const isWithinGracePeriod = positionAgeSeconds < 15;
-
-      if (
-        isHydratingExchangeStateRef.current ||
-        !exchangeSyncReady ||
-        exchangeSyncConfirmedAtRef.current === 0 ||
-        Date.now() - exchangeSyncConfirmedAtRef.current < HYDRATION_GRACE_WINDOW_MS ||
-        isWithinGracePeriod
-      ) {
-        return {
-          ...pos,
-          underlyingPrice: markPrice,
-          unrealisedPnlUsd: currentPnl,
-          currentProfitPercent: profitPct,
-          legs: updatedLegs,
-          greeks: updatedGreeks,
-          rollingRequired,
-          rollingReason,
-          status: newStatus,
-        };
-      }
-
-      const configuredTargetPct = optionsProfitTargetPctRef.current;
-      const paperPayoff = computeOptionsPayoffMetrics({
-        legs: updatedLegs.map((l) => ({
-          id: l.id,
-          symbol: l.symbol,
-          type: l.type,
-          action: l.action,
-          strike: l.strike,
-          contracts: l.contracts,
-          contractValue: l.contractValue,
-          entryPremium: l.premiumEntry,
-          markPremium: l.premiumCurrent,
-          pnlSource: 'THEORETICAL',
-        })),
-        currentSpot: markPrice,
-        targetPct: configuredTargetPct,
-        targetBasis,
-        alternativeTargetValue,
-        marginRequiredUsd: pos.usedMarginUsd,
-        availableMarginUsd: liveAvailableEquityUsd,
-      });
-      currentPnl = paperPayoff.estimatedNetPnlUsd;
-      profitPct =
-        paperPayoff.maxPossibleNetProfitUsd && paperPayoff.maxPossibleNetProfitUsd > 0
-          ? +((currentPnl / paperPayoff.maxPossibleNetProfitUsd) * 100).toFixed(1)
-          : paperPayoff.targetProgressPct;
-
-      const paperEmergency = evaluateStrategyEmergencyRisk({
-        payoffMetrics: paperPayoff,
-        policy: emergencyPolicy,
-        accountTotalMarginUsedUsd: ctxMarginUsed,
-        accountTotalWalletEquityUsd: ctxTotalEquity,
-        legs: updatedLegs.map((l) => ({ action: l.action, type: l.type, symbol: l.symbol, contracts: l.contracts })),
-      });
-
-      const emergencyTriggerHit =
-        paperEmergency.triggered &&
-        paperEmergency.shouldExitAllLegs &&
-        emergencyPolicy.autoTriggerCoordinatedExit;
-
-      if (paperPayoff.isProfitTargetReached || emergencyTriggerHit) {
-        newStatus = paperPayoff.isProfitTargetReached ? 'CLOSED_PROFIT' : 'CLOSED_RISK';
-        exitReason = paperPayoff.isProfitTargetReached
-          ? `[${pos.strategyName}] +${configuredTargetPct}% PROFIT TARGET REACHED — ALL LEGS CLOSED SIMULTANEOUSLY (+$${currentPnl.toFixed(2)})`
-          : `[${pos.strategyName}] DETERMINISTIC EMERGENCY RISK EXIT — ${paperEmergency.reasons.join('; ')}`;
-      }
-
-      if ((newStatus === 'CLOSED_PROFIT' || newStatus === 'CLOSED_RISK') && pos.status === 'ACTIVE') {
-        const bookedTotal = +(pos.realisedPnlUsd + currentPnl).toFixed(2);
-        cumulativeRealisedPnlRef.current = bookedTotal;
-        setSessionRealisedPnlUsd(bookedTotal);
-        const nowClose = Date.now();
-        const groupId =
-          pos.strategyGroupId ||
-          generateOptionsStrategyGroupId(pos.strategyName, pos.symbol, undefined, pos.openedAt || nowClose).strategyGroupId;
-        const primaryLeg = updatedLegs[0];
-        const totalContracts = updatedLegs.reduce((acc, l) => acc + (l.contracts || 1), 0) || pos.lotSize || 1;
-        const tpAlertTitle = paperPayoff.isProfitTargetReached
-          ? `[${pos.strategyName}] +${configuredTargetPct}% PROFIT TARGET REACHED — ALL LEGS CLOSED SIMULTANEOUSLY`
-          : `[${pos.strategyName}] STRATEGY EMERGENCY EXIT TRIGGERED`;
-        const paperClosedTrade: ClosedTrade = {
-          id: `opt-tp-${pos.id}-${nowClose}`,
-          symbol: primaryLeg?.symbol || pos.symbol,
-          side: primaryLeg?.action === 'BUY' ? 'LONG' : 'SHORT',
-          size: totalContracts,
-          entryPrice: +Number(primaryLeg?.premiumEntry || pos.entryUnderlyingPrice || 0).toFixed(4),
-          exitPrice: +Number(primaryLeg?.premiumCurrent || markPrice || 0).toFixed(4),
-          realisedPnl: +currentPnl.toFixed(2),
-          pnlPercent: profitPct,
-          openedAt: pos.openedAt || nowClose,
-          closedAt: nowClose,
-          reason: exitReason || tpAlertTitle,
-          mode: tradingMode,
-          strategyGroupId: groupId,
-          strategyGroupName: pos.strategyGroupName || pos.strategyName,
-        };
-        setHistory((prevHist) =>
-          prevHist.some((t) => t.id === paperClosedTrade.id) ? prevHist : [paperClosedTrade, ...prevHist].slice(0, 200)
-        );
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('delta:record-closed-trade', { detail: paperClosedTrade }));
-        }
-        void closeDeltaOptionsBasket({
-          strategyName: pos.strategyName,
-          strategyGroupId: groupId,
-          reason: exitReason || tpAlertTitle,
-          mode: 'PAPER',
-          underlying: pos.symbol,
-          openedAt: pos.openedAt,
-          spotPrice: markPrice,
-          maxPossibleNetProfitUsd: paperPayoff.maxPossibleNetProfitUsd,
-          configuredTargetPct,
-          configuredTargetUsd: paperPayoff.configuredTargetUsd,
-          targetBasis,
-          legs: updatedLegs.map((l) => ({
-            productId: l.productId,
-            symbol: l.symbol,
-            action: l.action,
-            contracts: l.contracts,
-          })),
-        });
-        addAuditLogRef.current(
-          paperPayoff.isProfitTargetReached ? 'PROFIT_LOCK' : 'RISK_TRIGGER',
-          tpAlertTitle,
-          exitReason || 'All option legs closed simultaneously.'
-        );
-        speakVoiceAlert(
-          `${pos.strategyName} coordinated exit triggered. All legs closed simultaneously.`,
-          `${pos.id}:TP_ALL_LEGS`
-        );
-        onSendNotificationRef.current(
-          tpAlertTitle,
-          `Combined Estimated Net PnL hit +$${currentPnl.toFixed(2)} (Target $${paperPayoff.configuredTargetUsd?.toFixed(2) ?? 'N/A'}). Closed all ${updatedLegs.length} legs simultaneously.`,
-          paperPayoff.isProfitTargetReached ? 'TRADE' : 'RISK'
-        );
-        return null;
-      }
-
+      // Automated PAPER Options profit-target & risk exits execute 24/7 in backend serverAutoEngine.ts;
+      // the browser maintains read-only live Black-Scholes MTM display telemetry only.
       return {
         ...pos,
         underlyingPrice: markPrice,
         unrealisedPnlUsd: currentPnl,
         currentProfitPercent: profitPct,
-        maxRiskUsd: paperPayoff.maxDefinedLossUsd ?? pos.maxRiskUsd,
-        maxProfitUsd: paperPayoff.maxPossibleNetProfitUsd ?? pos.maxProfitUsd,
-        estimatedExitCostUsd: paperPayoff.estimatedExitFeesUsd,
-        payoffMetrics: paperPayoff,
         legs: updatedLegs,
         greeks: updatedGreeks,
         rollingRequired,
         rollingReason,
-        status: newStatus,
-        exitReason,
       };
     });
-  }, [tradingMode, markPrice, calculateGreeksSummary, intradayMode, exchangeSyncReady, targetBasis, alternativeTargetValue, emergencyPolicy, ctxMarginUsed, ctxTotalEquity, liveAvailableEquityUsd]);
+  }, [calculateGreeksSummary]);
 
   // ═══════════════════════════════════════════════════════════
   // STRATEGY EXECUTION WORKFLOW
@@ -3906,59 +4241,120 @@ export function useOptionsStrategyEngine({
     overrideConfig?: {
       legs?: OptionLeg[];
       lots?: number;
+      riskPercent?: number;
       expiryInfo?: OptionsExpiryInfo;
       maxRiskUsd?: number;
       netCreditUsd?: number;
     }
-  ) => {
+  ): Promise<ExecuteStrategyResult> => {
+    const failExec = (stage: OptionsAutoPilotBlockStage, error: string): ExecuteStrategyResult => {
+      if (source === 'AUTO_PILOT') {
+        setLastDispatchBlock({ stage, reason: error, timestampMs: Date.now() });
+      }
+      return { ok: false, stage, error };
+    };
+
     if (isLiveUnverified) {
-      onSendNotification(
-        'API Keys Required · Balances Inactive',
-        'Connect Delta Exchange API Keys in Settings to trade live',
-        'RISK'
-      );
-      return;
+      const msg = 'Connect Delta Exchange API Keys in Settings to trade live';
+      onSendNotification('API Keys Required · Balances Inactive', msg, 'RISK');
+      return failExec('API_KEYS_REQUIRED', msg);
     }
 
-    // 1. STRICT SINGLE ACTIVE STRATEGY LOCK (1 STRATEGY AT A TIME — BLOCKS BOTH MANUAL AND AUTO-PILOT, INCLUDING RECOVERY_REQUIRED)
+    // 1. STRICT PER-SYMBOL / PER-CONTRACT OPTIONS LOCK (Mode-scoped: Paper never blocks Live and vice versa; unrelated contracts/underlyings & perpetuals stay open)
     const storedCreds = getStoredDeltaCredentials();
-    if (optionsLockSnapshot?.lifecycleState === 'RECOVERY_REQUIRED') {
+    const targetUnderlyingKey = extractOptionUnderlyingKey(selectedSymbol);
+    const targetOptionLegs: string[] = (overrideConfig?.legs || [])
+      .map((l) => l.symbol)
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+    const isSingleContractTarget = targetOptionLegs.length === 1;
+    const lockScopeSymbol = isSingleContractTarget ? targetOptionLegs[0].toUpperCase() : selectedSymbol;
+    const optionConflictMessage = formatPerSymbolLockConflictMessage({
+      symbol: lockScopeSymbol,
+      assetType: 'option',
+      mode: tradingMode,
+    });
+    const keyedLock =
+      (isSingleContractTarget ? optionsLocksByKey[`${tradingMode}:${targetOptionLegs[0].toUpperCase()}`] : null) ||
+      optionsLocksByKey[`${tradingMode}:${targetUnderlyingKey}`] ||
+      null;
+    const legacyLockMatches =
+      optionsLockSnapshot &&
+      (!optionsLockSnapshot.mode || optionsLockSnapshot.mode === tradingMode) &&
+      (isSingleContractTarget
+        ? (optionsLockSnapshot.legs || []).some(
+            (l) => String(l.symbol || '').trim().toUpperCase() === targetOptionLegs[0].toUpperCase()
+          )
+        : !optionsLockSnapshot.underlying ||
+          extractOptionUnderlyingKey(optionsLockSnapshot.underlying) === targetUnderlyingKey)
+        ? optionsLockSnapshot
+        : null;
+    const lockForMode = keyedLock || legacyLockMatches;
+    if (lockForMode?.lifecycleState === 'RECOVERY_REQUIRED') {
       const msg =
-        optionsLockSnapshot.lastError ||
-        'RECOVERY_REQUIRED: Incomplete coordinated exit holds the Single Active Strategy Lock. Run Retry Coordinated Exit first.';
+        lockForMode.lastError ||
+        'RECOVERY_REQUIRED: Incomplete coordinated exit holds this Options Strategy Lock. Run Retry Coordinated Exit first.';
       addAuditLog('RISK_TRIGGER', 'RECOVERY_REQUIRED LOCK ACTIVE', msg);
       if (source === 'MANUAL') {
         onSendNotification('Recovery Required Before New Trade', msg, 'RISK');
       }
-      return;
+      return failExec('RECOVERY_REQUIRED', msg);
     }
-    if ((activePosition && activePosition.status === 'ACTIVE') || liveOptionPositions.length > 0 || optionsLockSnapshot?.status === 'LOCKED') {
+    const modeActivePos = Boolean(
+      activePosition &&
+        activePosition.status === 'ACTIVE' &&
+        (!activePosition.mode || activePosition.mode === tradingMode) &&
+        hasOpenOptionForSymbol(
+          [
+            {
+              symbol: activePosition.symbol,
+              contract_type: 'call_options',
+              legs: activePosition.legs,
+              mode: activePosition.mode || tradingMode,
+            },
+          ],
+          selectedSymbol,
+          tradingMode,
+          tradingMode,
+          targetOptionLegs
+        )
+    );
+    const hasLiveExchangeOpt =
+      tradingMode === 'LIVE' &&
+      hasOpenOptionForSymbol(
+        liveOptionPositions,
+        selectedSymbol,
+        'LIVE',
+        'LIVE',
+        targetOptionLegs
+      );
+    if (modeActivePos || hasLiveExchangeOpt || lockForMode?.status === 'LOCKED') {
       const now = Date.now();
       if (source === 'MANUAL' || now - lastLockedLogAtRef.current > 30000) {
         lastLockedLogAtRef.current = now;
         addAuditLog(
           'RISK_TRIGGER',
-          OPTIONS_SINGLE_STRATEGY_LOCK_MSG,
-          `${source === 'MANUAL' ? 'Manual' : 'Auto-Pilot'} dispatch blocked: 1 active options strategy is already locked. Wait for coordinated exit or expiry settlement.`
+          optionConflictMessage,
+          `${source === 'MANUAL' ? 'Manual' : 'Auto-Pilot'} dispatch blocked: ${optionConflictMessage}.`
         );
       }
       if (source === 'MANUAL') {
-        onSendNotification('Single Strategy Lock Active', OPTIONS_SINGLE_STRATEGY_LOCK_MSG, 'RISK');
+        onSendNotification('Per-Symbol Options Lock', optionConflictMessage, 'RISK');
       }
-      return;
+      return failExec('DUPLICATE_LOCK', optionConflictMessage);
     }
 
     if (tradingMode === 'LIVE' || source === 'AUTO_PILOT') {
       if (source === 'AUTO_PILOT' && !autoPilotGatesRef.current?.allPassed) {
+        const msg = `Pre-flight 7/7 gates not all passing for ${selectedSymbol} Options (${tradingMode}).`;
         if (Date.now() - lastLockedLogAtRef.current > 30000) {
           lastLockedLogAtRef.current = Date.now();
           addAuditLog(
             'RISK_TRIGGER',
-            'AUTO-PILOT DISPATCH BLOCKED: PRE-FLIGHT 5-GATE CHECK FAILED',
-            `All 5 pre-trade validation gates must pass (Fresh signal generated post-arm, conviction ≥80%, synergy ≥75%, 15m/1h trend aligned, zero positions, cooldown clear).`
+            'AUTO-PILOT DISPATCH BLOCKED: 7/7 GATE CHECK FAILED',
+            msg
           );
         }
-        return;
+        return failExec('DISPATCH_ERROR', msg);
       }
 
       if (tradingMode === 'LIVE') {
@@ -3966,21 +4362,25 @@ export function useOptionsStrategyEngine({
         const liveOpenList = (Array.isArray(liveCheck.positions) ? liveCheck.positions : []).filter(
           (p) => isOptionContractPosition(p) && !isExpiredOptionRecord(p)
         );
-        setLiveExchangePositionsCount(liveOpenList.length);
-        if (liveOpenList.length > 0) {
+        const matchingLiveOptions = liveOpenList.filter((p) =>
+          hasOpenOptionForSymbol([p], selectedSymbol, 'LIVE', 'LIVE', targetOptionLegs)
+        );
+        setLiveExchangeOptionPosList(liveOpenList);
+        setLiveExchangePositionsCount(matchingLiveOptions.length);
+        if (matchingLiveOptions.length > 0) {
           const now = Date.now();
           if (source === 'MANUAL' || now - lastLockedLogAtRef.current > 30000) {
             lastLockedLogAtRef.current = now;
             addAuditLog(
               'RISK_TRIGGER',
-              OPTIONS_SINGLE_STRATEGY_LOCK_MSG,
-              `GET /api/delta/positions returned ${liveOpenList.length} open option contract(s) on Delta Exchange India. New entry strictly blocked.`
+              optionConflictMessage,
+              `${optionConflictMessage} (${matchingLiveOptions.length} active contract(s) on Delta Exchange India).`
             );
           }
           if (source === 'MANUAL') {
-            onSendNotification('Single Strategy Lock Active', OPTIONS_SINGLE_STRATEGY_LOCK_MSG, 'RISK');
+            onSendNotification('Per-Symbol Options Lock', optionConflictMessage, 'RISK');
           }
-          return;
+          return failExec('DUPLICATE_LOCK', optionConflictMessage);
         }
       }
     }
@@ -3989,16 +4389,18 @@ export function useOptionsStrategyEngine({
     setSelectedStrategyName(stratName);
 
     try {
-      if (candles15m.length >= 15 && regimeRouter.isNoTrade && source === 'AUTO_PILOT') {
-        return;
-      }
+      // NOTE: Options Lab is isolated from Perpetuals regimeRouter.isNoTrade locks (ADX/4H chop never blocks Iron Condor or CPR-approved options)
       if (utcDayTradesCount >= MAX_TRADES_PER_UTC_DAY || optPostSlCooldownUntilMs > Date.now()) {
+        const isDailyCap = utcDayTradesCount >= MAX_TRADES_PER_UTC_DAY;
+        const msg = isDailyCap
+          ? `UTC daily trade limit reached (${utcDayTradesCount}/${MAX_TRADES_PER_UTC_DAY})`
+          : 'Post-SL cooldown active';
         addAuditLog(
           'RISK_TRIGGER',
-          utcDayTradesCount >= MAX_TRADES_PER_UTC_DAY ? 'UTC DAILY CAP REACHED (3/3)' : '3-BAR POST-SL COOLDOWN ACTIVE',
-          'Options entry suppressed by daily trade cap or post-SL cooldown.'
+          isDailyCap ? 'UTC DAILY CAP REACHED (3/3)' : '3-BAR POST-SL COOLDOWN ACTIVE',
+          msg
         );
-        return;
+        return failExec(isDailyCap ? 'DAILY_GUARD' : 'COOLDOWN', msg);
       }
 
       const template = ALL_OPTION_STRATEGIES.find((s) => s.name === stratName)!;
@@ -4027,19 +4429,51 @@ export function useOptionsStrategyEngine({
         setSelectedExpiryCycle(activeCycle);
       }
       const strategyGroupId = generateOptionsStrategyGroupId(stratName, selectedSymbol, targetExpiryPolicy.targetDdMmYy, nowExecMs).strategyGroupId;
-      const maxLegsAllowed = stratName === 'Iron Condor' || stratName === 'Iron Butterfly' ? 4 : 2;
+      const isSingleLegOrder = isSingleLegOptionStrategy(stratName) || (Array.isArray(overrideConfig?.legs) && overrideConfig!.legs!.length === 1);
+      const maxLegsAllowed = stratName === 'Iron Condor' || stratName === 'Iron Butterfly' ? 4 : isSingleLegOrder ? 1 : 2;
       const isRatioStrategy = /Ratio/i.test(stratName);
-      const unifiedBasketLots = Math.max(1, Math.round(overrideConfig?.lots ?? basketLots));
       const hasCustomLegs = Array.isArray(overrideConfig?.legs) && overrideConfig.legs.length > 0;
       const rawLegs = hasCustomLegs
         ? overrideConfig!.legs!.slice(0, maxLegsAllowed)
         : generateLegsForStrategy(stratName, markPrice, activeCycle).slice(0, maxLegsAllowed);
+
+      const contractMult = getContractUnitValue(selectedSymbol);
+      const appliedRiskPct = clampSingleLegRiskPercent(overrideConfig?.riskPercent ?? singleLegRiskPercentState);
+      let unifiedBasketLots = Math.max(1, Math.round(overrideConfig?.lots ?? basketLots));
+      let singleLegCheck: ReturnType<typeof validateSingleLegOptionOrder> | null = null;
+      if (isSingleLegOrder && rawLegs.length === 1) {
+        const onlyRawLeg = rawLegs[0];
+        const sizingEquityUsd = accountEquityForOptions > 0 ? accountEquityForOptions : liveAvailableEquityUsd;
+        const singleLegMult =
+          Number(onlyRawLeg.contractValue) > 0 ? Number(onlyRawLeg.contractValue) : contractMult;
+        singleLegCheck = validateSingleLegOptionOrder({
+          strategyName: stratName,
+          optionType: onlyRawLeg.type,
+          side: onlyRawLeg.action,
+          accountBalanceUsd: sizingEquityUsd,
+          riskPercent: appliedRiskPct,
+          entryPremium: Number(onlyRawLeg.entryPremium ?? onlyRawLeg.premiumEntry ?? 0),
+          contractMultiplier: singleLegMult,
+          requestedLots: overrideConfig?.lots,
+        });
+        if (!singleLegCheck.valid || !singleLegCheck.sizing || singleLegCheck.sizing.lots < 1) {
+          const singleBlockMsg = singleLegCheck.error || 'Risk exceeds 2% cap for 1 lot';
+          addAuditLog('RISK_TRIGGER', `${stratName} Risk Cap Blocked`, singleBlockMsg);
+          onSendNotification('Single-Leg Risk Cap Blocked', singleBlockMsg, 'RISK');
+          return failExec('RISK_CAP', singleBlockMsg);
+        }
+        unifiedBasketLots = singleLegCheck.sizing.lots;
+      }
+
       const legs = decorateLegsWithTpSl(rawLegs).map((leg) => ({
         ...leg,
         strategyGroupId,
         strategyGroupName: stratName,
         expiry: leg.expiry || activeCycle.dateStr,
-        contracts: hasCustomLegs
+        contractValue: Number(leg.contractValue) > 0 ? Number(leg.contractValue) : contractMult,
+        contracts: isSingleLegOrder
+          ? unifiedBasketLots
+          : hasCustomLegs
           ? Math.max(1, Math.round(leg.contracts || unifiedBasketLots))
           : isRatioStrategy
           ? Math.max(1, Math.round(leg.contracts || 1))
@@ -4057,13 +4491,13 @@ export function useOptionsStrategyEngine({
         const legBlockMsg = `Blocked ${stratName}: leg ${unsafeExpiryLeg.symbol} has ${hrsLeft.toFixed(1)}h remaining (< ${OPTIONS_ZERO_DTE_MIN_HOURS}h). Roll to 2-DTE (${targetExpiryPolicy.expiry.dateStr}).`;
         addAuditLog('RISK_TRIGGER', targetExpiryPolicy.badgeText, legBlockMsg);
         onSendNotification(targetExpiryPolicy.badgeText, legBlockMsg, 'RISK');
-        return;
+        return failExec('CUTOFF_12UTC', legBlockMsg);
       }
       const greeks = calculateGreeksSummary(legs);
 
-      const contractMult = getContractUnitValue(selectedSymbol);
       const netPremiumRaw = legs.reduce((acc, leg) => {
-        return acc + (leg.action === 'SELL' ? leg.premiumEntry * leg.contracts * contractMult : -leg.premiumEntry * leg.contracts * contractMult);
+        const legMult = leg.contractValue || contractMult;
+        return acc + (leg.action === 'SELL' ? leg.premiumEntry * leg.contracts * legMult : -leg.premiumEntry * leg.contracts * legMult);
       }, 0);
       const netPremium =
         typeof overrideConfig?.netCreditUsd === 'number' && overrideConfig.netCreditUsd > 0
@@ -4072,20 +4506,19 @@ export function useOptionsStrategyEngine({
           ? netPremiumRaw
           : -estimatedNetDebitUsd;
       const netDebitPaidUsd =
-        typeof overrideConfig?.maxRiskUsd === 'number' && overrideConfig.maxRiskUsd > 0
+        singleLegCheck?.sizing
+          ? singleLegCheck.sizing.maxDefinedLossUsd
+          : typeof overrideConfig?.maxRiskUsd === 'number' && overrideConfig.maxRiskUsd > 0
           ? +overrideConfig.maxRiskUsd.toFixed(2)
           : netPremium < 0
           ? +Math.abs(netPremium).toFixed(2)
           : estimatedNetDebitUsd;
 
       if (maxNetDebitAllowedUsd > 0 && netDebitPaidUsd > Math.max(maxNetDebitAllowedUsd, netSpreadMarginPerLotUsd) && (stratName === 'Bull Call Spread' || stratName === 'Bear Put Spread')) {
-        addAuditLog(
-          'RISK_TRIGGER',
-          'MAX NET DEBIT > 1% EQUITY CAP',
-          `Net debit $${netDebitPaidUsd.toFixed(2)} exceeds 1% account equity limit ($${maxNetDebitAllowedUsd.toFixed(2)}). Reduce lots.`
-        );
-        onSendNotification('Max Net Debit > 1% Equity', `Estimated spread debit $${netDebitPaidUsd.toFixed(2)} exceeds 1% account equity ($${maxNetDebitAllowedUsd.toFixed(2)}).`, 'RISK');
-        return;
+        const debitErr = `Net debit $${netDebitPaidUsd.toFixed(2)} exceeds 1% account equity limit ($${maxNetDebitAllowedUsd.toFixed(2)}). Reduce lots.`;
+        addAuditLog('RISK_TRIGGER', 'MAX NET DEBIT > 1% EQUITY CAP', debitErr);
+        onSendNotification('Max Net Debit > 1% Equity', debitErr, 'RISK');
+        return failExec('RISK_CAP', debitErr);
       }
 
       const legExpiryList = legs
@@ -4093,6 +4526,14 @@ export function useOptionsStrategyEngine({
         .filter((ms): ms is number => typeof ms === 'number' && Number.isFinite(ms));
 
       const configuredTargetPct = optionsProfitTargetPctRef.current;
+      const effectiveTargetBasis: OptionProfitTargetBasis =
+        isSingleLegOrder && targetBasis === 'PCT_OF_MAX_PROFIT' ? 'PREMIUM_ROI_PCT' : targetBasis;
+      const effectiveAlternativeTargetValue =
+        alternativeTargetValue && alternativeTargetValue > 0
+          ? alternativeTargetValue
+          : isSingleLegOrder && effectiveTargetBasis === 'PREMIUM_ROI_PCT'
+          ? 200
+          : null;
 
       // Authoritative Strategy Payoff & Target Basis Gate (Module 1 & 4)
       const preflightPayoff = computeOptionsPayoffMetrics({
@@ -4109,9 +4550,9 @@ export function useOptionsStrategyEngine({
         })),
         currentSpot: markPrice,
         targetPct: configuredTargetPct,
-        targetBasis,
-        alternativeTargetValue,
-        marginRequiredUsd: estimatedNetDebitUsd,
+        targetBasis: effectiveTargetBasis,
+        alternativeTargetValue: effectiveAlternativeTargetValue,
+        marginRequiredUsd: isSingleLegOrder ? netDebitPaidUsd : estimatedNetDebitUsd,
         availableMarginUsd: liveAvailableEquityUsd,
       });
 
@@ -4123,7 +4564,7 @@ export function useOptionsStrategyEngine({
         if (source === 'MANUAL') {
           onSendNotification('Strategy Target Validation Required', blockMsg, 'RISK');
         }
-        return;
+        return failExec('DISPATCH_ERROR', blockMsg);
       }
 
       const newPos: OptionStrategyPosition = {
@@ -4168,7 +4609,7 @@ export function useOptionsStrategyEngine({
         expiryTimestampUtc: legExpiryList.length > 0 ? Math.min(...legExpiryList) : activeCycle.timestamp,
         exitMode: 'UNIFIED_BASKET',
         status: 'ACTIVE',
-        aiVerdict: `${source === 'AUTO_PILOT' ? 'AUTO-PILOT' : 'MANUAL'} ${stratName.toUpperCase()} (${targetExpiryPolicy.dteLabel}) · ${OPTIONS_NO_SL_LABEL} · Simultaneous All-Leg Close at +${configuredTargetPct}% (${targetBasis}) or Hold to Expiry.`,
+        aiVerdict: `${source === 'AUTO_PILOT' ? 'AUTO-PILOT' : 'MANUAL'} ${stratName.toUpperCase()} (${targetExpiryPolicy.dteLabel}) · ${OPTIONS_NO_SL_LABEL} · Simultaneous All-Leg Close at ${effectiveTargetBasis === 'PREMIUM_ROI_PCT' ? `+${effectiveAlternativeTargetValue ?? 200}% Prem ROI (2R)` : `+${configuredTargetPct}% (${effectiveTargetBasis})`} or Hold to Expiry.`,
       };
 
       const logPrefix = source === 'AUTO_PILOT' ? '[AUTO-PILOT]' : '[MANUAL STAGE]';
@@ -4183,12 +4624,9 @@ export function useOptionsStrategyEngine({
           const lastUnderlyingClose = lastOptionCloseByUnderlyingRef.current[underlyingKey] || 0;
           if (lastUnderlyingClose > 0 && nowGuard - lastUnderlyingClose < OPTION_UNDERLYING_COOLDOWN_MS) {
             const remSec = Math.ceil((OPTION_UNDERLYING_COOLDOWN_MS - (nowGuard - lastUnderlyingClose)) / 1000);
-            addAuditLog(
-              'RISK_TRIGGER',
-              `${logPrefix} BLOCKED BY 5-MIN COOLDOWN (${underlyingKey})`,
-              `Mandatory 5-minute post-close cooldown active for ${underlyingKey} options (${remSec}s remaining).`
-            );
-            return;
+            const cdMsg = `Mandatory 5-minute post-close cooldown active for ${underlyingKey} options (${remSec}s remaining).`;
+            addAuditLog('RISK_TRIGGER', `${logPrefix} BLOCKED BY 5-MIN COOLDOWN (${underlyingKey})`, cdMsg);
+            return failExec('COOLDOWN', cdMsg);
           }
           const recentHourTrades = optionAutoTradeTimestampsRef.current.filter(
             (ts) => ts >= nowGuard - 60 * 60 * 1000
@@ -4196,12 +4634,9 @@ export function useOptionsStrategyEngine({
           optionAutoTradeTimestampsRef.current = recentHourTrades;
           setHourlyAutoTradesCount(recentHourTrades.length);
           if (recentHourTrades.length >= OPTION_AUTO_MAX_TRADES_PER_HOUR) {
-            addAuditLog(
-              'RISK_TRIGGER',
-              `${logPrefix} BLOCKED BY HOURLY CAP (${OPTION_AUTO_MAX_TRADES_PER_HOUR}/HR)`,
-              `Options Auto-Pilot reached the max ${OPTION_AUTO_MAX_TRADES_PER_HOUR} option trades per hour limit.`
-            );
-            return;
+            const hrMsg = `Options Auto-Pilot reached the max ${OPTION_AUTO_MAX_TRADES_PER_HOUR} option trades per hour limit.`;
+            addAuditLog('RISK_TRIGGER', `${logPrefix} BLOCKED BY HOURLY CAP (${OPTION_AUTO_MAX_TRADES_PER_HOUR}/HR)`, hrMsg);
+            return failExec('HOURLY_CAP', hrMsg);
           }
         }
 
@@ -4211,15 +4646,17 @@ export function useOptionsStrategyEngine({
             strategyGroupId,
             underlying: selectedSymbol,
             mode: 'LIVE',
+            spotPrice: markPrice,
             leverage: effectiveGlobalLeverage,
             marginMode,
-            availableBalanceUsd: liveAvailableEquityUsd,
+            availableBalanceUsd: accountEquityForOptions > 0 ? accountEquityForOptions : liveAvailableEquityUsd,
+            riskPercent: isSingleLegOrder ? appliedRiskPct : undefined,
             autoPilot: source === 'AUTO_PILOT',
             source,
             allowLimitOnWideSpread: true,
-            targetBasis,
+            targetBasis: effectiveTargetBasis,
             targetPct: configuredTargetPct,
-            alternativeTargetValue,
+            alternativeTargetValue: effectiveAlternativeTargetValue,
             legs: legs.map((leg) => ({
               id: leg.id,
               optionType: leg.type,
@@ -4227,6 +4664,7 @@ export function useOptionsStrategyEngine({
               strike: leg.strike,
               expiry: leg.expiry,
               contracts: isRatioStrategy ? Math.max(1, Math.round(leg.contracts || 1)) : safeLegContracts,
+              contractValue: leg.contractValue || contractMult,
               entryPremium: leg.premiumEntry,
               symbol: leg.symbol,
             })),
@@ -4270,7 +4708,7 @@ export function useOptionsStrategyEngine({
             rejectMsg,
             'RISK'
           );
-          return;
+          return failExec('DISPATCH_ERROR', rejectMsg);
         }
 
         const resolvedLiveGroupId = strategyRes.strategyGroupId || strategyGroupId;
@@ -4337,6 +4775,13 @@ export function useOptionsStrategyEngine({
         lastAutoExecRef.current = nowExecTs;
         setLastAutoExecutionAt(nowExecTs);
         incrementUtcDayTradeCount();
+        setLastDispatchBlock(null);
+        setRecentExecution({
+          mode: 'LIVE',
+          strategyName: stratName,
+          legsCount: verifiedLiveLegs.length,
+          timestampMs: nowExecTs,
+        });
 
         setActivePosition(newPos);
         if (onPlaySound) onPlaySound();
@@ -4348,7 +4793,7 @@ export function useOptionsStrategyEngine({
 
         addAuditLog(
           'EXECUTION',
-          `${logPrefix} Live ${stratName} Verified on Delta Exchange India (${verifiedLiveLegs.length} Legs)`,
+          `${logPrefix} EXECUTED [LIVE] · ${stratName} (${verifiedLiveLegs.length} Legs)`,
           liveLegSummaries.join(' || ')
         );
 
@@ -4366,14 +4811,16 @@ export function useOptionsStrategyEngine({
             strategyGroupId,
             underlying: selectedSymbol,
             mode: 'PAPER',
+            spotPrice: markPrice,
             leverage: effectiveGlobalLeverage,
             marginMode,
-            availableBalanceUsd: liveAvailableEquityUsd,
+            availableBalanceUsd: accountEquityForOptions > 0 ? accountEquityForOptions : liveAvailableEquityUsd,
+            riskPercent: isSingleLegOrder ? appliedRiskPct : undefined,
             autoPilot: source === 'AUTO_PILOT',
             source,
-            targetBasis,
+            targetBasis: effectiveTargetBasis,
             targetPct: configuredTargetPct,
-            alternativeTargetValue,
+            alternativeTargetValue: effectiveAlternativeTargetValue,
             legs: legs.map((leg) => ({
               id: leg.id,
               optionType: leg.type,
@@ -4381,6 +4828,7 @@ export function useOptionsStrategyEngine({
               strike: leg.strike,
               expiry: leg.expiry,
               contracts: isRatioStrategy ? Math.max(1, Math.round(leg.contracts || 1)) : unifiedBasketLots,
+              contractValue: leg.contractValue || contractMult,
               entryPremium: leg.premiumEntry,
               symbol: leg.symbol,
             })),
@@ -4388,33 +4836,102 @@ export function useOptionsStrategyEngine({
           storedCreds
         );
 
-        if (!paperDispatch.ok && (paperDispatch.code === 'SINGLE_STRATEGY_LOCKED' || paperDispatch.code === 'ALTERNATIVE_TARGET_BASIS_REQUIRED' || paperDispatch.code === 'INVALID_STRATEGY_SPECS')) {
-          addAuditLog('RISK_TRIGGER', `${logPrefix} PAPER EXECUTION BLOCKED`, paperDispatch.error || 'Blocked by server policy.');
+        if (!paperDispatch.ok) {
+          const paperBlockErr = paperDispatch.error || 'Blocked by server policy.';
+          const blockStage: OptionsAutoPilotBlockStage =
+            paperDispatch.code === 'SINGLE_STRATEGY_LOCKED' ? 'DUPLICATE_LOCK' : 'DISPATCH_ERROR';
+          addAuditLog('RISK_TRIGGER', `${logPrefix} BLOCKED [${blockStage}] · PAPER`, paperBlockErr);
           if (source === 'MANUAL') {
-            onSendNotification('Options Paper Execution Blocked', paperDispatch.error || 'Blocked by backend lock/validation.', 'RISK');
+            onSendNotification('Options Paper Execution Blocked', paperBlockErr, 'RISK');
           }
-          return;
+          return failExec(blockStage, paperBlockErr);
         }
 
+        const resolvedPaperGroupId = paperDispatch.strategyGroupId || strategyGroupId;
+        const verifiedPaperLegs: OptionLeg[] =
+          Array.isArray(paperDispatch.legs) && paperDispatch.legs.length > 0
+            ? paperDispatch.legs.map((pLeg, idx) => {
+                const baseLeg = legs[idx] || legs[0];
+                const fillPrem = Number(pLeg.average_fill_price || baseLeg.premiumEntry || 100);
+                const cVal = pLeg.contractValue ?? baseLeg.contractValue ?? contractMult;
+                const legContracts = Math.max(1, Math.round(pLeg.size || baseLeg.contracts || unifiedBasketLots));
+                const resolvedSym = pLeg.product_symbol || pLeg.symbol || baseLeg.symbol;
+                const resolvedExpMs =
+                  parseOptionSymbolExpiryUtcMs(resolvedSym, baseLeg.expiry) ?? baseLeg.expiryTimestampUtc;
+                return {
+                  ...baseLeg,
+                  id: pLeg.legId || baseLeg.id,
+                  symbol: resolvedSym,
+                  productId: pLeg.product_id,
+                  orderId: pLeg.order_id,
+                  strategyGroupId: resolvedPaperGroupId,
+                  strategyGroupName: stratName,
+                  strike: pLeg.strike ?? baseLeg.strike,
+                  contracts: legContracts,
+                  contractValue: cVal,
+                  entryPremium: fillPrem,
+                  markPremium: fillPrem,
+                  premiumEntry: fillPrem,
+                  premiumCurrent: fillPrem,
+                  pnlUsd: 0,
+                  unrealisedPnlUsd: 0,
+                  pnlSource: 'THEORETICAL',
+                  tpSlStatus: 'UNIFIED_BASKET',
+                  expiryTimestampUtc: resolvedExpMs ?? undefined,
+                };
+              })
+            : legs;
+
+        newPos.strategyGroupId = resolvedPaperGroupId;
+        newPos.legs = verifiedPaperLegs;
+        newPos.greeks = calculateGreeksSummary(verifiedPaperLegs);
         if (paperDispatch.payoffMetrics) {
           newPos.payoffMetrics = paperDispatch.payoffMetrics;
           newPos.maxProfitUsd = paperDispatch.payoffMetrics.maxPossibleNetProfitUsd ?? newPos.maxProfitUsd;
           newPos.maxRiskUsd = paperDispatch.payoffMetrics.maxDefinedLossUsd ?? newPos.maxRiskUsd;
+          newPos.usedMarginUsd = paperDispatch.payoffMetrics.marginRequiredUsd ?? newPos.usedMarginUsd;
+          newPos.estimatedExitCostUsd = paperDispatch.payoffMetrics.estimatedExitFeesUsd ?? newPos.estimatedExitCostUsd;
         }
 
+        const nowPaperExecTs = Date.now();
+        lastAutoExecRef.current = nowPaperExecTs;
+        setLastAutoExecutionAt(nowPaperExecTs);
+        incrementUtcDayTradeCount();
+        setLastDispatchBlock(null);
+        setRecentExecution({
+          mode: 'PAPER',
+          strategyName: stratName,
+          legsCount: verifiedPaperLegs.length,
+          timestampMs: nowPaperExecTs,
+        });
+
         setActivePosition(newPos);
+        if (paperDispatch.lock) {
+          setOptionsLockSnapshot(paperDispatch.lock);
+          setOptionsLocksByKey((prev) => ({
+            ...prev,
+            [`PAPER:${targetUnderlyingKey}`]: paperDispatch.lock,
+          }));
+        }
         void fetchOptionsLabState().then((st) => {
           if (st.success && st.lock) setOptionsLockSnapshot(st.lock);
+          if (st.success && st.locksByKey) setOptionsLocksByKey(st.locksByKey);
         });
         if (onPlaySound) onPlaySound();
         addAuditLog(
           'EXECUTION',
-          `${logPrefix} Executed ${stratName} (PAPER · ${OPTIONS_NO_SL_LABEL})`,
-          `Opened ${legs.length}-leg institutional structure on ${selectedSymbol} @ $${markPrice.toLocaleString()} (Target $${newPos.payoffMetrics?.configuredTargetUsd?.toFixed(2) ?? 'N/A'})`
+          `${logPrefix} EXECUTED [PAPER] · ${stratName} (${verifiedPaperLegs.length} Legs · ${targetExpiryPolicy.dteLabel} · ${OPTIONS_NO_SL_LABEL})`,
+          `Opened ${verifiedPaperLegs.length}-leg defined-risk basket on ${selectedSymbol} @ $${markPrice.toLocaleString()} (group=${resolvedPaperGroupId}, Target $${newPos.payoffMetrics?.configuredTargetUsd?.toFixed(2) ?? 'N/A'})`,
+          {
+            id: `opt-log-paper-exec-${resolvedPaperGroupId}`,
+            strategyGroupId: resolvedPaperGroupId,
+            groupId: resolvedPaperGroupId,
+          }
         );
+        void fetchOptionsAuditLogs('PAPER');
         onSendNotification(
-          source === 'AUTO_PILOT' ? 'Options Auto-Pilot Dispatched' : 'Options Strategy Staged & Executed',
-          `${logPrefix} ${stratName} opened on Delta Exchange India (${selectedSymbol}). Delta: ${greeks.netDelta}, Theta: ${greeks.netTheta >= 0 ? `+$${greeks.netTheta.toFixed(2)}` : `-$${Math.abs(greeks.netTheta).toFixed(2)}`}/day.`,
+          source === 'AUTO_PILOT' ? 'Options Auto-Pilot Executed [PAPER]' : 'Options Strategy Staged & Executed [PAPER]',
+          `${logPrefix} ${stratName} (${verifiedPaperLegs.length} legs · ${targetExpiryPolicy.dteLabel}) opened on ${selectedSymbol}. Delta: ${newPos.greeks.netDelta}, Theta: ${newPos.greeks.netTheta >= 0 ? `+$${newPos.greeks.netTheta.toFixed(2)}` : `-$${Math.abs(newPos.greeks.netTheta).toFixed(2)}`}/day.`,
           source === 'AUTO_PILOT' ? 'AI' : 'TRADE'
         );
       }
@@ -4422,15 +4939,32 @@ export function useOptionsStrategyEngine({
       const assetSpeechName = formatAssetNameForSpeech(selectedSymbol);
       speakVoiceAlert(
         `${stratName} executed on ${assetSpeechName}. No stop loss. Simultaneous profit target exit armed.`,
-        `${newPos.id}:ENTRY`
+        {
+          mode: tradingMode,
+          urgent: true,
+          eventKey: buildVoiceAlertDedupeKey({
+            mode: tradingMode,
+            symbol: selectedSymbol,
+            alertType: 'OPTIONS_EXECUTION',
+            direction: signalOptionsCorrelation?.signalSide || undefined,
+            orderId: newPos.id,
+          }),
+        }
       );
+      return {
+        ok: true,
+        strategyGroupId: newPos.strategyGroupId,
+        legsCount: newPos.legs.length,
+      };
     } catch (err: any) {
-      addAuditLog('RISK_TRIGGER', 'Options Execution Exception', err?.message || 'Failed to dispatch options strategy');
-      onSendNotification('Execution Error', err.message || 'Failed to open options position', 'RISK');
+      const errMsg = err?.message || 'Failed to dispatch options strategy';
+      addAuditLog('RISK_TRIGGER', 'BLOCKED [DISPATCH_ERROR] · Options Execution Exception', errMsg);
+      onSendNotification('Execution Error', errMsg, 'RISK');
+      return failExec('DISPATCH_ERROR', errMsg);
     } finally {
       setIsExecuting(false);
     }
-  }, [isLiveUnverified, tradingMode, activePosition, liveOptionPositions.length, markPrice, selectedSymbol, aiDirective, generateLegsForStrategy, decorateLegsWithTpSl, calculateGreeksSummary, addAuditLog, onSendNotification, onPlaySound, refreshPositions, refreshWallet, effectiveGlobalLeverage, marginMode, equitySizingSummary, liveAvailableEquityUsd, executionLane, selectedExpiryCycle]);
+  }, [isLiveUnverified, tradingMode, activePosition, liveOptionPositions, markPrice, selectedSymbol, aiDirective, generateLegsForStrategy, decorateLegsWithTpSl, calculateGreeksSummary, addAuditLog, onSendNotification, onPlaySound, refreshPositions, refreshWallet, effectiveGlobalLeverage, marginMode, equitySizingSummary, liveAvailableEquityUsd, accountEquityForOptions, singleLegRiskPercentState, executionLane, selectedExpiryCycle, basketLots, targetBasis, alternativeTargetValue, optionsLocksByKey, optionsLockSnapshot, utcDayTradesCount, optPostSlCooldownUntilMs, netSpreadMarginPerLotUsd, maxNetDebitAllowedUsd, estimatedNetDebitUsd, getContractUnitValue, incrementUtcDayTradeCount]);
 
   // ═══════════════════════════════════════════════════════════
   // COOLDOWN TIMERS (60s DISPATCH, 5-MINUTE PER-UNDERLYING POST-CLOSE LOCK & HOURLY CAP)
@@ -4501,7 +5035,15 @@ export function useOptionsStrategyEngine({
           );
           speakVoiceAlert(
             'Options contract expired and settled at 12:00 UTC. Slot unlocked.',
-            `${activePosition.id}:EXPIRED_SETTLED`
+            {
+              mode: tradingMode,
+              eventKey: buildVoiceAlertDedupeKey({
+                mode: tradingMode,
+                symbol: selectedSymbol,
+                alertType: 'OPTIONS_EXPIRED_SETTLED',
+                orderId: activePosition.id,
+              }),
+            }
           );
           onSendNotificationRef.current(
             'Options Contract Expired & Settled',
@@ -4546,7 +5088,10 @@ export function useOptionsStrategyEngine({
       const livePosList = posCheck.positions.filter(
         (p) => isOptionContractPosition(p) && !isExpiredOptionRecord(p)
       );
-      setLiveExchangePositionsCount(livePosList.length);
+      setLiveExchangeOptionPosList(livePosList);
+      setLiveExchangePositionsCount(
+        livePosList.filter((p) => hasOpenOptionForSymbol([p], selectedSymbol, 'LIVE', 'LIVE')).length
+      );
 
       if (exchangeSyncConfirmedAtRef.current === 0) {
         exchangeSyncConfirmedAtRef.current = Date.now();
@@ -4671,7 +5216,16 @@ export function useOptionsStrategyEngine({
               );
               speakVoiceAlert(
                 'Options position closed on Delta Exchange. Slot unlocked.',
-                `${activePosition.id}:CLOSED_EXCHANGE_SYNC`
+                {
+                  mode: tradingMode,
+                  urgent: true,
+                  eventKey: buildVoiceAlertDedupeKey({
+                    mode: tradingMode,
+                    symbol: selectedSymbol,
+                    alertType: 'OPTIONS_EXCHANGE_CLOSE',
+                    orderId: activePosition.id,
+                  }),
+                }
               );
               onSendNotificationRef.current(
                 `Options Position Closed (${detectedCloseCode})`,
@@ -4690,268 +5244,8 @@ export function useOptionsStrategyEngine({
         }
       }
 
-      // Startup hydration grace guard (10s + exchange hydration) for automated MTM exits
-      if (
-        !isExchangeHydrated ||
-        (appBootTimestamp && Date.now() - appBootTimestamp < HYDRATION_GRACE_WINDOW_MS) ||
-        isHydratingExchangeStateRef.current ||
-        !exchangeSyncReady ||
-        exchangeSyncConfirmedAtRef.current === 0 ||
-        Date.now() - exchangeSyncConfirmedAtRef.current < HYDRATION_GRACE_WINDOW_MS
-      ) {
-        return;
-      }
-
-      const fxRate = usdInrRate && usdInrRate > 0 ? usdInrRate : 85.0;
-      const liveExchangeUpnlUsd = livePosList.reduce(
-        (acc, p) => acc + (Number(p.unrealized_pnl ?? p.unrealisedPnl) || 0),
-        0
-      );
-
-      // Compute real-time Net Spread Mid-Price MTM ROI from live option leg quotes/mark prices
-      let liveQuoteMap: Record<string, { bestBid: number; bestAsk: number; markPrice: number }> = {};
-      const legSymbolsForMid = Array.from(
-        new Set(
-          [
-            ...livePosList.map((p: any) => String(p.product_symbol || p.symbol || '').trim().toUpperCase()),
-            ...(activePosition?.legs || []).map((l) => String(l.symbol || '').trim().toUpperCase()),
-          ].filter((s) => /^[CP]-/i.test(s))
-        )
-      );
-      if (legSymbolsForMid.length > 0) {
-        try {
-          const quoteRes = await fetch(
-            `/api/delta/options/greeks?symbols=${encodeURIComponent(legSymbolsForMid.join(','))}`,
-            { cache: 'no-store' }
-          );
-          if (quoteRes.ok) {
-            const qJson = await quoteRes.json();
-            const map = qJson?.greeksBySymbol || {};
-            for (const sym of Object.keys(map)) {
-              const g = map[sym];
-              liveQuoteMap[sym.toUpperCase()] = {
-                bestBid: Number(g?.bestBid || g?.best_bid || 0),
-                bestAsk: Number(g?.bestAsk || g?.best_ask || 0),
-                markPrice: Number(g?.markPrice || g?.mark_price || 0),
-              };
-            }
-          }
-        } catch {
-          // Non-fatal fallback to exchange position mark prices
-        }
-      }
-
-      const mtmLegInputs =
-        livePosList.length > 0
-          ? livePosList.map((p: any) => {
-              const sym = String(p.product_symbol || p.symbol || '').trim().toUpperCase();
-              const q = liveQuoteMap[sym];
-              const rawSize = Number(p.size || 0);
-              return {
-                action: (rawSize < 0 ? 'SELL' : 'BUY') as 'BUY' | 'SELL',
-                contracts: Math.abs(rawSize),
-                contractValue: Number(p.contract_value || (sym.includes('ETH') ? 0.01 : 0.001)),
-                symbol: sym,
-                entryPrice: Number(p.entry_price ?? p.entryPrice ?? 0),
-                bestBid: q?.bestBid || Number(p.best_bid || 0),
-                bestAsk: q?.bestAsk || Number(p.best_ask || 0),
-                markPrice: q?.markPrice || Number(p.mark_price ?? p.markPrice ?? 0),
-              };
-            })
-          : (activePosition?.legs || []).map((l) => {
-              const sym = String(l.symbol || '').trim().toUpperCase();
-              const q = liveQuoteMap[sym];
-              return {
-                action: l.action,
-                contracts: Math.abs(Number(l.contracts || 1)),
-                contractValue: Number(l.contractValue || (sym.includes('ETH') ? 0.01 : 0.001)),
-                symbol: sym,
-                entryPrice: Number(l.entryPremium ?? l.premiumEntry ?? 0),
-                bestBid: q?.bestBid || 0,
-                bestAsk: q?.bestAsk || 0,
-                markPrice: q?.markPrice || Number(l.markPremium ?? l.premiumCurrent ?? 0),
-              };
-            });
-
-      const midMtm = computeOptionsBasketMidMtm(mtmLegInputs);
-      const combinedUpnlUsd =
-        mtmLegInputs.length > 0 && Math.abs(midMtm.netMidPnlUsd) > 0.001
-          ? midMtm.netMidPnlUsd
-          : livePosList.length > 0
-          ? liveExchangeUpnlUsd
-          : activePosition?.unrealisedPnlUsd || 0;
-      const combinedUpnlInr = +(combinedUpnlUsd * fxRate).toFixed(2);
-      const combinedProfitPct =
-        mtmLegInputs.length > 0
-          ? midMtm.midPriceRoiPct
-          : +((combinedUpnlUsd / Math.max(1, midMtm.baseCapitalUsd)) * 100).toFixed(2);
-
-      const basketKey = activePosition?.id || livePosList.map((p) => p.product_symbol || p.symbol).join('|');
-      if (basketMilestonesLoggedRef.current.key !== basketKey) {
-        basketMilestonesLoggedRef.current = { key: basketKey, tp1: false, tp2: false, tp3: false };
-      }
-
-      // SIMULTANEOUS ALL-LEG PROFIT CLOSE OR DETERMINISTIC STRATEGY EMERGENCY EXIT
-      const configuredTargetPct = optionsProfitTargetPctRef.current;
-      const livePayoffCheck = computeOptionsPayoffMetrics({
-        legs: mtmLegInputs.map((m, idx) => ({
-          id: `mtm-${idx}`,
-          symbol: m.symbol,
-          type: m.symbol.startsWith('P-') ? 'PUT' : 'CALL',
-          action: m.action,
-          strike: Number(m.symbol.match(/^(?:C|P)-[A-Z]+-(\d+(?:\.\d+)?)-/)?.[1] || 0),
-          contracts: m.contracts,
-          contractValue: m.contractValue,
-          entryPremium: m.entryPrice,
-          markPremium: m.markPrice,
-          bestBid: m.bestBid,
-          bestAsk: m.bestAsk,
-          pnlSource: 'EXCHANGE_LIVE',
-        })),
-        currentSpot: activePosition?.underlyingPrice || markPrice,
-        targetPct: configuredTargetPct,
-        targetBasis,
-        alternativeTargetValue,
-        marginRequiredUsd: activePosition?.usedMarginUsd,
-        availableMarginUsd: liveAvailableEquityUsd,
-      });
-
-      const liveEmergency = evaluateStrategyEmergencyRisk({
-        payoffMetrics: livePayoffCheck,
-        policy: emergencyPolicy,
-        accountTotalMarginUsedUsd: ctxMarginUsed,
-        accountTotalWalletEquityUsd: ctxTotalEquity,
-        legs: mtmLegInputs.map((m) => ({
-          symbol: m.symbol,
-          action: m.action,
-          type: m.symbol.startsWith('P-') ? 'PUT' : 'CALL',
-          contracts: m.contracts,
-        })),
-      });
-
-      const hitCombinedProfitTarget =
-        livePayoffCheck.configuredTargetUsd !== null
-          ? livePayoffCheck.isProfitTargetReached
-          : combinedProfitPct >= configuredTargetPct;
-      const hitDeterministicEmergency =
-        liveEmergency.triggered &&
-        liveEmergency.shouldExitAllLegs &&
-        emergencyPolicy.autoTriggerCoordinatedExit;
-
-      if (!hitCombinedProfitTarget && !hitDeterministicEmergency) {
-        return;
-      }
-
-      mtmExitInFlightRef.current = true;
-      try {
-        const stratName = activePosition?.strategyName || 'Live Options Strategy';
-        const profitTargetNotice = hitCombinedProfitTarget
-          ? `[${stratName}] +${configuredTargetPct}% PROFIT TARGET REACHED — ALL LEGS CLOSED SIMULTANEOUSLY`
-          : `[${stratName}] DETERMINISTIC EMERGENCY EXIT — ${liveEmergency.reasons[0] || 'STRATEGY RISK POLICY TRIGGERED'}`;
-
-        const basketCloseRes = await closeDeltaOptionsBasket(
-          {
-            strategyName: stratName,
-            strategyGroupId: activePosition?.strategyGroupId,
-            reason: `${profitTargetNotice} · Est. Net PnL: ${combinedUpnlInr >= 0 ? '+' : ''}₹${combinedUpnlInr.toFixed(2)} (+${combinedProfitPct.toFixed(1)}%)`,
-            mode: 'LIVE',
-            underlying: activePosition?.symbol || selectedSymbol,
-            openedAt: activePosition?.openedAt,
-            spotPrice: activePosition?.underlyingPrice || markPrice,
-            maxPossibleNetProfitUsd: livePayoffCheck.maxPossibleNetProfitUsd,
-            configuredTargetPct,
-            configuredTargetUsd: livePayoffCheck.configuredTargetUsd,
-            targetBasis,
-            legs: (activePosition?.legs || []).map((l) => ({
-              productId: l.productId,
-              symbol: l.symbol,
-              action: l.action,
-              contracts: l.contracts,
-            })),
-          },
-          storedCreds
-        );
-
-        if ((basketCloseRes as any)?.skipped) {
-          return;
-        }
-
-        if (!basketCloseRes.ok || basketCloseRes.lifecycleState === 'RECOVERY_REQUIRED' || basketCloseRes.lockStatus === 'LOCKED') {
-          addAuditLogRef.current(
-            'RISK_TRIGGER',
-            'RECOVERY_REQUIRED — INCOMPLETE COORDINATED EXIT',
-            basketCloseRes.error || `Coordinated exit left ${basketCloseRes.residualLegsCount ?? 'unknown'} leg(s) open; lock remains HELD.`
-          );
-          onSendNotificationRef.current(
-            'RECOVERY REQUIRED — Options Exit Incomplete',
-            basketCloseRes.error || 'One or more option legs could not be confirmed flat. Single Strategy Lock remains HELD.',
-            'RISK'
-          );
-          void fetchOptionsLabState().then((st) => {
-            if (st.success && st.lock) setOptionsLockSnapshot(st.lock);
-          });
-          return;
-        }
-
-        const closeSummaries = (basketCloseRes.results || []).map(
-          (r) =>
-            `[${r.phase}] ${r.side.toUpperCase()} ${r.size}x ${r.symbol} (reduce_only: true -> order_id: ${r.order_id ?? 'closed'})`
-        );
-
-        const now = Date.now();
-        const closedUnderlying = extractOptionUnderlyingKey(
-          activePosition?.legs?.[0]?.symbol || activePosition?.symbol || selectedSymbol
-        );
-        lastOptionCloseByUnderlyingRef.current[closedUnderlying] = now;
-        lastFullCloseAtRef.current = now;
-        setLastFullCloseAt(now);
-        lastClosedSignalDirectionRef.current = signalOptionsCorrelation.signalSide;
-        setLastClosedSignalDirection(signalOptionsCorrelation.signalSide);
-
-        setLiveExchangePositionsCount(0);
-
-        const netBookedDelta =
-          typeof basketCloseRes.realizedNetPnlUsd === 'number'
-            ? basketCloseRes.realizedNetPnlUsd
-            : livePayoffCheck.estimatedNetPnlUsd;
-        const nextBooked = +(cumulativeRealisedPnlRef.current + netBookedDelta).toFixed(2);
-        cumulativeRealisedPnlRef.current = nextBooked;
-        setSessionRealisedPnlUsd(nextBooked);
-        setActivePosition(null);
-
-        await Promise.allSettled([
-          refreshPositions(storedCreds),
-          refreshWallet(storedCreds),
-          fetchOptionsLabState().then((st) => {
-            if (st.success && st.lock) setOptionsLockSnapshot(st.lock);
-          }),
-          fetchOptionsAnalytics(200).then((a) => {
-            if (a.success) {
-              setOptionsAnalytics(a.analytics || null);
-              setOptionsTradeDnaHistory(a.history || []);
-            }
-          }),
-        ]);
-
-        addAuditLogRef.current(
-          hitCombinedProfitTarget ? 'PROFIT_LOCK' : 'RISK_TRIGGER',
-          profitTargetNotice,
-          `Est. Net Strategy PnL hit +${combinedProfitPct.toFixed(1)}% (${combinedUpnlInr >= 0 ? '+' : ''}₹${combinedUpnlInr.toFixed(2)}). Closed ALL legs simultaneously via reduce_only market orders: ${closeSummaries.join(' | ') || basketCloseRes.message}.`
-        );
-
-        speakVoiceAlert(
-          `${stratName} coordinated exit completed. All legs closed simultaneously.`,
-          `${basketKey}:PROFIT_TARGET_ALL_LEGS`
-        );
-
-        onSendNotificationRef.current(
-          profitTargetNotice,
-          `Combined Net Strategy PnL reached +${combinedProfitPct.toFixed(1)}% (${combinedUpnlInr >= 0 ? '+' : ''}₹${combinedUpnlInr.toFixed(2)}). All legs closed simultaneously.`,
-          hitCombinedProfitTarget ? 'TRADE' : 'RISK'
-        );
-      } finally {
-        mtmExitInFlightRef.current = false;
-      }
+      // Automated LIVE Options profit-target & emergency MTM exits execute 24/7 in backend
+      // `serverAutoEngine.ts` so open browser tabs never trigger duplicate coordinated basket closes.
     };
 
     evaluateLiveMtm();
@@ -5027,23 +5321,69 @@ export function useOptionsStrategyEngine({
     return { strategy: direction, reason: 'Defined-risk debit spread alignment' };
   }, [candles15m.length, regimeRouter, signalOptionsCorrelation]);
 
-  // Computed Single-Position Lock & Cooldown status (includes backend persistent lock & RECOVERY_REQUIRED)
+  // Computed Per-Symbol / Per-Contract Options Lock & Cooldown status (STRICTLY mode & contract/underlying-scoped)
+  const selectedOptUnderlyingKey = extractOptionUnderlyingKey(selectedSymbol);
+  const targetSingleContractSym =
+    isSingleLegSelected && previewSingleLegSymbol ? previewSingleLegSymbol.trim().toUpperCase() : null;
+  const targetSingleContractList = targetSingleContractSym ? [targetSingleContractSym] : undefined;
+  const lockLookupSym = targetSingleContractSym || selectedSymbol;
+  const keyedLockForTarget =
+    (targetSingleContractSym ? optionsLocksByKey[`${tradingMode}:${targetSingleContractSym}`] : null) ||
+    optionsLocksByKey[`${tradingMode}:${selectedOptUnderlyingKey}`] ||
+    null;
+  const legacyLockMatchesTarget =
+    optionsLockSnapshot &&
+    (!optionsLockSnapshot.mode || optionsLockSnapshot.mode === tradingMode) &&
+    (targetSingleContractSym
+      ? (optionsLockSnapshot.legs || []).some(
+          (l) => String(l.symbol || '').trim().toUpperCase() === targetSingleContractSym
+        )
+      : !optionsLockSnapshot.underlying ||
+        extractOptionUnderlyingKey(optionsLockSnapshot.underlying) === selectedOptUnderlyingKey);
+  const modeScopedLock = keyedLockForTarget || (legacyLockMatchesTarget ? optionsLockSnapshot : null);
+  const activePositionMatchesMode = Boolean(
+    activePosition &&
+      activePosition.status === 'ACTIVE' &&
+      (!activePosition.mode || activePosition.mode === tradingMode) &&
+      hasOpenOptionForSymbol(
+        [
+          {
+            symbol: activePosition.symbol,
+            contract_type: 'call_options',
+            legs: activePosition.legs,
+            mode: activePosition.mode || tradingMode,
+          },
+        ],
+        lockLookupSym,
+        tradingMode,
+        tradingMode,
+        targetSingleContractList
+      )
+  );
+  const liveExchangeMatchCount =
+    tradingMode === 'LIVE'
+      ? liveExchangeOptionPosList.filter((p) =>
+          hasOpenOptionForSymbol([p], lockLookupSym, 'LIVE', 'LIVE', targetSingleContractList)
+        ).length
+      : 0;
+  const liveOptionCtxMatch =
+    tradingMode === 'LIVE' &&
+    hasOpenOptionForSymbol(liveOptionPositions, lockLookupSym, 'LIVE', 'LIVE', targetSingleContractList);
   const isSinglePositionLocked = Boolean(
-    liveExchangePositionsCount > 0 ||
-      liveOptionPositions.length > 0 ||
-      (activePosition && activePosition.status === 'ACTIVE') ||
-      optionsLockSnapshot?.status === 'LOCKED'
+    (tradingMode === 'LIVE' && (liveExchangeMatchCount > 0 || liveOptionCtxMatch)) ||
+      activePositionMatchesMode ||
+      modeScopedLock?.status === 'LOCKED'
   );
 
   // Isolated Options Lab does NOT lock on Perpetuals Sniper signal direction flips
   const awaitingSignalDirectionChange = false;
 
   const autoPilotLockReason = useMemo<string | null>(() => {
-    if (optionsLockSnapshot?.lifecycleState === 'RECOVERY_REQUIRED') {
+    if (modeScopedLock?.lifecycleState === 'RECOVERY_REQUIRED') {
       return 'RECOVERY_REQUIRED: Retry Coordinated Exit to release lock';
     }
     if (isSinglePositionLocked) {
-      return OPTIONS_SINGLE_STRATEGY_LOCK_MSG;
+      return formatOptionPerSymbolLockMsg(lockLookupSym, tradingMode);
     }
     if (postCloseCooldownRemaining > 0) {
       const mins = Math.floor(postCloseCooldownRemaining / 60);
@@ -5052,59 +5392,416 @@ export function useOptionsStrategyEngine({
     }
     return null;
   }, [
-    optionsLockSnapshot?.lifecycleState,
+    modeScopedLock?.lifecycleState,
     isSinglePositionLocked,
+    lockLookupSym,
+    tradingMode,
     postCloseCooldownRemaining,
   ]);
 
+  // Hydrate PAPER activePosition from authoritative backend _paper lock when present across reloads/devices
+  useEffect(() => {
+    if (tradingMode !== 'PAPER') return;
+    if (activePosition && activePosition.status === 'ACTIVE') return;
+    if (!modeScopedLock || modeScopedLock.status !== 'LOCKED' || modeScopedLock.mode !== 'PAPER') return;
+    const validPaperLegs =
+      Array.isArray(modeScopedLock.legs) &&
+      modeScopedLock.legs.length > 0 &&
+      modeScopedLock.legs.every(
+        (l) =>
+          Boolean(String(l?.symbol || '').trim()) &&
+          Number(l?.filledQty ?? l?.orderedQty ?? 0) > 0 &&
+          Number(l?.entryPrice ?? 0) > 0
+      );
+    if (!validPaperLegs) return;
+
+    const stratName = (modeScopedLock.activeStrategyName || selectedStrategyName || 'Iron Condor') as OptionStrategyName;
+    const tmpl = ALL_OPTION_STRATEGIES.find((s) => s.name === stratName) || ALL_OPTION_STRATEGIES[0];
+    const contractMult = getContractUnitValue(selectedSymbol);
+    const snap: Record<string, any> = (modeScopedLock.configSnapshot || {}) as Record<string, any>;
+    const entrySpot = Number(snap.spotPrice || markPrice || 0) || markPrice;
+    const expDisplay = String(snap.expiryDisplay || modeScopedLock.expiry || selectedExpiryCycle.dateStr);
+    const hydratedLegs: OptionLeg[] = modeScopedLock.legs.map((l, idx) => {
+      const sym = String(l.symbol || '').toUpperCase();
+      const parts = sym.match(/^([CP])-[A-Z0-9]+-(\d+(?:\.\d+)?)-/);
+      const optType: 'CALL' | 'PUT' =
+        l.optionType || (parts?.[1] === 'P' || sym.startsWith('P-') ? 'PUT' : 'CALL');
+      const strikeNum = Number(l.strike || parts?.[2] || entrySpot);
+      const entryPrem = Number(l.entryPrice || 50);
+      const contracts = Math.max(1, Math.round(Number(l.filledQty || l.orderedQty || 1)));
+      const expStr = l.expiry || expDisplay;
+      const expUtcMs = parseOptionSymbolExpiryUtcMs(sym, expStr) ?? selectedExpiryCycle.timestamp;
+      return {
+        id: l.legId || `paper-hydrated-${idx + 1}`,
+        symbol: sym,
+        productId: l.productId,
+        orderId: l.orderId ?? `paper-hydrated-${modeScopedLock.acquiredAt || Date.now()}-${idx + 1}`,
+        strategyGroupId: modeScopedLock.strategyGroupId || undefined,
+        strategyGroupName: stratName,
+        type: optType,
+        action: l.side === 'sell' ? 'SELL' : 'BUY',
+        strike: strikeNum,
+        expiry: expStr,
+        dte: Math.max(1, calculateDte(expUtcMs)),
+        contracts,
+        contractValue: Number(l.contractValue) > 0 ? Number(l.contractValue) : contractMult,
+        entryPremium: entryPrem,
+        markPremium: entryPrem,
+        premiumEntry: entryPrem,
+        premiumCurrent: entryPrem,
+        delta: 0,
+        gamma: 0,
+        theta: 0,
+        vega: 0,
+        iv: 50,
+        pnlUsd: 0,
+        unrealisedPnlUsd: 0,
+        pnlSource: 'THEORETICAL',
+        tpSlStatus: 'UNIFIED_BASKET',
+        expiryTimestampUtc: expUtcMs,
+      };
+    });
+
+    const greeks = calculateGreeksSummary(hydratedLegs, entrySpot);
+    const payoff = computeOptionsPayoffMetrics({
+      legs: hydratedLegs.map((l) => ({
+        id: l.id,
+        symbol: l.symbol,
+        type: l.type,
+        action: l.action,
+        strike: l.strike,
+        contracts: l.contracts,
+        contractValue: l.contractValue || contractMult,
+        entryPremium: l.premiumEntry,
+        markPremium: l.premiumCurrent,
+      })),
+      currentSpot: markPrice || entrySpot,
+      targetPct: Number(modeScopedLock.targetPct ?? optionsProfitTargetPctRef.current),
+      targetBasis: (modeScopedLock.targetBasis as OptionProfitTargetBasis) || targetBasis,
+      marginRequiredUsd: estimatedNetDebitUsd,
+      availableMarginUsd: liveAvailableEquityUsd,
+    });
+    const hydratedPos: OptionStrategyPosition = {
+      id: `opt-paper-lock-${modeScopedLock.strategyGroupId || Date.now()}`,
+      strategyName: stratName,
+      strategyGroupId: modeScopedLock.strategyGroupId || undefined,
+      strategyGroupName: stratName,
+      category: tmpl.category,
+      symbol: selectedSymbol,
+      underlyingPrice: markPrice || entrySpot,
+      entryUnderlyingPrice: entrySpot,
+      marketOutlook: tmpl.marketOutlook,
+      volatilityOutlook: tmpl.volatilityOutlook,
+      confidence: aiDirective.confidence,
+      signalStrength: 'Strong',
+      lotSize: hydratedLegs[0]?.contracts || 1,
+      leverage: effectiveGlobalLeverage,
+      marginMode,
+      maxProfitTargetPercent: Number(modeScopedLock.targetPct ?? optionsProfitTargetPctRef.current),
+      currentProfitPercent: 0,
+      netPremiumCollectedOrPaid: +(payoff.netDebitOrCreditUsd ?? 0).toFixed(2),
+      preExpiryCloseHours: 0,
+      unrealisedPnlUsd: payoff.estimatedNetPnlUsd,
+      realisedPnlUsd: cumulativeRealisedPnlRef.current,
+      maxRiskUsd: payoff.maxDefinedLossUsd ?? 0,
+      maxProfitUsd: payoff.maxPossibleNetProfitUsd ?? modeScopedLock.maxPossibleNetProfitUsd ?? 0,
+      usedMarginUsd: payoff.marginRequiredUsd,
+      estimatedExitCostUsd: payoff.estimatedExitFeesUsd,
+      targetBasis: (modeScopedLock.targetBasis as OptionProfitTargetBasis) || targetBasis,
+      payoffMetrics: payoff,
+      lifecycleState: modeScopedLock.lifecycleState || 'POSITION_ACTIVE',
+      mode: 'PAPER',
+      legs: hydratedLegs,
+      greeks,
+      riskStatus: 'Normal',
+      marginStatus: 'Safe',
+      rollingRequired: false,
+      expiryStatus: 'Healthy',
+      openedAt: modeScopedLock.acquiredAt || Date.now(),
+      expiryTimestampUtc: hydratedLegs[0]?.expiryTimestampUtc ?? selectedExpiryCycle.timestamp,
+      exitMode: 'UNIFIED_BASKET',
+      status: 'ACTIVE',
+      aiVerdict: `PAPER ${stratName.toUpperCase()} · ${OPTIONS_NO_SL_LABEL} · Simultaneous All-Leg Target Exit Armed`,
+    };
+    setActivePosition(hydratedPos);
+  }, [
+    tradingMode,
+    activePosition,
+    modeScopedLock,
+    selectedStrategyName,
+    selectedSymbol,
+    markPrice,
+    selectedExpiryCycle.dateStr,
+    selectedExpiryCycle.timestamp,
+    getContractUnitValue,
+    calculateGreeksSummary,
+    targetBasis,
+    estimatedNetDebitUsd,
+    liveAvailableEquityUsd,
+    aiDirective.confidence,
+    effectiveGlobalLeverage,
+    marginMode,
+  ]);
+
   // Isolated CPR-Only Options Lab Pre-Trade Validation Checklist (Decoupled from Perpetuals Sniper Engine, ADX<18, and HTF 4H locks)
+  const singleLegDirectionalSetupApproved = useMemo(() => {
+    if (!isSingleLegSelected) return false;
+    const bullReady =
+      optionsLabCprRouting.direction === 'BULLISH' ||
+      (signalOptionsCorrelation.signalSide === 'LONG' && signalOptionsCorrelation.convictionPct >= 75);
+    const bearReady =
+      optionsLabCprRouting.direction === 'BEARISH' ||
+      (signalOptionsCorrelation.signalSide === 'SHORT' && signalOptionsCorrelation.convictionPct >= 75);
+    const aligned = selectedStrategyName === 'Long Call' ? bullReady : bearReady;
+    return Boolean(aligned && singleLegSizingPreview.canExecute);
+  }, [
+    isSingleLegSelected,
+    selectedStrategyName,
+    optionsLabCprRouting.direction,
+    signalOptionsCorrelation.signalSide,
+    signalOptionsCorrelation.convictionPct,
+    singleLegSizingPreview.canExecute,
+  ]);
+
+  const dailyLossCount = useMemo(() => {
+    const todayUtc = new Date().toISOString().slice(0, 10);
+    return archivedPositions.filter((p) => {
+      if ((p.mode || tradingMode) !== tradingMode) return false;
+      const dt = new Date(p.openedAt || Date.now()).toISOString().slice(0, 10);
+      return dt === todayUtc && Number(p.realisedPnlUsd || 0) < 0;
+    }).length;
+  }, [archivedPositions, tradingMode]);
+
+  const recommendedAutoStrategy: OptionStrategyName | null = useMemo(() => {
+    if (isSingleLegSelected) {
+      return singleLegDirectionalSetupApproved ? selectedStrategyName : null;
+    }
+    return optionsLabCprRouting.allowAutoPilot
+      ? optionsLabCprRouting.recommendedStrategy
+      : null;
+  }, [
+    isSingleLegSelected,
+    singleLegDirectionalSetupApproved,
+    selectedStrategyName,
+    optionsLabCprRouting.allowAutoPilot,
+    optionsLabCprRouting.recommendedStrategy,
+  ]);
+
+  const autoPilotEvaluation: OptionsAutoPilotEvaluation = useMemo(() => {
+    const evalStrategy = recommendedAutoStrategy || selectedStrategyName;
+    const isSingleTarget = isSingleLegOptionStrategy(evalStrategy);
+    const requiredLegsCount =
+      evalStrategy === 'Iron Condor' || evalStrategy === 'Iron Butterfly' ? 4 : isSingleTarget ? 1 : 2;
+
+    const matchingIc =
+      evalStrategy === 'Iron Condor' &&
+      liveChainTelemetry?.ironCondor &&
+      liveChainTelemetry.ironCondor.underlying === selectedOptUnderlyingKey
+        ? liveChainTelemetry.ironCondor
+        : null;
+    const matchingDs =
+      (evalStrategy === 'Bull Call Spread' || evalStrategy === 'Bear Put Spread') &&
+      liveChainTelemetry?.debitSpread &&
+      liveChainTelemetry.debitSpread.underlying === selectedOptUnderlyingKey &&
+      liveChainTelemetry.debitSpread.strategyName === evalStrategy
+        ? liveChainTelemetry.debitSpread
+        : null;
+    const matchingSl =
+      isSingleTarget &&
+      liveChainTelemetry?.singleLeg &&
+      liveChainTelemetry.singleLeg.underlying === selectedOptUnderlyingKey &&
+      liveChainTelemetry.singleLeg.strategyName === evalStrategy
+        ? liveChainTelemetry.singleLeg
+        : null;
+
+    const activeChainMatch = matchingIc || matchingDs || matchingSl;
+    const fallbackLegsCount = isSingleTarget ? 1 : requiredLegsCount;
+    const effectiveLegsCount = activeChainMatch ? activeChainMatch.legs.length : fallbackLegsCount;
+    const effectiveLots = isSingleTarget
+      ? Number(matchingSl?.lots ?? singleLegSizingPreview.lots ?? 0)
+      : Number(matchingIc?.lots ?? matchingDs?.lots ?? basketLots);
+
+    const totalAccountEq = ctxTotalEquity > 0 ? ctxTotalEquity : liveAvailableEquityUsd + ctxMarginUsed;
+    const reqMarginEstimate = isSingleTarget
+      ? matchingSl?.maxDefinedLossUsd ?? singleLegSizingPreview.maxDefinedLossUsd
+      : matchingIc
+      ? matchingIc.maxDefinedLossUsd
+      : matchingDs
+      ? matchingDs.maxDefinedLossUsd
+      : equitySizingSummary.estimatedMarginUsd;
+    const accountMarginUtilizationPct =
+      totalAccountEq > 0
+        ? +(((ctxMarginUsed + reqMarginEstimate) / totalAccountEq) * 100).toFixed(1)
+        : 0;
+
+    const chainErrMsg = liveChainTelemetry?.chainError || null;
+    const isChainSpreadErr = Boolean(chainErrMsg && /spread|liquid/i.test(chainErrMsg));
+    const maxSpreadPct = activeChainMatch ? activeChainMatch.maxLegSpreadPct : null;
+    const spreadBlocked = Boolean(
+      isChainSpreadErr ||
+        (activeChainMatch &&
+          (!activeChainMatch.liquidityGuardPassed ||
+            activeChainMatch.maxLegSpreadPct > OPTIONS_LAB_CPR_THRESHOLDS.maxBidAskSpreadPct))
+    );
+    const spreadGuardReason = isChainSpreadErr
+      ? chainErrMsg
+      : activeChainMatch && !activeChainMatch.liquidityGuardPassed
+      ? `Bid-Ask Spread ${activeChainMatch.maxLegSpreadPct.toFixed(2)}% > ${OPTIONS_LAB_CPR_THRESHOLDS.maxBidAskSpreadPct}% limit`
+      : null;
+
+    const quoteTimestampMs = activeChainMatch?.fetchedAt ?? null;
+    const lockModeMismatch = Boolean(
+      modeScopedLock?.status === 'LOCKED' &&
+        modeScopedLock.mode &&
+        modeScopedLock.mode !== tradingMode
+    );
+
+    const input: OptionsAutoPilotGateEvaluationInput = {
+      nowMs: Date.now(),
+      tradingMode,
+      isLiveUnverified,
+      isAutoPilotArmed: effectiveAutoPilotArmed,
+      killSwitchActive,
+      threeSlLocked,
+      isExecuting,
+      isAnalyzingAutoPilot: Boolean(isAnalyzingAutoPilot || liveChainTelemetry?.isLoading),
+      appBootTimestamp,
+      isExchangeHydrated,
+      spotPrice: markPrice,
+      selectedStrategyName,
+      recommendedStrategy: recommendedAutoStrategy,
+      isSingleLegSelected: isSingleTarget,
+      singleLegDirectionalSetupApproved,
+      singleLegCanExecute: matchingSl ? matchingSl.canExecute : singleLegSizingPreview.canExecute,
+      singleLegBlockReason: matchingSl ? matchingSl.blockReason : singleLegSizingPreview.blockReason,
+      cprAllowAutoPilot: Boolean(optionsLabCprRouting.allowAutoPilot),
+      cprWidthPct: Number(optionsLabCprRouting.cprWidthPct ?? 0),
+      cprStatusMessage: optionsLabCprRouting.statusMessage,
+      isHardNoTradeBlocked,
+      hardNoTradeReasons,
+      effectiveLots,
+      legsCount: effectiveLegsCount,
+      requiredLegsCount,
+      maxBidAskSpreadPct: maxSpreadPct,
+      spreadGuardBlocked: spreadBlocked,
+      spreadGuardReason,
+      quoteTimestampMs,
+      isSignalOverdue,
+      hasActivePositionOrLock: isSinglePositionLocked,
+      lockLifecycleState: modeScopedLock?.lifecycleState ?? null,
+      lockModeMismatch,
+      lockReason: autoPilotLockReason,
+      utcDayTradesCount,
+      maxTradesPerUtcDay: MAX_TRADES_PER_UTC_DAY,
+      dailyLossCount,
+      maxDailyLosses: 2,
+      hourlyAutoTradesCount,
+      maxHourlyAutoTrades: OPTION_AUTO_MAX_TRADES_PER_HOUR,
+      autoCooldownRemainingSec: autoCooldownRemaining,
+      postCloseCooldownRemainingSec: postCloseCooldownRemaining,
+      postSlCooldownRemainingBars: postSlCooldownBarsRemaining,
+      availableEquityUsd: liveAvailableEquityUsd,
+      requiredMarginUsd: reqMarginEstimate,
+      accountMarginUtilizationPct,
+      maxAccountMarginUtilPct: 65,
+      riskCapExceeded:
+        (isSingleTarget && !(matchingSl ? matchingSl.canExecute : singleLegSizingPreview.canExecute)) ||
+        (maxNetDebitAllowedUsd > 0 &&
+          (evalStrategy === 'Bull Call Spread' || evalStrategy === 'Bear Put Spread') &&
+          reqMarginEstimate > Math.max(maxNetDebitAllowedUsd, netSpreadMarginPerLotUsd)),
+      selectedExpiryTimestampMs:
+        (activeChainMatch as any)?.expiryTimestampMs ?? selectedExpiryCycle?.timestamp ?? null,
+      lastDispatchBlock,
+      recentExecution,
+    };
+
+    return evaluateOptionsAutoPilotState(input);
+  }, [
+    recommendedAutoStrategy,
+    selectedStrategyName,
+    liveChainTelemetry,
+    selectedOptUnderlyingKey,
+    singleLegSizingPreview.lots,
+    singleLegSizingPreview.maxDefinedLossUsd,
+    singleLegSizingPreview.canExecute,
+    singleLegSizingPreview.blockReason,
+    basketLots,
+    ctxTotalEquity,
+    liveAvailableEquityUsd,
+    ctxMarginUsed,
+    equitySizingSummary.estimatedMarginUsd,
+    modeScopedLock?.status,
+    modeScopedLock?.mode,
+    modeScopedLock?.lifecycleState,
+    tradingMode,
+    isLiveUnverified,
+    effectiveAutoPilotArmed,
+    killSwitchActive,
+    threeSlLocked,
+    isExecuting,
+    isAnalyzingAutoPilot,
+    appBootTimestamp,
+    bootGuardReleaseTick,
+    isExchangeHydrated,
+    markPrice,
+    singleLegDirectionalSetupApproved,
+    optionsLabCprRouting.allowAutoPilot,
+    optionsLabCprRouting.cprWidthPct,
+    optionsLabCprRouting.statusMessage,
+    isHardNoTradeBlocked,
+    hardNoTradeReasons,
+    isSignalOverdue,
+    isSinglePositionLocked,
+    autoPilotLockReason,
+    utcDayTradesCount,
+    dailyLossCount,
+    hourlyAutoTradesCount,
+    autoCooldownRemaining,
+    postCloseCooldownRemaining,
+    postSlCooldownBarsRemaining,
+    maxNetDebitAllowedUsd,
+    netSpreadMarginPerLotUsd,
+    selectedExpiryCycle?.timestamp,
+    lastDispatchBlock,
+    recentExecution,
+  ]);
+
   const autoPilotGates = useMemo(() => {
     const scanAgeSec = Math.max(0, Math.round((Date.now() - lastScanTimestamp) / 1000));
     const signalAgeSec = Math.max(0, Math.round((Date.now() - signalOptionsCorrelation.signalTimestamp) / 1000));
-    const isFresh = !isAnalyzingAutoPilot;
-    const cprApproved = optionsLabCprRouting.allowAutoPilot;
-
-    const zeroPositions =
-      liveExchangePositionsCount === 0 &&
-      liveOptionPositions.length === 0 &&
-      (!activePosition || activePosition.status !== 'ACTIVE') &&
-      optionsLockSnapshot?.status !== 'LOCKED';
-
-    const cooldownClear =
-      autoCooldownRemaining === 0 &&
-      postCloseCooldownRemaining === 0 &&
-      optPostSlCooldownUntilMs <= Date.now();
-    const hourlyCapOk = hourlyAutoTradesCount < OPTION_AUTO_MAX_TRADES_PER_HOUR;
-    const utcCapOk = utcDayTradesCount < MAX_TRADES_PER_UTC_DAY && hourlyCapOk;
+    const g1 = autoPilotEvaluation.riskGates[0];
+    const g2 = autoPilotEvaluation.riskGates[1];
+    const pf1 = autoPilotEvaluation.preFlightGates[0];
+    const pf2 = autoPilotEvaluation.preFlightGates[1];
+    const pf3 = autoPilotEvaluation.preFlightGates[2];
+    const pf4 = autoPilotEvaluation.preFlightGates[3];
+    const pf5 = autoPilotEvaluation.preFlightGates[4];
     const totalAccountEq = ctxTotalEquity > 0 ? ctxTotalEquity : liveAvailableEquityUsd + ctxMarginUsed;
-    const accountMarginUtilizationPct = totalAccountEq > 0
-      ? +(((ctxMarginUsed + equitySizingSummary.estimatedMarginUsd) / totalAccountEq) * 100).toFixed(1)
-      : 0;
-    const equityMarginSafe =
-      liveAvailableEquityUsd >= Math.max(1, equitySizingSummary.estimatedMarginUsd) &&
-      (totalAccountEq <= 0 || accountMarginUtilizationPct < 65);
+    const reqMarginEstimate = isSingleLegSelected
+      ? singleLegSizingPreview.maxDefinedLossUsd
+      : equitySizingSummary.estimatedMarginUsd;
+    const accountMarginUtilizationPct =
+      totalAccountEq > 0
+        ? +(((ctxMarginUsed + reqMarginEstimate) / totalAccountEq) * 100).toFixed(1)
+        : 0;
 
     return {
-      freshSignal: isFresh,
-      convictionSynergy: cprApproved,
-      trendAligned: cprApproved,
-      zeroPositions,
-      cooldownClear,
-      utcCapOk,
-      hourlyCapOk,
-      regimeApproved: cprApproved,
-      timeframeAligned: true,
-      equityMarginSafe,
+      freshSignal: Boolean(pf1?.passed),
+      convictionSynergy: Boolean(g1?.passed && pf2?.passed),
+      trendAligned: Boolean(pf2?.passed),
+      zeroPositions: Boolean(pf3?.passed),
+      cooldownClear: Boolean(pf4?.passed),
+      utcCapOk: utcDayTradesCount < MAX_TRADES_PER_UTC_DAY && hourlyAutoTradesCount < OPTION_AUTO_MAX_TRADES_PER_HOUR,
+      hourlyCapOk: hourlyAutoTradesCount < OPTION_AUTO_MAX_TRADES_PER_HOUR,
+      regimeApproved: Boolean(g1?.passed),
+      timeframeAligned: Boolean(pf5?.passed),
+      equityMarginSafe: Boolean(g2?.passed && pf5?.passed),
       accountMarginUtilizationPct,
       requiredConviction: 0,
-      allPassed:
-        isFresh &&
-        cprApproved &&
-        zeroPositions &&
-        cooldownClear &&
-        utcCapOk &&
-        hourlyCapOk &&
-        equityMarginSafe,
+      allPassed: autoPilotEvaluation.all7Passed,
+      riskPassedCount: autoPilotEvaluation.riskPassedCount,
+      preFlightPassedCount: autoPilotEvaluation.preFlightPassedCount,
+      totalPassedCount: autoPilotEvaluation.totalPassedCount,
       signalAgeSec,
       scanAgeSec,
       confirmationTicksCount,
@@ -5113,100 +5810,43 @@ export function useOptionsStrategyEngine({
   }, [
     lastScanTimestamp,
     signalOptionsCorrelation.signalTimestamp,
-    isAnalyzingAutoPilot,
-    optionsLabCprRouting.allowAutoPilot,
-    liveExchangePositionsCount,
-    liveOptionPositions.length,
-    activePosition,
-    autoCooldownRemaining,
-    postCloseCooldownRemaining,
-    optPostSlCooldownUntilMs,
+    autoPilotEvaluation,
+    ctxTotalEquity,
+    liveAvailableEquityUsd,
+    ctxMarginUsed,
+    isSingleLegSelected,
+    singleLegSizingPreview.maxDefinedLossUsd,
+    equitySizingSummary.estimatedMarginUsd,
     utcDayTradesCount,
     hourlyAutoTradesCount,
-    liveAvailableEquityUsd,
-    ctxTotalEquity,
-    ctxMarginUsed,
-    equitySizingSummary,
     confirmationTicksCount,
+    isAnalyzingAutoPilot,
   ]);
   autoPilotGatesRef.current = autoPilotGates;
 
   const autoPilotPauseReason = useMemo<string | null>(() => {
-    if (!isAutoPilotEnabled) return null;
-    if (autoPilotLockReason) {
-      return autoPilotLockReason;
-    }
-    if (isAnalyzingAutoPilot) {
-      return 'Analyzing live CPR bands & Delta option chain liquidity (<=1.5% spread)...';
-    }
-    if (!autoPilotGates.zeroPositions) {
-      return 'Active Live Options Position in Play (1/1 Options Spread Slot) — awaiting basket exit';
-    }
-    if (!autoPilotGates.utcCapOk) {
-      return `Daily UTC limit reached (${utcDayTradesCount}/${MAX_TRADES_PER_UTC_DAY} trades today)`;
-    }
-    if (!autoPilotGates.regimeApproved) {
-      return optionsLabCprRouting.statusMessage;
-    }
-    if (!autoPilotGates.cooldownClear) {
-      if (optPostSlCooldownUntilMs > Date.now()) {
-        return `Post-SL Cooldown (${postSlCooldownBarsRemaining} bars remaining)`;
-      }
-      if (postCloseCooldownRemaining > 0) {
-        const mins = Math.floor(postCloseCooldownRemaining / 60);
-        const secs = postCloseCooldownRemaining % 60;
-        return `Post-Close Cooldown (${mins}m ${secs}s remaining)`;
-      }
-      return `Pacing cooldown (${autoCooldownRemaining}s remaining)`;
-    }
-    if (!autoPilotGates.equityMarginSafe) {
-      if ((autoPilotGates.accountMarginUtilizationPct ?? 0) >= 65) {
-        return `Total account margin utilization (${autoPilotGates.accountMarginUtilizationPct?.toFixed(1)}%) at ≥65% safety ceiling`;
-      }
-      return `Insufficient available margin ($${liveAvailableEquityUsd.toFixed(2)} avail vs $${equitySizingSummary.estimatedMarginUsd.toFixed(2)} req)`;
+    if (!effectiveAutoPilotArmed) return null;
+    if (autoPilotEvaluation.phase === 'BLOCKED' || autoPilotEvaluation.phase === 'WAITING' || autoPilotEvaluation.phase === 'HALTED') {
+      return autoPilotEvaluation.blockReason
+        ? `[${autoPilotEvaluation.blockStage || 'GUARD'}] ${autoPilotEvaluation.blockReason}`
+        : autoPilotEvaluation.nearMissReason;
     }
     return null;
-  }, [
-    isAutoPilotEnabled,
-    autoPilotLockReason,
-    isAnalyzingAutoPilot,
-    autoPilotGates,
-    utcDayTradesCount,
-    optionsLabCprRouting.statusMessage,
-    optPostSlCooldownUntilMs,
-    postSlCooldownBarsRemaining,
-    postCloseCooldownRemaining,
-    autoCooldownRemaining,
-    liveAvailableEquityUsd,
-    equitySizingSummary.estimatedMarginUsd,
-  ]);
+  }, [effectiveAutoPilotArmed, autoPilotEvaluation]);
 
-  const nearMissReason = useMemo<string>(() => {
-    if (autoPilotGates.allPassed && !autoPilotLockReason) {
-      return `READY · ${optionsLabCprRouting.statusBadge}`;
-    }
-    return autoPilotPauseReason || optionsLabCprRouting.statusMessage;
-  }, [autoPilotGates.allPassed, autoPilotLockReason, optionsLabCprRouting.statusBadge, optionsLabCprRouting.statusMessage, autoPilotPauseReason]);
-
-  const isAutoPilotPaused = Boolean(isAutoPilotEnabled && autoPilotPauseReason);
-
-  const autoPilotSubStatus = useMemo<string | null>(() => {
-    if (killSwitchActive) return 'HALTED · KILL SWITCH';
-    if (threeSlLocked) return 'HALTED · 3-SL LOCK';
-    if (!isAutoPilotEnabled) return null;
-    if (!autoPilotGates.zeroPositions || isSinglePositionLocked) {
-      return 'ARMED · MANAGING OPEN LEG';
-    }
-    if (!autoPilotGates.allPassed || Boolean(autoPilotLockReason)) {
-      return 'ARMED · WAITING FOR GATE 7/7';
-    }
-    return 'ARMED · SCANNING 7/7 READY';
-  }, [killSwitchActive, threeSlLocked, isAutoPilotEnabled, autoPilotGates.zeroPositions, autoPilotGates.allPassed, isSinglePositionLocked, autoPilotLockReason]);
+  const nearMissReason = autoPilotEvaluation.nearMissReason;
+  const isAutoPilotPaused = Boolean(
+    effectiveAutoPilotArmed &&
+      (autoPilotEvaluation.phase === 'BLOCKED' ||
+        autoPilotEvaluation.phase === 'WAITING' ||
+        autoPilotEvaluation.phase === 'HALTED')
+  );
+  const autoPilotSubStatus = autoPilotEvaluation.compactSubStatus;
 
   // 15-Minute Execution Heartbeat & Near-Miss Audit Telemetry (Local Audit Log + Backend Sync)
   const latestTelemetryPayloadRef = useRef<any>(null);
   latestTelemetryPayloadRef.current = {
-    enabled: isAutoPilotEnabled,
+    enabled: effectiveAutoPilotArmed,
     symbol: selectedSymbol,
     convictionPct: signalOptionsCorrelation.convictionPct,
     synergyScore: signalOptionsCorrelation.synergyScore,
@@ -5218,13 +5858,13 @@ export function useOptionsStrategyEngine({
     maxEquityBudgetUsd: equitySizingSummary.maxAllowedMarginUsd,
     nextAutoScanSec,
     nearMissReason,
-    allPassed: autoPilotGates.allPassed,
+    allPassed: autoPilotEvaluation.all7Passed,
     signalAgeSec: autoPilotGates.signalAgeSec,
     globalLeverage: effectiveGlobalLeverage,
   };
 
   useEffect(() => {
-    if (!isAutoPilotEnabled) return;
+    if (!effectiveAutoPilotArmed) return;
 
     const pushTelemetry = (logHeartbeat: boolean) => {
       const payload = latestTelemetryPayloadRef.current;
@@ -5254,24 +5894,24 @@ export function useOptionsStrategyEngine({
       clearInterval(sync60sTimer);
       clearInterval(heartbeat15mTimer);
     };
-  }, [isAutoPilotEnabled, addAuditLog]);
+  }, [effectiveAutoPilotArmed, addAuditLog]);
 
   // Audit Log & Notification for Auto-Pilot state transitions (Arm, Disarm, Pause, Resume)
-  const prevAutoPilotEnabledRef = useRef<boolean>(isAutoPilotEnabled);
+  const prevAutoPilotEnabledRef = useRef<boolean>(effectiveAutoPilotArmed);
   const prevAutoPilotPausedRef = useRef<boolean>(false);
   const lastLoggedPauseReasonRef = useRef<string | null>(null);
   const lastPauseLogTimestampRef = useRef<number>(0);
 
   useEffect(() => {
     const prevEnabled = prevAutoPilotEnabledRef.current;
-    const nowEnabled = isAutoPilotEnabled;
+    const nowEnabled = effectiveAutoPilotArmed;
     prevAutoPilotEnabledRef.current = nowEnabled;
 
     if (!prevEnabled && nowEnabled) {
       addAuditLog(
         'GREEKS_ADAPT',
-        'AUTO-PILOT ARMED',
-        'Options Strategy Lab Auto-Pilot armed. 60s+5m matrix refresh, Dual-Regime execution, and 35% equity cap active.'
+        `AUTO-PILOT ARMED [${tradingMode}]`,
+        `Options Strategy Lab Auto-Pilot armed (${tradingMode}). Evaluating 7/7 Risk & Pre-Flight gates.`
       );
       return;
     }
@@ -5297,15 +5937,15 @@ export function useOptionsStrategyEngine({
         lastPauseLogTimestampRef.current = Date.now();
         addAuditLog(
           'RISK_TRIGGER',
-          'AUTO-PILOT PAUSED',
-          `Auto-Pilot Paused: ${autoPilotPauseReason}`
+          `AUTO-PILOT BLOCKED · ${autoPilotEvaluation.blockStage || 'GUARD'}`,
+          autoPilotPauseReason
         );
       } else if (prevPaused && !nowPaused) {
         lastLoggedPauseReasonRef.current = null;
         addAuditLog(
           'GREEKS_ADAPT',
-          'AUTO-PILOT RESUMED',
-          `All pre-trade gates clear (${executionLane === 'NEUTRAL_THETA_HARVEST' ? 'Lane B: Neutral Theta Harvest' : 'Lane A: Trending Directional'}). Auto-Pilot ARMED · READY.`
+          `AUTO-PILOT READY (7/7) · ${tradingMode}`,
+          `All 7/7 Risk & Pre-Flight gates passed (${executionLane === 'NEUTRAL_THETA_HARVEST' ? 'Lane B: Iron Condor Theta Harvest' : 'Lane A: Trending Directional'}). Dispatching ${tradingMode} basket.`
         );
       } else if (nowPaused && autoPilotPauseReason && autoPilotPauseReason !== lastLoggedPauseReasonRef.current) {
         const timeSinceLast = Date.now() - lastPauseLogTimestampRef.current;
@@ -5314,170 +5954,50 @@ export function useOptionsStrategyEngine({
           lastPauseLogTimestampRef.current = Date.now();
           addAuditLog(
             'RISK_TRIGGER',
-            'AUTO-PILOT PAUSED',
-            `Auto-Pilot Paused: ${autoPilotPauseReason}`
+            `AUTO-PILOT BLOCKED · ${autoPilotEvaluation.blockStage || 'GUARD'}`,
+            autoPilotPauseReason
           );
         }
       }
     }
-  }, [isAutoPilotEnabled, isAutoPilotPaused, autoPilotPauseReason, executionLane, addAuditLog]);
+  }, [
+    effectiveAutoPilotArmed,
+    isAutoPilotPaused,
+    autoPilotPauseReason,
+    autoPilotEvaluation.blockStage,
+    executionLane,
+    tradingMode,
+    addAuditLog,
+  ]);
 
 
   // ═══════════════════════════════════════════════════════════
-  // AUTO-PILOT EVALUATION CYCLE WITH HARD SINGLE-POSITION LOCK
-  // Queries GET /api/delta/positions before every Auto-Pilot evaluation cycle.
-  // Strictly blocks new entries if livePositions.length > 0 (1/1 MAX),
-  // or if within 15-minute cooldown or awaiting explicit signal direction change (Directional Lane).
+  // READ-ONLY BOOT GUARD RELEASE TICK (AUTOMATED OPTIONS AUTO-PILOT RUNS 24/7 IN BACKEND)
+  // Browser hooks never auto-dispatch Options Auto-Pilot entries; `serverAutoEngine.ts`
+  // handles 7/7 gate evaluation and execution continuously in both PAPER and LIVE modes.
   // ═══════════════════════════════════════════════════════════
   useEffect(() => {
-    const withinBootGuard = Boolean(appBootTimestamp && Date.now() - appBootTimestamp < 10_000);
+    const bootElapsedMs = appBootTimestamp ? Date.now() - appBootTimestamp : OPTIONS_AUTOPILOT_BOOT_GUARD_MS + 1;
+    const withinBootGuard = Boolean(appBootTimestamp && bootElapsedMs < OPTIONS_AUTOPILOT_BOOT_GUARD_MS);
     if (
-      !isAutoPilotEnabled ||
-      killSwitchActive ||
-      threeSlLocked ||
-      isLiveUnverified ||
-      !isExchangeHydrated ||
-      withinBootGuard ||
-      isExecuting ||
-      autoPilotCheckInFlightRef.current
+      effectiveAutoPilotArmed &&
+      withinBootGuard &&
+      !killSwitchActive &&
+      !threeSlLocked &&
+      !isLiveUnverified
     ) {
-      return;
+      const waitMs = Math.max(50, OPTIONS_AUTOPILOT_BOOT_GUARD_MS - bootElapsedMs + 30);
+      const wakeTimer = setTimeout(() => {
+        setBootGuardReleaseTick((t) => t + 1);
+      }, waitMs);
+      return () => clearTimeout(wakeTimer);
     }
-    if (!autoPilotGates.allPassed) return;
-    if (utcDayTradesCount >= MAX_TRADES_PER_UTC_DAY || optPostSlCooldownUntilMs > Date.now()) return;
-
-    // Strictly isolated CPR-Only execution guard (no ADX < 18, no HTF 4H Contradiction, no Sniper Engine dependency)
-    if (!optionsLabCprRouting.allowAutoPilot || !optionsLabCprRouting.recommendedStrategy) {
-      return;
-    }
-
-    // 1. Strictly block if any active option position is already in play locally or in PortfolioContext
-    if (isSinglePositionLocked) {
-      return;
-    }
-
-    // 2. Enforce mandatory 5-minute (300s) per-underlying cooldown + max 2 trades/hour cap after any close
-    const activeUnderlyingKey = extractOptionUnderlyingKey(selectedSymbol);
-    const lastUnderlyingCloseMs = lastOptionCloseByUnderlyingRef.current[activeUnderlyingKey] || 0;
-    const effectiveLastCloseMs = Math.max(lastFullCloseAtRef.current, lastUnderlyingCloseMs);
-    if (effectiveLastCloseMs > 0 && Date.now() - effectiveLastCloseMs < OPTION_UNDERLYING_COOLDOWN_MS) {
-      return;
-    }
-    const recentAutoTrades = optionAutoTradeTimestampsRef.current.filter(
-      (ts) => ts >= Date.now() - 60 * 60 * 1000
-    );
-    if (recentAutoTrades.length >= OPTION_AUTO_MAX_TRADES_PER_HOUR) {
-      return;
-    }
-
-    // 3. Enforce 60-second cooldown between auto evaluations
-    const now = Date.now();
-    if (now - lastAutoExecRef.current < 60000) {
-      return;
-    }
-
-    const recommended: OptionStrategyName = optionsLabCprRouting.recommendedStrategy;
-
-    autoPilotCheckInFlightRef.current = true;
-    const storedCreds = getStoredDeltaCredentials();
-
-    const verifyAndDispatch = async () => {
-      try {
-        if (tradingMode === 'LIVE') {
-          const liveCheck = await fetchLivePositions(storedCreds);
-          const liveOpen = (Array.isArray(liveCheck.positions) ? liveCheck.positions : []).filter(
-            (p) => isOptionContractPosition(p) && !isExpiredOptionRecord(p)
-          );
-          setLiveExchangePositionsCount(liveOpen.length);
-
-          if (liveOpen.length > 0) {
-            if (Date.now() - lastLockedLogAtRef.current > 30000) {
-              lastLockedLogAtRef.current = Date.now();
-              addAuditLog(
-                'RISK_TRIGGER',
-                OPTIONS_SINGLE_STRATEGY_LOCK_MSG,
-                `Auto-Pilot evaluation blocked: GET /api/delta/positions reported ${liveOpen.length} active option position(s) on Delta Exchange India.`
-              );
-            }
-            return;
-          }
-        }
-
-        const dispatchTs = Date.now();
-        lastAutoExecRef.current = dispatchTs;
-        setLastAutoExecutionAt(dispatchTs);
-        const updatedHourly = [
-          ...optionAutoTradeTimestampsRef.current.filter((ts) => ts >= dispatchTs - 60 * 60 * 1000),
-          dispatchTs,
-        ];
-        optionAutoTradeTimestampsRef.current = updatedHourly;
-        setHourlyAutoTradesCount(updatedHourly.length);
-        await executeStrategy(recommended, 'AUTO_PILOT');
-        queueAnalyticsSignal({
-          signalId: `optlab-auto-${selectedSymbol}-${String(recommended).replace(/\s+/g, '_')}-${dispatchTs}`,
-          timestampMs: dispatchTs,
-          sourceEngine: `OPTIONS_LAB:${recommended}`,
-          symbol: selectedSymbol,
-          timeframe: `>=${OPTIONS_LAB_CONTEXT.minSafeDteDays}DTE`,
-          grade: (aiDirective.confidence || 75) >= 85 ? 'A' : 'B',
-          aiScore: aiDirective.confidence || 75,
-          convictionPct: aiDirective.confidence || 75,
-          direction:
-            /bear|short/i.test(String(recommended))
-              ? 'SHORT'
-              : /bull|long/i.test(String(recommended))
-              ? 'LONG'
-              : 'NEUTRAL',
-          entryPrice: Number(curMarket?.markPrice || 0),
-          cprRegime: intradayCalibration?.regimeName || executionLane || 'OPTIONS_SAFE_DTE',
-          status: 'EXECUTED',
-          mode: tradingMode,
-        });
-
-        if (intradayMode) {
-          addAuditLog(
-            'EXECUTION',
-            '[AUTO_PILOT_DISPATCH]',
-            `[DELTA_MARKET_CALIBRATION] Lane: ${executionLane === 'NEUTRAL_THETA_HARVEST' ? 'Neutral Theta Harvest' : intradayCalibration.regimeName} -> Auto-executed >=${OPTIONS_LAB_CONTEXT.minSafeDteDays} DTE ${recommended} (${String(recommended) === 'Iron Condor' || String(recommended) === 'Iron Butterfly' ? '4 Defined-Risk Legs' : '2 Legs'} · 1/1 Spread Lock · ≤${OPTIONS_LAB_CONTEXT.maxEquityRiskPct.toFixed(0)}% Equity Cap) | Net Delta: ${intradayCalibration.targetNetDelta}.`
-          );
-        }
-      } finally {
-        autoPilotCheckInFlightRef.current = false;
-      }
-    };
-
-    verifyAndDispatch();
   }, [
-    isAutoPilotEnabled,
+    effectiveAutoPilotArmed,
     killSwitchActive,
     threeSlLocked,
     isLiveUnverified,
-    isExecuting,
-    isSignalOverdue,
-    isSinglePositionLocked,
-    postCloseCooldownRemaining,
-    awaitingSignalDirectionChange,
-    autoPilotGates.allPassed,
-    executionLane,
-    aiDirective.confidence,
-    aiDirective.recommendedStrategy,
-    preTradeRiskChecks.allPassed,
-    activePosition,
-    selectedSymbol,
-    executeStrategy,
-    autoCooldownRemaining,
-    intradayMode,
-    getRecommendedIntradayStrategy,
-    curMarket,
-    signalOptionsCorrelation,
-    intradayCalibration,
-    addAuditLog,
-    tradingMode,
-    isExchangeHydrated,
     appBootTimestamp,
-    utcDayTradesCount,
-    optPostSlCooldownUntilMs,
-    optionsLabCprRouting,
   ]);
 
   // ═══════════════════════════════════════════════════════════
@@ -5569,10 +6089,13 @@ export function useOptionsStrategyEngine({
       );
       return;
     }
-    if (!activePosition && positions.length === 0) return;
+    const hasOrphanPaperLock =
+      tradingMode === 'PAPER' && modeScopedLock?.mode === 'PAPER' && modeScopedLock?.status === 'LOCKED';
+    if (!activePosition && positions.length === 0 && !hasOrphanPaperLock) return;
 
     const cleanReason = (typeof reason === 'string' && reason.trim()) ? reason : 'Manual Strategy Exit';
-    const stratLabel = activePosition?.strategyName || 'Live Options Strategy';
+    const stratLabel =
+      activePosition?.strategyName || modeScopedLock?.activeStrategyName || 'Live Options Strategy';
     const totalPnl = activePosition
       ? +(activePosition.realisedPnlUsd + activePosition.unrealisedPnlUsd).toFixed(2)
       : cumulativeRealisedPnlRef.current;
@@ -5619,6 +6142,7 @@ export function useOptionsStrategyEngine({
       if (!closeRes.ok || closeRes.lifecycleState === 'RECOVERY_REQUIRED' || closeRes.lockStatus === 'LOCKED') {
         void fetchOptionsLabState().then((st) => {
           if (st.success && st.lock) setOptionsLockSnapshot(st.lock);
+          if (st.success && st.locksByKey) setOptionsLocksByKey(st.locksByKey);
         });
         addAuditLog(
           'RISK_TRIGGER',
@@ -5639,32 +6163,94 @@ export function useOptionsStrategyEngine({
         refreshWallet(storedCreds),
       ]);
     } else {
+      if (activePosition) {
+        const closePrimaryLeg = activePosition.legs?.[0];
+        const closedPaperTrade: ClosedTrade = {
+          id: `opt-manual-${activePosition.id || now}-${now}`,
+          symbol: closePrimaryLeg?.symbol || activePosition.symbol || selectedSymbol,
+          side: closePrimaryLeg?.action === 'BUY' ? 'LONG' : 'SHORT',
+          size:
+            (activePosition.legs || []).reduce((acc, l) => acc + (l.contracts || 1), 0) ||
+            activePosition.lotSize ||
+            1,
+          entryPrice: +Number(
+            closePrimaryLeg?.entryPremium ?? closePrimaryLeg?.premiumEntry ?? activePosition.entryUnderlyingPrice ?? 0
+          ).toFixed(4),
+          exitPrice: +Number(
+            closePrimaryLeg?.markPremium ?? closePrimaryLeg?.premiumCurrent ?? markPrice ?? 0
+          ).toFixed(4),
+          realisedPnl: +totalPnl.toFixed(2),
+          pnlPercent: Number.isFinite(activePosition.currentProfitPercent)
+            ? Number(activePosition.currentProfitPercent)
+            : 0,
+          openedAt: activePosition.openedAt || now,
+          closedAt: now,
+          reason: `[MANUAL_CLOSE] ${stratLabel}: ${cleanReason}`,
+          mode: 'PAPER',
+          strategyGroupId: activePosition.strategyGroupId,
+          strategyGroupName: activePosition.strategyGroupName || stratLabel,
+        };
+        setHistory((prevHist) =>
+          prevHist.some((t) => t.id === closedPaperTrade.id) ? prevHist : [closedPaperTrade, ...prevHist].slice(0, 200)
+        );
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('delta:record-closed-trade', { detail: closedPaperTrade }));
+        }
+      }
+      const closingGroupId = activePosition?.strategyGroupId || modeScopedLock?.strategyGroupId || undefined;
       await closeDeltaOptionsBasket({
         strategyName: stratLabel,
-        strategyGroupId: activePosition?.strategyGroupId,
+        strategyGroupId: closingGroupId,
         reason: cleanReason,
         mode: 'PAPER',
-        underlying: activePosition?.symbol || selectedSymbol,
-        openedAt: activePosition?.openedAt,
+        underlying: activePosition?.symbol || modeScopedLock?.underlying || selectedSymbol,
+        openedAt: activePosition?.openedAt || modeScopedLock?.acquiredAt || now,
         forceManual: true,
         spotPrice: activePosition?.underlyingPrice || markPrice,
         maxPossibleNetProfitUsd: activePosition?.payoffMetrics?.maxPossibleNetProfitUsd ?? null,
         configuredTargetPct: activePosition?.maxProfitTargetPercent ?? optionsProfitTargetPctRef.current,
         configuredTargetUsd: activePosition?.payoffMetrics?.configuredTargetUsd ?? null,
         targetBasis: activePosition?.targetBasis || targetBasis,
-        legs: (activePosition?.legs || []).map((l) => ({
+        legs: (
+          activePosition?.legs ||
+          (modeScopedLock?.legs || []).map((l) => ({
+            productId: l.productId,
+            symbol: l.symbol,
+            action: l.side === 'sell' ? 'SELL' : 'BUY',
+            contracts: Number(l.filledQty ?? l.orderedQty ?? 1),
+          }))
+        ).map((l) => ({
           productId: l.productId,
           symbol: l.symbol,
           action: l.action,
           contracts: l.contracts,
         })),
       });
+      writeModeJson(MODE_STORAGE_KEYS.optionsLegs('PAPER'), null);
+      setOptionsLockSnapshot((prev) =>
+        prev?.mode === 'PAPER' && (!closingGroupId || prev.strategyGroupId === closingGroupId) ? null : prev
+      );
+      setOptionsLocksByKey((prev) => {
+        const next: Record<string, PersistedOptionsLockSnapshot> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          const isMatch =
+            (k.startsWith('PAPER:') || v?.mode === 'PAPER') &&
+            (closingGroupId
+              ? v?.strategyGroupId === closingGroupId
+              : extractOptionUnderlyingKey(v?.underlying || k) === closedUnderlying);
+          if (!isMatch) next[k] = v;
+        }
+        return next;
+      });
+      setOptionsPnl(0, totalPnl);
     }
 
     setActivePosition(null);
     void fetchOptionsLabState().then((st) => {
       if (st.success && st.lock) setOptionsLockSnapshot(st.lock);
+      if (st.success && st.locksByKey) setOptionsLocksByKey(st.locksByKey);
     });
+    void fetchOptionsAuditLogs(tradingMode);
     void fetchOptionsAnalytics(200).then((a) => {
       if (a.success) {
         setOptionsAnalytics(a.analytics || null);
@@ -5672,13 +6258,15 @@ export function useOptionsStrategyEngine({
       }
     });
 
+    const exitedGroupId = activePosition?.strategyGroupId || modeScopedLock?.strategyGroupId;
     addAuditLog(
       'EXIT',
       'Position Closed (Coordinated All-Leg Exit)',
-      `${stratLabel} closed. PnL: $${totalPnl}. Reason: ${cleanReason}.`
+      `${stratLabel} closed. PnL: $${totalPnl}. Reason: ${cleanReason}.`,
+      exitedGroupId ? { strategyGroupId: exitedGroupId, groupId: exitedGroupId } : undefined
     );
     onSendNotification('Options Position Closed', `${stratLabel} closed. PnL: $${totalPnl}`, 'INFO');
-  }, [activePosition, positions.length, signalOptionsCorrelation.signalSide, tradingMode, isLiveUnverified, refreshPositions, refreshWallet, addAuditLog, onSendNotification, canTriggerAutomatedExit, exchangeSyncReady, markPrice, selectedSymbol, targetBasis]);
+  }, [activePosition, positions.length, modeScopedLock, signalOptionsCorrelation.signalSide, tradingMode, isLiveUnverified, refreshPositions, refreshWallet, addAuditLog, onSendNotification, canTriggerAutomatedExit, exchangeSyncReady, markPrice, selectedSymbol, targetBasis, setOptionsPnl, fetchOptionsAuditLogs]);
 
   // ═══════════════════════════════════════════════════════════
   // INTRADAY SQUARED-OFF TIMER (12:00 UTC / 17:30 IST DAILY EXPIRY)
@@ -5903,6 +6491,9 @@ export function useOptionsStrategyEngine({
     if (stateRes.success && stateRes.lock) {
       setOptionsLockSnapshot(stateRes.lock);
     }
+    if (stateRes.success && stateRes.locksByKey) {
+      setOptionsLocksByKey(stateRes.locksByKey);
+    }
     if (analyticsRes.success) {
       setOptionsAnalytics(analyticsRes.analytics || null);
       setOptionsTradeDnaHistory(analyticsRes.history || []);
@@ -5922,11 +6513,16 @@ export function useOptionsStrategyEngine({
     setIsRecoveringExit(true);
     try {
       const creds = getStoredDeltaCredentials();
-      const modeToUse = optionsLockSnapshot?.mode || (tradingMode === 'LIVE' ? 'LIVE' : 'PAPER');
+      const targetLock =
+        optionsLocksByKey[`${tradingMode}:${extractOptionUnderlyingKey(selectedSymbol)}`] ||
+        optionsLockSnapshot;
+      const modeToUse = targetLock?.mode || (tradingMode === 'LIVE' ? 'LIVE' : 'PAPER');
       const res = await recoverOptionsBasketExit(
         {
           mode: modeToUse,
-          strategyName: optionsLockSnapshot?.activeStrategyName || activePosition?.strategyName || 'Recovery Options Basket',
+          strategyName: targetLock?.activeStrategyName || activePosition?.strategyName || 'Recovery Options Basket',
+          underlying: targetLock?.underlying || selectedSymbol,
+          strategyGroupId: targetLock?.strategyGroupId || undefined,
         },
         creds
       );
@@ -5947,14 +6543,33 @@ export function useOptionsStrategyEngine({
   }, [isRecoveringExit, optionsLockSnapshot, tradingMode, activePosition, refreshOptionsBackendTelemetry, refreshPositions, refreshWallet, addAuditLog, onSendNotification]);
 
   // Compute authoritative analytics, Greeks report, scenario matrix, vol/liquidity quality & deterministic emergency status for current legs
+  // Strictly scoped to the currently selected underlying so a BTC position never mixes with ETH spot/strikes
+  const selectedUnderlyingCode = useMemo(
+    () =>
+      getOptionPositionUnderlying({ symbol: selectedSymbol }) ||
+      normalizeAutoSymbolKey(selectedSymbol).replace(/USD$/, ''),
+    [selectedSymbol]
+  );
+  const symbolScopedActivePosition = useMemo(() => {
+    if (!activePosition || activePosition.status !== 'ACTIVE') return null;
+    const posUnd = getOptionPositionUnderlying(activePosition);
+    if (posUnd && posUnd !== selectedUnderlyingCode) return null;
+    return activePosition;
+  }, [activePosition, selectedUnderlyingCode]);
+
   const currentEvaluatedLegs = useMemo(() => {
-    if (activePosition && activePosition.status === 'ACTIVE' && activePosition.legs.length > 0) {
-      return activePosition.legs;
+    if (symbolScopedActivePosition && symbolScopedActivePosition.legs.length > 0) {
+      return symbolScopedActivePosition.legs;
     }
     return decorateLegsWithTpSl(generateLegsForStrategy(selectedStrategyName, markPrice, selectedExpiryCycle));
-  }, [activePosition, decorateLegsWithTpSl, generateLegsForStrategy, selectedStrategyName, markPrice, selectedExpiryCycle]);
+  }, [symbolScopedActivePosition, decorateLegsWithTpSl, generateLegsForStrategy, selectedStrategyName, markPrice, selectedExpiryCycle]);
 
   const currentPayoffMetrics = useMemo<OptionsPayoffMetrics>(() => {
+    const authoritativeBasketMarginUsd = resolveAuthoritativeBasketMarginUsd({
+      legs: currentEvaluatedLegs.map((l) => ({ contracts: l.contracts })),
+      netSpreadMarginPerLotUsd,
+      explicitBasketMarginUsd: symbolScopedActivePosition?.usedMarginUsd ?? estimatedNetDebitUsd,
+    });
     return computeOptionsPayoffMetrics({
       legs: currentEvaluatedLegs.map((l) => ({
         id: l.id,
@@ -5976,14 +6591,14 @@ export function useOptionsStrategyEngine({
         feePaidUsd: l.feesUsd,
         pnlSource: l.pnlSource,
       })),
-      currentSpot: activePosition?.status === 'ACTIVE' ? (activePosition.underlyingPrice || markPrice) : markPrice,
+      currentSpot: symbolScopedActivePosition ? (symbolScopedActivePosition.underlyingPrice || markPrice) : markPrice,
       targetPct: safeOptionsProfitTargetPct,
       targetBasis,
       alternativeTargetValue,
-      marginRequiredUsd: activePosition?.usedMarginUsd ?? estimatedNetDebitUsd,
+      marginRequiredUsd: authoritativeBasketMarginUsd,
       availableMarginUsd: liveAvailableEquityUsd,
     });
-  }, [currentEvaluatedLegs, selectedSymbol, activePosition, markPrice, safeOptionsProfitTargetPct, targetBasis, alternativeTargetValue, estimatedNetDebitUsd, liveAvailableEquityUsd]);
+  }, [currentEvaluatedLegs, selectedSymbol, symbolScopedActivePosition, markPrice, safeOptionsProfitTargetPct, targetBasis, alternativeTargetValue, netSpreadMarginPerLotUsd, estimatedNetDebitUsd, liveAvailableEquityUsd]);
 
   const currentGreeksReport = useMemo<OptionsGreeksReport>(() => {
     return computeStrategyGreeksReport(
@@ -6153,6 +6768,10 @@ export function useOptionsStrategyEngine({
     markPrice,
     isAutoPilotEnabled,
     setIsAutoPilotEnabled,
+    isAutoCprEnabled,
+    setIsAutoCprEnabled,
+    autoPilotBySymbol,
+    autoCprBySymbol,
     isAutoPilotPaused,
     autoPilotPauseReason,
     autoPilotSubStatus,
@@ -6162,7 +6781,7 @@ export function useOptionsStrategyEngine({
     lastFullCloseAt,
     lastClosedSignalDirection,
     isSinglePositionLocked,
-    singleStrategyLockMessage: OPTIONS_SINGLE_STRATEGY_LOCK_MSG,
+    singleStrategyLockMessage: formatOptionPerSymbolLockMsg(selectedSymbol, tradingMode),
     autoPilotLockReason,
     liveExchangePositionsCount,
     preTradeRiskChecks,
@@ -6240,8 +6859,8 @@ export function useOptionsStrategyEngine({
     emergencyPolicy,
     setEmergencyPolicy,
     emergencyRiskEvaluation,
-    optionsLockSnapshot,
-    recoveryRequired: optionsLockSnapshot?.lifecycleState === 'RECOVERY_REQUIRED',
+    optionsLockSnapshot: modeScopedLock,
+    recoveryRequired: modeScopedLock?.lifecycleState === 'RECOVERY_REQUIRED',
     isRecoveringExit,
     retryRecoveryExit,
     refreshOptionsBackendTelemetry,
@@ -6256,5 +6875,17 @@ export function useOptionsStrategyEngine({
     runOptionsAiAnalysis,
     accountTotalMarginUsedUsd: ctxMarginUsed,
     accountTotalWalletEquityUsd: ctxTotalEquity,
+    isSingleLegSelected,
+    singleLegRiskPercent: singleLegRiskPercentState,
+    setSingleLegRiskPercent,
+    singleLegSizingPreview,
+    singleLegDirectionalSetupApproved,
+    previewSingleLegSymbol,
+    setPreviewSingleLegSymbol,
+    effectiveAutoPilotArmed,
+    autoPilotEvaluation,
+    updateLiveChainTelemetry,
+    lastDispatchBlock,
+    recentExecution,
   };
 }

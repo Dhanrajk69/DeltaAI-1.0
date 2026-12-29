@@ -1,5 +1,9 @@
 import fs from 'fs';
 import path from 'path';
+import {
+  extractOptionUnderlyingKey,
+  formatPerSymbolLockConflictMessage,
+} from '../utils/unifiedConfluence';
 
 export type AutoPilotDisarmReason =
   | 'CONSECUTIVE_STOPOUTS'
@@ -20,6 +24,11 @@ export interface OptionsLockLegRecord {
   side: 'buy' | 'sell';
   orderedQty: number;
   filledQty: number;
+  entryPrice?: number;
+  contractValue?: number;
+  optionType?: 'CALL' | 'PUT';
+  strike?: number;
+  expiry?: string;
   exitOrderedQty?: number;
   exitFilledQty?: number;
   orderId?: string | number | null;
@@ -66,6 +75,7 @@ export interface PersistedEngineState {
   dailyLossPct: number;
   sessionDate: string;
   optionsStrategyLock: OptionsStrategyLockState;
+  optionsLocksByKey?: Record<string, OptionsStrategyLockState>;
   activeStrategyMode?: string;
   autoRegimeEnabled?: boolean;
   strategyTargets?: {
@@ -159,6 +169,7 @@ export function createDefaultEngineState(nowMs: number = Date.now()): PersistedE
     dailyLossPct: 0,
     sessionDate: new Date(nowMs).toISOString().slice(0, 10),
     optionsStrategyLock: createDefaultOptionsLockState(),
+    optionsLocksByKey: {},
     activeStrategyMode: 'UNIFIED_MTF_PULLBACK',
     autoRegimeEnabled: true,
     strategyTargets: {
@@ -305,6 +316,10 @@ export function loadEngineState(dataDir: string, nowMs: number = Date.now()): Pe
           ? parsed.sessionDate
           : defaults.sessionDate,
       optionsStrategyLock,
+      optionsLocksByKey:
+        parsed?.optionsLocksByKey && typeof parsed.optionsLocksByKey === 'object'
+          ? parsed.optionsLocksByKey
+          : {},
       activeStrategyMode:
         typeof parsed?.activeStrategyMode === 'string'
           ? parsed.activeStrategyMode
@@ -343,12 +358,113 @@ export function loadEngineState(dataDir: string, nowMs: number = Date.now()): Pe
   }
 }
 
-export function isOptionsLockActive(lock?: OptionsStrategyLockState | null): boolean {
-  if (!lock) return false;
-  return lock.status === 'LOCKED' || ACTIVE_LOCK_STATES.has(lock.lifecycleState);
+export function buildOptionsLockKey(
+  mode?: 'PAPER' | 'LIVE' | string | null,
+  underlyingOrSymbol?: string | null,
+  legs?: Array<{ symbol?: string }> | null,
+  strategyName?: string | null
+): string {
+  const modeLabel = String(mode || 'LIVE').trim().toUpperCase() === 'PAPER' ? 'PAPER' : 'LIVE';
+  const firstLegSym = String(legs?.[0]?.symbol || '').trim().toUpperCase();
+  const stratLower = String(strategyName || '').trim().toLowerCase();
+  const isSingleLegStrat = stratLower === 'long call' || stratLower === 'long put';
+  const rawUpper = String(underlyingOrSymbol || '').trim().toUpperCase();
+  const isRawContractSym = /^(C|P)-[A-Z0-9]+-\d+/i.test(rawUpper);
+  const isFirstLegContract =
+    /^(C|P)-[A-Z0-9]+-\d+/i.test(firstLegSym) || firstLegSym.startsWith('C-') || firstLegSym.startsWith('P-');
+  if (isSingleLegStrat && isFirstLegContract) {
+    return `${modeLabel}:${firstLegSym}`;
+  }
+  if (isRawContractSym && (!legs || legs.length <= 1)) {
+    return `${modeLabel}:${rawUpper}`;
+  }
+  if (!underlyingOrSymbol && Array.isArray(legs) && legs.length === 1 && isFirstLegContract) {
+    return `${modeLabel}:${firstLegSym}`;
+  }
+  const coin =
+    extractOptionUnderlyingKey(underlyingOrSymbol || firstLegSym || 'BTC') || 'BTC';
+  return `${modeLabel}:${coin}`;
 }
 
-// In-process mutex guard to eliminate check-then-act races before async exchange dispatches
+export function doesOptionsLockMatchTarget(
+  lock: OptionsStrategyLockState | null | undefined,
+  targetSymbolOrUnderlying?: string | null,
+  targetLegs?: ReadonlyArray<string> | null
+): boolean {
+  if (!lock) return false;
+  const targetUpper = String(targetSymbolOrUnderlying || '').trim().toUpperCase();
+  const normLegs = Array.isArray(targetLegs)
+    ? targetLegs.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean)
+    : [];
+  if (!targetUpper && normLegs.length === 0) return true;
+
+  const lockSyms = new Set(
+    (Array.isArray(lock.legs) ? lock.legs : [])
+      .map((l) => String(l?.symbol || '').trim().toUpperCase())
+      .filter(Boolean)
+  );
+  const lockUnderlying = extractOptionUnderlyingKey(
+    lock.underlying || Array.from(lockSyms)[0] || ''
+  );
+  const targetUnderlying = extractOptionUnderlyingKey(targetUpper || normLegs[0] || '');
+
+  if (normLegs.length > 0) {
+    if (normLegs.some((s) => lockSyms.has(s))) return true;
+    // Single-leg concrete contract targets must NOT be blocked by unrelated single-leg contracts on the same underlying
+    if (normLegs.length === 1 && lockSyms.size > 0) return false;
+    return Boolean(targetUnderlying && lockUnderlying && lockUnderlying === targetUnderlying);
+  }
+
+  const isExactContract =
+    /^(C|P)-[A-Z0-9]+-\d+/i.test(targetUpper) ||
+    targetUpper.startsWith('C-') ||
+    targetUpper.startsWith('P-');
+  if (isExactContract) {
+    if (lockSyms.has(targetUpper)) return true;
+    if (lockSyms.size === 0 && targetUnderlying && lockUnderlying === targetUnderlying) return true;
+    return false;
+  }
+
+  return Boolean(targetUnderlying && lockUnderlying && lockUnderlying === targetUnderlying);
+}
+
+export function isOptionsLockActive(
+  lock?: OptionsStrategyLockState | null,
+  mode?: 'PAPER' | 'LIVE',
+  targetSymbolOrUnderlying?: string | null,
+  targetLegs?: ReadonlyArray<string> | null
+): boolean {
+  if (!lock) return false;
+  if (mode && lock.mode && lock.mode !== mode) return false;
+  const active = lock.status === 'LOCKED' || ACTIVE_LOCK_STATES.has(lock.lifecycleState);
+  if (!active) return false;
+  if (targetSymbolOrUnderlying || (Array.isArray(targetLegs) && targetLegs.length > 0)) {
+    return doesOptionsLockMatchTarget(lock, targetSymbolOrUnderlying, targetLegs);
+  }
+  return true;
+}
+
+export function findActiveOptionsLock(
+  stateOrDataDir: PersistedEngineState | string,
+  mode?: 'PAPER' | 'LIVE',
+  targetSymbolOrUnderlying?: string | null,
+  targetLegs?: ReadonlyArray<string> | null
+): OptionsStrategyLockState | null {
+  const state =
+    typeof stateOrDataDir === 'string' ? loadEngineState(stateOrDataDir) : stateOrDataDir;
+  const mapLocks = Object.values(state.optionsLocksByKey || {});
+  for (const l of mapLocks) {
+    if (isOptionsLockActive(l, mode, targetSymbolOrUnderlying, targetLegs)) {
+      return l;
+    }
+  }
+  if (isOptionsLockActive(state.optionsStrategyLock, mode, targetSymbolOrUnderlying, targetLegs)) {
+    return state.optionsStrategyLock;
+  }
+  return null;
+}
+
+// In-process mutex guard keyed by dataDir + lockKey to eliminate check-then-act races per asset/mode
 const inFlightOptionsLockDirs = new Set<string>();
 
 export function tryAcquireOptionsLockAtomic(
@@ -368,28 +484,48 @@ export function tryAcquireOptionsLockAtomic(
     nowMs?: number;
   }
 ): { acquired: boolean; lock: OptionsStrategyLockState; reason?: string } {
-  const key = path.resolve(dataDir);
-  if (inFlightOptionsLockDirs.has(key)) {
-    const existing = loadEngineState(dataDir).optionsStrategyLock;
+  const lockKey = buildOptionsLockKey(params.mode, params.underlying, params.legs, params.activeStrategyName);
+  const mutexKey = `${path.resolve(dataDir)}::${lockKey}`;
+  const targetLegSymbols = (params.legs || []).map((l) => l.symbol).filter(Boolean);
+  const displaySym = params.underlying || params.legs?.[0]?.symbol || 'BTCUSD';
+
+  if (inFlightOptionsLockDirs.has(mutexKey)) {
+    const existing =
+      findActiveOptionsLock(dataDir, params.mode, displaySym, targetLegSymbols) ||
+      loadEngineState(dataDir).optionsStrategyLock;
     return {
       acquired: false,
       lock: existing,
-      reason: `LOCKED: Concurrent submission blocked (${existing.activeStrategyName || 'strategy in flight'}).`,
+      reason: formatPerSymbolLockConflictMessage({
+        symbol: displaySym,
+        assetType: 'option',
+        mode: params.mode,
+      }),
     };
   }
 
-  inFlightOptionsLockDirs.add(key);
+  inFlightOptionsLockDirs.add(mutexKey);
   try {
     const nowMs = params.nowMs ?? Date.now();
     const current = loadEngineState(dataDir, nowMs);
-    if (isOptionsLockActive(current.optionsStrategyLock)) {
+    const activeConflict = findActiveOptionsLock(
+      current,
+      params.mode,
+      displaySym,
+      targetLegSymbols
+    );
+    if (activeConflict) {
       return {
         acquired: false,
-        lock: current.optionsStrategyLock,
+        lock: activeConflict,
         reason:
-          current.optionsStrategyLock.lifecycleState === 'RECOVERY_REQUIRED'
-            ? `RECOVERY_REQUIRED: Previous strategy (${current.optionsStrategyLock.activeStrategyName}) has unresolved leg exit. Resolve recovery before launching a new strategy.`
-            : `LOCKED: 1 ACTIVE STRATEGY IN PROGRESS (${current.optionsStrategyLock.activeStrategyName || 'active'}) — WAITING FOR EXIT/EXPIRY.`,
+          activeConflict.lifecycleState === 'RECOVERY_REQUIRED'
+            ? `RECOVERY_REQUIRED: Previous strategy (${activeConflict.activeStrategyName}) has unresolved leg exit. Resolve recovery before launching a new strategy.`
+            : formatPerSymbolLockConflictMessage({
+                symbol: displaySym,
+                assetType: 'option',
+                mode: params.mode,
+              }),
       };
     }
 
@@ -413,41 +549,145 @@ export function tryAcquireOptionsLockAtomic(
       updatedAt: nowMs,
       releasedAt: null,
     };
-    const saved = saveEngineState(dataDir, { optionsStrategyLock: nextLock }, nowMs);
-    return { acquired: true, lock: saved.optionsStrategyLock };
+    const nextMap = {
+      ...(current.optionsLocksByKey || {}),
+      [lockKey]: nextLock,
+    };
+    const saved = saveEngineState(
+      dataDir,
+      {
+        optionsStrategyLock: nextLock,
+        optionsLocksByKey: nextMap,
+      },
+      nowMs
+    );
+    return { acquired: true, lock: saved.optionsLocksByKey?.[lockKey] || saved.optionsStrategyLock };
   } finally {
-    inFlightOptionsLockDirs.delete(key);
+    inFlightOptionsLockDirs.delete(mutexKey);
   }
 }
 
 export function updateOptionsLockState(
   dataDir: string,
   patch: Partial<OptionsStrategyLockState>,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  scope?: { mode?: 'PAPER' | 'LIVE'; underlying?: string | null; strategyGroupId?: string | null }
 ): OptionsStrategyLockState {
-  const current = loadEngineState(dataDir, nowMs).optionsStrategyLock;
+  const currentState = loadEngineState(dataDir, nowMs);
+  const nextMap: Record<string, OptionsStrategyLockState> = {
+    ...(currentState.optionsLocksByKey || {}),
+  };
+
+  let targetKey: string | null = null;
+  if (scope?.strategyGroupId || patch.strategyGroupId) {
+    const gid = scope?.strategyGroupId || patch.strategyGroupId;
+    for (const [k, v] of Object.entries(nextMap)) {
+      if (v?.strategyGroupId && v.strategyGroupId === gid) {
+        targetKey = k;
+        break;
+      }
+    }
+  }
+  if (!targetKey && (scope?.underlying || scope?.mode)) {
+    const k = buildOptionsLockKey(
+      scope.mode || currentState.optionsStrategyLock?.mode || 'LIVE',
+      scope.underlying || currentState.optionsStrategyLock?.underlying
+    );
+    if (nextMap[k]) targetKey = k;
+  }
+
+  const baseLock =
+    (targetKey ? nextMap[targetKey] : null) || currentState.optionsStrategyLock;
   const merged: OptionsStrategyLockState = {
-    ...current,
+    ...baseLock,
     ...patch,
     updatedAt: nowMs,
   };
-  const saved = saveEngineState(dataDir, { optionsStrategyLock: merged }, nowMs);
-  return saved.optionsStrategyLock;
+
+  if (targetKey) {
+    nextMap[targetKey] = merged;
+  } else if (merged.underlying || merged.mode) {
+    nextMap[buildOptionsLockKey(merged.mode, merged.underlying, merged.legs, merged.activeStrategyName)] = merged;
+  }
+
+  const shouldUpdatePrimary =
+    !currentState.optionsStrategyLock?.strategyGroupId ||
+    !merged.strategyGroupId ||
+    currentState.optionsStrategyLock.strategyGroupId === merged.strategyGroupId;
+
+  const saved = saveEngineState(
+    dataDir,
+    {
+      optionsLocksByKey: nextMap,
+      ...(shouldUpdatePrimary ? { optionsStrategyLock: merged } : {}),
+    },
+    nowMs
+  );
+  return (targetKey ? saved.optionsLocksByKey?.[targetKey] : null) || saved.optionsStrategyLock;
 }
 
 export function releaseOptionsLockAtomic(
   dataDir: string,
   finalLifecycle: 'CLOSED' | 'ROLLED_BACK' | 'REJECTED' = 'CLOSED',
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  scope?: { mode?: 'PAPER' | 'LIVE'; underlying?: string | null; strategyGroupId?: string | null }
 ): OptionsStrategyLockState {
-  const nextLock: OptionsStrategyLockState = {
+  const currentState = loadEngineState(dataDir, nowMs);
+  const nextMap: Record<string, OptionsStrategyLockState> = {
+    ...(currentState.optionsLocksByKey || {}),
+  };
+
+  const releasedLock: OptionsStrategyLockState = {
     ...createDefaultOptionsLockState(),
     status: 'RELEASED',
     lifecycleState: finalLifecycle,
     releasedAt: nowMs,
     updatedAt: nowMs,
   };
-  const saved = saveEngineState(dataDir, { optionsStrategyLock: nextLock }, nowMs);
+
+  if (!scope) {
+    const clearedMap: Record<string, OptionsStrategyLockState> = {};
+    const saved = saveEngineState(
+      dataDir,
+      { optionsStrategyLock: releasedLock, optionsLocksByKey: clearedMap },
+      nowMs
+    );
+    return saved.optionsStrategyLock;
+  }
+
+  const matchedByGroup = Boolean(
+    scope.strategyGroupId &&
+      Object.values(nextMap).some((v) => v && v.strategyGroupId === scope.strategyGroupId)
+  );
+  for (const [k, v] of Object.entries(nextMap)) {
+    if (!v) continue;
+    const groupMatch = Boolean(scope.strategyGroupId && v.strategyGroupId === scope.strategyGroupId);
+    if (matchedByGroup) {
+      if (groupMatch) delete nextMap[k];
+      continue;
+    }
+    const modeMatch = !scope.mode || v.mode === scope.mode;
+    const rawTarget = String(scope.underlying || '').trim().toUpperCase();
+    const isExactContractTarget = /^(C|P)-[A-Z0-9]+-\d+/i.test(rawTarget);
+    const underlyingMatch = isExactContractTarget
+      ? (v.legs || []).some((l) => String(l?.symbol || '').trim().toUpperCase() === rawTarget)
+      : scope.underlying &&
+        extractOptionUnderlyingKey(v.underlying || v.legs?.[0]?.symbol) ===
+          extractOptionUnderlyingKey(scope.underlying);
+    if (groupMatch || (modeMatch && (underlyingMatch || !scope.underlying))) {
+      delete nextMap[k];
+    }
+  }
+
+  const remainingActive = Object.values(nextMap).find((l) => isOptionsLockActive(l));
+  const saved = saveEngineState(
+    dataDir,
+    {
+      optionsLocksByKey: nextMap,
+      optionsStrategyLock: remainingActive || releasedLock,
+    },
+    nowMs
+  );
   return saved.optionsStrategyLock;
 }
 

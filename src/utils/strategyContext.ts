@@ -23,6 +23,7 @@ export type StrategyContextId = SniperStrategyMode;
 export type StrategyRegimeRequirement =
   | 'TREND_BREAKOUT_5M'
   | 'LOW_VOL_RANGE_UNDER_18'
+  | 'PURE_PRICE_ACTION_SCALPING'
   | 'INSTITUTIONAL_TREND_15M';
 
 export interface StrategyContextProfile {
@@ -34,8 +35,8 @@ export interface StrategyContextProfile {
   timeframeContext: string;
   entryTriggerSpec: string;
   regimeRequirement: StrategyRegimeRequirement;
-  /** Number of active enforced Risk Gates (3 for pure $15 Micro, 7 for $25 Camarilla and $50 MTF) */
-  requiredGateCount: 3 | 4 | 7;
+  /** Number of active enforced Risk Gates (3 for pure $15 Micro, 7 for legacy $25 Camarilla, 12 for $25 PA SNIPER, 4 for $50 MTF & SMC) */
+  requiredGateCount: 3 | 4 | 7 | 12;
   /** Gates bypassed by this strategy context */
   bypassedGateIds: ReadonlyArray<
     'adx-regime' | 'momentum-sentiment' | 'closed-ema9-trigger' | 'anti-exhaustion' | 'cooldown-guard'
@@ -171,8 +172,10 @@ export const MICRO_15_RISK_RULES = {
   freshCrossGraceBars: 1,
   structuralPullbackTolAtr: 0.35,
   minAdx14: 22,
-  max5mCprWidthPct: 0.25,
+  max5mCprWidthPct: 0.40,
   maxSupportiveCprWidthPct: 0.75,
+  microLongMaxRsi: 78,
+  microShortMinRsi: 22,
   minVolumeRatio20: 1.2,
   feeBufferedBePct: 0.0028,
   tp1R: 1.5,
@@ -193,16 +196,16 @@ export const STRATEGY_CONTEXT_PROFILES: Record<StrategyContextId, StrategyContex
     tierLabel: '$15 Target',
     shortBadge: '$15 MICRO · PURE 5M EMA 9/21 (3-GATE)',
     contextTitle: 'Symmetric 5M EMA 9/21 Crossover',
-    contextSummary: 'Pure Closed 5M EMA 9/21 Cross (LONG/SHORT) · Narrow 5M CPR (<0.25%) · 1.0% Max Equity Risk & Anti-Whipsaw ATR SL Floor (>=0.45% BTC/ETH, >=0.80% Alts)',
-    timeframeContext: '5M Closed-Candle Execution · Pure Symmetric EMA 9/21 Entry & Opposite Cross Exit',
-    entryTriggerSpec: 'Closed 5M EMA 9/21 Cross (Above = LONG / Below = SHORT) + Narrow 5M CPR (<0.25%) + 1.0% Risk Cap & Anti-Whipsaw ATR SL Floor',
+    contextSummary: 'Closed 5M EMA 9/21 Cross or Pullback Continuation (LONG/SHORT) · 5M CPR (<0.40%) · 0.5% Recovery / 1.0% Max Risk Cap & 5m SL (0.25%–0.45%)',
+    timeframeContext: '5M Closed-Candle Execution · Symmetric EMA 9/21 Cross / Pullback Continuation & Opposite Cross Exit',
+    entryTriggerSpec: 'Closed 5M EMA 9/21 Cross or Pullback Continuation (RSI <= 78 LONG / >= 22 SHORT) + 5M CPR (<0.40%) + Risk Cap & 5m SL (0.25%–0.45%)',
     regimeRequirement: 'TREND_BREAKOUT_5M',
     requiredGateCount: 3,
     bypassedGateIds: ['adx-regime', 'closed-ema9-trigger', 'anti-exhaustion', 'cooldown-guard'],
     adxRule: {
       mode: 'BYPASSED_PREFERS_TREND',
       threshold: 0,
-      label: 'Bypassed ($15 Micro · Pure 5M Cross)',
+      label: 'Bypassed ($15 Micro · 5M Cross / Pullback)',
     },
     antiExhaustionAtrLimit: {
       normal: MICRO_15_RISK_RULES.freshCrossGraceAtrMax,
@@ -214,23 +217,59 @@ export const STRATEGY_CONTEXT_PROFILES: Record<StrategyContextId, StrategyContex
     trailBasis: '5M_EMA9',
     enforcesHardHtfBearishLongBlock: false,
     gateLabels: {
-      gate01: '5M EMA 9/21 Crossover (Above = LONG / Below = SHORT)',
-      gate02: 'Narrow 5M CPR (< 0.25%)',
-      gate03: '1.0% Equity Risk Cap & Anti-Whipsaw SL Floor (>=0.45% / 0.80%)',
+      gate01: '5M EMA 9/21 Cross or Pullback Continuation',
+      gate02: '5M CPR (< 0.40%)',
+      gate03: '0.5% Recovery / 1.0% Risk Cap & 5m SL (0.25%–0.45%)',
       gate04: 'Bypassed ($15 Micro)',
       gate05: 'Bypassed ($15 Micro)',
       gate06: 'Bypassed ($15 Micro)',
-      gate07: '1.0% Equity Risk Cap & Anti-Whipsaw SL Floor (>=0.45% / 0.80%)',
+      gate07: '0.5% Recovery / 1.0% Risk Cap & 5m SL (0.25%–0.45%)',
     },
     optionsCompanion: 'Directional Spread (>=2 DTE · Narrow CPR < 0.25%)',
+  },
+  PA_SNIPER_25: {
+    id: 'PA_SNIPER_25',
+    tierLabel: '$25 Target',
+    shortBadge: '$25 PA SNIPER · PURE PRICE ACTION (12-GATE)',
+    contextTitle: '$25 PA SNIPER — Pure Price Action',
+    contextSummary: 'Pure Price Action Scalping Engine (4H/1H/15M/5M) · Liquidity Sweeps + BOS/CHoCH + Displacement + FVG · Zero Traditional Indicators',
+    timeframeContext: '4H/1H/15M Structure & Liquidity · Strictly Closed 5M Entry Confirmation',
+    entryTriggerSpec: 'BSL/SSL Liquidity Sweep + Opposing BOS/CHoCH + Displacement + Unmitigated FVG/Retest + Closed 5M Reversal',
+    regimeRequirement: 'PURE_PRICE_ACTION_SCALPING',
+    requiredGateCount: 12,
+    bypassedGateIds: ['adx-regime', 'closed-ema9-trigger', 'anti-exhaustion'],
+    adxRule: {
+      mode: 'BYPASSED_PREFERS_TREND',
+      threshold: 0,
+      label: 'Bypassed ($25 PA SNIPER · Zero Indicators)',
+    },
+    antiExhaustionAtrLimit: {
+      normal: 1.5,
+      strongTrend: 1.5,
+    },
+    slAtrMultiplier: 1.5,
+    slFloorPct: 0.0045,
+    tpRMultiples: [1.0, 1.5, 2.25, 3.0],
+    trailBasis: '5M_EMA21',
+    enforcesHardHtfBearishLongBlock: false,
+    gateLabels: {
+      gate01: 'Market Data Validation (4H/1H/15M/5M)',
+      gate02: '4H Structural Context & PD Zone',
+      gate03: '1H Structure & Liquidity Pools',
+      gate04: 'Liquidity Sweep & Rejection',
+      gate05: '15M Setup (Range Rev / Trend Exh)',
+      gate06: 'BOS / CHoCH Structural Shift',
+      gate07: 'Displacement Impulse & Strength',
+    },
+    optionsCompanion: 'Iron Condor (>=2 DTE · Range) or Credit Spread (>=2 DTE)',
   },
   CAMARILLA_SNAPBACK_25: {
     id: 'CAMARILLA_SNAPBACK_25',
     tierLabel: '$25 Target',
-    shortBadge: '$25 CAMARILLA · RANGE <18 (7-GATE)',
-    contextTitle: 'Camarilla H3/L3 Range Mean-Reversion',
+    shortBadge: '$25 S/R PIVOT · ARCHIVED (7-GATE)',
+    contextTitle: 'Trend & S/R Range Mean-Reversion (Archived)',
     contextSummary: 'Strictly Low-Vol Range ONLY (ADX(14) < 18) · Disabled when ADX >= 18',
-    timeframeContext: '5M Execution · Daily UTC 00:00 Camarilla Pivots',
+    timeframeContext: '5M Execution · Daily & Weekly Trend & S/R Pivots',
     entryTriggerSpec: 'L3/L4/PDL or H3/H4/PDH Test + 5M RSI <=34/>=66 + PIN/ENG Reversal',
     regimeRequirement: 'LOW_VOL_RANGE_UNDER_18',
     requiredGateCount: 7,
@@ -252,7 +291,7 @@ export const STRATEGY_CONTEXT_PROFILES: Record<StrategyContextId, StrategyContex
     rsiShortMin: CAMARILLA_SNAPBACK_PARAMS.rsiShortMin,
     enforcesHardHtfBearishLongBlock: true,
     gateLabels: {
-      gate01: 'Camarilla L3/H3 Zone & 1H HTF Guard',
+      gate01: 'Trend & S/R Pivot Zone & 1H HTF Guard',
       gate02: 'ADX(14) Range Regime (<18 Only)',
       gate03: '5M RSI Mean-Reversion (<=34 / >=66)',
       gate04: '5M Reversal Candle (PIN / ENG)',
@@ -352,14 +391,27 @@ export function normalizeStrategyContextId(rawMode?: string | null): StrategyCon
     return 'EMA_9_21_MOMENTUM_5M';
   }
   if (
+    s === 'PA_SNIPER_25' ||
+    s === 'PA_SNIPER' ||
+    s === 'PERP_PA_SNIPER_25' ||
+    s.includes('PA SNIPER') ||
+    s.includes('PA_SNIPER')
+  ) {
+    return 'PA_SNIPER_25';
+  }
+  if (
     s === 'CAMARILLA_SNAPBACK_25' ||
-    s === 'MICRO_25' ||
-    s === 'TIER_25' ||
     s === 'PERP_CAMARILLA_25' ||
-    s.includes('$25') ||
     s.includes('CAMARILLA')
   ) {
     return 'CAMARILLA_SNAPBACK_25';
+  }
+  if (
+    s === 'MICRO_25' ||
+    s === 'TIER_25' ||
+    s.includes('$25')
+  ) {
+    return 'PA_SNIPER_25';
   }
   return 'UNIFIED_MTF_PULLBACK';
 }
@@ -391,6 +443,19 @@ export function evaluateStrategyAdxGate(params: {
 } {
   const adx = Number.isFinite(params.adx14) && params.adx14 > 0 ? params.adx14 : 0;
 
+  // $25 PA SNIPER operates purely on price action (ZERO ADX, RSI, EMA, or Camarilla)
+  if (params.strategyMode === 'PA_SNIPER_25') {
+    return {
+      passed: true,
+      bypassed: true,
+      status: 'BYPASSED',
+      readout: 'Pure Price Action (Zero ADX)',
+      detail: '$25 PA SNIPER evaluates strictly multi-timeframe market structure, liquidity sweeps, BOS/CHoCH, displacement, and FVG lifecycle with zero ADX/RSI/EMA/Legacy Pivot dependency.',
+      disabledByTrend: false,
+      deadChopVeto: false,
+    };
+  }
+
   // SMC FVG Sweep MUST remain independently selectable and is NEVER forced into the ADX router
   if (params.strategyMode === 'SMC_FVG_SWEEP') {
     return {
@@ -411,7 +476,7 @@ export function evaluateStrategyAdxGate(params: {
         bypassed: false,
         status: 'WAITING',
         readout: 'Waiting ADX (<18)',
-        detail: 'Camarilla Snapback requires live ADX(14) below 18 plus L3/H3 sweep, RSI extreme, and rejection candle (low ADX alone is not a signal).',
+        detail: 'Archived $25 Trend & S/R Pivot requires live ADX(14) below 18 plus S/R zone sweep, RSI extreme, and rejection candle (low ADX alone is not a signal).',
         disabledByTrend: false,
         deadChopVeto: false,
       };
@@ -423,10 +488,10 @@ export function evaluateStrategyAdxGate(params: {
       status: isRangeValid ? 'PASSED' : 'BLOCKED',
       readout: isRangeValid
         ? `Range ADX ${adx.toFixed(1)} (<18 OK)`
-        : `Camarilla Disabled (ADX ${adx.toFixed(1)} >= 18)`,
+        : `S/R Pivot Disabled (ADX ${adx.toFixed(1)} >= 18)`,
       detail: isRangeValid
-        ? `Range eligibility passed (ADX ${adx.toFixed(1)} < 18.0) — requires Camarilla L3/H3 rejection, RSI <=34/>=66, and net R:R validation.`
-        : `Trending market detected (ADX ${adx.toFixed(1)} >= 18) — Camarilla Snapback disabled.`,
+        ? `Range eligibility passed (ADX ${adx.toFixed(1)} < 18.0) — requires S/R pivot rejection, RSI <=34/>=66, and net R:R validation.`
+        : `Trending market detected (ADX ${adx.toFixed(1)} >= 18) — archived $25 S/R Pivot mean-reversion disabled.`,
       disabledByTrend: !isRangeValid,
       deadChopVeto: false,
     };
@@ -439,7 +504,7 @@ export function evaluateStrategyAdxGate(params: {
       bypassed: false,
       status: 'BLOCKED',
       readout: `DEAD-CHOP VETO (ADX ${adx.toFixed(1)} < 15)`,
-      detail: `Dead sideways chop (15m ADX(14) ${adx.toFixed(1)} < 15.0) — trend/momentum perpetual entries vetoed; consider Options Lab or $25 Camarilla Snapback rejection setups.`,
+      detail: `Dead sideways chop (15m ADX(14) ${adx.toFixed(1)} < 15.0) — trend/momentum perpetual entries vetoed; consider Options Lab or $25 PA SNIPER structure setups.`,
       disabledByTrend: false,
       deadChopVeto: true,
     };
@@ -840,8 +905,10 @@ export interface StrictMicro15EmaCrossEvaluation {
   confluenceFiltersPassed?: boolean;
   hasTrendBosBull: boolean;
   hasTrendBosBear: boolean;
-  gate01TriggerType: 'FRESH_CROSS' | 'TREND_BOS' | 'NONE';
-  gate01StatusLabel: 'Cross Confirmed' | 'Trend BOS OK' | 'Waiting 5M Cross';
+  hasPullbackContBull: boolean;
+  hasPullbackContBear: boolean;
+  gate01TriggerType: 'FRESH_CROSS' | 'PULLBACK_CONT' | 'TREND_BOS' | 'NONE';
+  gate01StatusLabel: 'Cross Confirmed' | 'Pullback Cont OK' | 'Trend BOS OK' | 'Waiting 5M Cross';
   rsi14: number;
 }
 
@@ -1039,6 +1106,8 @@ export function evaluateStrictMicro15EmaCross(
     confluenceFiltersPassed: false,
     hasTrendBosBull: false,
     hasTrendBosBear: false,
+    hasPullbackContBull: false,
+    hasPullbackContBear: false,
     gate01TriggerType: 'NONE',
     gate01StatusLabel: 'Waiting 5M Cross',
     rsi14: 50,
@@ -1094,8 +1163,8 @@ export function evaluateStrictMicro15EmaCross(
     atr5m > 0 ? +((closedCandle.high - closedCandle.low) / atr5m).toFixed(2) : 0;
 
   // CPR Context Evaluation:
-  // Supports setup when 5m CPR is Narrow (< 0.25%) OR when explicit CPR levels place price cleanly
-  // on the supportive side (LONG >= BC/TC, SHORT <= TC/BC) inside a non-choppy CPR (<= 0.75%).
+  // Supports setup when 5m CPR is < 0.40% (matching average intraday volatility) OR when explicit CPR
+  // levels place price cleanly on the supportive side (LONG >= BC/TC, SHORT <= TC/BC) inside a non-choppy CPR (<= 0.75%).
   const computed5mCpr = computeRolling5mCprWidthPct(candles, closedIdx + 1);
   const cpr5mWidthPct =
     typeof opts?.cprLevels?.widthPct === 'number' && Number.isFinite(opts.cprLevels.widthPct) && opts.cprLevels.widthPct > 0
@@ -1183,29 +1252,61 @@ export function evaluateStrictMicro15EmaCross(
   const hasFreshBullCross = prevEma9 <= prevEma21 && closedEma9 > closedEma21;
   const hasFreshBearCross = prevEma9 >= prevEma21 && closedEma9 < closedEma21;
 
-  // Condition B: Closed-Candle Trend Continuation BOS
+  // Condition B: EMA 9/21 Pullback Continuation (aligned trend + pulled near EMA 9 or EMA 21 + closed back in trend direction)
+  const prevCandle = candles[prevIdx];
+  const nearEmaTol = Math.max(atr5m * 0.2, closedClose * 0.0005);
+  const pulledNearBullEma =
+    closedCandle.low <= closedEma9 + nearEmaTol ||
+    closedCandle.low <= closedEma21 + nearEmaTol ||
+    prevCandle.low <= prevEma9 + nearEmaTol ||
+    prevCandle.low <= prevEma21 + nearEmaTol;
+  const pulledNearBearEma =
+    closedCandle.high >= closedEma9 - nearEmaTol ||
+    closedCandle.high >= closedEma21 - nearEmaTol ||
+    prevCandle.high >= prevEma9 - nearEmaTol ||
+    prevCandle.high >= prevEma21 - nearEmaTol;
+
+  const hasPullbackContBull =
+    closedEma9 > closedEma21 &&
+    pulledNearBullEma &&
+    closedClose > closedCandle.open &&
+    (closedClose > closedEma9 || (closedClose > closedEma21 && closedClose >= prevCandle.close)) &&
+    rsi14 <= MICRO_15_RISK_RULES.microLongMaxRsi;
+
+  const hasPullbackContBear =
+    closedEma9 < closedEma21 &&
+    pulledNearBearEma &&
+    closedClose < closedCandle.open &&
+    (closedClose < closedEma9 || (closedClose < closedEma21 && closedClose <= prevCandle.close)) &&
+    rsi14 >= MICRO_15_RISK_RULES.microShortMinRsi;
+
+  // Condition C: Closed-Candle Trend Continuation BOS
   const hasTrendBosBull =
     closedEma9 > closedEma21 &&
     closedClose > recentSwingHigh &&
     volumeRatio20 >= 1.2 &&
-    rsi14 <= 70;
+    rsi14 <= MICRO_15_RISK_RULES.microLongMaxRsi;
 
   const hasTrendBosBear =
     closedEma9 < closedEma21 &&
     closedClose < recentSwingLow &&
     volumeRatio20 >= 1.2 &&
-    rsi14 >= 30;
+    rsi14 >= MICRO_15_RISK_RULES.microShortMinRsi;
 
-  const gate01TriggerType: 'FRESH_CROSS' | 'TREND_BOS' | 'NONE' =
+  const gate01TriggerType: 'FRESH_CROSS' | 'PULLBACK_CONT' | 'TREND_BOS' | 'NONE' =
     hasFreshBullCross || hasFreshBearCross
       ? 'FRESH_CROSS'
       : hasTrendBosBull || hasTrendBosBear
       ? 'TREND_BOS'
+      : hasPullbackContBull || hasPullbackContBear
+      ? 'PULLBACK_CONT'
       : 'NONE';
 
-  const gate01StatusLabel: 'Cross Confirmed' | 'Trend BOS OK' | 'Waiting 5M Cross' =
+  const gate01StatusLabel: 'Cross Confirmed' | 'Pullback Cont OK' | 'Trend BOS OK' | 'Waiting 5M Cross' =
     gate01TriggerType === 'FRESH_CROSS'
       ? 'Cross Confirmed'
+      : gate01TriggerType === 'PULLBACK_CONT'
+      ? 'Pullback Cont OK'
       : gate01TriggerType === 'TREND_BOS'
       ? 'Trend BOS OK'
       : 'Waiting 5M Cross';
@@ -1244,9 +1345,15 @@ export function evaluateStrictMicro15EmaCross(
   const within150Atr = !isClimaxCandle && emaDistanceAtr <= maxAtrMult;
 
   const longAlignedConfirmed =
-    (hasFreshBullCross && closedEma9 > closedEma21) || hasTrendBosBull || longContinuationAligned;
+    (hasFreshBullCross && closedEma9 > closedEma21) ||
+    hasPullbackContBull ||
+    hasTrendBosBull ||
+    longContinuationAligned;
   const shortAlignedConfirmed =
-    (hasFreshBearCross && closedEma9 < closedEma21) || hasTrendBosBear || shortContinuationAligned;
+    (hasFreshBearCross && closedEma9 < closedEma21) ||
+    hasPullbackContBear ||
+    hasTrendBosBear ||
+    shortContinuationAligned;
 
   const longEntryValid =
     longAlignedConfirmed &&
@@ -1279,9 +1386,9 @@ export function evaluateStrictMicro15EmaCross(
   const simpleEmaTouchOnly = (touchedEma9 || touchedEma21) && !oppositeExitForLong && !oppositeExitForShort;
 
   const longReason = longEntryValid
-    ? `5M EMA 9/21 LONG (${hasFreshBullCross ? 'Fresh Cross' : hasTrendBosBull ? 'Trend BOS OK' : 'Aligned Hold'} · Close $${closedClose.toFixed(2)} > EMA21 $${closedEma21.toFixed(2)} · RSI ${rsi14} · CPR ${cpr5mWidthPct.toFixed(2)}%)`
+    ? `5M EMA 9/21 LONG (${hasFreshBullCross ? 'Fresh Cross' : hasPullbackContBull ? 'Pullback Cont OK' : hasTrendBosBull ? 'Trend BOS OK' : 'Aligned Hold'} · Close $${closedClose.toFixed(2)} > EMA21 $${closedEma21.toFixed(2)} · RSI ${rsi14} · CPR ${cpr5mWidthPct.toFixed(2)}%)`
     : !longAlignedConfirmed
-    ? 'WAITING: Confirmed closed 5M bullish EMA9 > EMA21 cross or Trend BOS'
+    ? 'WAITING: Confirmed closed 5M bullish EMA9 > EMA21 cross, pullback continuation, or Trend BOS'
     : !longHoldsAboveEma21
     ? `LONG BLOCKED: Close $${closedClose.toFixed(2)} failed to hold above EMA21 $${closedEma21.toFixed(2)}`
     : !cprSupportLongOk
@@ -1291,9 +1398,9 @@ export function evaluateStrictMicro15EmaCross(
     : `LONG BLOCKED: Extended candle anti-chase (dist ${emaDistanceAtr.toFixed(2)}x ATR · range ${candleRangeAtr.toFixed(2)}x ATR)`;
 
   const shortReason = shortEntryValid
-    ? `5M EMA 9/21 SHORT (${hasFreshBearCross ? 'Fresh Cross' : hasTrendBosBear ? 'Trend BOS OK' : 'Aligned Hold'} · Close $${closedClose.toFixed(2)} < EMA21 $${closedEma21.toFixed(2)} · RSI ${rsi14} · CPR ${cpr5mWidthPct.toFixed(2)}%)`
+    ? `5M EMA 9/21 SHORT (${hasFreshBearCross ? 'Fresh Cross' : hasPullbackContBear ? 'Pullback Cont OK' : hasTrendBosBear ? 'Trend BOS OK' : 'Aligned Hold'} · Close $${closedClose.toFixed(2)} < EMA21 $${closedEma21.toFixed(2)} · RSI ${rsi14} · CPR ${cpr5mWidthPct.toFixed(2)}%)`
     : !shortAlignedConfirmed
-    ? 'WAITING: Confirmed closed 5M bearish EMA9 < EMA21 cross or Trend BOS'
+    ? 'WAITING: Confirmed closed 5M bearish EMA9 < EMA21 cross, pullback continuation, or Trend BOS'
     : !shortHoldsBelowEma21
     ? `SHORT BLOCKED: Close $${closedClose.toFixed(2)} failed to hold below EMA21 $${closedEma21.toFixed(2)}`
     : !cprSupportShortOk
@@ -1310,7 +1417,7 @@ export function evaluateStrictMicro15EmaCross(
     ? longReason
     : shortAlignedConfirmed
     ? shortReason
-    : 'WAITING: Closed 5M EMA 9/21 cross or Trend BOS alignment';
+    : 'WAITING: Closed 5M EMA 9/21 cross, pullback continuation, or Trend BOS alignment';
 
   return {
     isValid: true,
@@ -1329,6 +1436,8 @@ export function evaluateStrictMicro15EmaCross(
     hasFreshBearCross,
     hasTrendBosBull,
     hasTrendBosBear,
+    hasPullbackContBull,
+    hasPullbackContBear,
     gate01TriggerType,
     gate01StatusLabel,
     rsi14,
@@ -2102,10 +2211,10 @@ export function evaluateMicro15AntiChasePullback(params: {
     zoneLabel = `FVG 50% CE Pullback ($${fvg.toFixed(2)})`;
   } else if (nearCamL3) {
     matchedZone = 'CAMARILLA_L3';
-    zoneLabel = `Camarilla L3 Pullback ($${l3.toFixed(2)})`;
+    zoneLabel = `S/R Support Pivot Pullback ($${l3.toFixed(2)})`;
   } else if (nearCamH3) {
     matchedZone = 'CAMARILLA_H3';
-    zoneLabel = `Camarilla H3 Pullback ($${h3.toFixed(2)})`;
+    zoneLabel = `S/R Resistance Pivot Pullback ($${h3.toFixed(2)})`;
   }
 
   const thresholdPrice = params.side === 'LONG' ? ema9 + maxAtrMult * safeAtr : ema9 - maxAtrMult * safeAtr;
@@ -2216,11 +2325,19 @@ export const STRATEGY_TIER_METADATA: Record<StrategyContextId, StrategyTierMetad
     isFixedDollarStopLoss: false,
     isFixedMarginAllocation: false,
   },
+  PA_SNIPER_25: {
+    strategyId: 'PA_SNIPER_25',
+    tierCode: 'TIER_25',
+    displayName: '$25 PA SNIPER',
+    sessionTargetNote: '$25 PA SNIPER — Pure Price Action (4H/1H/15M/5M sweeps, BOS/CHoCH, displacement, FVG); per-trade risk is equity-% capped, never a $25 stop.',
+    isFixedDollarStopLoss: false,
+    isFixedMarginAllocation: false,
+  },
   CAMARILLA_SNAPBACK_25: {
     strategyId: 'CAMARILLA_SNAPBACK_25',
     tierCode: 'TIER_25',
-    displayName: '$25 SNAPBACK',
-    sessionTargetNote: '$25 strategy tier label (5m Camarilla L3/H3 mean reversion); per-trade risk is equity-% capped, never a $25 stop.',
+    displayName: '$25 S/R PIVOT (ARCHIVED)',
+    sessionTargetNote: '$25 strategy tier label (archived Trend & S/R pivot mean reversion); per-trade risk is equity-% capped, never a $25 stop.',
     isFixedDollarStopLoss: false,
     isFixedMarginAllocation: false,
   },
@@ -2329,6 +2446,8 @@ export function buildDeterministicSignalId(params: {
   const strat =
     params.strategyId === 'EMA_9_21_MOMENTUM_5M'
       ? 'M15'
+      : params.strategyId === 'PA_SNIPER_25'
+      ? 'PA25'
       : params.strategyId === 'CAMARILLA_SNAPBACK_25'
       ? 'C25'
       : params.strategyId === 'SMC_FVG_SWEEP'
@@ -2350,6 +2469,8 @@ export function encodeOrderClientTag(params: {
   const stratTag =
     params.strategyId === 'EMA_9_21_MOMENTUM_5M'
       ? 'M15'
+      : params.strategyId === 'PA_SNIPER_25'
+      ? 'P25'
       : params.strategyId === 'CAMARILLA_SNAPBACK_25'
       ? 'C25'
       : params.strategyId === 'SMC_FVG_SWEEP'
@@ -2977,5 +3098,170 @@ export function validateUnifiedTradeRisk(
     lossPctOfEquity,
   };
 }
+
+export interface StrategyTargetRuleEvaluation {
+  strategyId: StrategyContextId;
+  ruleType: 'MIN_R_OR_DOLLAR' | 'MIN_R';
+  ruleLabel: string;
+  targetUsd: number;
+  targetRMultiple: number;
+  slDistanceUsd: number;
+  riskUsd: number;
+  rTargetDistanceUsd: number;
+  dollarTargetDistanceUsd: number;
+  requiredTargetDistanceUsd: number;
+  effectiveTargetUsd: number;
+  effectiveRMultiple: number;
+  takeProfitPrice: number;
+  tp1Price: number;
+  tp2Price: number;
+  tp3Price: number;
+  passed: boolean;
+  blockCode: 'RR_TARGET_BELOW_MIN' | null;
+  reason: string;
+}
+
+/**
+ * Single authoritative target / R:R rule shared by Gate 03 UI (`unifiedConfluence.ts`)
+ * and backend order dispatch (`serverAutoEngine.ts`).
+ *
+ * For `$15 MICRO` (`EMA_9_21_MOMENTUM_5M`), enforces `Min(2.0R, $15)`:
+ * - Target distance = min(2.0 * slDistance, $15 / coinQty)
+ * - If an explicit `takeProfitPrice` is supplied, validates that the available reward
+ *   distance meets the exact same `Min(2.0R, $15)` requirement (so UI never displays
+ *   `3/3 READY` while the backend rejects e.g. `1.49R < 2.0R`).
+ */
+export function evaluateStrategyTargetRule(params: {
+  strategyMode: StrategyContextId | string | null | undefined;
+  side: 'LONG' | 'SHORT';
+  entryPrice: number;
+  stopLossPrice: number;
+  coinQty: number;
+  takeProfitPrice?: number | null;
+}): StrategyTargetRuleEvaluation {
+  const strategyId = normalizeStrategyContextId(params.strategyMode);
+  const profile = getStrategyContextProfile(strategyId);
+  const entry = Number(params.entryPrice || 0);
+  const sl = Number(params.stopLossPrice || 0);
+  const qty = Number(params.coinQty || 0);
+  const isLong = params.side === 'LONG';
+  const slDistanceUsd = entry > 0 && sl > 0 ? Math.abs(entry - sl) : 0;
+  const riskUsd = qty > 0 && slDistanceUsd > 0 ? +(qty * slDistanceUsd).toFixed(4) : 0;
+
+  const isMicro15 = strategyId === 'EMA_9_21_MOMENTUM_5M';
+  const isTier25 = strategyId === 'PA_SNIPER_25' || strategyId === 'CAMARILLA_SNAPBACK_25';
+  const targetUsd = isMicro15 ? 15 : isTier25 ? 25 : 50;
+  const targetRMultiple = isMicro15 ? 2.0 : Math.max(1.0, Number(profile.tpRMultiples?.[0] || 1.5));
+  const ruleType: 'MIN_R_OR_DOLLAR' | 'MIN_R' = isMicro15 ? 'MIN_R_OR_DOLLAR' : 'MIN_R';
+  const ruleLabel = isMicro15 ? 'Min(2.0R,$15)' : `Min ${targetRMultiple.toFixed(1)}R`;
+
+  const rTargetDistanceUsd = slDistanceUsd > 0 ? slDistanceUsd * targetRMultiple : 0;
+  const dollarTargetDistanceUsd = qty > 0 ? targetUsd / qty : rTargetDistanceUsd;
+  const requiredTargetDistanceUsd =
+    ruleType === 'MIN_R_OR_DOLLAR'
+      ? slDistanceUsd > 0 && qty > 0
+        ? Math.min(rTargetDistanceUsd, dollarTargetDistanceUsd)
+        : rTargetDistanceUsd
+      : rTargetDistanceUsd;
+
+  const effectiveTargetUsd =
+    qty > 0 && requiredTargetDistanceUsd > 0 ? +(qty * requiredTargetDistanceUsd).toFixed(2) : 0;
+  const effectiveRMultiple =
+    slDistanceUsd > 0 && requiredTargetDistanceUsd > 0
+      ? +(requiredTargetDistanceUsd / slDistanceUsd).toFixed(2)
+      : 0;
+
+  const sign = isLong ? 1 : -1;
+  const takeProfitPrice =
+    entry > 0 && requiredTargetDistanceUsd > 0
+      ? entry + sign * requiredTargetDistanceUsd
+      : entry;
+  const tp1Price =
+    entry > 0 && requiredTargetDistanceUsd > 0
+      ? entry + sign * requiredTargetDistanceUsd
+      : entry;
+  const tp2Dist = Math.max(requiredTargetDistanceUsd, slDistanceUsd * (isMicro15 ? 2.5 : Number(profile.tpRMultiples?.[1] || 2.0)));
+  const tp3Dist = Math.max(tp2Dist, slDistanceUsd * (isMicro15 ? 3.5 : Number(profile.tpRMultiples?.[2] || 2.5)));
+  const tp2Price = entry > 0 && tp2Dist > 0 ? entry + sign * tp2Dist : entry;
+  const tp3Price = entry > 0 && tp3Dist > 0 ? entry + sign * tp3Dist : entry;
+
+  if (!(entry > 0) || !(slDistanceUsd > 0) || !(qty > 0)) {
+    return {
+      strategyId,
+      ruleType,
+      ruleLabel,
+      targetUsd,
+      targetRMultiple,
+      slDistanceUsd,
+      riskUsd,
+      rTargetDistanceUsd,
+      dollarTargetDistanceUsd,
+      requiredTargetDistanceUsd,
+      effectiveTargetUsd,
+      effectiveRMultiple,
+      takeProfitPrice,
+      tp1Price,
+      tp2Price,
+      tp3Price,
+      passed: false,
+      blockCode: 'RR_TARGET_BELOW_MIN',
+      reason: `Invalid entry/SL/size for ${ruleLabel} target check (entry=${entry}, slDist=${slDistanceUsd.toFixed(4)}, qty=${qty}).`,
+    };
+  }
+
+  const explicitTp = Number(params.takeProfitPrice ?? 0);
+  if (Number.isFinite(explicitTp) && explicitTp > 0) {
+    const actualRewardDist = isLong ? explicitTp - entry : entry - explicitTp;
+    const actualR = slDistanceUsd > 0 ? actualRewardDist / slDistanceUsd : 0;
+    const actualRewardUsd = qty * actualRewardDist;
+    const eps = Math.max(1e-6, requiredTargetDistanceUsd * 0.005);
+    if (actualRewardDist + eps < requiredTargetDistanceUsd) {
+      return {
+        strategyId,
+        ruleType,
+        ruleLabel,
+        targetUsd,
+        targetRMultiple,
+        slDistanceUsd,
+        riskUsd,
+        rTargetDistanceUsd,
+        dollarTargetDistanceUsd,
+        requiredTargetDistanceUsd,
+        effectiveTargetUsd: +Math.max(0, actualRewardUsd).toFixed(2),
+        effectiveRMultiple: +actualR.toFixed(2),
+        takeProfitPrice: explicitTp,
+        tp1Price,
+        tp2Price,
+        tp3Price,
+        passed: false,
+        blockCode: 'RR_TARGET_BELOW_MIN',
+        reason: `Target ${actualR.toFixed(2)}R ($${Math.max(0, actualRewardUsd).toFixed(2)}) below ${ruleLabel} floor (${effectiveRMultiple.toFixed(2)}R / $${effectiveTargetUsd.toFixed(2)}).`,
+      };
+    }
+  }
+
+  return {
+    strategyId,
+    ruleType,
+    ruleLabel,
+    targetUsd,
+    targetRMultiple,
+    slDistanceUsd,
+    riskUsd,
+    rTargetDistanceUsd,
+    dollarTargetDistanceUsd,
+    requiredTargetDistanceUsd,
+    effectiveTargetUsd,
+    effectiveRMultiple,
+    takeProfitPrice,
+    tp1Price,
+    tp2Price,
+    tp3Price,
+    passed: true,
+    blockCode: null,
+    reason: `${ruleLabel} OK (Target ${effectiveRMultiple.toFixed(2)}R / $${effectiveTargetUsd.toFixed(2)} · Risk $${riskUsd.toFixed(2)})`,
+  };
+}
+
 
 

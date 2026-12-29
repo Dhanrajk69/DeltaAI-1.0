@@ -220,37 +220,39 @@ export function classifyNotificationEvent(
     return 'HIGH_IMPACT_MACRO';
   }
 
-  // Category 4: Stop-Loss Hit or 2R Daily Circuit Breaker / Kill Switch Tripped
+  // Category 4: Stop-Loss Hit, Invalidation Breach, or 2R/3-SL Circuit Breaker / Kill Switch Tripped
   if (
-    /\b(?:stop[\s-]*loss\s+hit|hard\s+sl\s+exit|stopped\s+out|sl\s+hit|2r\s+daily\s+circuit\s+breaker|daily\s+circuit\s+breaker|3-sl\s+(?:lock|24h\s+circuit\s+breaker)|circuit\s+breaker\s+(?:tripped|active|halt)|emergency\s+kill\s+switch)\b/i.test(
+    /\b(?:stop[\s-]*loss\s+(?:hit|triggered|level\s+breached)|hard\s+sl\s+exit|stopped\s+out|sl\s+hit|signal\s+invalidated.*stop\s+loss|2r\s+daily\s+circuit\s+breaker|daily\s+circuit\s+breaker|3-sl\s+(?:lock|24h\s+circuit\s+breaker)|2\s+consecutive\s+sl\s+halt|circuit\s+breaker\s+(?:tripped|active|halt)|emergency\s+kill\s+switch|kill\s+switch\s+(?:activated|triggered|executed))\b/i.test(
       combined
     )
   ) {
     return 'STOP_LOSS_OR_BREAKER';
   }
 
-  // Category 3: Profit Ladder Milestone Hit (TP1 1.5R, TP2 2.5R, TP3 3.5R, STEP 04 Runner, BE STOP, Profit Booked)
+  // Category 3: Profit Ladder Milestone Hit (TP1-TP4, STEP 01-04, Trailing/Ratchet SL, Break-Even, Profit Booked/Locked)
   if (
-    /\b(?:tp1|tp2|tp3|tp4|step\s*0?[1-4]|stage\s*[1-4]|be\s+stop|fee-?buffered\s+be|breakeven|9-ema\s+runner|profit\s+booked|partial\s+profit|target\s+[1-4]\s+reached|sl\s*(?:→|->|moved\s+to|ratchet))\b/i.test(
+    /\b(?:tp1|tp2|tp3|tp4|step\s*0?[1-4]|stage\s*[1-4]|be\s+stop|fee-?buffered\s+be|breakeven|break-?even\s+stop\s+(?:hit|triggered)|trailing\s+stop\s+triggered|locked\s+profit\s+stop\s+hit|profit\s+(?:booked|locked)|partial\s+profit|9-ema\s+runner|runner\s+active|harvest\s+goal\s+reached|full-?position\s+ratchet|target\s+[1-4]\s+reached|sl\s*(?:→|->|moved\s+to|ratchet))\b/i.test(
       combined
     )
   ) {
     return 'PROFIT_MILESTONE';
   }
 
-  // Category 2: Live/Paper Order Filled / Position Opened / Position Closed / Options Batch / Opposite Cross / Manual Close
+  // Category 2: Live/Paper Order Filled / Maker / Sniper / Options Execution / Position Closed / Opposite Cross
   if (
-    /\b(?:order\s+(?:filled|executed|entry\s+placed)|position\s+(?:opened|closed|exit)|manual\s+close|opposite\s+5m\s+ema|options\s+exit|all-?leg\s+batch|bracket\s+order\s+executed|strategy\s+closed|sniper\s+(?:long|short)\s+executed|options\s+position\s+(?:opened|closed|rolled))\b/i.test(
+    /\b(?:order\s+(?:filled|executed|entry\s+placed)|(?:maker|sniper)\s+(?:long|short)\s+executed|sniper\s+maker\s+limit\s+filled|auto-?pilot\s+bracket\s+order\s+executed|position\s+(?:opened|closed|exit)|manual\s+close|opposite\s+(?:closed\s+)?(?:5m\s+)?ema.*cross|coordinated\s+exit\s+triggered|options\s+exit|all-?leg\s+batch|bracket\s+order\s+executed|strategy\s+closed|options\s+(?:position|delta\s+roll)\s+(?:opened|closed|rolled|executed)|options\s+(?:auto-?pilot|strategy[^.]*?)\s+executed|options\s+contract\s+expired\s*(?:&|and)\s*settled|(?:iron\s+condor|bull\s+call\s+spread|bear\s+call\s+spread|bear\s+put\s+spread|bull\s+put\s+spread|short\s+straddle|short\s+strangle|long\s+call|long\s+put)\s+(?:executed|armed)|(?:options\s+lab|intraday\s+0-dte)\s+[^.]*\barmed)\b/i.test(
       combined
     )
   ) {
     return 'ORDER_FILLED';
   }
 
-  // Category 1: Confirmed Grade A / A+ Setup Ready (7/7 Gates Passed)
+  // Category 1: Confirmed Grade A / A+ Setup Ready or Confirmed Directional Signal Alert
   if (
-    /\bgrade\s*a\+?\b/i.test(combined) &&
-    (/\b(?:7\/7|gates\s+passed|setup\s+ready|signal)\b/i.test(combined) || type === 'AI')
+    (/\bgrade\s*a\+?\b/i.test(combined) &&
+      (/\b(?:gates?\s+passed|setup\s+ready|signal|ready)\b/i.test(combined) || type === 'AI')) ||
+    /\bnew\s+[a-z0-9\s]+\s+(?:long|short)\s+signal\s+identified\b/i.test(combined) ||
+    /\bai\s+conduit\s+signal\s+dispatched\b/i.test(combined)
   ) {
     return 'GRADE_A_SETUP';
   }
@@ -399,13 +401,28 @@ export function shouldDispatchNotification(params: NotificationGuardParams): Not
   return { allowed: true, category };
 }
 
+function readNotificationGuardMode(explicitMode?: string): 'PAPER' | 'LIVE' {
+  const norm = String(explicitMode || '').trim().toUpperCase();
+  if (norm === 'LIVE') return 'LIVE';
+  if (norm === 'PAPER') return 'PAPER';
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem('deltaai_trading_mode') === 'LIVE' ? 'LIVE' : 'PAPER';
+    }
+  } catch {
+    // Ignore storage read failure
+  }
+  return 'PAPER';
+}
+
 /**
  * Speech synthesis guard: allows ONLY the 5 actionable categories (unless explicit user test `force`),
- * and deduplicates voice callouts for 10 minutes by normalized text/eventKey.
+ * and deduplicates voice callouts for 10 minutes by mode-isolated normalized text/eventKey.
  */
 export function shouldDispatchVoiceAlert(params: {
   text: string;
   eventKey?: string;
+  mode?: 'PAPER' | 'LIVE' | string;
   force?: boolean;
   bypassCooldown?: boolean;
   nowMs?: number;
@@ -423,9 +440,12 @@ export function shouldDispatchVoiceAlert(params: {
   }
 
   const now = params.nowMs ?? Date.now();
-  const keySource = params.eventKey
-    ? `voice:ev:${params.eventKey.trim().toLowerCase()}`
-    : `voice:hash:${computeHash(`${category}|${normalizeTextForHash(cleanText)}|${extractKeyMetric(cleanText, '')}`)}`;
+  const activeMode = readNotificationGuardMode(params.mode);
+  const rawEv = params.eventKey ? params.eventKey.trim().toLowerCase() : '';
+  const hasModePrefix = rawEv.startsWith('paper:') || rawEv.startsWith('live:');
+  const keySource = rawEv
+    ? `voice:ev:${hasModePrefix ? rawEv : `${activeMode.toLowerCase()}:${rawEv}`}`
+    : `voice:hash:${activeMode.toLowerCase()}:${computeHash(`${category}|${normalizeTextForHash(cleanText)}|${extractKeyMetric(cleanText, '')}`)}`;
 
   const existing = seenAlertKeys.get(keySource);
   if (existing && existing.expiresAt > now) {

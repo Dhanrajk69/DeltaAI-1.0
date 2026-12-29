@@ -10,7 +10,7 @@
  * - Historical Backtester (DeltaHistoricalBacktester.tsx & backtestEngine.ts)
  */
 
-import { getPairSpec, roundPriceToPairTick } from './pairSpecs';
+import { computeInstrumentAwareOrderSize, getPairSpec, roundPriceToPairTick } from './pairSpecs';
 import { evaluateMarketRegime, type UnifiedMarketRegime } from './regimeGates';
 import {
   computeDynamicAtrSlAndContracts,
@@ -49,6 +49,7 @@ export interface BuildLiveSetupStateParams {
 
 export type RecommendedStrategyMode =
   | 'EMA_9_21_MOMENTUM_5M'
+  | 'PA_SNIPER_25'
   | 'CAMARILLA_SNAPBACK_25'
   | 'UNIFIED_MTF_PULLBACK';
 
@@ -89,26 +90,26 @@ export function resolveCprRouteTier(
       cprTargetRoute: '$25 Target',
       targetTierLabel: '$25 Target',
       shortTierBadge: '$25',
-      recommendedStrategyMode: 'CAMARILLA_SNAPBACK_25',
-      cprRoutePillLabel: `RANGE ADX ${adx14.toFixed(1)} (<18) · ${cprRegime.toUpperCase()} CPR (${cpr5mWidthPct.toFixed(2)}%) → $25 Camarilla`,
+      recommendedStrategyMode: 'PA_SNIPER_25',
+      cprRoutePillLabel: `${cprRegime.toUpperCase()} STRUCTURE · $25 PA SNIPER (Pure Price Action)`,
       camarillaDisabledByTrend: false,
     };
   }
 
   if (hasValidAdx && adx14 >= 18) {
-    if (cprRegime === 'Narrow') {
+    if (cpr5mWidthPct >= 0.40 || cprRegime === 'Wide') {
       return {
         cpr5mWidthPct,
         cprRegime,
-        cprTargetRoute: '$15 Target',
-        targetTierLabel: '$15 Target',
-        shortTierBadge: '$15',
-        recommendedStrategyMode: 'EMA_9_21_MOMENTUM_5M',
-        cprRoutePillLabel: `NARROW CPR (${cpr5mWidthPct.toFixed(2)}%) · ADX ${adx14.toFixed(1)} → $15 Target`,
+        cprTargetRoute: '$50 Target',
+        targetTierLabel: '$50 Target',
+        shortTierBadge: '$50',
+        recommendedStrategyMode: 'UNIFIED_MTF_PULLBACK',
+        cprRoutePillLabel: `5M CPR ${cpr5mWidthPct.toFixed(2)}% (≥0.40%) · ADX ${adx14.toFixed(1)} → $50 Swing`,
         camarillaDisabledByTrend: true,
       };
     }
-    if (is15mMtfAligned || cprRegime === 'Wide') {
+    if (is15mMtfAligned && adx14 > 25) {
       return {
         cpr5mWidthPct,
         cprRegime,
@@ -120,7 +121,6 @@ export function resolveCprRouteTier(
         camarillaDisabledByTrend: true,
       };
     }
-    // Non-narrow CPR while ADX >= 18 and 15M MTF not yet aligned: still disable Camarilla Snapback and keep trend pullback routing ($15 Target)
     return {
       cpr5mWidthPct,
       cprRegime,
@@ -128,7 +128,7 @@ export function resolveCprRouteTier(
       targetTierLabel: '$15 Target',
       shortTierBadge: '$15',
       recommendedStrategyMode: 'EMA_9_21_MOMENTUM_5M',
-      cprRoutePillLabel: `TREND ADX ${adx14.toFixed(1)} (>=18 · Cam Off) → $15 Target`,
+      cprRoutePillLabel: `5M CPR ${cpr5mWidthPct.toFixed(2)}% (<0.40%) · ADX ${adx14.toFixed(1)} → $15 Micro`,
       camarillaDisabledByTrend: true,
     };
   }
@@ -153,8 +153,8 @@ export function resolveCprRouteTier(
       cprTargetRoute: '$25 Target',
       targetTierLabel: '$25 Target',
       shortTierBadge: '$25',
-      recommendedStrategyMode: 'CAMARILLA_SNAPBACK_25',
-      cprRoutePillLabel: `AVERAGE CPR (${cpr5mWidthPct.toFixed(2)}%) → $25 Target`,
+      recommendedStrategyMode: 'PA_SNIPER_25',
+      cprRoutePillLabel: `$25 PA SNIPER (Pure Price Action) → $25 Target`,
       camarillaDisabledByTrend: false,
     };
   }
@@ -359,7 +359,8 @@ export function buildLiveSetupState(params: BuildLiveSetupStateParams): LiveSetu
     params.strategyMode || params.currentSignal?.sniperStrategyMode
   );
   const isMicro15Active = activeStrategyProfile.id === 'EMA_9_21_MOMENTUM_5M';
-  const isCamarillaActive = activeStrategyProfile.id === 'CAMARILLA_SNAPBACK_25';
+  const isPaSniperActive = activeStrategyProfile.id === 'PA_SNIPER_25';
+  const isCamarillaActive = !isPaSniperActive && activeStrategyProfile.id === 'CAMARILLA_SNAPBACK_25';
   const camH3 = Number(params.currentSignal?.camarilla?.h3 || 0);
   const camL3 = Number(params.currentSignal?.camarilla?.l3 || 0);
 
@@ -429,18 +430,21 @@ export function buildLiveSetupState(params: BuildLiveSetupStateParams): LiveSetu
     configuredMaxRiskPct: params.configuredMaxRiskPct,
   });
   const riskBudgetUsd = +((walletEquityUsd * dailyRiskCap.effectiveMaxRiskPct) / 100).toFixed(2);
-  const dynamicRisk = computeDynamicAtrSlAndContracts({
-    entryPrice,
-    side: side as ProfitLadderSide,
-    atr5m: safeAtr,
-    symbol,
-    riskBudgetUsd,
+  const authoritativeSized = computeInstrumentAwareOrderSize({
+    pair: symbol,
+    strategyMode: params.strategyMode,
+    mode: (params as { tradingMode?: string }).tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+    availableMarginUsd: walletEquityUsd,
+    availableEquityUsd: walletEquityUsd,
+    markPrice: entryPrice,
+    slDistanceUsd: oneRDistance,
+    atr14: safeAtr,
+    leverage: Number((params as { leverage?: number }).leverage || 10),
+    maxRiskPerTradePct: dailyRiskCap.effectiveMaxRiskPct,
+    maxMarginUtilPct: 50,
   });
-  const riskPerContractUsd = oneRDistance * spec.contractSize;
-  const slAnchoredContracts =
-    riskPerContractUsd > 0 ? Math.max(1, Math.floor(riskBudgetUsd / riskPerContractUsd)) : dynamicRisk.contracts;
-  const contractSize = Math.max(1, Math.min(dynamicRisk.contracts, slAnchoredContracts));
-  const coinSize = +(contractSize * spec.contractSize).toFixed(4);
+  const contractSize = Math.max(1, authoritativeSized.effectiveContracts || 1);
+  const coinSize = +(contractSize * spec.contractSize).toFixed(8);
 
   const camSnapTargets = params.currentSignal?.camarillaSnapback;
   const [tp1Mult, tp2Mult, tp3Mult, tp4Mult] = activeStrategyProfile.tpRMultiples;

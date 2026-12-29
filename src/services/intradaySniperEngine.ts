@@ -733,7 +733,7 @@ export function evaluateSetups(params: {
   if (last15mCandle.low <= camarilla.l4 && last15mCandle.close > camarilla.l3 && lowerWick / candleRange > 0.40) {
     return {
       id: 'SETUP_B_CAMARILLA_REVERSAL',
-      name: 'Setup B: Camarilla L4 Mean Reversion',
+      name: 'Setup B: Trend & S/R Support Mean Reversion',
       direction: 'LONG',
       description: 'L4 extreme liquidity sweep rejected with strong lower absorption wick.',
       riskPct: 0.15,
@@ -744,7 +744,7 @@ export function evaluateSetups(params: {
   if (last15mCandle.high >= camarilla.h4 && last15mCandle.close < camarilla.h3 && upperWick / candleRange > 0.40) {
     return {
       id: 'SETUP_B_CAMARILLA_REVERSAL',
-      name: 'Setup B: Camarilla H4 Mean Reversion',
+      name: 'Setup B: Trend & S/R Resistance Mean Reversion',
       direction: 'SHORT',
       description: 'H4 extreme liquidity sweep rejected with strong upper exhaustion wick.',
       riskPct: 0.15,
@@ -792,9 +792,9 @@ export function evaluateSetups(params: {
   ) {
     return {
       id: 'SETUP_A_TREND_CONTINUATION',
-      name: 'Setup A: Camarilla H4 Trend Breakout',
+      name: 'Setup A: Trend & S/R Breakout Continuation',
       direction: 'LONG',
-      description: '4H & 1H HTF Bullish regime aligned with 15M candle close above Camarilla H4.',
+      description: '4H & 1H HTF Bullish regime aligned with 15M candle close above resistance pivot (H4).',
       riskPct: 0.25,
       rationale: `HTF Bullish consensus (${regime4H}) with confirmed price/close >= H4 ($${camarilla.h4.toFixed(1)}).`,
     };
@@ -807,9 +807,9 @@ export function evaluateSetups(params: {
   ) {
     return {
       id: 'SETUP_A_TREND_CONTINUATION',
-      name: 'Setup A: Camarilla L4 Trend Breakdown',
+      name: 'Setup A: Trend & S/R Breakdown Continuation',
       direction: 'SHORT',
-      description: '4H & 1H HTF Bearish regime aligned with 15M candle close below Camarilla L4.',
+      description: '4H & 1H HTF Bearish regime aligned with 15M candle close below support pivot (L4).',
       riskPct: 0.25,
       rationale: `HTF Bearish consensus (${regime4H}) with confirmed price/close <= L4 ($${camarilla.l4.toFixed(1)}).`,
     };
@@ -821,7 +821,7 @@ export function evaluateSetups(params: {
     direction: 'NEUTRAL',
     description: 'Current market structure does not fulfill strict institutional entry parameters.',
     riskPct: 0,
-    rationale: 'Awaiting structural alignment or clear Camarilla / CPR boundary breakout.',
+    rationale: 'Awaiting structural alignment or clear Trend & S/R / CPR boundary breakout.',
   };
 }
 
@@ -967,7 +967,7 @@ export function evaluate16PointConfluence(params: {
       : currentPrice <= camarilla.l4 || (last15mCandle.high <= camarilla.l3 && last15mCandle.close <= camarilla.l3));
   items.push({
     id: 'c6_camarilla_level',
-    label: `Camarilla Ladder (${isLong ? 'H5->H6' : 'L5->L6'}) Bonus`,
+    label: `Trend & S/R Pivot Zone (${isLong ? 'H5->H6' : 'L5->L6'}) Bonus`,
     weight: 2,
     earned: passCamarilla ? 2 : 0,
     passed: passCamarilla,
@@ -975,11 +975,11 @@ export function evaluate16PointConfluence(params: {
       ? isLong
         ? currentPrice > camarilla.h5
           ? `Cleared H5 ($${camarilla.h5.toFixed(0)}) in STRONG_TREND (ADX >= 22) · +2 Pts Confluence Bonus`
-          : `Inside [H4, H6] Camarilla Ladder ($${camarilla.h4.toFixed(0)} -> $${camarilla.h6.toFixed(0)}) · +2 Pts Confluence Bonus`
+          : `Inside [H4, H6] Trend & S/R Pivot Zone ($${camarilla.h4.toFixed(0)} -> $${camarilla.h6.toFixed(0)}) · +2 Pts Confluence Bonus`
         : currentPrice < camarilla.l5
         ? `Cleared L5 ($${camarilla.l5.toFixed(0)}) in STRONG_TREND (ADX >= 22) · +2 Pts Confluence Bonus`
-        : `Inside [L6, L4] Camarilla Ladder ($${camarilla.l6.toFixed(0)} -> $${camarilla.l4.toFixed(0)}) · +2 Pts Confluence Bonus`
-      : `Outside Camarilla H4-H6 / L6-L4 bonus ladder (+0 Pts)`,
+        : `Inside [L6, L4] Trend & S/R Pivot Zone ($${camarilla.l6.toFixed(0)} -> $${camarilla.l4.toFixed(0)}) · +2 Pts Confluence Bonus`
+      : `Outside Trend & S/R H4-H6 / L6-L4 bonus zone (+0 Pts)`,
   });
 
   // 7. Fibonacci Confluence (+1)
@@ -1434,7 +1434,7 @@ export function generateBtcStrategyReport(
       ? `· Nearest Virgin CPR:  $${cpr.nearestVirginCpr.midpoint.toFixed(2)} (${cpr.nearestVirginCpr.relation}, ${cpr.nearestVirginCpr.distancePct.toFixed(2)}% away)`
       : `· Nearest Virgin CPR:  None within immediate operational range`,
     ``,
-    `SECTION D. CAMARILLA PIVOT CONFLUENCE`,
+    `SECTION D. TREND & S/R PIVOT CONFLUENCE`,
     `-------------------------------------------------------------------------------`,
     `· Range (H - L):       $${camarilla.range.toFixed(2)}`,
     `· Breakout Levels:     H4: $${camarilla.h4.toFixed(2)} | L4: $${camarilla.l4.toFixed(2)}`,

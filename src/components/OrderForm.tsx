@@ -576,7 +576,13 @@ export const OrderForm: React.FC<OrderFormProps> = React.memo(({
   };
 
   return (
-    <div className="panel-delta flex flex-col h-full relative overflow-hidden">
+    <div
+      className={`panel-delta flex flex-col h-full relative overflow-hidden border-t-2 ${
+        tradingMode === 'LIVE' && !isLiveUnverified
+          ? 'border-t-[#10B981]'
+          : 'border-t-[#F59E0B]'
+      }`}
+    >
       <div className="panel-delta-header">
         <div className="panel-delta-title">
           <Zap className="w-4 h-4 text-[#38BDF8] shrink-0" />

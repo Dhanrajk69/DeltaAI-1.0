@@ -77,8 +77,14 @@ export interface ControlStateData {
   sniperStrategyMode: SniperStrategyMode;
   allowCounterTrendScalps: boolean;
   killSwitchActive: boolean;
+  killSwitchActive_paper?: boolean;
+  killSwitchActive_live?: boolean;
   killSwitchActivatedAt: string | null;
+  killSwitchActivatedAt_paper?: string | null;
+  killSwitchActivatedAt_live?: string | null;
   consecutiveSlCount: number;
+  dailyLosses?: number;
+  dailyLossesUtcDate?: string | null;
   threeSlLocked: boolean;
   processedSlIds: string[];
   lastEntryCandleTs?: number;
@@ -87,6 +93,7 @@ export interface ControlStateData {
   lastTakeProfitTs?: number;
   slTimestamps24h?: number[];
   initialBaselineCandleTs?: number;
+  initialBaselineCandleTsByPair?: Record<string, number>;
   lastProcessedClosedCandleTs?: number;
   lastProcessedClosedCandleTsByPair?: Record<string, number>;
   executedSignalFingerprints?: string[];
@@ -96,7 +103,9 @@ export interface ControlStateData {
   autoRegimeEnabled: boolean;
   regimeTimeframe: RegimeTimeframe;
   autoRegimeState?: AutoRegimeState | null;
+  autoRegimeStateByPair?: Record<string, AutoRegimeState | null>;
   autoRegimeLastRoutedReason?: string;
+  sniperStrategyModeByPair?: Record<string, SniperStrategyMode>;
   strategyTargets: StrategyTargetsConfig;
   updatedAt: string;
   updatedBy: string;
@@ -128,8 +137,8 @@ export interface ControlStateContextType extends ControlStateData {
   setAutoRegimeEnabled: (enabled: boolean) => Promise<boolean>;
   setRegimeTimeframe: (tf: RegimeTimeframe) => Promise<boolean>;
   setAllowCounterTrendScalps: (allowed: boolean) => Promise<boolean>;
-  setKillSwitch: (active: boolean, confirmReset?: boolean) => Promise<boolean>;
-  resetKillSwitch: () => Promise<boolean>;
+  setKillSwitch: (active: boolean, confirmReset?: boolean, modeOverride?: 'PAPER' | 'LIVE') => Promise<boolean>;
+  resetKillSwitch: (modeOverride?: 'PAPER' | 'LIVE') => Promise<boolean>;
   reset3Sl: (acknowledge: boolean) => Promise<boolean>;
   refreshControlState: () => Promise<void>;
   reconcileWithExchange: () => Promise<boolean>;
@@ -190,7 +199,7 @@ function getClientPlatformLabel(): string {
 
 function normalizeSniperStrategyMode(raw: unknown): SniperStrategyMode {
   if (raw === 'EMA_9_21_MOMENTUM_5M') return 'EMA_9_21_MOMENTUM_5M';
-  if (raw === 'CAMARILLA_SNAPBACK_25') return 'CAMARILLA_SNAPBACK_25';
+  if (raw === 'PA_SNIPER_25' || raw === 'CAMARILLA_SNAPBACK_25') return 'PA_SNIPER_25';
   if (raw === 'SMC_FVG_SWEEP') return 'SMC_FVG_SWEEP';
   return 'UNIFIED_MTF_PULLBACK';
 }
@@ -236,18 +245,23 @@ function readSavedRegimeTimeframe(): RegimeTimeframe {
 function mirrorStateToLocalStorage(s: ControlStateData) {
   try {
     // Cloud backend is authoritative; localStorage only caches non-destructive UI preferences
-    localStorage.setItem('deltaai_options_autopilot_armed', String(s.optionsAutoPilotArmed));
+    const modeSuffix = s.tradingMode === 'LIVE' ? 'live' : 'paper';
+    localStorage.setItem(`optionsAutopilotArmed_${modeSuffix}`, String(s.optionsAutoPilotArmed));
     localStorage.setItem('deltaai_auto_hedge_armed', String(Boolean(s.autoHedgeShieldArmed)));
     localStorage.setItem('deltaai_sl70_option_rescue_armed', String(Boolean(s.sl70OptionRescueArmed)));
     localStorage.setItem(AUTO_REGIME_STORAGE_KEY, String(Boolean(s.autoRegimeEnabled)));
     localStorage.setItem(REGIME_TIMEFRAME_STORAGE_KEY, normalizeRegimeTimeframe(s.regimeTimeframe));
     if (
       s.sniperStrategyMode === 'EMA_9_21_MOMENTUM_5M' ||
+      s.sniperStrategyMode === 'PA_SNIPER_25' ||
       s.sniperStrategyMode === 'CAMARILLA_SNAPBACK_25' ||
       s.sniperStrategyMode === 'UNIFIED_MTF_PULLBACK' ||
       s.sniperStrategyMode === 'SMC_FVG_SWEEP'
     ) {
-      localStorage.setItem(SNIPER_MODE_STORAGE_KEY, s.sniperStrategyMode);
+      localStorage.setItem(
+        SNIPER_MODE_STORAGE_KEY,
+        s.sniperStrategyMode === 'CAMARILLA_SNAPBACK_25' ? 'PA_SNIPER_25' : s.sniperStrategyMode
+      );
     }
     localStorage.setItem(COUNTER_TREND_STORAGE_KEY, String(Boolean(s.allowCounterTrendScalps)));
     if (s.strategyTargets) {
@@ -269,13 +283,21 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
     autoRegimeEnabled: readSavedAutoRegime(),
     regimeTimeframe: readSavedRegimeTimeframe(),
     autoRegimeState: null,
+    autoRegimeStateByPair: {},
     autoRegimeLastRoutedReason: '',
     sniperStrategyMode: readSavedSniperMode(),
+    sniperStrategyModeByPair: {},
     strategyTargets: readSavedStrategyTargets(),
     allowCounterTrendScalps: readSavedAllowCounterTrend(),
     killSwitchActive: false,
+    killSwitchActive_paper: false,
+    killSwitchActive_live: false,
     killSwitchActivatedAt: null,
+    killSwitchActivatedAt_paper: null,
+    killSwitchActivatedAt_live: null,
     consecutiveSlCount: 0,
+    dailyLosses: 0,
+    dailyLossesUtcDate: null,
     threeSlLocked: false,
     processedSlIds: [],
     lastEntryCandleTs: 0,
@@ -284,6 +306,7 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
     lastTakeProfitTs: 0,
     slTimestamps24h: [],
     initialBaselineCandleTs: 0,
+    initialBaselineCandleTsByPair: {},
     lastProcessedClosedCandleTs: 0,
     lastProcessedClosedCandleTsByPair: {},
     executedSignalFingerprints: [],
@@ -315,17 +338,31 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
         rawState.autoRegimeState && typeof rawState.autoRegimeState === 'object'
           ? rawState.autoRegimeState
           : null,
+      autoRegimeStateByPair:
+        rawState.autoRegimeStateByPair && typeof rawState.autoRegimeStateByPair === 'object'
+          ? rawState.autoRegimeStateByPair
+          : {},
       autoRegimeLastRoutedReason:
         typeof rawState.autoRegimeLastRoutedReason === 'string'
           ? rawState.autoRegimeLastRoutedReason
           : '',
       sniperStrategyMode:
         rawState.sniperStrategyMode === 'EMA_9_21_MOMENTUM_5M' ||
-        rawState.sniperStrategyMode === 'CAMARILLA_SNAPBACK_25' ||
+        rawState.sniperStrategyMode === 'PA_SNIPER_25' ||
         rawState.sniperStrategyMode === 'UNIFIED_MTF_PULLBACK' ||
         rawState.sniperStrategyMode === 'SMC_FVG_SWEEP'
           ? rawState.sniperStrategyMode
+          : rawState.sniperStrategyMode === 'CAMARILLA_SNAPBACK_25'
+          ? 'PA_SNIPER_25'
           : readSavedSniperMode(),
+      sniperStrategyModeByPair:
+        rawState.sniperStrategyModeByPair && typeof rawState.sniperStrategyModeByPair === 'object'
+          ? rawState.sniperStrategyModeByPair
+          : {},
+      initialBaselineCandleTsByPair:
+        rawState.initialBaselineCandleTsByPair && typeof rawState.initialBaselineCandleTsByPair === 'object'
+          ? rawState.initialBaselineCandleTsByPair
+          : {},
       allowCounterTrendScalps:
         typeof rawState.allowCounterTrendScalps === 'boolean'
           ? rawState.allowCounterTrendScalps
@@ -350,9 +387,13 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
         prev.sniperStrategyMode === normalized.sniperStrategyMode &&
         prev.allowCounterTrendScalps === normalized.allowCounterTrendScalps &&
         prev.killSwitchActive === normalized.killSwitchActive &&
+        Boolean(prev.killSwitchActive_paper) === Boolean(normalized.killSwitchActive_paper) &&
+        Boolean(prev.killSwitchActive_live) === Boolean(normalized.killSwitchActive_live) &&
         prev.threeSlLocked === normalized.threeSlLocked &&
         prev.tradingMode === normalized.tradingMode &&
         JSON.stringify(prev.strategyTargets) === JSON.stringify(normalized.strategyTargets) &&
+        JSON.stringify(prev.autoRegimeStateByPair || {}) === JSON.stringify(normalized.autoRegimeStateByPair || {}) &&
+        JSON.stringify(prev.sniperStrategyModeByPair || {}) === JSON.stringify(normalized.sniperStrategyModeByPair || {}) &&
         (prev.auditLog?.length || 0) === (normalized.auditLog?.length || 0)
       ) {
         return prev;
@@ -690,16 +731,23 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
   );
 
   const setKillSwitch = useCallback(
-    async (active: boolean, confirmReset = false) => {
+    async (active: boolean, confirmReset = false, modeOverride?: 'PAPER' | 'LIVE') => {
       if (!isControlStateHydrated) {
         console.warn('[ControlStateContext] Blocked setKillSwitch before hydration.');
         return false;
       }
+      const targetMode = modeOverride || state.tradingMode || 'LIVE';
       try {
         const res = await fetch('/api/control-state/kill-switch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
-          body: JSON.stringify({ active, confirmReset, clientLabel: getClientPlatformLabel() }),
+          body: JSON.stringify({
+            active,
+            confirmReset,
+            mode: targetMode,
+            tradingMode: targetMode,
+            clientLabel: getClientPlatformLabel(),
+          }),
         });
         const json = await res.json();
         if (res.ok && json.success && json.state) {
@@ -712,29 +760,41 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
         return false;
       }
     },
-    [isControlStateHydrated, applyServerState]
+    [isControlStateHydrated, applyServerState, state.tradingMode]
   );
 
-  const resetKillSwitch = useCallback(async () => {
+  const resetKillSwitch = useCallback(async (modeOverride?: 'PAPER' | 'LIVE') => {
+    const targetMode = modeOverride || state.tradingMode || 'LIVE';
     try {
-      try {
-        await fetch('/api/settings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
-          body: JSON.stringify({ resetKillSwitch: true, clientLabel: getClientPlatformLabel() }),
-        });
-      } catch {}
+      if (targetMode === 'LIVE') {
+        try {
+          await fetch('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+            body: JSON.stringify({
+              resetKillSwitch: true,
+              mode: 'LIVE',
+              tradingMode: 'LIVE',
+              clientLabel: getClientPlatformLabel(),
+            }),
+          });
+        } catch {}
+      }
 
       const res = await fetch('/api/control-state/reset-kill-switch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
-        body: JSON.stringify({ clientLabel: getClientPlatformLabel() }),
+        body: JSON.stringify({
+          mode: targetMode,
+          tradingMode: targetMode,
+          clientLabel: getClientPlatformLabel(),
+        }),
       });
       const json = await res.json();
       if (res.ok && json.success && json.state) {
         applyServerState(json.state);
         if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('delta:kill-switch-reset'));
+          window.dispatchEvent(new CustomEvent('delta:kill-switch-reset', { detail: { mode: targetMode } }));
         }
         return true;
       }
@@ -743,7 +803,7 @@ export const ControlStateProvider: React.FC<{ children: React.ReactNode }> = ({ 
       console.warn('[ControlStateContext] resetKillSwitch failed:', err);
       return false;
     }
-  }, [applyServerState]);
+  }, [applyServerState, state.tradingMode]);
 
   const reset3Sl = useCallback(
     async (acknowledge: boolean) => {

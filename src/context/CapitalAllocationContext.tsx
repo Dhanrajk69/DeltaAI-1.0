@@ -25,7 +25,20 @@ import {
   getPairSpec,
   computeAutoRiskMarginContracts,
   computePairCoinQty,
+  resolveStrategyDefaultFixedLots,
 } from '../utils/pairSpecs';
+
+function readSavedSniperMode(): string {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem('deltaai_sniper_strategy_mode');
+      if (raw && raw.trim().length > 0) return raw.trim();
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'EMA_9_21_MOMENTUM_5M';
+}
 
 export type { SizingMethod, CapitalAllocationMode };
 
@@ -827,6 +840,10 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
       const availMargin = Math.max(0, Number(params.availableMarginUsd || 0));
       const availEquity = Math.max(availMargin, Number(params.availableEquityUsd ?? availMargin) || 0);
 
+      const resolvedStrategyMode = params.strategyMode ?? readSavedSniperMode();
+      const defaultFixedContracts =
+        params.defaultFixedContracts ?? resolveStrategyDefaultFixedLots(resolvedStrategyMode);
+
       const autoRiskMargin = computeAutoRiskMarginContracts({
         pair: canonicalPair,
         availableMarginUsd: availMargin,
@@ -836,6 +853,8 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
         leverage: effLev,
         maxRiskPerTradePct: config.maxRiskPerTradePct > 0 ? config.maxRiskPerTradePct : 1.0,
         maxMarginUtilPct: 50,
+        defaultFixedContracts,
+        strategyMode: resolvedStrategyMode,
       });
 
       const isFixedMode =
@@ -1016,18 +1035,29 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
         estimatedMarginUsd,
         estimatedRiskUsd: resolved.projectedRiskUsd,
         maxAllowedRiskUsd,
-        wasClamped: resolved.limitingFactor === 'MARGIN' || resolved.limitingFactor === 'RISK',
+        wasClamped:
+          resolved.limitingFactor === 'MARGIN' ||
+          resolved.limitingFactor === 'RISK' ||
+          resolved.limitingFactor === 'EXPOSURE' ||
+          resolved.limitingFactor === 'LIQUIDITY' ||
+          resolved.limitingFactor === 'VOLATILITY',
         clampReason:
           resolved.limitingFactor === 'MARGIN'
             ? `Auto Risk-Margin 50% Cap: ${finalContracts} cts (${resolved.marginUtilPct.toFixed(1)}% util)`
-            : resolved.limitingFactor === 'RISK'
-            ? `Auto Risk-Margin ${maxRiskPct}% Risk Cap: ${finalContracts} cts`
+            : resolved.limitingFactor === 'RISK' || resolved.limitingFactor === 'VOLATILITY'
+            ? `Risk Cap (${maxRiskPct}%): ${finalContracts} cts`
+            : resolved.limitingFactor === 'EXPOSURE'
+            ? `Exposure Cap: ${finalContracts} cts`
+            : resolved.limitingFactor === 'LIQUIDITY'
+            ? `Liquidity Cap: ${finalContracts} cts`
             : undefined,
         clampSource:
           resolved.limitingFactor === 'MARGIN'
             ? 'MARGIN'
-            : resolved.limitingFactor === 'RISK'
+            : resolved.limitingFactor === 'RISK' || resolved.limitingFactor === 'VOLATILITY'
             ? 'MAX_RISK_PCT'
+            : resolved.limitingFactor === 'EXPOSURE'
+            ? 'MARGIN'
             : undefined,
       };
     },
@@ -1106,7 +1136,8 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
       const lev = customLeverage || config.globalLeverage || config.leverage || 10;
       const price = markPrice > 0 ? markPrice : 81702.50;
       const safeMargin = Math.max(1, availableBalance * 0.50);
-      const safeContracts = Math.max(1, Math.min(10000, Math.floor((safeMargin * lev) / (price * 0.001))));
+      const btcUnit = getPairSpec('BTCUSD').contractSize;
+      const safeContracts = Math.max(1, Math.min(10000, Math.floor((safeMargin * lev) / (price * btcUnit))));
       updateConfig(
         (prev) => ({
           ...prev,
@@ -1157,7 +1188,7 @@ export const CapitalAllocationProvider: React.FC<{ children: React.ReactNode }> 
             ? params.requestedLotSize
             : config.defaultLotSize || 0.1;
 
-        const contractMult = cleanSym.startsWith('BTC') ? 0.001 : cleanSym.startsWith('ETH') ? 0.01 : 1;
+        const contractMult = getPairSpec(cleanSym).contractSize;
         const premUsd =
           params.optionPremiumUsd && params.optionPremiumUsd > 0 ? params.optionPremiumUsd : price * 0.012;
         const marginPerContract = Math.max(
@@ -1376,6 +1407,9 @@ export const useCapitalAllocation = (): CapitalAllocationContextType => {
         DEFAULT_CONFIG.lotSizeByPair[normalizePairSpecKey(pair)] ?? 10,
       resetToAutoRiskMargin: () => {},
       resolveEffectiveContractsForPair: (p) => {
+        const strategyMode = p.strategyMode ?? readSavedSniperMode();
+        const defaultFixedContracts =
+          p.defaultFixedContracts ?? resolveStrategyDefaultFixedLots(strategyMode);
         const res = computeAutoRiskMarginContracts({
           pair: p.pair,
           availableMarginUsd: p.availableMarginUsd,
@@ -1385,6 +1419,8 @@ export const useCapitalAllocation = (): CapitalAllocationContextType => {
           leverage: p.leverage || 10,
           maxRiskPerTradePct: DEFAULT_CONFIG.maxRiskPerTradePct,
           maxMarginUtilPct: 50,
+          defaultFixedContracts,
+          strategyMode,
         });
         return {
           ...res,
@@ -1412,6 +1448,7 @@ export const useCapitalAllocation = (): CapitalAllocationContextType => {
       getContractUnitValue: (sym) => getPairSpec(sym).contractSize,
       getContractsCount: (sym, lot) => normalizeContractsInput(lot, sym, 1),
       resolveSafeExecutionLot: (p) => {
+        const strategyMode = readSavedSniperMode();
         const res = computeAutoRiskMarginContracts({
           pair: p.symbol,
           availableMarginUsd: p.availableBalance,
@@ -1421,6 +1458,8 @@ export const useCapitalAllocation = (): CapitalAllocationContextType => {
           leverage: p.leverage || 10,
           maxRiskPerTradePct: DEFAULT_CONFIG.maxRiskPerTradePct,
           maxMarginUtilPct: 50,
+          defaultFixedContracts: resolveStrategyDefaultFixedLots(strategyMode),
+          strategyMode,
         });
         return {
           lotSize: res.coinQty,

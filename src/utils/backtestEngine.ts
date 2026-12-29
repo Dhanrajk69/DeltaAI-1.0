@@ -13,6 +13,7 @@ import {
 } from './aiMatrixEngine.ts';
 import type {
   BacktestEquityPoint,
+  BacktestSkippedTradeRecord,
   BacktestTradeRecord,
   HistoricalBacktestStrategyMode,
   HistoricalBacktestSummary,
@@ -24,6 +25,7 @@ import {
   STRATEGY_CONTEXT_PROFILES,
   computeRolling5mCprWidthPct,
 } from './strategyContext.ts';
+import { evaluatePaSniper25 } from './paSniperEngine.ts';
 
 export const DELTA_MAKER_FEE_RATE = 0.0002; // 0.02% post_only maker fee (+18% GST = 0.0236%)
 export const DELTA_TAKER_FEE_RATE_UNIFIED = 0.00059; // 0.059% taker fee (+18% GST = 0.06962%) - SL/market exits only
@@ -38,6 +40,82 @@ export const EMA921_RUNNER_PTS_BTC = 220; // Legacy BTC runner reference pts
 export const MAX_TRADES_PER_UTC_DAY = 3;
 export const POST_SL_COOLDOWN_BARS = 2; // 30 minutes (2 x 15m bars)
 export const PENDING_LIMIT_TTL_BARS = 2; // 10 minutes (2 x 5m candles)
+export const DEFAULT_MAX_FEE_RATIO = 0.15; // 15% max round-trip cost relative to expected gross target
+export const DEFAULT_BE_TRIGGER_R = 1.0; // Step 01 BE Trigger (R), testable at 1.0R / 1.2R / 1.5R
+
+export interface FeeEfficiencyGateEvaluation {
+  enabled: boolean;
+  maxFeeRatio: number;
+  expectedGrossRewardUsd: number;
+  estimatedEntryFeeUsd: number;
+  estimatedExitFeeUsd: number;
+  estimatedGstUsd: number;
+  estimatedSlippageUsd: number;
+  roundTripCostUsd: number;
+  feeRatio: number;
+  feeRatioPct: number;
+  skipped: boolean;
+  reason: 'SKIPPED_HIGH_FEE_DRAG' | null;
+}
+
+/**
+ * Pure Fee-to-Target Efficiency Gate for Backtester / Analytics.
+ * Computes roundTripCost = estimatedEntryFee + estimatedExitFee + gst + slippage
+ * and skips candidate trades when roundTripCost / expectedGrossReward > maxFeeRatio.
+ */
+export function evaluateFeeEfficiencyGate(params: {
+  enabled?: boolean;
+  maxFeeRatio?: number;
+  entryPrice: number;
+  targetExitPrice: number;
+  contracts: number;
+  contractValue: number;
+  entryFeeRate: number;
+  exitFeeRate: number;
+  gstRate: number;
+  slippageRate: number;
+  includeEntrySlippage?: boolean;
+  includeExitSlippage?: boolean;
+}): FeeEfficiencyGateEvaluation {
+  const enabled = Boolean(params.enabled);
+  const maxFeeRatio =
+    typeof params.maxFeeRatio === 'number' && Number.isFinite(params.maxFeeRatio) && params.maxFeeRatio > 0
+      ? Math.max(0.01, Math.min(1.0, params.maxFeeRatio))
+      : DEFAULT_MAX_FEE_RATIO;
+  const coinQty = Math.max(0, Number(params.contracts) || 0) * Math.max(0, Number(params.contractValue) || 0);
+  const entryNotional = Math.max(0, Number(params.entryPrice) || 0) * coinQty;
+  const exitNotional = Math.max(0, Number(params.targetExitPrice) || 0) * coinQty;
+  const expectedGrossRewardUsd = Math.abs((Number(params.targetExitPrice) || 0) - (Number(params.entryPrice) || 0)) * coinQty;
+
+  const estimatedEntryFeeUsd = entryNotional * Math.max(0, Number(params.entryFeeRate) || 0);
+  const estimatedExitFeeUsd = exitNotional * Math.max(0, Number(params.exitFeeRate) || 0);
+  const estimatedGstUsd = (estimatedEntryFeeUsd + estimatedExitFeeUsd) * Math.max(0, Number(params.gstRate) || 0);
+  const slipRate = Math.max(0, Number(params.slippageRate) || 0);
+  const estimatedSlippageUsd =
+    (params.includeEntrySlippage ? entryNotional * slipRate : 0) +
+    (params.includeExitSlippage ? exitNotional * slipRate : 0);
+  const roundTripCostUsd =
+    estimatedEntryFeeUsd + estimatedExitFeeUsd + estimatedGstUsd + estimatedSlippageUsd;
+
+  const feeRatio =
+    expectedGrossRewardUsd > 0 ? roundTripCostUsd / expectedGrossRewardUsd : roundTripCostUsd > 0 ? Infinity : 0;
+  const skipped = enabled && feeRatio > maxFeeRatio;
+
+  return {
+    enabled,
+    maxFeeRatio,
+    expectedGrossRewardUsd: +expectedGrossRewardUsd.toFixed(4),
+    estimatedEntryFeeUsd: +estimatedEntryFeeUsd.toFixed(4),
+    estimatedExitFeeUsd: +estimatedExitFeeUsd.toFixed(4),
+    estimatedGstUsd: +estimatedGstUsd.toFixed(4),
+    estimatedSlippageUsd: +estimatedSlippageUsd.toFixed(4),
+    roundTripCostUsd: +roundTripCostUsd.toFixed(4),
+    feeRatio: Number.isFinite(feeRatio) ? +feeRatio.toFixed(4) : 9.9999,
+    feeRatioPct: Number.isFinite(feeRatio) ? +(feeRatio * 100).toFixed(1) : 999.9,
+    skipped,
+    reason: skipped ? 'SKIPPED_HIGH_FEE_DRAG' : null,
+  };
+}
 
 export const BACKTEST_CONTRACT_VALUE_MAP: Record<string, number> = {
   BTCUSD: 0.001,
@@ -60,14 +138,16 @@ function normalizeBacktestSymbol(symbol: string): string {
 
 type ActiveSingleStrategy =
   | 'UNIFIED_MTF_PULLBACK'
+  | 'PA_SNIPER_25'
   | 'CAMARILLA_SNAPBACK_25'
   | 'EMA_9_21_MOMENTUM_5M'
   | 'SMC_FVG_SWEEP';
 
 function getStrategyDisplayLabel(
   mode: ActiveSingleStrategy
-): '$50 Target · 15m MTF' | '$25 Target · Camarilla' | '$15 Target · 5m EMA' | 'SMC FVG Sweep' {
-  if (mode === 'CAMARILLA_SNAPBACK_25') return '$25 Target · Camarilla';
+): '$50 Target · 15m MTF' | '$25 PA SNIPER' | '$25 S/R Pivot (Archived)' | '$15 Target · 5m EMA' | 'SMC FVG Sweep' {
+  if (mode === 'PA_SNIPER_25') return '$25 PA SNIPER';
+  if (mode === 'CAMARILLA_SNAPBACK_25') return '$25 S/R Pivot (Archived)';
   if (mode === 'EMA_9_21_MOMENTUM_5M') return '$15 Target · 5m EMA';
   if (mode === 'SMC_FVG_SWEEP') return 'SMC FVG Sweep';
   return '$50 Target · 15m MTF';
@@ -87,6 +167,9 @@ export interface UnifiedBacktestParams {
   gstRate?: number;
   slippageBps?: number;
   usdInrRate?: number;
+  enableFeeEfficiencyGate?: boolean;
+  maxFeeRatio?: number;
+  beTriggerR?: number;
 }
 
 /**
@@ -112,11 +195,22 @@ export function runUnifiedStrategyBacktest(
   const usdInrRate = params.usdInrRate && params.usdInrRate > 0 ? params.usdInrRate : 85.0;
   const contractVal = BACKTEST_CONTRACT_VALUE_MAP[symbol] ?? 0.001;
   const isBtc = symbol.includes('BTC');
+  const enableFeeEfficiencyGate = Boolean(params.enableFeeEfficiencyGate);
+  const maxFeeRatio =
+    typeof params.maxFeeRatio === 'number' && Number.isFinite(params.maxFeeRatio) && params.maxFeeRatio > 0
+      ? Math.max(0.01, Math.min(1.0, params.maxFeeRatio))
+      : DEFAULT_MAX_FEE_RATIO;
+  const beTriggerR =
+    typeof params.beTriggerR === 'number' && Number.isFinite(params.beTriggerR) && params.beTriggerR > 0
+      ? Math.max(0.5, Math.min(3.0, params.beTriggerR))
+      : DEFAULT_BE_TRIGGER_R;
 
   const isAutoRegimeRouter = params.strategyMode === 'AI_AUTO_REGIME_ROUTER';
   const fixedStrategy: ActiveSingleStrategy =
     params.strategyMode === 'EMA_9_21_MOMENTUM_5M'
       ? 'EMA_9_21_MOMENTUM_5M'
+      : params.strategyMode === 'PA_SNIPER_25'
+      ? 'PA_SNIPER_25'
       : params.strategyMode === 'CAMARILLA_SNAPBACK_25' ||
         params.strategyMode === 'CAMARILLA_CPR_SNIPER'
       ? 'CAMARILLA_SNAPBACK_25'
@@ -154,6 +248,21 @@ export function runUnifiedStrategyBacktest(
       avgWinUsd: 0,
       avgLossUsd: 0,
       expectancyUsd: 0,
+      grossProfitUsd: 0,
+      totalDragUsd: 0,
+      feeDragPct: 0,
+      avgR: 0,
+      beStopCount: 0,
+      slHitCount: 0,
+      tpHitCount: 0,
+      beTriggerR,
+      feeEfficiencyGate: {
+        enabled: enableFeeEfficiencyGate,
+        maxFeeRatio,
+        skippedCount: 0,
+      },
+      skippedHighFeeCount: 0,
+      skippedTrades: [],
       usdInrRate,
       note: 'Insufficient historical OHLCV candles returned for this range.',
       equityCurve: [],
@@ -189,6 +298,7 @@ export function runUnifiedStrategyBacktest(
 
   // Precompute closed-bar 1H Close & 1H EMA(50) Macro Trend Filter aligned strictly without lookahead
   const candles1h = resampleCandlesToBucketSec(candles, 3600);
+  const candles4h = resampleCandlesToBucketSec(candles, 14400);
   const ema50_1hSeries = computeEmaSeries(candles1h.map((c) => c.close), 50);
   const close1hAtBar: number[] = new Array(candles.length).fill(0);
   const ema50_1hAtBar: number[] = new Array(candles.length).fill(0);
@@ -254,7 +364,8 @@ export function runUnifiedStrategyBacktest(
     stopLoss: number;
     tp1Price: number;
     tp2Price: number;
-    takeProfit: number; // TP3 (3.2R)
+    takeProfit: number; // TP3 (3.5R)
+    beTriggerPrice: number;
     feeBePrice: number;
     partialBankPct: number; // 0.50 (50% at TP1)
     tp2BankPct: number; // 0.25 (25% at TP2)
@@ -272,7 +383,8 @@ export function runUnifiedStrategyBacktest(
     initialStopLoss: number;
     tp1Price: number;
     tp2Price: number;
-    takeProfit: number; // TP3 (3.2R)
+    takeProfit: number; // TP3 (3.5R)
+    beTriggerPrice: number;
     feeBePrice: number;
     movedToBe: boolean;
     tp1Booked: boolean;
@@ -306,6 +418,7 @@ export function runUnifiedStrategyBacktest(
   const tradesPerUtcDay = new Map<string, number>();
 
   const trades: BacktestTradeRecord[] = [];
+  const skippedTrades: BacktestSkippedTradeRecord[] = [];
   const rawEquityCurve: BacktestEquityPoint[] = [];
   const dailyEndEquity = new Map<string, number>();
 
@@ -482,6 +595,7 @@ export function runUnifiedStrategyBacktest(
             tp1Price: pendingLimit.tp1Price,
             tp2Price: pendingLimit.tp2Price,
             takeProfit: pendingLimit.takeProfit,
+            beTriggerPrice: pendingLimit.beTriggerPrice,
             feeBePrice: pendingLimit.feeBePrice,
             movedToBe: false,
             tp1Booked: false,
@@ -567,7 +681,12 @@ export function runUnifiedStrategyBacktest(
             closeOpenTrade(bar, openTrade.takeProfit, 'TP_HIT', true);
             cooldownUntilIdx = i + 1;
           } else {
-            // TP1 (+1.5R): Close 50% (Maker) and move SL to Fee-Buffered Breakeven (entry * 1.0028)
+            // Step 01 BE Trigger (default 1.0R, testable at 1.2R / 1.5R): move SL to Fee-Buffered BE
+            if (!openTrade.movedToBe && bar.high >= openTrade.beTriggerPrice) {
+              openTrade.stopLoss = Math.max(openTrade.stopLoss, openTrade.feeBePrice);
+              openTrade.movedToBe = true;
+            }
+            // TP1 (+1.5R): Close 50% (Maker) and ensure SL is at least Fee-Buffered Breakeven
             if (!openTrade.tp1Booked && bar.high >= openTrade.tp1Price) {
               bookPartialLeg(openTrade.tp1Price, openTrade.partialBankPct);
               openTrade.tp1Booked = true;
@@ -611,7 +730,12 @@ export function runUnifiedStrategyBacktest(
             closeOpenTrade(bar, openTrade.takeProfit, 'TP_HIT', true);
             cooldownUntilIdx = i + 1;
           } else {
-            // TP1 (+1.5R): Close 50% (Maker) and move SL to Fee-Buffered Breakeven (entry * (1 - 0.0028))
+            // Step 01 BE Trigger (default 1.0R, testable at 1.2R / 1.5R): move SL to Fee-Buffered BE
+            if (!openTrade.movedToBe && bar.low <= openTrade.beTriggerPrice) {
+              openTrade.stopLoss = Math.min(openTrade.stopLoss, openTrade.feeBePrice);
+              openTrade.movedToBe = true;
+            }
+            // TP1 (+1.5R): Close 50% (Maker) and ensure SL is at least Fee-Buffered Breakeven
             if (!openTrade.tp1Booked && bar.low <= openTrade.tp1Price) {
               bookPartialLeg(openTrade.tp1Price, openTrade.partialBankPct);
               openTrade.tp1Booked = true;
@@ -703,39 +827,199 @@ export function runUnifiedStrategyBacktest(
             Math.max(leverage, 25)
           );
           const tpRefPrice = entryPrice + sign * (slDist * TP3_R_MULTIPLE);
-
-          openTrade = {
-            side,
-            executedStrategy: 'EMA_9_21_MOMENTUM_5M',
-            entryTime: bar.time,
+          // $15 Micro exits via Taker opposite EMA cross / SL; estimate expected reward at realistic 1.5R target
+          const expectedMicroTargetPx = entryPrice + sign * (slDist * TP1_R_MULTIPLE);
+          const feeGate = evaluateFeeEfficiencyGate({
+            enabled: enableFeeEfficiencyGate,
+            maxFeeRatio,
             entryPrice,
-            stopLoss,
-            initialStopLoss: stopLoss,
-            tp1Price: entryPrice + sign * (slDist * TP1_R_MULTIPLE),
-            tp2Price: entryPrice + sign * (slDist * TP2_R_MULTIPLE),
-            takeProfit: tpRefPrice,
-            feeBePrice: entryPrice * (1 + sign * FEE_ADJUSTED_BE_BUFFER),
-            movedToBe: false,
-            tp1Booked: false,
-            tp2Booked: false,
-            emaTrailActive: false,
-            trailWithEma21: false,
-            uncappedRunner: true,
-            partialBankPct: 0, // Pure symmetric opposite-cross exit — zero partial TP overrides
-            tp2BankPct: 0,
-            remainingFraction: 1,
-            partialGrossUsd: 0,
-            partialFeeUsd: 0,
-            partialGstUsd: 0,
-            partialSlippageUsd: 0,
-            partialNetUsd: 0,
-            realizedExitNotionalWeighted: 0,
+            targetExitPrice: expectedMicroTargetPx,
             contracts,
-            riskPerUnitWithFees,
-            isMakerEntry: true,
-            grade: 'A',
-          };
-          tradesPerUtcDay.set(dayKey, dayCount + 1);
+            contractValue: contractVal,
+            entryFeeRate: makerFeeRate,
+            exitFeeRate: takerFeeRate,
+            gstRate,
+            slippageRate,
+            includeEntrySlippage: false,
+            includeExitSlippage: true,
+          });
+
+          if (feeGate.skipped) {
+            skippedTrades.push({
+              id: `skip-${skippedTrades.length + 1}-${bar.time}`,
+              time: bar.time,
+              timeIso: new Date(bar.time * 1000).toISOString(),
+              symbol,
+              side,
+              strategyMode: 'EMA_9_21_MOMENTUM_5M',
+              executedStrategyLabel: getStrategyDisplayLabel('EMA_9_21_MOMENTUM_5M'),
+              reason: 'SKIPPED_HIGH_FEE_DRAG',
+              entryPrice: +entryPrice.toFixed(entryPrice >= 100 ? 2 : 4),
+              stopLoss: +stopLoss.toFixed(stopLoss >= 100 ? 2 : 4),
+              takeProfit: +expectedMicroTargetPx.toFixed(expectedMicroTargetPx >= 100 ? 2 : 4),
+              contracts,
+              expectedGrossRewardUsd: feeGate.expectedGrossRewardUsd,
+              estimatedEntryFeeUsd: feeGate.estimatedEntryFeeUsd,
+              estimatedExitFeeUsd: feeGate.estimatedExitFeeUsd,
+              estimatedGstUsd: feeGate.estimatedGstUsd,
+              estimatedSlippageUsd: feeGate.estimatedSlippageUsd,
+              roundTripCostUsd: feeGate.roundTripCostUsd,
+              feeRatio: feeGate.feeRatio,
+              feeRatioPct: feeGate.feeRatioPct,
+              maxFeeRatio,
+            });
+          } else {
+            openTrade = {
+              side,
+              executedStrategy: 'EMA_9_21_MOMENTUM_5M',
+              entryTime: bar.time,
+              entryPrice,
+              stopLoss,
+              initialStopLoss: stopLoss,
+              tp1Price: entryPrice + sign * (slDist * TP1_R_MULTIPLE),
+              tp2Price: entryPrice + sign * (slDist * TP2_R_MULTIPLE),
+              takeProfit: tpRefPrice,
+              beTriggerPrice: entryPrice + sign * (slDist * beTriggerR),
+              feeBePrice: entryPrice * (1 + sign * FEE_ADJUSTED_BE_BUFFER),
+              movedToBe: false,
+              tp1Booked: false,
+              tp2Booked: false,
+              emaTrailActive: false,
+              trailWithEma21: false,
+              uncappedRunner: true,
+              partialBankPct: 0, // Pure symmetric opposite-cross exit — zero partial TP overrides
+              tp2BankPct: 0,
+              remainingFraction: 1,
+              partialGrossUsd: 0,
+              partialFeeUsd: 0,
+              partialGstUsd: 0,
+              partialSlippageUsd: 0,
+              partialNetUsd: 0,
+              realizedExitNotionalWeighted: 0,
+              contracts,
+              riskPerUnitWithFees,
+              isMakerEntry: true,
+              grade: 'A',
+            };
+            tradesPerUtcDay.set(dayKey, dayCount + 1);
+          }
+        }
+      }
+
+      // ── ENGINE B-PA: $25 PA SNIPER — Pure Price Action (Zero Indicators, Causal Closed-Bar Slice) ──
+      else if (activeEngine === 'PA_SNIPER_25' && dayCount < MAX_TRADES_PER_UTC_DAY) {
+        const closed15Slice = candles15m.filter((c) => c.time + 900 <= bar.time + 300).slice(-120);
+        const closed1hSlice = candles1h.filter((c) => c.time + 3600 <= bar.time + 300).slice(-96);
+        const closed4hSlice = candles4h.filter((c) => c.time + 14400 <= bar.time + 300).slice(-60);
+        const closed5mSlice = candles.slice(Math.max(0, i + 1 - 160), i + 1);
+        const paEval = evaluatePaSniper25({
+          symbol,
+          candles4h: closed4hSlice,
+          candles1h: closed1hSlice,
+          candles15m: closed15Slice,
+          candles5m: closed5mSlice,
+          liveMarkPrice: bar.close,
+          excludeFormingBar: false,
+          skipStalenessCheck: true,
+          nowMs: bar.time * 1000,
+        });
+        if (
+          paEval.verdict === 'QUALIFIED' &&
+          (paEval.direction === 'LONG' || paEval.direction === 'SHORT') &&
+          paEval.invalidationPrice > 0
+        ) {
+          const side = paEval.direction;
+          const entryPrice = bar.close;
+          const stopLoss = paEval.invalidationPrice;
+          const effRiskDist = Math.max(Math.abs(entryPrice - stopLoss), entryPrice * 0.0015);
+          const [paTp1R, paTp2R, paTp3R] = STRATEGY_CONTEXT_PROFILES.PA_SNIPER_25.tpRMultiples;
+          const sign = side === 'LONG' ? 1 : -1;
+          const tp1Price = entryPrice + sign * (effRiskDist * paTp1R);
+          const tp2Price = entryPrice + sign * (effRiskDist * paTp2R);
+          const tp3Price = entryPrice + sign * (effRiskDist * paTp3R);
+          const feeBePrice =
+            side === 'LONG'
+              ? entryPrice * (1 + FEE_ADJUSTED_BE_BUFFER)
+              : entryPrice * (1 - FEE_ADJUSTED_BE_BUFFER);
+          const { contracts, riskPerUnitWithFees } = computeFeeInclusiveContracts(
+            entryPrice,
+            effRiskDist,
+            true,
+            Math.max(leverage, 15)
+          );
+          const blendedTargetPx = 0.5 * tp1Price + 0.25 * tp2Price + 0.25 * tp3Price;
+          const feeGate = evaluateFeeEfficiencyGate({
+            enabled: enableFeeEfficiencyGate,
+            maxFeeRatio,
+            entryPrice,
+            targetExitPrice: blendedTargetPx,
+            contracts,
+            contractValue: contractVal,
+            entryFeeRate: makerFeeRate,
+            exitFeeRate: makerFeeRate,
+            gstRate,
+            slippageRate,
+            includeEntrySlippage: false,
+            includeExitSlippage: false,
+          });
+          if (feeGate.skipped) {
+            skippedTrades.push({
+              id: `skip-${skippedTrades.length + 1}-${bar.time}`,
+              time: bar.time,
+              timeIso: new Date(bar.time * 1000).toISOString(),
+              symbol,
+              side,
+              strategyMode: 'PA_SNIPER_25',
+              executedStrategyLabel: getStrategyDisplayLabel('PA_SNIPER_25'),
+              reason: 'SKIPPED_HIGH_FEE_DRAG',
+              entryPrice: +entryPrice.toFixed(entryPrice >= 100 ? 2 : 4),
+              stopLoss: +stopLoss.toFixed(stopLoss >= 100 ? 2 : 4),
+              takeProfit: +tp3Price.toFixed(tp3Price >= 100 ? 2 : 4),
+              contracts,
+              expectedGrossRewardUsd: feeGate.expectedGrossRewardUsd,
+              estimatedEntryFeeUsd: feeGate.estimatedEntryFeeUsd,
+              estimatedExitFeeUsd: feeGate.estimatedExitFeeUsd,
+              estimatedGstUsd: feeGate.estimatedGstUsd,
+              estimatedSlippageUsd: feeGate.estimatedSlippageUsd,
+              roundTripCostUsd: feeGate.roundTripCostUsd,
+              feeRatio: feeGate.feeRatio,
+              feeRatioPct: feeGate.feeRatioPct,
+              maxFeeRatio,
+            });
+          } else {
+            openTrade = {
+              side,
+              executedStrategy: 'PA_SNIPER_25',
+              entryTime: bar.time,
+              entryPrice,
+              stopLoss,
+              initialStopLoss: stopLoss,
+              tp1Price,
+              tp2Price,
+              takeProfit: tp3Price,
+              beTriggerPrice: entryPrice + sign * (effRiskDist * beTriggerR),
+              feeBePrice,
+              movedToBe: false,
+              tp1Booked: false,
+              tp2Booked: false,
+              emaTrailActive: false,
+              trailWithEma21: true,
+              partialBankPct: 0.5,
+              tp2BankPct: 0.25,
+              remainingFraction: 1,
+              partialGrossUsd: 0,
+              partialFeeUsd: 0,
+              partialGstUsd: 0,
+              partialSlippageUsd: 0,
+              partialNetUsd: 0,
+              realizedExitNotionalWeighted: 0,
+              contracts,
+              riskPerUnitWithFees,
+              isMakerEntry: true,
+              grade: paEval.score.tier === 'HIGH_QUALITY' ? 'A+' : 'A',
+            };
+            tradesPerUtcDay.set(dayKey, dayCount + 1);
+          }
         }
       }
 
@@ -819,38 +1103,79 @@ export function runUnifiedStrategyBacktest(
               true,
               Math.max(leverage, 15)
             );
-
-            openTrade = {
-              side,
-              executedStrategy: 'CAMARILLA_SNAPBACK_25',
-              entryTime: bar.time,
+            const blendedTargetPx = 0.5 * tp1Price + 0.25 * tp2Price + 0.25 * tp3Price;
+            const feeGate = evaluateFeeEfficiencyGate({
+              enabled: enableFeeEfficiencyGate,
+              maxFeeRatio,
               entryPrice,
-              stopLoss,
-              initialStopLoss: stopLoss,
-              tp1Price,
-              tp2Price,
-              takeProfit: tp3Price,
-              feeBePrice,
-              movedToBe: false,
-              tp1Booked: false,
-              tp2Booked: false,
-              emaTrailActive: false,
-              trailWithEma21: true,
-              partialBankPct: 0.5,
-              tp2BankPct: 0.25,
-              remainingFraction: 1,
-              partialGrossUsd: 0,
-              partialFeeUsd: 0,
-              partialGstUsd: 0,
-              partialSlippageUsd: 0,
-              partialNetUsd: 0,
-              realizedExitNotionalWeighted: 0,
+              targetExitPrice: blendedTargetPx,
               contracts,
-              riskPerUnitWithFees,
-              isMakerEntry: true,
-              grade: rsi <= 28 || rsi >= 72 ? 'A+' : 'A',
-            };
-            tradesPerUtcDay.set(dayKey, dayCount + 1);
+              contractValue: contractVal,
+              entryFeeRate: makerFeeRate,
+              exitFeeRate: makerFeeRate,
+              gstRate,
+              slippageRate,
+              includeEntrySlippage: false,
+              includeExitSlippage: false,
+            });
+            if (feeGate.skipped) {
+              skippedTrades.push({
+                id: `skip-${skippedTrades.length + 1}-${bar.time}`,
+                time: bar.time,
+                timeIso: new Date(bar.time * 1000).toISOString(),
+                symbol,
+                side,
+                strategyMode: 'CAMARILLA_SNAPBACK_25',
+                executedStrategyLabel: getStrategyDisplayLabel('CAMARILLA_SNAPBACK_25'),
+                reason: 'SKIPPED_HIGH_FEE_DRAG',
+                entryPrice: +entryPrice.toFixed(entryPrice >= 100 ? 2 : 4),
+                stopLoss: +stopLoss.toFixed(stopLoss >= 100 ? 2 : 4),
+                takeProfit: +tp3Price.toFixed(tp3Price >= 100 ? 2 : 4),
+                contracts,
+                expectedGrossRewardUsd: feeGate.expectedGrossRewardUsd,
+                estimatedEntryFeeUsd: feeGate.estimatedEntryFeeUsd,
+                estimatedExitFeeUsd: feeGate.estimatedExitFeeUsd,
+                estimatedGstUsd: feeGate.estimatedGstUsd,
+                estimatedSlippageUsd: feeGate.estimatedSlippageUsd,
+                roundTripCostUsd: feeGate.roundTripCostUsd,
+                feeRatio: feeGate.feeRatio,
+                feeRatioPct: feeGate.feeRatioPct,
+                maxFeeRatio,
+              });
+            } else {
+              openTrade = {
+                side,
+                executedStrategy: 'CAMARILLA_SNAPBACK_25',
+                entryTime: bar.time,
+                entryPrice,
+                stopLoss,
+                initialStopLoss: stopLoss,
+                tp1Price,
+                tp2Price,
+                takeProfit: tp3Price,
+                beTriggerPrice: entryPrice + sign * (effRiskDist * beTriggerR),
+                feeBePrice,
+                movedToBe: false,
+                tp1Booked: false,
+                tp2Booked: false,
+                emaTrailActive: false,
+                trailWithEma21: true,
+                partialBankPct: 0.5,
+                tp2BankPct: 0.25,
+                remainingFraction: 1,
+                partialGrossUsd: 0,
+                partialFeeUsd: 0,
+                partialGstUsd: 0,
+                partialSlippageUsd: 0,
+                partialNetUsd: 0,
+                realizedExitNotionalWeighted: 0,
+                contracts,
+                riskPerUnitWithFees,
+                isMakerEntry: true,
+                grade: rsi <= 28 || rsi >= 72 ? 'A+' : 'A',
+              };
+              tradesPerUtcDay.set(dayKey, dayCount + 1);
+            }
           }
         }
       }
@@ -896,20 +1221,66 @@ export function runUnifiedStrategyBacktest(
                 : Math.min(bar.close, (ema9[i] + ema21[i]) / 2);
             const sl = Math.min(limitPx - minStopDist, swingLow - atr * 0.2);
             const rDist = Math.max(limitPx - sl, minStopDist);
-            pendingLimit = {
-              side: 'LONG',
-              limitPrice: limitPx,
-              stopLoss: sl,
-              tp1Price: limitPx + rDist * TP1_R_MULTIPLE,
-              tp2Price: limitPx + rDist * TP2_R_MULTIPLE,
-              takeProfit: limitPx + rDist * TP3_R_MULTIPLE,
-              feeBePrice: limitPx * (1 + FEE_ADJUSTED_BE_BUFFER),
-              partialBankPct: 0.5,
-              tp2BankPct: 0.25,
-              expiresAtIdx: i + PENDING_LIMIT_TTL_BARS,
-              grade: adx15m >= 28 ? 'A+' : 'A',
-              executedStrategy: 'UNIFIED_MTF_PULLBACK',
-            };
+            const tp1Price = limitPx + rDist * TP1_R_MULTIPLE;
+            const tp2Price = limitPx + rDist * TP2_R_MULTIPLE;
+            const tp3Price = limitPx + rDist * TP3_R_MULTIPLE;
+            const blendedTargetPx = 0.5 * tp1Price + 0.25 * tp2Price + 0.25 * tp3Price;
+            const { contracts: estContracts } = computeFeeInclusiveContracts(limitPx, rDist, true, leverage);
+            const feeGate = evaluateFeeEfficiencyGate({
+              enabled: enableFeeEfficiencyGate,
+              maxFeeRatio,
+              entryPrice: limitPx,
+              targetExitPrice: blendedTargetPx,
+              contracts: estContracts,
+              contractValue: contractVal,
+              entryFeeRate: makerFeeRate,
+              exitFeeRate: makerFeeRate,
+              gstRate,
+              slippageRate,
+              includeEntrySlippage: false,
+              includeExitSlippage: false,
+            });
+            if (feeGate.skipped) {
+              skippedTrades.push({
+                id: `skip-${skippedTrades.length + 1}-${bar.time}`,
+                time: bar.time,
+                timeIso: new Date(bar.time * 1000).toISOString(),
+                symbol,
+                side: 'LONG',
+                strategyMode: 'UNIFIED_MTF_PULLBACK',
+                executedStrategyLabel: getStrategyDisplayLabel('UNIFIED_MTF_PULLBACK'),
+                reason: 'SKIPPED_HIGH_FEE_DRAG',
+                entryPrice: +limitPx.toFixed(limitPx >= 100 ? 2 : 4),
+                stopLoss: +sl.toFixed(sl >= 100 ? 2 : 4),
+                takeProfit: +tp3Price.toFixed(tp3Price >= 100 ? 2 : 4),
+                contracts: estContracts,
+                expectedGrossRewardUsd: feeGate.expectedGrossRewardUsd,
+                estimatedEntryFeeUsd: feeGate.estimatedEntryFeeUsd,
+                estimatedExitFeeUsd: feeGate.estimatedExitFeeUsd,
+                estimatedGstUsd: feeGate.estimatedGstUsd,
+                estimatedSlippageUsd: feeGate.estimatedSlippageUsd,
+                roundTripCostUsd: feeGate.roundTripCostUsd,
+                feeRatio: feeGate.feeRatio,
+                feeRatioPct: feeGate.feeRatioPct,
+                maxFeeRatio,
+              });
+            } else {
+              pendingLimit = {
+                side: 'LONG',
+                limitPrice: limitPx,
+                stopLoss: sl,
+                tp1Price,
+                tp2Price,
+                takeProfit: tp3Price,
+                beTriggerPrice: limitPx + rDist * beTriggerR,
+                feeBePrice: limitPx * (1 + FEE_ADJUSTED_BE_BUFFER),
+                partialBankPct: 0.5,
+                tp2BankPct: 0.25,
+                expiresAtIdx: i + PENDING_LIMIT_TTL_BARS,
+                grade: adx15m >= 28 ? 'A+' : 'A',
+                executedStrategy: 'UNIFIED_MTF_PULLBACK',
+              };
+            }
           } else if (wantShort && rsi14[i] <= 52 && rsi14[i] >= 28) {
             const limitPx =
               router.pullbackEntryZone > 0
@@ -917,20 +1288,66 @@ export function runUnifiedStrategyBacktest(
                 : Math.max(bar.close, (ema9[i] + ema21[i]) / 2);
             const sl = Math.max(limitPx + minStopDist, swingHigh + atr * 0.2);
             const rDist = Math.max(sl - limitPx, minStopDist);
-            pendingLimit = {
-              side: 'SHORT',
-              limitPrice: limitPx,
-              stopLoss: sl,
-              tp1Price: limitPx - rDist * TP1_R_MULTIPLE,
-              tp2Price: limitPx - rDist * TP2_R_MULTIPLE,
-              takeProfit: limitPx - rDist * TP3_R_MULTIPLE,
-              feeBePrice: limitPx * (1 - FEE_ADJUSTED_BE_BUFFER),
-              partialBankPct: 0.5,
-              tp2BankPct: 0.25,
-              expiresAtIdx: i + PENDING_LIMIT_TTL_BARS,
-              grade: adx15m >= 28 ? 'A+' : 'A',
-              executedStrategy: 'UNIFIED_MTF_PULLBACK',
-            };
+            const tp1Price = limitPx - rDist * TP1_R_MULTIPLE;
+            const tp2Price = limitPx - rDist * TP2_R_MULTIPLE;
+            const tp3Price = limitPx - rDist * TP3_R_MULTIPLE;
+            const blendedTargetPx = 0.5 * tp1Price + 0.25 * tp2Price + 0.25 * tp3Price;
+            const { contracts: estContracts } = computeFeeInclusiveContracts(limitPx, rDist, true, leverage);
+            const feeGate = evaluateFeeEfficiencyGate({
+              enabled: enableFeeEfficiencyGate,
+              maxFeeRatio,
+              entryPrice: limitPx,
+              targetExitPrice: blendedTargetPx,
+              contracts: estContracts,
+              contractValue: contractVal,
+              entryFeeRate: makerFeeRate,
+              exitFeeRate: makerFeeRate,
+              gstRate,
+              slippageRate,
+              includeEntrySlippage: false,
+              includeExitSlippage: false,
+            });
+            if (feeGate.skipped) {
+              skippedTrades.push({
+                id: `skip-${skippedTrades.length + 1}-${bar.time}`,
+                time: bar.time,
+                timeIso: new Date(bar.time * 1000).toISOString(),
+                symbol,
+                side: 'SHORT',
+                strategyMode: 'UNIFIED_MTF_PULLBACK',
+                executedStrategyLabel: getStrategyDisplayLabel('UNIFIED_MTF_PULLBACK'),
+                reason: 'SKIPPED_HIGH_FEE_DRAG',
+                entryPrice: +limitPx.toFixed(limitPx >= 100 ? 2 : 4),
+                stopLoss: +sl.toFixed(sl >= 100 ? 2 : 4),
+                takeProfit: +tp3Price.toFixed(tp3Price >= 100 ? 2 : 4),
+                contracts: estContracts,
+                expectedGrossRewardUsd: feeGate.expectedGrossRewardUsd,
+                estimatedEntryFeeUsd: feeGate.estimatedEntryFeeUsd,
+                estimatedExitFeeUsd: feeGate.estimatedExitFeeUsd,
+                estimatedGstUsd: feeGate.estimatedGstUsd,
+                estimatedSlippageUsd: feeGate.estimatedSlippageUsd,
+                roundTripCostUsd: feeGate.roundTripCostUsd,
+                feeRatio: feeGate.feeRatio,
+                feeRatioPct: feeGate.feeRatioPct,
+                maxFeeRatio,
+              });
+            } else {
+              pendingLimit = {
+                side: 'SHORT',
+                limitPrice: limitPx,
+                stopLoss: sl,
+                tp1Price,
+                tp2Price,
+                takeProfit: tp3Price,
+                beTriggerPrice: limitPx - rDist * beTriggerR,
+                feeBePrice: limitPx * (1 - FEE_ADJUSTED_BE_BUFFER),
+                partialBankPct: 0.5,
+                tp2BankPct: 0.25,
+                expiresAtIdx: i + PENDING_LIMIT_TTL_BARS,
+                grade: adx15m >= 28 ? 'A+' : 'A',
+                executedStrategy: 'UNIFIED_MTF_PULLBACK',
+              };
+            }
           }
         }
       }
@@ -984,6 +1401,21 @@ export function runUnifiedStrategyBacktest(
   const totalFeesUsd = +trades.reduce((acc, t) => acc + t.feeUsd, 0).toFixed(4);
   const totalGstUsd = +trades.reduce((acc, t) => acc + t.gstUsd, 0).toFixed(4);
   const totalSlippageUsd = +trades.reduce((acc, t) => acc + t.slippageUsd, 0).toFixed(4);
+  const grossProfitUsd = +trades.reduce((acc, t) => acc + t.grossPnlUsd, 0).toFixed(2);
+  const totalDragUsd = +(totalFeesUsd + totalGstUsd + totalSlippageUsd).toFixed(2);
+  const feeDragPct =
+    grossProfitUsd > 0
+      ? +((totalDragUsd / grossProfitUsd) * 100).toFixed(1)
+      : totalDragUsd > 0
+      ? 999.9
+      : 0;
+  const avgR =
+    totalTrades > 0
+      ? +(trades.reduce((acc, t) => acc + t.rMultiple, 0) / totalTrades).toFixed(2)
+      : 0;
+  const beStopCount = trades.filter((t) => t.exitReason === 'BE_STOP').length;
+  const slHitCount = trades.filter((t) => t.exitReason === 'SL_HIT').length;
+  const tpHitCount = trades.filter((t) => t.exitReason === 'TP_HIT').length;
   const netProfitUsd = +(equity - initialCapitalUsd).toFixed(2);
   const netProfitInr = +(netProfitUsd * usdInrRate).toFixed(2);
   const returnPct = +((netProfitUsd / initialCapitalUsd) * 100).toFixed(2);
@@ -1020,11 +1452,18 @@ export function runUnifiedStrategyBacktest(
     netProfitUsd,
     netProfitInr,
     returnPct,
+    grossProfitUsd,
+    totalDragUsd,
+    feeDragPct,
     totalTrades,
     wins,
     losses,
     winRatePct,
     profitFactor,
+    avgR,
+    beStopCount,
+    slHitCount,
+    tpHitCount,
     maxDrawdownPct: +maxDrawdownPct.toFixed(2),
     maxDrawdownUsd: +maxDrawdownUsd.toFixed(2),
     sharpeRatio,
@@ -1034,6 +1473,14 @@ export function runUnifiedStrategyBacktest(
     avgWinUsd,
     avgLossUsd,
     expectancyUsd,
+    beTriggerR,
+    feeEfficiencyGate: {
+      enabled: enableFeeEfficiencyGate,
+      maxFeeRatio,
+      skippedCount: skippedTrades.length,
+    },
+    skippedHighFeeCount: skippedTrades.length,
+    skippedTrades,
     usdInrRate,
     equityCurve,
     trades,

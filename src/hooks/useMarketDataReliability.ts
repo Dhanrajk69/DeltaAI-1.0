@@ -9,6 +9,8 @@ import {
 export interface UseMarketDataReliabilityOptions {
   wsStatus: WsConnectionStatus;
   latency?: number;
+  restLatencyMs?: number;
+  consecutiveRestFailures?: number;
   packetGap?: number;
   lastTickTimestamp?: number;
   lastCandleTimestamp?: number;
@@ -25,6 +27,8 @@ export function useMarketDataReliability(
   const {
     wsStatus,
     latency = 20,
+    restLatencyMs = 0,
+    consecutiveRestFailures = 0,
     packetGap = 350,
     lastTickTimestamp = Date.now(),
     lastCandleTimestamp,
@@ -71,6 +75,8 @@ export function useMarketDataReliability(
       lastTickTimestamp,
       lastCandleTimestamp,
       latencyMs: latency,
+      restLatencyMs,
+      consecutiveRestFailures,
       packetGapMs: packetGap,
       markPrice,
       bidPrice,
@@ -84,6 +90,8 @@ export function useMarketDataReliability(
     lastTickTimestamp,
     lastCandleTimestamp,
     latency,
+    restLatencyMs,
+    consecutiveRestFailures,
     packetGap,
     markPrice,
     bidPrice,

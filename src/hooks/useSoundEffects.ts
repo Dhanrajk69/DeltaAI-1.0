@@ -4,6 +4,8 @@ export const GLOBAL_AUDIO_MUTE_STORAGE_KEY = 'delta_global_audio_muted';
 export const GLOBAL_AUDIO_MUTE_EVENT = 'delta-global-audio-mute-changed';
 
 let globalAudioMutedState = false;
+let sharedAudioContext: AudioContext | null = null;
+let audioUnlockBound = false;
 
 export function isGlobalAudioMuted(): boolean {
   return globalAudioMutedState;
@@ -13,8 +15,77 @@ export function setGlobalAudioMuted(isMuted: boolean): void {
   globalAudioMutedState = Boolean(isMuted);
   if (typeof window === 'undefined') return;
   try {
-    window.dispatchEvent(new CustomEvent(GLOBAL_AUDIO_MUTE_EVENT, { detail: { muted: globalAudioMutedState } }));
+    window.dispatchEvent(
+      new CustomEvent(GLOBAL_AUDIO_MUTE_EVENT, { detail: { muted: globalAudioMutedState } })
+    );
   } catch {}
+}
+
+function getAudioContextConstructor(): typeof AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  return (window.AudioContext || (window as any).webkitAudioContext || null) as
+    | typeof AudioContext
+    | null;
+}
+
+export function getSharedAudioContext(): AudioContext | null {
+  const AudioCtx = getAudioContextConstructor();
+  if (!AudioCtx) return null;
+  if (sharedAudioContext && sharedAudioContext.state !== 'closed') {
+    return sharedAudioContext;
+  }
+  try {
+    sharedAudioContext = new AudioCtx();
+    return sharedAudioContext;
+  } catch {
+    return null;
+  }
+}
+
+export function unlockSharedAudioContext(): AudioContext | null {
+  const ctx = getSharedAudioContext();
+  if (!ctx) return null;
+  try {
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    if (ctx.state === 'running') {
+      const buffer = ctx.createBuffer(1, 1, 22050);
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      source.start(0);
+    }
+  } catch {
+    // Ignore autoplay restriction errors outside user gestures
+  }
+  return ctx;
+}
+
+export function ensureAudioContextUnlocked(): void {
+  if (typeof window === 'undefined' || audioUnlockBound) return;
+  audioUnlockBound = true;
+
+  const cleanup = () => {
+    window.removeEventListener('pointerdown', handleGesture, true);
+    window.removeEventListener('keydown', handleGesture, true);
+    window.removeEventListener('touchstart', handleGesture, true);
+  };
+
+  function handleGesture() {
+    const ctx = unlockSharedAudioContext();
+    if (ctx && ctx.state === 'running') {
+      cleanup();
+    }
+  }
+
+  window.addEventListener('pointerdown', handleGesture, { capture: true, passive: true });
+  window.addEventListener('keydown', handleGesture, { capture: true, passive: true });
+  window.addEventListener('touchstart', handleGesture, { capture: true, passive: true });
+}
+
+if (typeof window !== 'undefined') {
+  ensureAudioContextUnlocked();
 }
 
 export function useSoundEffects(externalMuted = false) {
@@ -22,6 +93,7 @@ export function useSoundEffects(externalMuted = false) {
   const [globalMuted, setGlobalMutedState] = useState<boolean>(() => isGlobalAudioMuted());
 
   useEffect(() => {
+    ensureAudioContextUnlocked();
     const syncMute = () => setGlobalMutedState(isGlobalAudioMuted());
     window.addEventListener(GLOBAL_AUDIO_MUTE_EVENT, syncMute);
     return () => {
@@ -31,38 +103,69 @@ export function useSoundEffects(externalMuted = false) {
 
   const effectiveMuted = muted || externalMuted || globalMuted;
 
-  const playRawTone = useCallback((freq: number, type: OscillatorType, duration: number, gainValue = 0.08) => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      if (ctx.state === 'suspended') {
-        ctx.resume().catch(() => {});
+  const playRawTone = useCallback(
+    (freq: number, type: OscillatorType, duration: number, gainValue = 0.08) => {
+      if (typeof window === 'undefined') return;
+      try {
+        const ctx = getSharedAudioContext();
+        if (!ctx) return;
+
+        const scheduleOsc = () => {
+          try {
+            if (ctx.state === 'closed') return;
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            const startTime = ctx.currentTime;
+
+            osc.type = type;
+            osc.frequency.setValueAtTime(freq, startTime);
+
+            gain.gain.setValueAtTime(gainValue, startTime);
+            gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+
+            osc.start(startTime);
+            osc.stop(startTime + duration);
+            osc.onended = () => {
+              try {
+                osc.disconnect();
+                gain.disconnect();
+              } catch {}
+            };
+          } catch {
+            // Audio autoplay policy gracefully handled
+          }
+        };
+
+        if (ctx.state === 'suspended') {
+          void ctx
+            .resume()
+            .then(() => {
+              if (ctx.state === 'running') {
+                scheduleOsc();
+              }
+            })
+            .catch(() => {});
+          return;
+        }
+
+        scheduleOsc();
+      } catch {
+        // Audio autoplay policy gracefully handled
       }
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
+    },
+    []
+  );
 
-      osc.type = type;
-      osc.frequency.setValueAtTime(freq, ctx.currentTime);
-
-      gain.gain.setValueAtTime(gainValue, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + duration);
-
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-
-      osc.start();
-      osc.stop(ctx.currentTime + duration);
-    } catch {
-      // Audio autoplay policy gracefully handled
-    }
-  }, []);
-
-  const playTone = useCallback((freq: number, type: OscillatorType, duration: number, gainValue = 0.08) => {
-    if (effectiveMuted) return;
-    playRawTone(freq, type, duration, gainValue);
-  }, [effectiveMuted, playRawTone]);
+  const playTone = useCallback(
+    (freq: number, type: OscillatorType, duration: number, gainValue = 0.08) => {
+      if (effectiveMuted) return;
+      playRawTone(freq, type, duration, gainValue);
+    },
+    [effectiveMuted, playRawTone]
+  );
 
   const playTradeFill = useCallback(() => {
     // 2-tone pleasant chord
@@ -111,6 +214,7 @@ export function useSoundEffects(externalMuted = false) {
 
   const previewGradeASignalAlert = useCallback(() => {
     // User-initiated preview chime from the Grade A alert settings popover
+    unlockSharedAudioContext();
     playRawTone(739.99, 'triangle', 0.16, 0.075); // F#5
     setTimeout(() => playRawTone(987.77, 'sine', 0.2, 0.07), 95); // B5
     setTimeout(() => {

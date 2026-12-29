@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BellRing, BellOff, Volume2, VolumeX, Award, Play, ChevronDown } from 'lucide-react';
 import { PortalPopover } from './PortalPopover';
+import { useSoundEffects } from '../hooks/useSoundEffects';
 
 export interface GradeAAlertPrefs {
   soundEnabled: boolean;
@@ -79,6 +80,7 @@ export interface GradeAAlertMenuProps {
 export const GradeAAlertMenu: React.FC<GradeAAlertMenuProps> = React.memo(
   ({ onTestAlert, compact = false, align = 'right' }) => {
     const { prefs, updatePrefs } = useGradeAAlertPrefs();
+    const { previewGradeASignalAlert } = useSoundEffects();
     const [isOpen, setIsOpen] = useState(false);
     const triggerRef = useRef<HTMLButtonElement>(null);
 
@@ -278,16 +280,20 @@ export const GradeAAlertMenu: React.FC<GradeAAlertMenuProps> = React.memo(
                 <span className="text-[9.5px] text-[#94A3B8] font-mono">
                   {anyEnabled ? 'Armed for new AI signals' : 'All Grade A alerts paused'}
                 </span>
-                {onTestAlert && (
-                  <button
-                    type="button"
-                    onClick={() => onTestAlert(prefs)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#1B283E] hover:bg-[#23324B] border border-[#23324B] text-[#F59E0B] text-[10px] font-semibold font-mono transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F59E0B]/60"
-                  >
-                    <Play className="w-2.5 h-2.5 fill-current" aria-hidden="true" />
-                    <span>Test Alert</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onTestAlert) {
+                      onTestAlert(prefs);
+                    } else if (prefs.soundEnabled) {
+                      previewGradeASignalAlert();
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#1B283E] hover:bg-[#23324B] border border-[#23324B] text-[#F59E0B] text-[10px] font-semibold font-mono transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F59E0B]/60"
+                >
+                  <Play className="w-2.5 h-2.5 fill-current" aria-hidden="true" />
+                  <span>Test Alert</span>
+                </button>
               </div>
         </PortalPopover>
       </div>

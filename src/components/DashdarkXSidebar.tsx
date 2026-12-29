@@ -208,16 +208,18 @@ export const DashdarkXSidebar: React.FC<DashdarkXSidebarProps> = ({
           </div>
         </div>
 
-        {/* Canonical 10-Item Navigation Rail */}
+        {/* Consolidated 7-Workspace Navigation Rail */}
         <div className="flex-1 overflow-y-auto px-2 py-2.5 space-y-1 custom-scrollbar font-sans">
           {DELTA_NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeNavId === item.id;
             const badgeText =
-              item.id === 'positions'
-                ? positionsCount > 0
-                  ? `${positionsCount}`
-                  : undefined
+              item.id === 'performance' && positionsCount > 0
+                ? `${positionsCount}`
+                : item.id === 'dashboard'
+                ? tradingMode === 'LIVE'
+                  ? 'Live'
+                  : 'Paper'
                 : item.badge;
 
             return (
@@ -254,12 +256,20 @@ export const DashdarkXSidebar: React.FC<DashdarkXSidebarProps> = ({
 
                 {!effectiveCollapsed && badgeText && (
                   <div className="flex items-center shrink-0">
-                    {item.id === 'positions' ? (
-                      <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#1B283E] text-[#E2E8F0] text-[10px] font-mono font-medium inline-flex items-center justify-center tabular-nums">
+                    {item.id === 'performance' ? (
+                      <span className="min-w-[20px] h-5 px-1.5 rounded bg-[#1B283E] text-[#E2E8F0] text-[10px] font-mono font-medium inline-flex items-center justify-center tabular-nums">
                         {badgeText}
                       </span>
                     ) : (
-                      <span className="px-2 py-0.5 rounded-full bg-[#1B283E] text-[#10B981] text-[10px] font-semibold leading-none">
+                      <span
+                        className={`text-[10px] font-mono font-semibold leading-none ${
+                          item.id === 'dashboard'
+                            ? tradingMode === 'LIVE' && isLiveApiAuthenticated
+                              ? 'text-[#10B981]'
+                              : 'text-[#F59E0B]'
+                            : 'text-[#38BDF8]'
+                        }`}
+                      >
                         {badgeText}
                       </span>
                     )}
@@ -279,7 +289,12 @@ export const DashdarkXSidebar: React.FC<DashdarkXSidebarProps> = ({
               <div className="grid grid-cols-2 gap-1.5 p-1 rounded-md bg-[#141E30] border border-[#23324B]">
                 <DeltaButton
                   size="sm"
-                  variant={tradingMode === 'PAPER' ? 'toggle-active' : 'secondary'}
+                  variant="secondary"
+                  className={
+                    tradingMode === 'PAPER'
+                      ? '!bg-[#F59E0B] !text-[#1C1200] !border-[#F59E0B] !font-bold'
+                      : ''
+                  }
                   onClick={() => {
                     setTradingMode('PAPER');
                     if (onCloseMobile) onCloseMobile();
@@ -289,12 +304,11 @@ export const DashdarkXSidebar: React.FC<DashdarkXSidebarProps> = ({
                 </DeltaButton>
                 <DeltaButton
                   size="sm"
-                  variant={
-                    !isServerLiveUnlocked
-                      ? 'secondary'
-                      : tradingMode === 'LIVE'
-                      ? 'primary'
-                      : 'secondary'
+                  variant="secondary"
+                  className={
+                    isServerLiveUnlocked && tradingMode === 'LIVE'
+                      ? '!bg-[#10B981] !text-[#022C22] !border-[#10B981] !font-bold'
+                      : ''
                   }
                   onClick={() => {
                     if (!isServerLiveUnlocked) {
@@ -390,38 +404,12 @@ export const DashdarkXSidebar: React.FC<DashdarkXSidebarProps> = ({
             <GoogleAuthWidget openSettings={handleTriggerSettingsModal} />
           )}
 
-          <div
-            className={`flex items-center ${
-              effectiveCollapsed ? 'flex-col gap-2' : 'justify-between px-1'
-            }`}
-          >
+          {onToggleSound && (
             <div
-              className={`flex items-center gap-2 font-mono text-xs ${
-                effectiveCollapsed ? 'justify-center' : ''
+              className={`flex items-center ${
+                effectiveCollapsed ? 'justify-center' : 'justify-end px-1'
               }`}
-              title={`Delta WebSocket Feed: ${wsStatus} (${wsLatency}ms)`}
             >
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  wsStatus === 'CONNECTED'
-                    ? 'bg-[#10B981]'
-                    : wsStatus === 'CONNECTING' || wsStatus === 'RECONNECTING'
-                    ? 'bg-[#F59E0B]'
-                    : 'bg-[#F87171]'
-                }`}
-              />
-              {!effectiveCollapsed && (
-                <>
-                  <span className="font-bold tracking-wide text-[#10B981]">
-                    {wsStatus === 'CONNECTED' ? 'FEED LIVE' : wsStatus}
-                  </span>
-                  <span className="text-[#64748B]">·</span>
-                  <span className="text-[#94A3B8] tabular-nums">{wsLatency}ms</span>
-                </>
-              )}
-            </div>
-
-            {onToggleSound && (
               <button
                 type="button"
                 onClick={onToggleSound}
@@ -434,8 +422,8 @@ export const DashdarkXSidebar: React.FC<DashdarkXSidebarProps> = ({
                   <Volume2 className="w-3.5 h-3.5 text-[#94A3B8]" />
                 )}
               </button>
-            )}
-          </div>
+            </div>
+          )}
 
           {onOpenKillSwitch && (
             <button

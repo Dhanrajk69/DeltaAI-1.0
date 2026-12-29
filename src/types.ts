@@ -1,5 +1,7 @@
 import type { UnifiedRegimeRouterResult, Ema921MomentumCrossResult } from './utils/aiMatrixEngine';
 import type { UnifiedGatesResult } from './utils/unifiedConfluence';
+import type { PaSniperEvaluation } from './utils/paSniperEngine';
+export type { PaSniperEvaluation };
 
 export type TradingMode = 'PAPER' | 'LIVE';
 
@@ -97,8 +99,10 @@ export type TradeSentimentTag =
 
 export interface ClosedTrade {
   id: string;
+  positionId?: string;
   fillId?: string;
   orderId?: string;
+  barCloseTs?: number;
   symbol: string;
   side: 'LONG' | 'SHORT';
   size: number;
@@ -110,6 +114,16 @@ export interface ClosedTrade {
   closedAt: number;
   created_at?: string;
   commission?: number;
+  grossPnl?: number;
+  fees?: number;
+  fundingCosts?: number;
+  otherCosts?: number;
+  netRealizedPnl?: number;
+  tradeGroupId?: string;
+  eventId?: string;
+  isPartial?: boolean;
+  isFinalClose?: boolean;
+  isLifecycleComplete?: boolean;
   contractType?: string;
   source?: 'DELTA_FILL' | 'LOCAL_EXECUTION' | 'PAPER_SIM';
   reason: string;
@@ -700,7 +714,7 @@ export interface SniperRiskChecks {
 export type SniperScalpTier = 'TIER_50' | 'TIER_25' | 'TIER_15';
 export type SniperExposureMode = 'MACRO' | 'MICRO_50' | 'MICRO_25' | 'MICRO_15';
 export type SniperExecutionTriggerMode = 'IMMEDIATE_TOUCH' | 'CANDLE_CLOSE';
-export type SniperStrategyMode = 'UNIFIED_MTF_PULLBACK' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M' | 'SMC_FVG_SWEEP';
+export type SniperStrategyMode = 'UNIFIED_MTF_PULLBACK' | 'PA_SNIPER_25' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M' | 'SMC_FVG_SWEEP';
 
 export interface StrategyTargetsConfig {
   micro15Usd: number;
@@ -908,6 +922,7 @@ export interface SniperSignal {
     tp3Price: number;
     tp4Price: number;
     statusLabel: string;
+    snapbackV2?: any;
   };
   selectedTargetUsd?: number;
   selectedTargetProfile?: string;
@@ -924,6 +939,7 @@ export interface SniperSignal {
     eqhEqlDetected: boolean;
     notes: string[];
   } | null;
+  paSniper?: PaSniperEvaluation | null;
 }
 
 export type SniperTradeStatus = 

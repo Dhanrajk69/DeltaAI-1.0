@@ -126,7 +126,7 @@ export const CamarillaPriceGauge: React.FC<CamarillaPriceGaugeProps> = React.mem
           <div className="flex items-center gap-1.5 min-w-0 max-w-full">
             <span className="w-2 h-2 rounded-full bg-[#38BDF8] shrink-0" />
             <span className="panel-delta-title !whitespace-normal whitespace-normal overflow-visible text-clip break-words leading-snug text-[#E2E8F0]">
-              Camarilla Breakout &amp; Price-Position Gauge
+              Trend &amp; S/R · Weekly Pivot Price-Position Gauge
             </span>
           </div>
           <span className="badge-delta badge-delta-armed">
@@ -266,7 +266,7 @@ export const CamarillaPriceGauge: React.FC<CamarillaPriceGaugeProps> = React.mem
           </span>
         </div>
 
-        {/* Key Level Markers Along the Track (BOTTOM Dedicated to Camarilla Ladder) */}
+        {/* Key Level Markers Along the Track (BOTTOM Dedicated to S/R Pivot Ladder) */}
         {/* L5 (Far Left Anchor 0%) */}
         <div className="absolute top-[48px] sm:top-[44px] left-0 flex flex-col items-start pointer-events-none z-0">
           <div className="w-[1.5px] h-2.5 sm:h-3 bg-[#F59E0B]/70" />

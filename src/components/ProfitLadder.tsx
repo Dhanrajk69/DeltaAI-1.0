@@ -22,6 +22,7 @@ import {
   type ProfitLadderStrategyType,
 } from '../utils/profitLadder';
 import { formatDurationMMSS } from '../utils/profitLadderHelpers';
+import { computePairCoinQty } from '../utils/pairSpecs';
 import { useProfitLadderSync } from '../hooks/useProfitLadderSync';
 import { getPnlColorClass } from '../utils/formatters';
 import {
@@ -782,12 +783,12 @@ export const ProfitLadder: React.FC<ProfitLadderProps> = React.memo((props) => {
         >
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
             <span>
-              Strategy Target:{' '}
+              3.0R Target:{' '}
               <strong className="text-[#10B981]">
-                ${ladder.netProfitBreakdown.selectedTargetUsd.toFixed(2)} NET
+                +${ladder.netProfitBreakdown.selectedTargetUsd.toFixed(2)} EST
               </strong>{' '}
               <span className="text-[#64748B]">
-                (@ ${formatLadderPriceValue(ladder.netProfitBreakdown.targetExitPrice, canonicalSymbol)})
+                (@ ${formatLadderPriceValue(ladder.tp3, canonicalSymbol)})
               </span>
             </span>
             <span>
@@ -1076,10 +1077,10 @@ export const ProfitLadder: React.FC<ProfitLadderProps> = React.memo((props) => {
             <div className="text-[#38BDF8] font-semibold">
               {ladder.strategyType === 'OPTIONS'
                 ? 'TP1 (25%)'
-                : 'Strategy Net Target'}
+                : '3.0R Target'}
             </div>
             <div className="text-[#E2E8F0] font-bold truncate">
-              ${formatLadderPriceValue(ladder.targetExitPrice || ladder.tp3, canonicalSymbol)}
+              ${formatLadderPriceValue(ladder.tp3, canonicalSymbol)}
             </div>
           </div>
           <div className="min-w-0">
@@ -1193,7 +1194,10 @@ export const ProfitLadder: React.FC<ProfitLadderProps> = React.memo((props) => {
                 Trigger{' '}
                 <strong className="text-[#38BDF8]">
                   ${formatLadderPriceValue(ladder.oneRPrice, canonicalSymbol)}
-                </strong>
+                </strong>{' '}
+                <span className="text-[#10B981] font-semibold">
+                  (+${(Math.abs(ladder.oneRPrice - ladder.entryPrice) * computePairCoinQty(ladder.lots, canonicalSymbol)).toFixed(2)})
+                </span>
                 {' '}→ Dynamic BE+Fees{' '}
                 <strong className="text-[#10B981]">
                   ${formatLadderPriceValue(ladder.feeBufferedBePrice, canonicalSymbol)}

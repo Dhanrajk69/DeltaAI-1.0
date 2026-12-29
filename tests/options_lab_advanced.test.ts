@@ -80,7 +80,7 @@ async function main() {
         targetPct: 50,
       });
       assert.equal(dup.acquired, false);
-      assert.match(dup.reason || '', /LOCKED/i);
+      assert.match(dup.reason || '', /Per-symbol lock: active BTC option already open in LIVE mode/i);
 
       releaseOptionsLockAtomic(tmpDir, 'CLOSED');
       assert.equal(isOptionsLockActive(loadEngineState(tmpDir).optionsStrategyLock), false);
@@ -736,6 +736,64 @@ async function main() {
         isMaker: false,
       });
       assert.ok(estFee > 0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test('7. Per-symbol / per-underlying & Paper/Live isolated Options locks allow independent concurrent option baskets', () => {
+    const tmpDir = makeTempDir();
+    try {
+      const liveBtc = tryAcquireOptionsLockAtomic(tmpDir, {
+        activeStrategyName: 'Bull Call Spread',
+        strategyGroupId: 'grp-live-btc',
+        mode: 'LIVE',
+        underlying: 'BTC',
+        expiry: '201226',
+        legs: [{ legId: 'l1', symbol: 'C-BTC-92000-201226', side: 'buy', orderedQty: 5, filledQty: 5, status: 'FILLED' }],
+      });
+      assert.equal(liveBtc.acquired, true);
+
+      // Duplicate LIVE BTC option contract / underlying MUST be blocked with exact conflict message
+      const dupLiveBtc = tryAcquireOptionsLockAtomic(tmpDir, {
+        activeStrategyName: 'Iron Condor',
+        strategyGroupId: 'grp-live-btc-2',
+        mode: 'LIVE',
+        underlying: 'BTC',
+        expiry: '201226',
+        legs: [{ legId: 'l2', symbol: 'C-BTC-92000-201226', side: 'sell', orderedQty: 5, filledQty: 5, status: 'FILLED' }],
+      });
+      assert.equal(dupLiveBtc.acquired, false);
+      assert.equal(dupLiveBtc.reason, 'Per-symbol lock: active BTC option already open in LIVE mode');
+
+      // LIVE ETH option MUST succeed while LIVE BTC option is open
+      const liveEth = tryAcquireOptionsLockAtomic(tmpDir, {
+        activeStrategyName: 'Bear Put Spread',
+        strategyGroupId: 'grp-live-eth',
+        mode: 'LIVE',
+        underlying: 'ETH',
+        expiry: '201226',
+        legs: [{ legId: 'l3', symbol: 'P-ETH-3200-201226', side: 'buy', orderedQty: 5, filledQty: 5, status: 'FILLED' }],
+      });
+      assert.equal(liveEth.acquired, true);
+
+      // PAPER BTC option MUST succeed while LIVE BTC option is open (strict _paper vs _live isolation)
+      const paperBtc = tryAcquireOptionsLockAtomic(tmpDir, {
+        activeStrategyName: 'Iron Condor',
+        strategyGroupId: 'grp-paper-btc',
+        mode: 'PAPER',
+        underlying: 'BTC',
+        expiry: '201226',
+        legs: [{ legId: 'l4', symbol: 'C-BTC-92000-201226', side: 'sell', orderedQty: 5, filledQty: 5, status: 'FILLED' }],
+      });
+      assert.equal(paperBtc.acquired, true);
+
+      // Releasing LIVE BTC must preserve LIVE ETH and PAPER BTC locks
+      releaseOptionsLockAtomic(tmpDir, 'CLOSED', Date.now(), { mode: 'LIVE', underlying: 'BTC', strategyGroupId: 'grp-live-btc' });
+      const stAfter = loadEngineState(tmpDir);
+      assert.equal(isOptionsLockActive(stAfter.optionsLocksByKey?.['LIVE:BTC'], 'LIVE', 'BTC'), false);
+      assert.equal(isOptionsLockActive(stAfter.optionsLocksByKey?.['LIVE:ETH'], 'LIVE', 'ETH'), true);
+      assert.equal(isOptionsLockActive(stAfter.optionsLocksByKey?.['PAPER:BTC'], 'PAPER', 'BTC'), true);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

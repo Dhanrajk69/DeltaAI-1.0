@@ -99,7 +99,7 @@ interface ReliabilityStatusPayload {
     consecutiveApiErrors: number;
     positionUpdateAgeMs: number;
     stopSyncSummary: { synced: number; retrying: number; failed: number; unverified: number };
-    alerts: Array<{ id: string; code: string; severity: 'CRITICAL' | 'WARNING'; message: string; triggeredAt: number }>;
+    alerts: Array<{ id: string; code: string; severity: 'CRITICAL' | 'WARNING' | 'INFO'; message: string; triggeredAt: number }>;
   };
   emergencyConfig: {
     autoClosePolicy: 'NEVER' | 'EXPLICIT_CLOSE_UNPROTECTED_AFTER_RETRIES';
@@ -321,7 +321,10 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
 
   const fetchStatus = useCallback(async () => {
     try {
-      const r = await fetch('/api/reliability/status', { cache: 'no-store' });
+      const r = await fetch(`/api/reliability/status?_t=${Date.now()}`, {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-store' },
+      });
       if (r.ok) {
         const d = await r.json();
         if (d?.status) setRelStatus(d.status);
@@ -546,7 +549,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
       const r = await fetch('/api/reliability/reconcile-now', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ mode: tradingMode }),
       });
       const d = await r.json();
       if (d?.status) setRelStatus(d.status);
@@ -752,6 +755,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
           portfolio={portfolio}
           consecutiveLosses={consecutiveLosses}
           capitalExposure={relStatus?.capitalExposure ?? null}
+          onReconcileNow={handleReconcileNow}
         />
       )}
 
@@ -973,7 +977,7 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
                 <div className="divide-y divide-[#23324B]">
                   {relStatus.watchdog.alerts.map((al) => (
                     <div key={al.id} className="py-2 text-xs flex items-start justify-between gap-2">
-                      <span className={al.severity === 'CRITICAL' ? 'text-[#F87171] font-mono' : 'text-[#F59E0B] font-mono'}>
+                      <span className={al.severity === 'CRITICAL' ? 'text-[#F87171] font-mono' : al.severity === 'INFO' ? 'text-slate-400 font-mono' : 'text-[#F59E0B] font-mono'}>
                         {al.code}
                       </span>
                       <span className="text-slate-300 text-right">{al.message}</span>
@@ -1607,7 +1611,8 @@ export const ReliabilityMonitoringHub: React.FC<ReliabilityMonitoringHubProps> =
               >
                 <option value="ALL">ALL STRATEGIES</option>
                 <option value="EMA_9_21_MOMENTUM_5M">$15 Micro (EMA)</option>
-                <option value="CAMARILLA_SNAPBACK_25">$25 Snapback</option>
+                <option value="PA_SNIPER_25">$25 PA SNIPER (Pure PA)</option>
+                <option value="CAMARILLA_SNAPBACK_25">$25 Trend &amp; S/R Pivot</option>
                 <option value="UNIFIED_MTF_PULLBACK">$50 Swing</option>
                 <option value="SMC_FVG_SWEEP">SMC FVG Sweep</option>
               </select>

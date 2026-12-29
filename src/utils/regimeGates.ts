@@ -223,15 +223,16 @@ export function computeWilderAdxSeries(
 }
 
 /* ============================================================================
- * INSTITUTIONAL AUTO REGIME STATE MACHINE
- * - ADX < 18           -> CAMARILLA_SNAPBACK_25 ($25 Snapback)
- * - 18 <= ADX <= 25    -> EMA_9_21_MOMENTUM_5M  ($15 Micro)
- * - ADX > 25           -> UNIFIED_MTF_PULLBACK  ($50 Swing)
- * - SMC_FVG_SWEEP      -> Independently selectable (never forced into AUTO)
+ * INSTITUTIONAL AUTO REGIME STATE MACHINE (4-TIER PRIORITY HIERARCHY)
+ * - Priority 1: SMC_FVG_SWEEP         -> Active, non-expired, non-invalidated 1H 24-bar volume CRT sweep
+ * - Priority 2: UNIFIED_MTF_PULLBACK  -> $50 SWING when ADX(14) >= 22 OR 5M CPR >= cprThresholdPct (default 0.40%)
+ * - Priority 3: CAMARILLA_SNAPBACK_25 -> $25 SNAP when no higher priority qualifies & valid SNAP regime
+ * - Priority 4: EMA_9_21_MOMENTUM_5M  -> $15 MICRO narrow-range fallback (5M CPR < cprThresholdPct)
  * - ADX measures trend strength ONLY; directional bias is computed separately
  *   from EMA alignment (EMA9/21/50) and swing market structure (HH/HL vs LH/LL).
- * - Requires confirmed closed-candle readings, 2 consecutive confirmed readings,
- *   hysteresis around 18/25 boundaries, and a minimum regime holding period.
+ * - Requires confirmed closed-candle readings, hysteresis (SWING enter >=22 / exit <20),
+ *   consecutive confirmation bars, and minimum holding period (unless mandatory invalidation).
+ * - Missing/stale/incomplete data never invents indicators or switches strategies; blocks new entries.
  * ============================================================================ */
 
 export type RegimeTimeframe = '5m' | '15m' | '1h';
@@ -255,6 +256,7 @@ export type SignalLifecycleStatus =
   | 'INVALIDATED';
 
 export type AutoRoutableStrategyId =
+  | 'PA_SNIPER_25'
   | 'CAMARILLA_SNAPBACK_25'
   | 'EMA_9_21_MOMENTUM_5M'
   | 'UNIFIED_MTF_PULLBACK';
@@ -274,6 +276,16 @@ export interface AutoRegimeState {
   lastUpdatedAt: number;
 }
 
+export type AutoRegimePriorityTier = 1 | 2 | 3 | 4;
+
+export type AutoRegimeSelectionSource =
+  | 'MANUAL'
+  | 'PRIORITY_1_SMC_FVG'
+  | 'PRIORITY_2_SWING_50'
+  | 'PRIORITY_3_SNAP_25'
+  | 'PRIORITY_4_MICRO_15'
+  | 'DATA_INVALID_HOLD';
+
 export interface AutoRegimeStateMachineInput {
   autoRegimeEnabled: boolean;
   manualSelectedStrategy: SniperStrategyId;
@@ -283,6 +295,8 @@ export interface AutoRegimeStateMachineInput {
   closedCandleTs: number;
   /** True only when the candle is confirmed closed; forming candles never advance confirmation */
   isCandleClosed?: boolean;
+  /** Explicit market data validity guard; false blocks switching & new entries without inventing values */
+  hasValidMarketData?: boolean;
   /** Configurable regime timeframe (default: '15m') */
   regimeTimeframe?: RegimeTimeframe;
   /** Current timestamp in ms */
@@ -293,24 +307,60 @@ export interface AutoRegimeStateMachineInput {
   directionalBias?: DirectionalBias;
   /** Optional closed candles to auto-compute directional bias if not provided */
   structureCandles?: ReadonlyArray<{ open?: number; high: number; low: number; close: number }>;
-  /** Hysteresis buffer in ADX points around 18 and 25 boundaries (default: 1.0) */
+  /** Optional 5m CPR width %: >= cprThresholdPct routes to $50 SWING automatically */
+  cpr5mWidthPct?: number | null;
+  /** Configurable 5m CPR routing threshold % (default: 0.40, clamped 0.05..1.50) */
+  cprThresholdPct?: number | null;
+  /** True only when the pair has an active/completed 1H 24-bar volume CRT sweep */
+  hasActive1hCrtSweep?: boolean;
+  /** True when the 1H CRT sweep has expired — disqualifies Priority 1 immediately */
+  is1hCrtSweepExpired?: boolean;
+  /** True when the 1H CRT sweep has been invalidated — disqualifies Priority 1 immediately */
+  is1hCrtSweepInvalidated?: boolean;
+  /** Optional directional bias of the active 1H 24-bar volume CRT sweep */
+  active1hCrtBias?: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | null;
+  /** Optional explicit flag from existing SNAP market-condition evaluator (never invents new thresholds) */
+  hasValidSnapRegime?: boolean;
+  /** Hysteresis buffer in ADX points (default: 1.0; SWING enter >=22, exit <20) */
   hysteresisBuffer?: number;
+  /** Development 5: Configurable hysteresis buffer in 5M CPR width % (default: 0.05%) to prevent flapping at threshold */
+  cprHysteresisPct?: number;
   /** Consecutive confirmed closed-candle readings required to switch (default: 2) */
   requiredConfirmations?: number;
   /** Minimum regime holding period in ms before switching again (default: 15 minutes) */
   minHoldMs?: number;
   /** If an open position already exists on the symbol, its owner strategy stays in control of that position */
   openPositionOwnerStrategy?: SniperStrategyId | null;
+  /** Optional explicit mandatory invalidation override (switches immediately without waiting for minHoldMs) */
+  forceImmediateSwitch?: boolean;
+  /** Route Priority 3 to upgraded pure price-action $25 PA SNIPER instead of legacy Camarilla Snapback. */
+  preferPaSniper25?: boolean;
+  /** Pure price-action structure eligibility for Priority 3 ($25 PA SNIPER) — zero ADX dependency when provided. */
+  hasValidPaStructureRegime?: boolean;
+  /** Optional pure PA structural regime label (e.g. RANGING, EXHAUSTION_POSSIBLE, TRENDING_BULLISH). */
+  paStructureRegime?: string | null;
+  /** Optional pure PA structure summary reason for audit logs. */
+  paStructureReason?: string | null;
 }
 
 export interface AutoRegimeStateMachineResult {
   autoRegimeEnabled: boolean;
   /** Strategy currently selected for NEW trade evaluation (never forces a trade) */
   selectedStrategy: SniperStrategyId;
-  /** Strategy recommended by ADX regime state machine (ignores manual override) */
+  /** Strategy recommended by Priorities 2-4 state machine (ignores manual override) */
   preferredAutoStrategy: AutoRoutableStrategyId;
   /** Strategy that owns any existing open position (preserved across regime shifts) */
   positionManagerStrategy: SniperStrategyId;
+  /** Deterministic priority tier that produced selectedStrategy (when AUTO REGIME active & valid data) */
+  priorityTier: AutoRegimePriorityTier | null;
+  /** Audit source label describing why selectedStrategy was chosen */
+  selectedVia: AutoRegimeSelectionSource;
+  /** True when market data was missing, stale, or incomplete (entries blocked, prior display preserved) */
+  dataInvalid: boolean;
+  /** True when AUTO REGIME blocks new trade entries due to invalid/stale data */
+  entriesBlocked: boolean;
+  /** True when Priority 1 sweep expired/invalidated and fell back to Priorities 2-4 */
+  sweepFallbackTriggered: boolean;
   regimePhase: MarketRegimePhase;
   regimeTimeframe: RegimeTimeframe;
   directionalBias: DirectionalBias;
@@ -330,6 +380,24 @@ export interface AutoRegimeStateMachineResult {
 export const DEFAULT_AUTO_REGIME_HYSTERESIS = 1.0;
 export const DEFAULT_AUTO_REGIME_CONFIRMATIONS = 2;
 export const DEFAULT_AUTO_REGIME_MIN_HOLD_MS = 15 * 60 * 1000;
+export const DEFAULT_AUTO_REGIME_CPR_THRESHOLD_PCT = 0.40;
+export const MIN_AUTO_REGIME_CPR_THRESHOLD_PCT = 0.05;
+export const MAX_AUTO_REGIME_CPR_THRESHOLD_PCT = 1.50;
+export const AUTO_REGIME_SWING_ADX_ENTRY = 22.0;
+export const AUTO_REGIME_SWING_ADX_EXIT = 20.0;
+export const AUTO_REGIME_SNAP_MAX_ADX = 18.0;
+
+/**
+ * Clamps the configurable AUTO REGIME 5M CPR threshold % to a safe range (0.05% – 1.50%, default 0.40%).
+ */
+export function clampAutoRegimeCprThresholdPct(value?: number | null): number {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_AUTO_REGIME_CPR_THRESHOLD_PCT;
+  return +Math.max(
+    MIN_AUTO_REGIME_CPR_THRESHOLD_PCT,
+    Math.min(MAX_AUTO_REGIME_CPR_THRESHOLD_PCT, n)
+  ).toFixed(2);
+}
 
 /**
  * Normalizes a regime timeframe input to '5m' | '15m' | '1h' (default '15m').
@@ -357,16 +425,61 @@ export function classifyMarketRegimePhase(adx: number): MarketRegimePhase {
 }
 
 /**
- * Pure boundary map for AUTO REGIME routing:
- * - ADX < 18          -> CAMARILLA_SNAPBACK_25 ($25 Snapback)
- * - 18 <= ADX <= 25   -> EMA_9_21_MOMENTUM_5M  ($15 Micro)
- * - ADX > 25          -> UNIFIED_MTF_PULLBACK  ($50 Swing)
+ * Pure priority boundary map for Priorities 2-4 of AUTO REGIME routing:
+ * - Priority 2: ADX >= 22 OR 5M CPR >= cprThresholdPct -> UNIFIED_MTF_PULLBACK ($50 Swing)
+ * - Priority 3: hasValidSnapRegime (or legacy ADX < 18 range when undefined) -> CAMARILLA_SNAPBACK_25 ($25 Snap)
+ * - Priority 4: default narrow-range fallback -> EMA_9_21_MOMENTUM_5M ($15 Micro)
  */
-export function mapAdxToAutoRegimeStrategy(adx: number): AutoRoutableStrategyId {
+export function mapAdxToAutoRegimeStrategy(
+  adx: number,
+  options?: {
+    cpr5mWidthPct?: number | null;
+    cprThresholdPct?: number | null;
+    hasValidSnapRegime?: boolean;
+    preferPaSniper25?: boolean;
+    hasValidPaStructureRegime?: boolean;
+  }
+): AutoRoutableStrategyId {
   const v = Number.isFinite(adx) && adx > 0 ? adx : 0;
-  if (v < 18) return 'CAMARILLA_SNAPBACK_25';
-  if (v <= 25) return 'EMA_9_21_MOMENTUM_5M';
-  return 'UNIFIED_MTF_PULLBACK';
+  const threshold = clampAutoRegimeCprThresholdPct(options?.cprThresholdPct);
+  const cpr =
+    typeof options?.cpr5mWidthPct === 'number' &&
+    Number.isFinite(options.cpr5mWidthPct) &&
+    options.cpr5mWidthPct > 0
+      ? options.cpr5mWidthPct
+      : 0;
+  const tier25Strategy: AutoRoutableStrategyId = options?.preferPaSniper25
+    ? 'PA_SNIPER_25'
+    : 'CAMARILLA_SNAPBACK_25';
+
+  // Priority 3 (Pure Price Action): when PA structure explicitly qualifies PA_SNIPER_25,
+  // route independently of ADX unless wide CPR >= threshold explicitly promotes $50 SWING.
+  if (options?.preferPaSniper25 && typeof options?.hasValidPaStructureRegime === 'boolean') {
+    if (cpr > 0 && cpr >= threshold) {
+      return 'UNIFIED_MTF_PULLBACK';
+    }
+    if (options.hasValidPaStructureRegime) {
+      return 'PA_SNIPER_25';
+    }
+    if (v >= AUTO_REGIME_SWING_ADX_ENTRY) {
+      return 'UNIFIED_MTF_PULLBACK';
+    }
+    return 'EMA_9_21_MOMENTUM_5M';
+  }
+
+  // Priority 2: $50 SWING when ADX(14) >= 22 OR 5M CPR >= configured threshold
+  if (v >= AUTO_REGIME_SWING_ADX_ENTRY || (cpr > 0 && cpr >= threshold)) {
+    return 'UNIFIED_MTF_PULLBACK';
+  }
+  // Priority 3: $25 strategy when explicitly qualified (or legacy ADX < 18 range when omitted)
+  if (options?.hasValidSnapRegime === true) {
+    return tier25Strategy;
+  }
+  if (options?.hasValidSnapRegime === undefined && v < AUTO_REGIME_SNAP_MAX_ADX) {
+    return tier25Strategy;
+  }
+  // Priority 4: $15 MICRO narrow-range fallback
+  return 'EMA_9_21_MOMENTUM_5M';
 }
 
 function computeRegimeEma(values: number[], period: number): number {
@@ -482,43 +595,67 @@ export function computeDirectionalBiasFromStructure(
 }
 
 /**
- * Hysteresis check: determines whether `adx` has crossed cleanly beyond the
- * hysteresis band required to leave `currentStrategy` for `rawTarget`.
+ * Hysteresis check: determines whether `adx` / `cpr5mWidthPct` has crossed cleanly beyond
+ * the hysteresis band required to leave `currentStrategy` for `rawTarget`.
+ * - Leaving $50 SWING when CPR is narrow requires ADX < 20 (entry >= 22).
+ * - Leaving $25 SNAP into $15 MICRO requires clearing 18 + hysteresis (or SWING entry >= 22 / wide CPR).
  */
+export const DEFAULT_AUTO_REGIME_CPR_HYSTERESIS_PCT = 0.05;
+
 function passesRegimeHysteresis(
   currentStrategy: AutoRoutableStrategyId,
   rawTarget: AutoRoutableStrategyId,
   adx: number,
-  hysteresis: number
+  hysteresis: number,
+  cpr5mWidthPct: number,
+  cprThresholdPct: number,
+  cprHysteresisPct: number = DEFAULT_AUTO_REGIME_CPR_HYSTERESIS_PCT,
+  hasValidPaStructureRegime?: boolean
 ): boolean {
   if (currentStrategy === rawTarget) return true;
   const h = Math.max(0, hysteresis);
+  const cprH = Math.max(0, Math.min(0.25, cprHysteresisPct));
+  const swingExitAdx = h > 0 ? Math.min(AUTO_REGIME_SWING_ADX_EXIT, AUTO_REGIME_SWING_ADX_ENTRY - h) : AUTO_REGIME_SWING_ADX_ENTRY;
 
-  if (currentStrategy === 'CAMARILLA_SNAPBACK_25') {
-    // Leaving <18 range band requires ADX >= 18 + h (or > 25 + h for direct jump to $50)
-    if (rawTarget === 'UNIFIED_MTF_PULLBACK') return adx > 25 + h;
-    return adx >= 18 + h;
-  }
-  if (currentStrategy === 'EMA_9_21_MOMENTUM_5M') {
-    // Leaving 18..25 band requires ADX < 18 - h (down to $25) or ADX > 25 + h (up to $50)
-    if (rawTarget === 'CAMARILLA_SNAPBACK_25') return adx < 18 - h;
-    if (rawTarget === 'UNIFIED_MTF_PULLBACK') return adx > 25 + h;
+  // Wide CPR >= threshold immediately justifies $50 SWING entry (Priority 2)
+  if (rawTarget === 'UNIFIED_MTF_PULLBACK' && cpr5mWidthPct > 0 && cpr5mWidthPct >= cprThresholdPct) {
     return true;
   }
-  // currentStrategy === 'UNIFIED_MTF_PULLBACK' (> 25)
-  if (rawTarget === 'CAMARILLA_SNAPBACK_25') return adx < 18 - h;
-  return adx <= 25 - h;
+
+  // Pure PA structure transitions for PA_SNIPER_25 never wait on ADX thresholds when provided
+  if (typeof hasValidPaStructureRegime === 'boolean') {
+    if (rawTarget === 'PA_SNIPER_25' && hasValidPaStructureRegime) return true;
+    if (currentStrategy === 'PA_SNIPER_25' && !hasValidPaStructureRegime) return true;
+  }
+
+  if (currentStrategy === 'CAMARILLA_SNAPBACK_25' || currentStrategy === 'PA_SNIPER_25') {
+    if (rawTarget === 'UNIFIED_MTF_PULLBACK') return adx >= AUTO_REGIME_SWING_ADX_ENTRY;
+    if (rawTarget === 'CAMARILLA_SNAPBACK_25' || rawTarget === 'PA_SNIPER_25') return true;
+    return adx >= AUTO_REGIME_SNAP_MAX_ADX + h;
+  }
+  if (currentStrategy === 'EMA_9_21_MOMENTUM_5M') {
+    if (rawTarget === 'CAMARILLA_SNAPBACK_25' || rawTarget === 'PA_SNIPER_25') {
+      return adx < AUTO_REGIME_SNAP_MAX_ADX - h;
+    }
+    if (rawTarget === 'UNIFIED_MTF_PULLBACK') return adx >= AUTO_REGIME_SWING_ADX_ENTRY;
+    return true;
+  }
+  // currentStrategy === 'UNIFIED_MTF_PULLBACK'
+  // Hold SWING until ADX drops below exit threshold (<20 by default) AND CPR drops cleanly below (threshold - cprHysteresisPct)
+  const cprExitFloor = Math.max(0.01, cprThresholdPct - cprH);
+  if (cpr5mWidthPct > 0 && cpr5mWidthPct >= cprExitFloor) return false;
+  return adx < swingExitAdx;
 }
 
 /**
- * Stateful AUTO REGIME Router with:
- * - Strict ADX boundaries: <18 ($25 Snapback), 18..25 inclusive ($15 Micro), >25 ($50 Swing)
- * - Hysteresis around 18 and 25 boundaries
- * - 2 consecutive confirmed closed-candle readings before switching
- * - Minimum regime holding period to eliminate whipsaw strategy flapping
- * - Independent SMC FVG Sweep (never overridden or auto-routed)
- * - Manual override support (disables AUTO REGIME; re-enabling AUTO must be explicit)
- * - Existing open position ownership preserved by original strategy
+ * Stateful AUTO REGIME Router with deterministic 4-tier priority hierarchy:
+ * - Priority 1: SMC_FVG_SWEEP         (valid, non-expired, non-invalidated 1H 24-bar volume CRT sweep)
+ * - Priority 2: UNIFIED_MTF_PULLBACK  ($50 SWING: ADX >= 22 OR 5M CPR >= cprThresholdPct)
+ * - Priority 3: CAMARILLA_SNAPBACK_25 ($25 SNAP: valid SNAP mean-reversion/pullback regime)
+ * - Priority 4: EMA_9_21_MOMENTUM_5M  ($15 MICRO: narrow-range fallback)
+ * - Missing/stale/incomplete data never invents indicators or switches strategies; blocks new entries.
+ * - Hysteresis (SWING enter >=22 / exit <20), confirmation bars, and min hold period prevent flapping.
+ * - Manual override always respected; existing open position owner preserved across regime shifts.
  */
 export function evaluateAutoRegimeStateMachine(
   input: AutoRegimeStateMachineInput
@@ -532,6 +669,10 @@ export function evaluateAutoRegimeStateMachine(
     typeof input.hysteresisBuffer === 'number' && Number.isFinite(input.hysteresisBuffer)
       ? Math.max(0, input.hysteresisBuffer)
       : DEFAULT_AUTO_REGIME_HYSTERESIS;
+  const cprHysteresisPct =
+    typeof input.cprHysteresisPct === 'number' && Number.isFinite(input.cprHysteresisPct)
+      ? Math.max(0, Math.min(0.25, input.cprHysteresisPct))
+      : DEFAULT_AUTO_REGIME_CPR_HYSTERESIS_PCT;
   const requiredConfirmations =
     typeof input.requiredConfirmations === 'number' && Number.isFinite(input.requiredConfirmations)
       ? Math.max(1, Math.floor(input.requiredConfirmations))
@@ -544,7 +685,13 @@ export function evaluateAutoRegimeStateMachine(
   const isCandleClosed = input.isCandleClosed !== false;
   const rawAdx = Number(input.closedCandleAdx);
   const hasValidAdx = Number.isFinite(rawAdx) && rawAdx > 0;
-  const adx = hasValidAdx ? +rawAdx.toFixed(2) : Number(input.prevState?.lastConfirmedAdx || 0);
+  const dataInvalid = input.hasValidMarketData === false || !hasValidAdx;
+  const prevConfirmedAdx = Number(input.prevState?.lastConfirmedAdx || 0);
+  const adx = hasValidAdx
+    ? +rawAdx.toFixed(2)
+    : Number.isFinite(prevConfirmedAdx) && prevConfirmedAdx > 0
+    ? +prevConfirmedAdx.toFixed(2)
+    : 0;
   const regimePhase = classifyMarketRegimePhase(adx);
 
   const directionalBias: DirectionalBias = input.directionalBias
@@ -561,13 +708,39 @@ export function evaluateAutoRegimeStateMachine(
       : 0;
 
   const hasPrevActive =
+    input.prevState?.activeStrategy === 'PA_SNIPER_25' ||
     input.prevState?.activeStrategy === 'CAMARILLA_SNAPBACK_25' ||
     input.prevState?.activeStrategy === 'EMA_9_21_MOMENTUM_5M' ||
     input.prevState?.activeStrategy === 'UNIFIED_MTF_PULLBACK';
 
+  const cprThresholdPct = clampAutoRegimeCprThresholdPct(input.cprThresholdPct);
+  const cpr5mWidthPct =
+    typeof input.cpr5mWidthPct === 'number' && Number.isFinite(input.cpr5mWidthPct) && input.cpr5mWidthPct > 0
+      ? +input.cpr5mWidthPct.toFixed(4)
+      : 0;
+
+  const preferPaSniper25 =
+    Boolean(input.preferPaSniper25) || input.manualSelectedStrategy === 'PA_SNIPER_25';
+  const paModeActive = preferPaSniper25 && typeof input.hasValidPaStructureRegime === 'boolean';
+  const paRegimeLabel = input.paStructureRegime || (input.hasValidPaStructureRegime ? 'PURE_PA_QUALIFIED' : 'PURE_PA_NO_SETUP');
+  const paReasonText = input.paStructureReason || `${paRegimeLabel} on closed 4H/1H/15M/5M bars`;
+  const mapOptions = {
+    cpr5mWidthPct,
+    cprThresholdPct,
+    hasValidSnapRegime: input.hasValidSnapRegime,
+    preferPaSniper25,
+    hasValidPaStructureRegime: input.hasValidPaStructureRegime,
+  };
+
   const initialAutoStrategy: AutoRoutableStrategyId = hasPrevActive
-    ? (input.prevState!.activeStrategy as AutoRoutableStrategyId)
-    : mapAdxToAutoRegimeStrategy(adx);
+    ? (preferPaSniper25 && input.prevState!.activeStrategy === 'CAMARILLA_SNAPBACK_25'
+        ? 'PA_SNIPER_25'
+        : (input.prevState!.activeStrategy as AutoRoutableStrategyId))
+    : hasValidAdx
+    ? mapAdxToAutoRegimeStrategy(adx, mapOptions)
+    : input.manualSelectedStrategy !== 'SMC_FVG_SWEEP'
+    ? input.manualSelectedStrategy
+    : 'EMA_9_21_MOMENTUM_5M';
 
   const prevLastSwitchedAt =
     typeof input.prevState?.lastSwitchedAt === 'number' && input.prevState.lastSwitchedAt > 0
@@ -580,6 +753,7 @@ export function evaluateAutoRegimeStateMachine(
       ? input.prevState.lastClosedCandleTs
       : 0;
   const prevPending =
+    input.prevState?.pendingCandidate === 'PA_SNIPER_25' ||
     input.prevState?.pendingCandidate === 'CAMARILLA_SNAPBACK_25' ||
     input.prevState?.pendingCandidate === 'EMA_9_21_MOMENTUM_5M' ||
     input.prevState?.pendingCandidate === 'UNIFIED_MTF_PULLBACK'
@@ -591,6 +765,11 @@ export function evaluateAutoRegimeStateMachine(
       ? Math.max(0, Math.floor(input.prevState.consecutiveConfirmations))
       : 0;
 
+  const hasValid1hCrtSweep =
+    input.hasActive1hCrtSweep === true &&
+    input.is1hCrtSweepExpired !== true &&
+    input.is1hCrtSweepInvalidated !== true;
+
   let activeStrategy: AutoRoutableStrategyId = initialAutoStrategy;
   let lastSwitchedAt = prevLastSwitchedAt || nowMs;
   let lastClosedCandleTs = prevLastClosedCandleTs;
@@ -599,33 +778,149 @@ export function evaluateAutoRegimeStateMachine(
   let switched = false;
   let hysteresisBlocked = false;
   let holdRemainingMs = 0;
-  let reason = `Holding ${activeStrategy} (${regimePhase} · ADX ${adx.toFixed(1)} on ${timeframe})`;
+  let sweepFallbackTriggered = false;
+  let reason =
+    paModeActive && activeStrategy === 'PA_SNIPER_25'
+      ? `Holding PA_SNIPER_25 (Pure PA · ${paReasonText})`
+      : `Holding ${activeStrategy} (${regimePhase} · ADX ${adx.toFixed(1)} on ${timeframe})`;
 
   const isNewClosedCandle =
+    !dataInvalid &&
     isCandleClosed &&
     hasValidAdx &&
     (normalizedCandleTs === 0 || normalizedCandleTs > prevLastClosedCandleTs);
 
-  if (!hasPrevActive && hasValidAdx && isCandleClosed) {
-    // First-time bootstrap from confirmed closed candle
-    activeStrategy = mapAdxToAutoRegimeStrategy(adx);
+  const smcIndependentActive = input.manualSelectedStrategy === 'SMC_FVG_SWEEP' && !input.autoRegimeEnabled;
+  const manualOverrideActive = !input.autoRegimeEnabled;
+
+  // Guard: Missing/stale/incomplete data when AUTO REGIME is enabled
+  // Never invent indicator values or make a new selection; preserve last confirmed display state and block entries.
+  if (input.autoRegimeEnabled && dataInvalid) {
+    const heldStrategy: SniperStrategyId = hasPrevActive
+      ? (input.prevState!.activeStrategy as AutoRoutableStrategyId)
+      : input.manualSelectedStrategy;
+    const positionManagerStrategy: SniperStrategyId =
+      input.openPositionOwnerStrategy || heldStrategy;
+    return {
+      autoRegimeEnabled: true,
+      selectedStrategy: heldStrategy,
+      preferredAutoStrategy: activeStrategy,
+      positionManagerStrategy,
+      priorityTier: null,
+      selectedVia: 'DATA_INVALID_HOLD',
+      dataInvalid: true,
+      entriesBlocked: true,
+      sweepFallbackTriggered: false,
+      regimePhase,
+      regimeTimeframe: timeframe,
+      directionalBias,
+      confirmedAdx: adx,
+      switched: false,
+      manualOverrideActive: false,
+      smcIndependentActive: false,
+      pendingCandidate,
+      consecutiveConfirmations,
+      requiredConfirmations,
+      holdRemainingMs: 0,
+      hysteresisBlocked: false,
+      reason: `Data unavailable/stale on ${timeframe} — holding last confirmed ${heldStrategy} and blocking new entries`,
+      nextState: {
+        activeStrategy,
+        regimePhase,
+        regimeTimeframe: timeframe,
+        lastSwitchedAt,
+        lastClosedCandleTs,
+        pendingCandidate,
+        consecutiveConfirmations,
+        lastConfirmedAdx: adx,
+        directionalBias,
+        lastUpdatedAt: nowMs,
+      },
+    };
+  }
+
+  const smcFallbackRequired =
+    input.autoRegimeEnabled &&
+    input.manualSelectedStrategy === 'SMC_FVG_SWEEP' &&
+    !hasValid1hCrtSweep;
+
+  if (smcFallbackRequired) {
+    // Priority 1 sweep absent/expired/invalidated: never sit idle in SMC FVG under AUTO REGIME.
+    // Fall back deterministically: Priority 2 (CPR >= threshold or ADX >= 22 -> $50 SWING),
+    // Priority 3 (explicit valid SNAP regime -> $25 SNAP), else Priority 4 ($15 MICRO).
+    if (cpr5mWidthPct >= cprThresholdPct || (!paModeActive && adx >= AUTO_REGIME_SWING_ADX_ENTRY)) {
+      activeStrategy = 'UNIFIED_MTF_PULLBACK';
+    } else if (paModeActive && input.hasValidPaStructureRegime === true) {
+      activeStrategy = 'PA_SNIPER_25';
+    } else if (!paModeActive && input.hasValidSnapRegime === true) {
+      activeStrategy = preferPaSniper25 ? 'PA_SNIPER_25' : 'CAMARILLA_SNAPBACK_25';
+    } else if (paModeActive && adx >= AUTO_REGIME_SWING_ADX_ENTRY) {
+      activeStrategy = 'UNIFIED_MTF_PULLBACK';
+    } else {
+      activeStrategy = 'EMA_9_21_MOMENTUM_5M';
+    }
+    lastSwitchedAt = nowMs;
+    lastClosedCandleTs = normalizedCandleTs || prevLastClosedCandleTs || nowMs;
+    pendingCandidate = null;
+    consecutiveConfirmations = 0;
+    switched = true;
+    sweepFallbackTriggered = true;
+    hysteresisBlocked = false;
+    holdRemainingMs = 0;
+    const sweepStatusTag = input.is1hCrtSweepExpired
+      ? 'expired'
+      : input.is1hCrtSweepInvalidated
+      ? 'invalidated'
+      : 'No active';
+    reason = `${sweepStatusTag} 1H 24-bar volume CRT sweep — AUTO REGIME fallback SMC_FVG_SWEEP → ${activeStrategy} (5M CPR ${cpr5mWidthPct.toFixed(2)}% ${cpr5mWidthPct >= cprThresholdPct ? '≥' : '<'} ${cprThresholdPct.toFixed(2)}%)`;
+  } else if (!hasPrevActive && hasValidAdx && isCandleClosed) {
+    // First-time bootstrap from confirmed closed candle using Priorities 2-4
+    activeStrategy = mapAdxToAutoRegimeStrategy(adx, mapOptions);
     lastSwitchedAt = nowMs;
     lastClosedCandleTs = normalizedCandleTs || nowMs;
     pendingCandidate = null;
     consecutiveConfirmations = 0;
-    reason = `Initialized AUTO REGIME → ${activeStrategy} (${regimePhase} · ADX ${adx.toFixed(1)} on ${timeframe})`;
+    reason =
+      activeStrategy === 'PA_SNIPER_25' && paModeActive
+        ? `Initialized AUTO REGIME → PA_SNIPER_25 (Pure PA · ${paReasonText})`
+        : activeStrategy === 'UNIFIED_MTF_PULLBACK' && cpr5mWidthPct >= cprThresholdPct
+        ? `Initialized AUTO REGIME → ${activeStrategy} (5M CPR ${cpr5mWidthPct.toFixed(2)}% ≥ ${cprThresholdPct.toFixed(2)}% · ADX ${adx.toFixed(1)})`
+        : `Initialized AUTO REGIME → ${activeStrategy} (${regimePhase} · ADX ${adx.toFixed(1)} on ${timeframe})`;
   } else if (isNewClosedCandle) {
     lastClosedCandleTs = normalizedCandleTs || nowMs;
-    const rawTarget = mapAdxToAutoRegimeStrategy(adx);
+    const rawTarget = mapAdxToAutoRegimeStrategy(adx, mapOptions);
     if (rawTarget === activeStrategy) {
       pendingCandidate = null;
       consecutiveConfirmations = 0;
-      reason = `Confirmed ${activeStrategy} (${regimePhase} · ADX ${adx.toFixed(1)} on ${timeframe})`;
-    } else if (!passesRegimeHysteresis(activeStrategy, rawTarget, adx, hysteresis)) {
+      reason =
+        activeStrategy === 'PA_SNIPER_25' && paModeActive
+          ? `Confirmed PA_SNIPER_25 (Pure PA · ${paReasonText})`
+          : `Confirmed ${activeStrategy} (${regimePhase} · ADX ${adx.toFixed(1)} on ${timeframe})`;
+    } else if (
+      !input.forceImmediateSwitch &&
+      !passesRegimeHysteresis(
+        activeStrategy,
+        rawTarget,
+        adx,
+        hysteresis,
+        cpr5mWidthPct,
+        cprThresholdPct,
+        cprHysteresisPct,
+        paModeActive ? input.hasValidPaStructureRegime : undefined
+      )
+    ) {
       hysteresisBlocked = true;
       pendingCandidate = null;
       consecutiveConfirmations = 0;
-      reason = `Hysteresis guard (±${hysteresis.toFixed(1)} ADX) kept ${activeStrategy} at ADX ${adx.toFixed(1)} (blocked switch to ${rawTarget})`;
+      reason = `Hysteresis guard (±${hysteresis.toFixed(1)} ADX / ±${cprHysteresisPct.toFixed(2)}% CPR) kept ${activeStrategy} at ADX ${adx.toFixed(1)}, CPR ${cpr5mWidthPct.toFixed(2)}% (blocked switch to ${rawTarget})`;
+    } else if (input.forceImmediateSwitch) {
+      const fromStrategy = activeStrategy;
+      activeStrategy = rawTarget;
+      lastSwitchedAt = nowMs;
+      pendingCandidate = null;
+      consecutiveConfirmations = 0;
+      switched = true;
+      reason = `Mandatory invalidation shift: ${fromStrategy} → ${activeStrategy} (ADX ${adx.toFixed(1)})`;
     } else {
       // Candidate passed hysteresis on a new confirmed closed candle
       if (pendingCandidate === rawTarget) {
@@ -639,7 +934,10 @@ export function evaluateAutoRegimeStateMachine(
       holdRemainingMs = Math.max(0, minHoldMs - elapsedHoldMs);
 
       if (consecutiveConfirmations < requiredConfirmations) {
-        reason = `Confirming shift ${activeStrategy} → ${rawTarget}: ${consecutiveConfirmations}/${requiredConfirmations} closed ${timeframe} candles (ADX ${adx.toFixed(1)})`;
+        reason =
+          (rawTarget === 'PA_SNIPER_25' || activeStrategy === 'PA_SNIPER_25') && paModeActive
+            ? `Confirming Pure PA shift ${activeStrategy} → ${rawTarget}: ${consecutiveConfirmations}/${requiredConfirmations} closed ${timeframe} bars (${paRegimeLabel})`
+            : `Confirming shift ${activeStrategy} → ${rawTarget}: ${consecutiveConfirmations}/${requiredConfirmations} closed ${timeframe} candles (ADX ${adx.toFixed(1)})`;
       } else if (holdRemainingMs > 0) {
         const minsLeft = Math.ceil(holdRemainingMs / 60_000);
         reason = `Min regime hold active (${minsLeft}m left) — holding ${activeStrategy} before shifting to ${rawTarget}`;
@@ -650,7 +948,10 @@ export function evaluateAutoRegimeStateMachine(
         pendingCandidate = null;
         consecutiveConfirmations = 0;
         switched = true;
-        reason = `Regime confirmed (${requiredConfirmations}/${requiredConfirmations} closed ${timeframe} bars): ${fromStrategy} → ${activeStrategy} (ADX ${adx.toFixed(1)})`;
+        reason =
+          (activeStrategy === 'PA_SNIPER_25' || fromStrategy === 'PA_SNIPER_25') && paModeActive
+            ? `Pure PA regime confirmed (${requiredConfirmations}/${requiredConfirmations} closed ${timeframe} bars): ${fromStrategy} → ${activeStrategy} (${paReasonText})`
+            : `Regime confirmed (${requiredConfirmations}/${requiredConfirmations} closed ${timeframe} bars): ${fromStrategy} → ${activeStrategy} (ADX ${adx.toFixed(1)})`;
       }
     }
   } else if (!isCandleClosed) {
@@ -660,13 +961,43 @@ export function evaluateAutoRegimeStateMachine(
     holdRemainingMs = pendingCandidate ? Math.max(0, minHoldMs - elapsedHoldMs) : 0;
   }
 
-  const smcIndependentActive = input.manualSelectedStrategy === 'SMC_FVG_SWEEP' && !input.autoRegimeEnabled;
-  const manualOverrideActive = !input.autoRegimeEnabled;
+  const autoSmcSweepActive = input.autoRegimeEnabled && hasValid1hCrtSweep;
 
   // Manual strategy selection ALWAYS overrides AUTO REGIME; re-enabling AUTO must be explicit.
+  // Priority 1: SMC_FVG_SWEEP when a valid, non-expired, non-invalidated 1H 24-bar volume CRT sweep exists.
   const selectedStrategy: SniperStrategyId = input.autoRegimeEnabled
-    ? activeStrategy
+    ? autoSmcSweepActive
+      ? 'SMC_FVG_SWEEP'
+      : activeStrategy
     : input.manualSelectedStrategy;
+
+  let priorityTier: AutoRegimePriorityTier | null = null;
+  let selectedVia: AutoRegimeSelectionSource = 'MANUAL';
+
+  if (input.autoRegimeEnabled) {
+    if (selectedStrategy === 'SMC_FVG_SWEEP') {
+      priorityTier = 1;
+      selectedVia = 'PRIORITY_1_SMC_FVG';
+    } else if (selectedStrategy === 'UNIFIED_MTF_PULLBACK') {
+      priorityTier = 2;
+      selectedVia = 'PRIORITY_2_SWING_50';
+    } else if (selectedStrategy === 'PA_SNIPER_25' || selectedStrategy === 'CAMARILLA_SNAPBACK_25') {
+      priorityTier = 3;
+      selectedVia = 'PRIORITY_3_SNAP_25';
+    } else {
+      priorityTier = 4;
+      selectedVia = 'PRIORITY_4_MICRO_15';
+    }
+  }
+
+  if (autoSmcSweepActive) {
+    switched = input.manualSelectedStrategy !== 'SMC_FVG_SWEEP';
+    const biasTag =
+      input.active1hCrtBias && input.active1hCrtBias !== 'NEUTRAL'
+        ? ` · ${input.active1hCrtBias}`
+        : '';
+    reason = `AUTO REGIME [P1] → SMC_FVG_SWEEP (active 1H 24-bar volume CRT sweep${biasTag})`;
+  }
 
   // Existing positions remain managed by their original strategy regardless of regime shift.
   const positionManagerStrategy: SniperStrategyId =
@@ -675,7 +1006,10 @@ export function evaluateAutoRegimeStateMachine(
   if (smcIndependentActive) {
     reason = `SMC FVG SWEEP independent manual mode active (AUTO REGIME bypassed · ADX ${adx.toFixed(1)} ${regimePhase})`;
   } else if (manualOverrideActive) {
-    reason = `Manual override active: ${input.manualSelectedStrategy} (AUTO REGIME paused; preferred ${activeStrategy} at ADX ${adx.toFixed(1)})`;
+    reason =
+      input.manualSelectedStrategy === 'PA_SNIPER_25' && paModeActive
+        ? `Manual override active: $25 PA SNIPER (Pure PA · ${paReasonText})`
+        : `Manual override active: ${input.manualSelectedStrategy} (AUTO REGIME paused; preferred ${activeStrategy} at ADX ${adx.toFixed(1)})`;
   }
 
   const nextState: AutoRegimeState = {
@@ -696,6 +1030,11 @@ export function evaluateAutoRegimeStateMachine(
     selectedStrategy,
     preferredAutoStrategy: activeStrategy,
     positionManagerStrategy,
+    priorityTier,
+    selectedVia,
+    dataInvalid: false,
+    entriesBlocked: false,
+    sweepFallbackTriggered,
     regimePhase,
     regimeTimeframe: timeframe,
     directionalBias,

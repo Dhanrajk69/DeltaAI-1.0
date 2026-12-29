@@ -285,12 +285,12 @@ export const BtcStrategyReportModal: React.FC<BtcStrategyReportModalProps> = Rea
                 )}
               </div>
 
-              {/* SECTION D: CAMARILLA PIVOT CONFLUENCE */}
+              {/* SECTION D: TREND & S/R PIVOT CONFLUENCE */}
               <div className="p-4 rounded-md bg-[#141E30] border border-[#23324B] space-y-3">
                 <div className="flex items-center justify-between border-b border-[#23324B] pb-2">
                   <div className="flex items-center gap-2 text-[#38BDF8] font-bold uppercase tracking-wider text-xs">
                     <Sliders className="w-4 h-4" />
-                    <span>Section D · Camarilla Pivot Confluence (1D Completed Range)</span>
+                    <span>Section D · Trend &amp; S/R Pivot Confluence (1D Completed Range)</span>
                   </div>
                   <span className="text-[10px] text-[#94A3B8]">Range: ${report.sectionD_camarillaConfluence.range.toFixed(0)}</span>
                 </div>

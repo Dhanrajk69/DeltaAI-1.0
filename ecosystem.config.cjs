@@ -1,0 +1,31 @@
+module.exports = {
+  apps: [
+    {
+      name: 'delta-ai-execution-engine',
+      script: 'npx',
+      args: 'tsx server.ts',
+      cwd: __dirname,
+      instances: 1,
+      exec_mode: 'fork',
+      autorestart: true,
+      watch: false,
+      max_memory_restart: '1400M',
+      min_uptime: '15s',
+      max_restarts: 15,
+      restart_delay: 3000,
+      exp_backoff_restart_delay: 500,
+      kill_timeout: 10000,
+      listen_timeout: 15000,
+      merge_logs: true,
+      time: true,
+      env: {
+        NODE_ENV: 'production',
+        PORT: 3000,
+        NODE_OPTIONS: '--max-old-space-size=1536',
+      },
+      error_file: './logs/pm2-delta-error.log',
+      out_file: './logs/pm2-delta-out.log',
+      pid_file: './logs/pm2-delta.pid',
+    },
+  ],
+};

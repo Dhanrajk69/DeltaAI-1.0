@@ -1,4 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
 @import "tailwindcss";
 
 :root {
@@ -261,11 +260,11 @@
   }
 
   .badge-delta-live {
-    @apply bg-[#1B283E] border border-[#23324B] text-[#10B981];
+    @apply bg-[#10B981]/15 border border-[#10B981]/45 text-[#10B981];
   }
 
   .badge-delta-paper {
-    @apply bg-[#1B283E] border border-[#23324B] text-[#F59E0B];
+    @apply bg-[#F59E0B]/15 border border-[#F59E0B]/45 text-[#F59E0B];
   }
 
   .badge-delta-armed {
@@ -410,8 +409,20 @@
   flex-wrap: nowrap;
   overflow: hidden;
   white-space: nowrap;
-  mask-image: linear-gradient(to right, black 94%, transparent 100%);
-  -webkit-mask-image: linear-gradient(to right, black 94%, transparent 100%);
+  mask-image: linear-gradient(
+    to right,
+    transparent 0%,
+    black 24px,
+    black calc(100% - 28px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0%,
+    black 24px,
+    black calc(100% - 28px),
+    transparent 100%
+  );
 }
 
 .live-bulletin-marquee-track {
@@ -428,4 +439,14 @@
 .live-bulletin-marquee-track:hover,
 .live-bulletin-marquee-viewport:hover .live-bulletin-marquee-track {
   animation-play-state: paused !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-bulletin-marquee-track {
+    animation: none !important;
+  }
+  .anim-pnl-up,
+  .anim-pnl-down {
+    animation: none !important;
+  }
 }

@@ -4,12 +4,9 @@ import {
   Crosshair,
   Sliders,
   Cpu,
-  Activity,
   BarChart3,
-  History,
   ShieldAlert,
   Settings,
-  Brain,
 } from 'lucide-react';
 
 export type DeltaNavId =
@@ -17,10 +14,7 @@ export type DeltaNavId =
   | 'strategies'
   | 'options-lab'
   | 'ai-centre'
-  | 'intelligence'
-  | 'markets'
   | 'performance'
-  | 'positions'
   | 'risk'
   | 'settings';
 
@@ -41,8 +35,8 @@ export interface DeltaNavItem {
 }
 
 /**
- * Single source of truth for primary navigation across Desktop Left Sidebar,
- * Slide-Over Mobile Drawer, and Android Bottom Navigation Bar.
+ * Single source of truth for consolidated 7-workspace primary navigation across
+ * Desktop Left Sidebar, Slide-Over Mobile Drawer, and Mobile Bottom Navigation Bar.
  */
 export const DELTA_NAV_ITEMS: DeltaNavItem[] = [
   {
@@ -64,33 +58,19 @@ export const DELTA_NAV_ITEMS: DeltaNavItem[] = [
   },
   {
     id: 'ai-centre',
-    label: 'AI Command',
+    label: 'AI Lab',
     icon: Cpu,
-  },
-  {
-    id: 'intelligence',
-    label: 'Intel & Drift Lab',
-    icon: Brain,
-  },
-  {
-    id: 'markets',
-    label: 'Markets & Risk',
-    icon: Activity,
+    badge: 'AI',
+    badgeVariant: 'armed',
   },
   {
     id: 'performance',
-    label: 'Analytics & PnL',
+    label: 'Analytics & Drift',
     icon: BarChart3,
   },
   {
-    id: 'positions',
-    label: 'Positions & Fills',
-    icon: History,
-    badgeVariant: 'live',
-  },
-  {
     id: 'risk',
-    label: 'Risk Settings',
+    label: 'Markets & Risk',
     icon: ShieldAlert,
   },
   {
@@ -107,18 +87,18 @@ export function resolveActiveNavId(params: {
 }): DeltaNavId {
   if (params.isSettingsOpen) return 'settings';
   if (params.currentTab === 'dashboard' || params.currentTab === 'terminal') return 'dashboard';
-  if (params.currentTab === 'options-lab') return 'options-lab';
   if (params.currentTab === 'strategies') return 'strategies';
-  if (params.currentTab === 'performance-dashboard') return 'performance';
+  if (params.currentTab === 'options-lab') return 'options-lab';
+  if (params.currentTab === 'ai-centre') return 'ai-centre';
   if (
-    params.currentTab === 'ai-centre' ||
-    params.currentTab === 'intelligence' ||
-    params.currentTab === 'markets' ||
     params.currentTab === 'performance' ||
-    params.currentTab === 'positions' ||
-    params.currentTab === 'risk'
+    params.currentTab === 'performance-dashboard' ||
+    params.currentTab === 'intelligence' ||
+    params.currentTab === 'positions'
   ) {
-    return params.currentTab;
+    return 'performance';
   }
+  if (params.currentTab === 'risk' || params.currentTab === 'markets') return 'risk';
   return 'dashboard';
 }
+

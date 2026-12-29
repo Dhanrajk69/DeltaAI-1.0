@@ -15,6 +15,29 @@ import {
   Loader2,
 } from 'lucide-react';
 import { useAiMatrixCorrelation } from '../context/AiMatrixCorrelationContext';
+import type { UnifiedGatesResult } from '../utils/unifiedConfluence';
+import { CopilotGlobalHealthView } from './CopilotGlobalHealthView';
+import { CopilotPositionIntelligenceView } from './CopilotPositionIntelligenceView';
+import { CopilotEventsIntelligenceView } from './CopilotEventsIntelligenceView';
+import { CopilotQaView } from './CopilotQaView';
+import { CopilotGovernanceView } from './CopilotGovernanceView';
+import { CopilotWorkspaceOverview } from './CopilotWorkspaceOverview';
+import { frontendHealthTracker } from '../utils/frontendHealthTracker';
+import type { GlobalApplicationHealthSnapshot, HealthIssueStatus } from '../types/copilotHealth';
+import type {
+  CopilotEventNotificationPrefs,
+  CopilotEventsIntelligencePayload,
+  GlobalMarketScannerResult,
+  PositionValidationBatchResponse,
+} from '../types/copilotIntelligence';
+import type {
+  ApplicationQAReport,
+  CopilotArchitectureSnapshot,
+  CopilotOrchestratorResponse,
+  CopilotSchedulerConfig,
+  Part6RecommendationsPayload,
+  PermittedGatewayToolId,
+} from '../types/copilotGovernance';
 
 export interface CopilotMessage {
   id: string;
@@ -55,18 +78,32 @@ export interface DeltaAiCopilotDrawerProps {
   } | null;
   controlState?: {
     killSwitchActive?: boolean;
+    killSwitchActive_paper?: boolean;
+    killSwitchActive_live?: boolean;
     threeSlLocked?: boolean;
     sniperStrategyMode?: string;
     autoRegimeEnabled?: boolean;
     autoExecuteEnabled?: boolean;
   } | null;
+  unifiedGates?: UnifiedGatesResult | null;
+  wsStatus?: string;
+  wsLatency?: number;
+  wsLastTickTimestamp?: number;
+  wsLastCandleTimestamp?: number;
   externalOpen?: boolean;
   onExternalOpenChange?: (open: boolean) => void;
 }
 
 const CONTEXT_CHIPS = [
   'Why are gates blocked right now?',
-  'Audit my open positions & risk',
+  'How is DeltaAI performing overall?',
+  'Validate all my open positions',
+  'Does the exchange SL match DeltaAI?',
+  'Check all application errors',
+  'What major market events are coming?',
+  'Which instruments have good opportunities?',
+  'Run a full system audit',
+  'What improvements do you recommend?',
   'Should I trade perp or Iron Condor now?',
 ] as const;
 
@@ -146,6 +183,11 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
   cprConfluenceStatus,
   cprStrengthMetric,
   controlState,
+  unifiedGates,
+  wsStatus,
+  wsLatency,
+  wsLastTickTimestamp,
+  wsLastCandleTimestamp,
   externalOpen,
   onExternalOpenChange,
 }) => {
@@ -163,6 +205,27 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
     },
     [isOpen, onExternalOpenChange]
   );
+  const [activeTab, setActiveTab] = useState<'CHAT' | 'WORKSPACE' | 'HEALTH' | 'POSITIONS' | 'EVENTS' | 'QA' | 'CONTROL'>('CHAT');
+  const [workspaceMode, setWorkspaceMode] = useState<'LIVE' | 'PAPER'>(tradingMode);
+  const [isWorkspaceSyncing, setIsWorkspaceSyncing] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [healthSnapshot, setHealthSnapshot] = useState<GlobalApplicationHealthSnapshot | null>(null);
+  const [isHealthLoading, setIsHealthLoading] = useState(false);
+  const [healthError, setHealthError] = useState<string | null>(null);
+  const [positionValidation, setPositionValidation] = useState<PositionValidationBatchResponse | null>(null);
+  const [marketScanner, setMarketScanner] = useState<GlobalMarketScannerResult | null>(null);
+  const [isPositionsLoading, setIsPositionsLoading] = useState(false);
+  const [positionsError, setPositionsError] = useState<string | null>(null);
+  const [eventsIntelligence, setEventsIntelligence] = useState<CopilotEventsIntelligencePayload | null>(null);
+  const [isEventsLoading, setIsEventsLoading] = useState(false);
+  const [eventsError, setEventsError] = useState<string | null>(null);
+  const [qaReport, setQaReport] = useState<ApplicationQAReport | null>(null);
+  const [isQaLoading, setIsQaLoading] = useState(false);
+  const [qaError, setQaError] = useState<string | null>(null);
+  const [recommendationsData, setRecommendationsData] = useState<Part6RecommendationsPayload | null>(null);
+  const [architectureData, setArchitectureData] = useState<CopilotArchitectureSnapshot | null>(null);
+  const [isControlLoading, setIsControlLoading] = useState(false);
+  const [controlError, setControlError] = useState<string | null>(null);
   const [messages, setMessages] = useState<CopilotMessage[]>([]);
   const [inputValue, setInputValue] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -221,6 +284,330 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
     return { total: safeList.length, perpCount, optionsCount };
   }, [positions]);
 
+  // Initialize passive browser health tracking once
+  useEffect(() => {
+    frontendHealthTracker.initialize();
+  }, []);
+
+  // Keep passive client telemetry synced for drift comparison
+  useEffect(() => {
+    frontendHealthTracker.setContext({
+      activeMode: tradingMode,
+      selectedSymbol,
+      displayedMarkPrice:
+        typeof activeMarket?.markPrice === 'number' && Number.isFinite(activeMarket.markPrice)
+          ? activeMarket.markPrice
+          : null,
+      displayedOpenPositionsCount: openPositionsSummary.total,
+      wsClientStatus: wsStatus ?? null,
+      wsLastTickMs: wsLastTickTimestamp ?? null,
+      wsLastCandleMs: wsLastCandleTimestamp ?? null,
+      wsLatencyMs: typeof wsLatency === 'number' && Number.isFinite(wsLatency) ? wsLatency : null,
+    });
+  }, [
+    tradingMode,
+    selectedSymbol,
+    activeMarket?.markPrice,
+    openPositionsSummary.total,
+    wsStatus,
+    wsLastTickTimestamp,
+    wsLastCandleTimestamp,
+    wsLatency,
+  ]);
+
+  const fetchGlobalHealth = useCallback(async () => {
+    setIsHealthLoading(true);
+    setHealthError(null);
+    try {
+      await frontendHealthTracker.syncWithBackend(true);
+      const res = await fetch('/api/copilot/health');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success || !data?.health) {
+        throw new Error(data?.error || `Health endpoint returned HTTP ${res.status}`);
+      }
+      setHealthSnapshot(data.health);
+    } catch (err: any) {
+      setHealthError(err?.message || 'Unable to load global system health');
+    } finally {
+      setIsHealthLoading(false);
+    }
+  }, []);
+
+  const handleUpdateIssueStatus = useCallback(
+    async (issueId: string, status: HealthIssueStatus) => {
+      const res = await fetch('/api/copilot/health/issues/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ issueId, status }),
+      });
+      if (res.ok) {
+        await fetchGlobalHealth();
+      }
+    },
+    [fetchGlobalHealth]
+  );
+
+  const fetchPositionsAndScanner = useCallback(async () => {
+    setIsPositionsLoading(true);
+    setPositionsError(null);
+    try {
+      const [valRes, scanRes] = await Promise.all([
+        fetch(`/api/copilot/positions-validation?mode=${tradingMode}`),
+        fetch(`/api/copilot/market-scanner?mode=${tradingMode}`),
+      ]);
+      const valData = await valRes.json().catch(() => ({}));
+      const scanData = await scanRes.json().catch(() => ({}));
+      if (!valRes.ok || !valData?.success) {
+        throw new Error(valData?.error || `Position validation returned HTTP ${valRes.status}`);
+      }
+      if (!scanRes.ok || !scanData?.success) {
+        throw new Error(scanData?.error || `Market scanner returned HTTP ${scanRes.status}`);
+      }
+      setPositionValidation(valData.validation);
+      setMarketScanner(scanData.scanner);
+    } catch (err: any) {
+      setPositionsError(err?.message || 'Unable to load position validation & market scanner');
+    } finally {
+      setIsPositionsLoading(false);
+    }
+  }, [tradingMode]);
+
+  const fetchEventsIntelligence = useCallback(
+    async (forceRefresh = false) => {
+      setIsEventsLoading(true);
+      setEventsError(null);
+      try {
+        const res = await fetch(
+          `/api/copilot/events-intelligence?mode=${tradingMode}&refresh=${forceRefresh ? 'true' : 'false'}`
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.success || !data?.events) {
+          throw new Error(data?.error || `Events intelligence returned HTTP ${res.status}`);
+        }
+        setEventsIntelligence(data.events);
+      } catch (err: any) {
+        setEventsError(err?.message || 'Unable to load macro calendar & market events');
+      } finally {
+        setIsEventsLoading(false);
+      }
+    },
+    [tradingMode]
+  );
+
+  const handleUpdateEventPrefs = useCallback(
+    async (patch: Partial<CopilotEventNotificationPrefs>) => {
+      const res = await fetch('/api/copilot/events-preferences', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) {
+        await fetchEventsIntelligence(false);
+      }
+    },
+    [fetchEventsIntelligence]
+  );
+
+  const fetchQaReport = useCallback(async () => {
+    setIsQaLoading(true);
+    setQaError(null);
+    try {
+      const res = await fetch(`/api/copilot/qa?mode=${tradingMode}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success || !data?.qa) {
+        throw new Error(data?.error || `QA endpoint returned HTTP ${res.status}`);
+      }
+      setQaReport(data.qa);
+    } catch (err: any) {
+      setQaError(err?.message || 'Unable to run application QA audit');
+    } finally {
+      setIsQaLoading(false);
+    }
+  }, [tradingMode]);
+
+  const fetchControlData = useCallback(async () => {
+    setIsControlLoading(true);
+    setControlError(null);
+    try {
+      const [recRes, archRes] = await Promise.all([
+        fetch(`/api/copilot/recommendations?mode=${tradingMode}`),
+        fetch(`/api/copilot/architecture?mode=${tradingMode}`),
+      ]);
+      const recData = await recRes.json().catch(() => ({}));
+      const archData = await archRes.json().catch(() => ({}));
+      if (!recRes.ok || !recData?.success) {
+        throw new Error(recData?.error || `Recommendations returned HTTP ${recRes.status}`);
+      }
+      if (!archRes.ok || !archData?.success) {
+        throw new Error(archData?.error || `Architecture returned HTTP ${archRes.status}`);
+      }
+      setRecommendationsData(recData.recommendations);
+      setArchitectureData(archData.architecture);
+    } catch (err: any) {
+      setControlError(err?.message || 'Unable to load governance & architecture data');
+    } finally {
+      setIsControlLoading(false);
+    }
+  }, [tradingMode]);
+
+  const handleProposeAction = useCallback(
+    async (toolId: PermittedGatewayToolId, reason: string, params?: Record<string, unknown>) => {
+      const res = await fetch('/api/copilot/actions/propose', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ toolId, mode: tradingMode, reason, params }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setControlError(data?.message || data?.error || 'Action proposal blocked.');
+      }
+      await fetchControlData();
+    },
+    [tradingMode, fetchControlData]
+  );
+
+  const handleExecuteAction = useCallback(
+    async (approvalId: string) => {
+      const res = await fetch('/api/copilot/actions/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approvalId, confirmed: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setControlError(data?.message || data?.error || 'Action execution failed.');
+      }
+      await fetchControlData();
+    },
+    [fetchControlData]
+  );
+
+  const handleRejectAction = useCallback(
+    async (approvalId: string) => {
+      await fetch('/api/copilot/actions/reject', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approvalId }),
+      });
+      await fetchControlData();
+    },
+    [fetchControlData]
+  );
+
+  const handleSaveSchedulerConfig = useCallback(
+    async (patch: Partial<CopilotSchedulerConfig>) => {
+      const res = await fetch('/api/copilot/scheduler/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) {
+        setControlError('Failed to save monitoring intervals.');
+      }
+      await fetchControlData();
+    },
+    [fetchControlData]
+  );
+
+  const fetchWorkspaceAll = useCallback(async (targetMode: 'LIVE' | 'PAPER') => {
+    setIsWorkspaceSyncing(true);
+    setWorkspaceError(null);
+    try {
+      await frontendHealthTracker.syncWithBackend(true);
+      const [hRes, vRes, sRes, eRes, qRes, rRes, aRes] = await Promise.all([
+        fetch('/api/copilot/health'),
+        fetch(`/api/copilot/positions-validation?mode=${targetMode}`),
+        fetch(`/api/copilot/market-scanner?mode=${targetMode}`),
+        fetch(`/api/copilot/events-intelligence?mode=${targetMode}&refresh=false`),
+        fetch(`/api/copilot/qa?mode=${targetMode}`),
+        fetch(`/api/copilot/recommendations?mode=${targetMode}`),
+        fetch(`/api/copilot/architecture?mode=${targetMode}`),
+      ]);
+      const [hD, vD, sD, eD, qD, rD, aD] = await Promise.all([
+        hRes.json().catch(() => ({})),
+        vRes.json().catch(() => ({})),
+        sRes.json().catch(() => ({})),
+        eRes.json().catch(() => ({})),
+        qRes.json().catch(() => ({})),
+        rRes.json().catch(() => ({})),
+        aRes.json().catch(() => ({})),
+      ]);
+      if (hRes.ok && hD?.health) setHealthSnapshot(hD.health);
+      if (vRes.ok && vD?.validation) setPositionValidation(vD.validation);
+      if (sRes.ok && sD?.scanner) setMarketScanner(sD.scanner);
+      if (eRes.ok && eD?.events) setEventsIntelligence(eD.events);
+      if (qRes.ok && qD?.qa) setQaReport(qD.qa);
+      if (rRes.ok && rD?.recommendations) setRecommendationsData(rD.recommendations);
+      if (aRes.ok && aD?.architecture) setArchitectureData(aD.architecture);
+    } catch (err: any) {
+      setWorkspaceError(err?.message || 'Unable to sync Global Intelligence workspace');
+    } finally {
+      setIsWorkspaceSyncing(false);
+    }
+  }, []);
+
+  const handleWorkspaceModeChange = useCallback(
+    (nextMode: 'LIVE' | 'PAPER') => {
+      setWorkspaceMode(nextMode);
+      // Clear mode-specific cached snapshots immediately to prevent visual cross-mode bleed
+      setPositionValidation(null);
+      setMarketScanner(null);
+      setQaReport(null);
+      setRecommendationsData(null);
+      void fetchWorkspaceAll(nextMode);
+    },
+    [fetchWorkspaceAll]
+  );
+
+  const handleRunQuickAction = useCallback(
+    async (query: string, _label: string): Promise<CopilotOrchestratorResponse | null> => {
+      setWorkspaceError(null);
+      try {
+        const res = await fetch('/api/copilot/orchestrate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query, mode: workspaceMode }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.success || !data?.result) {
+          throw new Error(data?.error || `Action returned HTTP ${res.status}`);
+        }
+        return data.result as CopilotOrchestratorResponse;
+      } catch (err: any) {
+        setWorkspaceError(err?.message || 'Quick action failed safely');
+        return null;
+      }
+    },
+    [workspaceMode]
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (activeTab === 'WORKSPACE') {
+      void fetchWorkspaceAll(workspaceMode);
+    } else if (activeTab === 'HEALTH') {
+      void fetchGlobalHealth();
+    } else if (activeTab === 'POSITIONS') {
+      void fetchPositionsAndScanner();
+    } else if (activeTab === 'EVENTS') {
+      void fetchEventsIntelligence(false);
+    } else if (activeTab === 'QA') {
+      void fetchQaReport();
+    } else if (activeTab === 'CONTROL') {
+      void fetchControlData();
+    }
+  }, [
+    isOpen,
+    activeTab,
+    workspaceMode,
+    fetchWorkspaceAll,
+    fetchGlobalHealth,
+    fetchPositionsAndScanner,
+    fetchEventsIntelligence,
+    fetchQaReport,
+    fetchControlData,
+  ]);
+
   // Escape key dismissal
   useEffect(() => {
     if (!isOpen) return;
@@ -231,7 +618,7 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen]);
+  }, [isOpen, setIsOpen]);
 
   // Focus input on drawer open
   useEffect(() => {
@@ -293,7 +680,11 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
     });
 
     const gateBlockReasons: string[] = [];
-    if (controlState?.killSwitchActive) gateBlockReasons.push('Global Kill Switch is ACTIVE');
+    if (controlState?.killSwitchActive) {
+      gateBlockReasons.push(
+        tradingMode === 'PAPER' ? 'Paper Kill Switch is ACTIVE' : 'Live Kill Switch is ACTIVE'
+      );
+    }
     if (controlState?.threeSlLocked) gateBlockReasons.push('3-SL Daily Lockout is ACTIVE');
     if (isCircuitBreakerTripped) {
       gateBlockReasons.push(circuitBreakerReason || 'Circuit breaker tripped');
@@ -441,17 +832,82 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
         autoRegimeEnabled: Boolean(controlState?.autoRegimeEnabled),
         autoExecuteEnabled: Boolean(controlState?.autoExecuteEnabled),
       },
+      strategyGates: (() => {
+        if (!unifiedGates) return null;
+        const allPassed = Boolean(unifiedGates.allGatesPassed ?? unifiedGates.allPassed);
+        const failedGates = (Array.isArray(unifiedGates.gates) ? unifiedGates.gates : [])
+          .filter((g) => !g.passed)
+          .map((g) => ({
+            gate: `Gate ${g.index}`,
+            id: g.id,
+            label: g.label,
+            status: g.status,
+            readout: g.readout,
+            detail: g.detail,
+          }));
+        const passedGates = (Array.isArray(unifiedGates.gates) ? unifiedGates.gates : [])
+          .filter((g) => g.passed)
+          .map((g) => ({
+            gate: `Gate ${g.index}`,
+            id: g.id,
+            label: g.label,
+            readout: g.readout,
+          }));
+        return {
+          strategyId: unifiedGates.strategyId,
+          strategyBadge: unifiedGates.strategyBadge,
+          overallStatus: unifiedGates.overallStatus,
+          allGatesPassed: allPassed,
+          passedCount: unifiedGates.passedCount,
+          totalGates: unifiedGates.totalCount,
+          blockCode: unifiedGates.blockCode,
+          blockReason: unifiedGates.blockReason,
+          statusBannerLabel: unifiedGates.statusBannerLabel,
+          failedGates,
+          passedGates,
+        };
+      })(),
+      accountSafety: (() => {
+        const activeModeKillSwitch =
+          tradingMode === 'LIVE'
+            ? Boolean(controlState?.killSwitchActive_live ?? controlState?.killSwitchActive)
+            : Boolean(controlState?.killSwitchActive_paper ?? controlState?.killSwitchActive);
+        return {
+          allClear:
+            !activeModeKillSwitch &&
+            !controlState?.threeSlLocked &&
+            !isCircuitBreakerTripped &&
+            riskEvaluation?.approved !== false,
+          killSwitchActive: activeModeKillSwitch,
+          threeSlLocked: Boolean(controlState?.threeSlLocked),
+          circuitBreakerTripped: Boolean(isCircuitBreakerTripped),
+          circuitBreakerReason: isCircuitBreakerTripped ? circuitBreakerReason || 'Circuit breaker tripped' : null,
+          dailyLossPct,
+          consecutiveStopouts,
+          riskApproved: riskEvaluation?.approved ?? null,
+          riskGateFailed: riskEvaluation?.gateFailed ?? null,
+          riskRejectionReason: riskEvaluation?.rejectionReason ?? null,
+        };
+      })(),
       riskGates: {
         approved: riskEvaluation?.approved ?? null,
         gateFailed: riskEvaluation?.gateFailed ?? null,
         rejectionReason: riskEvaluation?.rejectionReason ?? null,
         maxDollarRisk: riskEvaluation?.maxDollarRisk ?? null,
         riskRewardRatio: riskEvaluation?.riskRewardRatio ?? null,
-        killSwitchActive: Boolean(controlState?.killSwitchActive),
+        killSwitchActive:
+          tradingMode === 'LIVE'
+            ? Boolean(controlState?.killSwitchActive_live ?? controlState?.killSwitchActive)
+            : Boolean(controlState?.killSwitchActive_paper ?? controlState?.killSwitchActive),
         threeSlLocked: Boolean(controlState?.threeSlLocked),
         circuitBreakerTripped: Boolean(isCircuitBreakerTripped),
         dailyLossPct,
         consecutiveStopouts,
+        strategyAllGatesPassed: unifiedGates
+          ? Boolean(unifiedGates.allGatesPassed ?? unifiedGates.allPassed)
+          : null,
+        strategyPassedCount: unifiedGates?.passedCount ?? null,
+        strategyTotalGates: unifiedGates?.totalCount ?? null,
         blockReasons: Array.from(new Set(gateBlockReasons.filter(Boolean))).slice(0, 12),
         signalValidity: signalValidity
           ? {
@@ -537,6 +993,7 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
     sniperActiveTrade,
     portfolio,
     positions,
+    unifiedGates,
   ]);
 
   const sendMessage = useCallback(
@@ -664,11 +1121,67 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
     setLastFailedPrompt(null);
   };
 
-  const gatesBlocked =
-    Boolean(controlState?.killSwitchActive) ||
+  const strategyGatesSummary = useMemo(() => {
+    if (!unifiedGates) return null;
+    const allGatesPassed = Boolean(unifiedGates.allGatesPassed ?? unifiedGates.allPassed);
+    const failedGates = (Array.isArray(unifiedGates.gates) ? unifiedGates.gates : []).filter(
+      (g) => !g.passed
+    );
+    return {
+      passedCount: unifiedGates.passedCount,
+      totalGates: unifiedGates.totalCount,
+      allGatesPassed,
+      overallStatus: unifiedGates.overallStatus,
+      failedGates,
+      tooltip: allGatesPassed
+        ? `All ${unifiedGates.totalCount}/${unifiedGates.totalCount} strategy gates passed`
+        : `Blocked (${unifiedGates.passedCount}/${unifiedGates.totalCount}): ${failedGates
+            .map((g) => `Gate ${g.index} ${g.readout}`)
+            .join(' · ')}`,
+    };
+  }, [unifiedGates]);
+
+  const modeKillSwitchActive =
+    tradingMode === 'LIVE'
+      ? Boolean(controlState?.killSwitchActive_live ?? controlState?.killSwitchActive)
+      : Boolean(controlState?.killSwitchActive_paper ?? controlState?.killSwitchActive);
+
+  const accountSafetyBlocked =
+    modeKillSwitchActive ||
     Boolean(controlState?.threeSlLocked) ||
     Boolean(isCircuitBreakerTripped) ||
     riskEvaluation?.approved === false;
+
+  const strategyGatesBlocked = Boolean(
+    strategyGatesSummary && !strategyGatesSummary.allGatesPassed
+  );
+
+  const hasGateVerdict = Boolean(strategyGatesSummary);
+  const gatesBlocked = accountSafetyBlocked || strategyGatesBlocked;
+  const gatesPillLabel = !hasGateVerdict
+    ? accountSafetyBlocked
+      ? 'BLOCKED'
+      : 'EVALUATING'
+    : strategyGatesBlocked && strategyGatesSummary
+    ? `BLOCKED (${strategyGatesSummary.passedCount}/${strategyGatesSummary.totalGates})`
+    : accountSafetyBlocked
+    ? 'BLOCKED'
+    : `CLEAR (${strategyGatesSummary!.passedCount}/${strategyGatesSummary!.totalGates})`;
+  const gatesPillToneClass = !hasGateVerdict
+    ? accountSafetyBlocked
+      ? 'text-[#F87171]'
+      : 'text-[#94A3B8]'
+    : strategyGatesSummary?.overallStatus === 'BLOCKED' || accountSafetyBlocked
+    ? 'text-[#F87171]'
+    : strategyGatesBlocked
+    ? 'text-[#F59E0B]'
+    : 'text-[#10B981]';
+  const gatesPillTitle = [
+    strategyGatesSummary?.tooltip || 'Awaiting Gate Engine verdict',
+    accountSafetyBlocked ? `Account-level safety check active (${tradingMode})` : null,
+  ]
+    .filter(Boolean)
+    .join(' | ');
 
   const biasToneClass =
     directionalSide === 'LONG'
@@ -704,10 +1217,12 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
               animate={prefersReducedMotion ? { opacity: 1 } : { x: 0, opacity: 1 }}
               exit={prefersReducedMotion ? { opacity: 0 } : { x: 380, opacity: 0.7 }}
               transition={{ type: 'spring', stiffness: 340, damping: 32 }}
-              className="fixed top-2 bottom-2 right-2 sm:top-3 sm:bottom-3 sm:right-3 z-[110] w-[calc(100vw-16px)] sm:w-[360px] flex flex-col rounded-md bg-[#0E1626] border border-[#23324B] overflow-hidden"
+              className={`fixed top-2 bottom-2 right-2 sm:top-3 sm:bottom-3 sm:right-3 z-[110] w-[calc(100vw-16px)] ${
+                activeTab === 'CHAT' ? 'sm:w-[360px]' : 'sm:w-[540px]'
+              } flex flex-col rounded-md bg-[#0E1626] border border-[#23324B] overflow-hidden transition-[width] duration-150`}
             >
               {/* Header */}
-              <div className="flex items-center justify-between gap-2 px-3.5 py-3 border-b border-[#23324B] bg-[#0E1626] shrink-0">
+              <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-[#23324B] bg-[#0E1626] shrink-0">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[#1B283E] border border-[#38BDF8]/45 text-[#38BDF8]">
                     <Bot className="w-4 h-4" />
@@ -718,17 +1233,17 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
                         DeltaAI Co-Pilot
                       </h2>
                       <span className="rounded px-1.5 py-0.5 text-[9px] font-mono font-semibold uppercase tracking-wider bg-[#141E30] text-[#38BDF8] border border-[#23324B] shrink-0">
-                        2.5 Flash
+                        Global
                       </span>
                     </div>
                     <p className="text-[10px] text-[#94A3B8] truncate">
-                      On-demand desk analyst · Live telemetry attached
+                      Desk analyst &amp; global system monitor
                     </p>
                   </div>
                 </div>
 
                 <div className="flex items-center gap-1 shrink-0">
-                  {messages.length > 0 && (
+                  {activeTab === 'CHAT' && messages.length > 0 && (
                     <button
                       type="button"
                       onClick={handleClearChat}
@@ -751,8 +1266,105 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
                 </div>
               </div>
 
+              {/* Segmented Navigation: Chat | Overview | Health | Positions | Events | QA | Control */}
+              <div className="flex items-center gap-1 px-2.5 py-1.5 border-b border-[#23324B] bg-[#0A101D] shrink-0 overflow-x-auto no-scrollbar">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('CHAT')}
+                  className={`flex-1 py-1.5 px-2.5 rounded-md text-[11px] font-medium transition cursor-pointer whitespace-nowrap shrink-0 ${
+                    activeTab === 'CHAT'
+                      ? 'bg-[#141E30] text-[#38BDF8] border border-[#23324B]'
+                      : 'text-[#94A3B8] hover:text-[#E2E8F0] border border-transparent'
+                  }`}
+                >
+                  Chat
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('WORKSPACE')}
+                  className={`flex-1 py-1.5 px-2.5 rounded-md text-[11px] font-medium transition cursor-pointer whitespace-nowrap shrink-0 ${
+                    activeTab === 'WORKSPACE'
+                      ? 'bg-[#141E30] text-[#38BDF8] border border-[#23324B]'
+                      : 'text-[#94A3B8] hover:text-[#E2E8F0] border border-transparent'
+                  }`}
+                >
+                  Overview
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('HEALTH')}
+                  className={`flex-1 py-1.5 px-2.5 rounded-md text-[11px] font-medium transition cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center gap-1 ${
+                    activeTab === 'HEALTH'
+                      ? 'bg-[#141E30] text-[#38BDF8] border border-[#23324B]'
+                      : 'text-[#94A3B8] hover:text-[#E2E8F0] border border-transparent'
+                  }`}
+                >
+                  <span>Health</span>
+                  {healthSnapshot && healthSnapshot.issueCounts.openTotal > 0 && (
+                    <span
+                      className={`font-mono text-[10px] tabular-nums ${
+                        healthSnapshot.issueCounts.critical + healthSnapshot.issueCounts.high > 0
+                          ? 'text-[#F87171]'
+                          : 'text-[#F59E0B]'
+                      }`}
+                    >
+                      ({healthSnapshot.issueCounts.openTotal})
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('POSITIONS')}
+                  className={`flex-1 py-1.5 px-2.5 rounded-md text-[11px] font-medium transition cursor-pointer whitespace-nowrap shrink-0 ${
+                    activeTab === 'POSITIONS'
+                      ? 'bg-[#141E30] text-[#38BDF8] border border-[#23324B]'
+                      : 'text-[#94A3B8] hover:text-[#E2E8F0] border border-transparent'
+                  }`}
+                >
+                  Positions ({openPositionsSummary.total})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('EVENTS')}
+                  className={`flex-1 py-1.5 px-2.5 rounded-md text-[11px] font-medium transition cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center gap-1 ${
+                    activeTab === 'EVENTS'
+                      ? 'bg-[#141E30] text-[#38BDF8] border border-[#23324B]'
+                      : 'text-[#94A3B8] hover:text-[#E2E8F0] border border-transparent'
+                  }`}
+                >
+                  <span>Events</span>
+                  {eventsIntelligence && eventsIntelligence.alerts.length > 0 && (
+                    <span className="font-mono text-[10px] tabular-nums text-[#F59E0B]">
+                      ({eventsIntelligence.alerts.length})
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('QA')}
+                  className={`flex-1 py-1.5 px-2.5 rounded-md text-[11px] font-medium transition cursor-pointer whitespace-nowrap shrink-0 ${
+                    activeTab === 'QA'
+                      ? 'bg-[#141E30] text-[#38BDF8] border border-[#23324B]'
+                      : 'text-[#94A3B8] hover:text-[#E2E8F0] border border-transparent'
+                  }`}
+                >
+                  QA
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('CONTROL')}
+                  className={`flex-1 py-1.5 px-2.5 rounded-md text-[11px] font-medium transition cursor-pointer whitespace-nowrap shrink-0 ${
+                    activeTab === 'CONTROL'
+                      ? 'bg-[#141E30] text-[#38BDF8] border border-[#23324B]'
+                      : 'text-[#94A3B8] hover:text-[#E2E8F0] border border-transparent'
+                  }`}
+                >
+                  Control
+                </button>
+              </div>
+
               {/* Compact Live Telemetry Context Strip (Zero Polling — purely reads cockpit state) */}
-              <div className="grid grid-cols-4 gap-1.5 px-3 py-2 border-b border-[#23324B] bg-[#060B14] text-[10px] shrink-0">
+              <div className="grid grid-cols-[0.78fr_0.92fr_0.72fr_1.48fr] gap-1.5 px-3 py-2 border-b border-[#23324B] bg-[#060B14] text-[10px] shrink-0">
                 <div className="rounded-md bg-[#141E30] border border-[#23324B] px-2 py-1 min-w-0">
                   <div className="text-[9px] uppercase tracking-wider text-[#94A3B8] truncate">
                     {selectedSymbol.replace(/USDT$/i, '')}
@@ -777,25 +1389,89 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
                     {activeAdx15m !== null ? activeAdx15m : '—'}
                   </div>
                 </div>
-                <div className="rounded-md bg-[#141E30] border border-[#23324B] px-2 py-1 min-w-0">
+                <div className="rounded-md bg-[#141E30] border border-[#23324B] px-2 py-1 min-w-0" title={gatesPillTitle || undefined}>
                   <div className="text-[9px] uppercase tracking-wider text-[#94A3B8] truncate">
                     Gates
                   </div>
                   <div
-                    className={`flex items-center gap-1 font-mono font-semibold truncate ${
-                      gatesBlocked ? 'text-[#F59E0B]' : 'text-[#10B981]'
-                    }`}
+                    className={`flex items-center gap-1 font-mono font-semibold truncate ${gatesPillToneClass}`}
                   >
                     {gatesBlocked ? (
                       <ShieldAlert className="w-3 h-3 shrink-0" />
                     ) : (
                       <ShieldCheck className="w-3 h-3 shrink-0" />
                     )}
-                    <span>{gatesBlocked ? 'BLOCK' : 'CLEAR'}</span>
+                    <span className="truncate">{gatesPillLabel}</span>
                   </div>
                 </div>
               </div>
 
+              {activeTab === 'WORKSPACE' ? (
+                <CopilotWorkspaceOverview
+                  workspaceMode={workspaceMode}
+                  onWorkspaceModeChange={handleWorkspaceModeChange}
+                  health={healthSnapshot}
+                  positionValidation={positionValidation}
+                  marketScanner={marketScanner}
+                  eventsData={eventsIntelligence}
+                  qaReport={qaReport}
+                  recommendations={recommendationsData}
+                  isLoading={isWorkspaceSyncing}
+                  error={workspaceError}
+                  onRefreshAll={() => void fetchWorkspaceAll(workspaceMode)}
+                  onNavigateTab={(t) => setActiveTab(t)}
+                  onRunQuickAction={handleRunQuickAction}
+                />
+              ) : activeTab === 'HEALTH' ? (
+                <CopilotGlobalHealthView
+                  health={healthSnapshot}
+                  isLoading={isHealthLoading}
+                  error={healthError}
+                  activeUiMode={tradingMode}
+                  onRefresh={fetchGlobalHealth}
+                  onUpdateIssueStatus={handleUpdateIssueStatus}
+                />
+              ) : activeTab === 'POSITIONS' ? (
+                <CopilotPositionIntelligenceView
+                  validation={positionValidation}
+                  scanner={marketScanner}
+                  isLoading={isPositionsLoading}
+                  error={positionsError}
+                  activeUiMode={tradingMode}
+                  onRefresh={fetchPositionsAndScanner}
+                />
+              ) : activeTab === 'EVENTS' ? (
+                <CopilotEventsIntelligenceView
+                  eventsData={eventsIntelligence}
+                  isLoading={isEventsLoading}
+                  error={eventsError}
+                  activeUiMode={tradingMode}
+                  onRefresh={fetchEventsIntelligence}
+                  onUpdatePreferences={handleUpdateEventPrefs}
+                />
+              ) : activeTab === 'QA' ? (
+                <CopilotQaView
+                  qa={qaReport}
+                  isLoading={isQaLoading}
+                  error={qaError}
+                  activeUiMode={tradingMode}
+                  onRefresh={fetchQaReport}
+                />
+              ) : activeTab === 'CONTROL' ? (
+                <CopilotGovernanceView
+                  recommendations={recommendationsData}
+                  architecture={architectureData}
+                  isLoading={isControlLoading}
+                  error={controlError}
+                  activeUiMode={tradingMode}
+                  onRefresh={fetchControlData}
+                  onProposeAction={handleProposeAction}
+                  onExecuteAction={handleExecuteAction}
+                  onRejectAction={handleRejectAction}
+                  onSaveSchedulerConfig={handleSaveSchedulerConfig}
+                />
+              ) : (
+                <>
               {/* Scrollable Message Thread */}
               <div className="flex-1 overflow-y-auto px-3.5 py-3 space-y-3 scrollbar-thin">
                 {messages.length === 0 ? (
@@ -970,6 +1646,8 @@ export const DeltaAiCopilotDrawer: React.FC<DeltaAiCopilotDrawerProps> = ({
                   <span className="font-mono text-[#94A3B8]">{tradingMode} MODE</span>
                 </div>
               </div>
+                </>
+              )}
             </motion.aside>
           </>
         )}

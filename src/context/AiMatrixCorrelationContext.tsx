@@ -19,7 +19,9 @@ const EMPTY_HISTORY: ClosedTrade[] = [];
 const EMPTY_MARKETS: Record<string, MarketTicker> = {};
 import { use15mMaSlope } from '../hooks/use15mMaSlope';
 import { speakSoftFemaleVoice } from '../hooks/useVoiceAlerts';
+import { buildVoiceAlertDedupeKey } from '../utils/voiceAlert';
 import { normalizeStrategyContextId } from '../utils/strategyContext';
+import { normalizeAutoSymbolKey } from '../utils/modeStorage';
 
 export const SIGNAL_AGING_MS = 5 * 60 * 1000;
 export const SIGNAL_OVERDUE_MS = 15 * 60 * 1000;
@@ -631,15 +633,18 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
   const candidateTp3 = +(candidateEntry * (isLongSetup ? 1.0175 : 0.9825)).toFixed(priceDecimals);
   const candidateTp4 = +(candidateEntry * (isLongSetup ? 1.025 : 0.975)).toFixed(priceDecimals);
 
+  const selectedSymKey = normalizeAutoSymbolKey(selectedSymbol);
   const matrixSetupKey = activeSignalId || `ai-matrix-${selectedSymbol}-${defaultSide}`;
-  const [lockedActiveSignal, setLockedActiveSignal] = useState<LockedSignalSnapshot | null>(null);
-  const lockedSignalRef = useRef<LockedSignalSnapshot | null>(null);
+  const [lockedSignalsBySymbol, setLockedSignalsBySymbol] = useState<Record<string, LockedSignalSnapshot>>({});
+  const lockedSignalBySymbolRef = useRef<Record<string, LockedSignalSnapshot>>({});
   const fallbackTimestampRef = useRef<number>(Date.now());
   const [refreshVersion, setRefreshVersion] = useState<number>(0);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
-  const [signalCooldown, setSignalCooldown] = useState<SignalCooldownState | null>(null);
-  const signalCooldownRef = useRef<SignalCooldownState | null>(null);
+  const [signalCooldownsBySymbol, setSignalCooldownsBySymbol] = useState<Record<string, SignalCooldownState>>({});
+  const signalCooldownBySymbolRef = useRef<Record<string, SignalCooldownState>>({});
   const handledPreEntryBreachRef = useRef<Record<string, 'SL' | 'TP1'>>({});
+
+  const signalCooldown = signalCooldownsBySymbol[selectedSymKey] ?? null;
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -649,13 +654,19 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
   }, []);
 
   const refreshLockedSignal = useCallback(() => {
-    signalCooldownRef.current = null;
-    setSignalCooldown(null);
-    lockedSignalRef.current = null;
-    setLockedActiveSignal(null);
+    const nextCd = { ...signalCooldownBySymbolRef.current };
+    delete nextCd[selectedSymKey];
+    signalCooldownBySymbolRef.current = nextCd;
+    setSignalCooldownsBySymbol(nextCd);
+
+    const nextSig = { ...lockedSignalBySymbolRef.current };
+    delete nextSig[selectedSymKey];
+    lockedSignalBySymbolRef.current = nextSig;
+    setLockedSignalsBySymbol(nextSig);
+
     setRefreshVersion((prev) => prev + 1);
     setNowTick(Date.now());
-  }, []);
+  }, [selectedSymKey]);
 
   const startSignalCooldown = useCallback(
     (reason: 'SL' | 'TP1' | 'TP4', durationMs?: number, symbol?: string) => {
@@ -668,9 +679,12 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
           ? SIGNAL_TP1_COOLDOWN_MS
           : 0;
       const targetSym = symbol || selectedSymbol;
+      const targetSymKey = normalizeAutoSymbolKey(targetSym);
       if (effectiveMs <= 0) {
-        signalCooldownRef.current = null;
-        setSignalCooldown(null);
+        const nextCd = { ...signalCooldownBySymbolRef.current };
+        delete nextCd[targetSymKey];
+        signalCooldownBySymbolRef.current = nextCd;
+        setSignalCooldownsBySymbol(nextCd);
         return;
       }
       const nextCooldown: SignalCooldownState = {
@@ -678,8 +692,12 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
         reason,
         symbol: targetSym,
       };
-      signalCooldownRef.current = nextCooldown;
-      setSignalCooldown(nextCooldown);
+      const nextCd = {
+        ...signalCooldownBySymbolRef.current,
+        [targetSymKey]: nextCooldown,
+      };
+      signalCooldownBySymbolRef.current = nextCd;
+      setSignalCooldownsBySymbol(nextCd);
       setNowTick(Date.now());
     },
     [selectedSymbol]
@@ -687,8 +705,13 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
 
   const clearLockedSignalForCooldown = useCallback(
     (reason: 'SL' | 'TP4', durationMs?: number, symbol?: string) => {
-      lockedSignalRef.current = null;
-      setLockedActiveSignal(null);
+      const targetSym = symbol || selectedSymbol;
+      const targetSymKey = normalizeAutoSymbolKey(targetSym);
+      const nextSig = { ...lockedSignalBySymbolRef.current };
+      delete nextSig[targetSymKey];
+      lockedSignalBySymbolRef.current = nextSig;
+      setLockedSignalsBySymbol(nextSig);
+
       const effectiveMs =
         typeof durationMs === 'number'
           ? durationMs
@@ -696,46 +719,62 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
           ? SIGNAL_SL_COOLDOWN_MS
           : 0;
       if (effectiveMs > 0) {
-        startSignalCooldown(reason, effectiveMs, symbol);
+        startSignalCooldown(reason, effectiveMs, targetSym);
       } else {
-        signalCooldownRef.current = null;
-        setSignalCooldown(null);
+        const nextCd = { ...signalCooldownBySymbolRef.current };
+        delete nextCd[targetSymKey];
+        signalCooldownBySymbolRef.current = nextCd;
+        setSignalCooldownsBySymbol(nextCd);
         setRefreshVersion((prev) => prev + 1);
       }
       setNowTick(Date.now());
     },
-    [startSignalCooldown]
+    [selectedSymbol, startSignalCooldown]
   );
 
-  // Automatic cooldown expiry watcher -> clears cooldown & triggers next fresh scan
+  // Automatic cooldown expiry watcher -> clears ONLY expired per-symbol cooldowns & triggers fresh scan
   useEffect(() => {
-    if (!signalCooldown) return;
-    if (nowTick >= signalCooldown.until) {
-      signalCooldownRef.current = null;
-      setSignalCooldown(null);
-      lockedSignalRef.current = null;
-      setLockedActiveSignal(null);
-      setRefreshVersion((prev) => prev + 1);
+    const entries = Object.entries(signalCooldownsBySymbol);
+    if (entries.length === 0) return;
+    const expiredKeys = entries
+      .filter(([, cd]) => cd && nowTick >= cd.until)
+      .map(([k]) => k);
+    if (expiredKeys.length === 0) return;
+
+    const nextCd = { ...signalCooldownBySymbolRef.current };
+    const nextSig = { ...lockedSignalBySymbolRef.current };
+    for (const k of expiredKeys) {
+      delete nextCd[k];
+      delete nextSig[k];
     }
-  }, [signalCooldown, nowTick]);
+    signalCooldownBySymbolRef.current = nextCd;
+    setSignalCooldownsBySymbol(nextCd);
+    lockedSignalBySymbolRef.current = nextSig;
+    setLockedSignalsBySymbol(nextSig);
+    setRefreshVersion((prev) => prev + 1);
+  }, [signalCooldownsBySymbol, nowTick]);
 
   useEffect(() => {
+    const currentLockedForSelected = lockedSignalBySymbolRef.current[selectedSymKey] ?? null;
     if (isStrictMicro15Mode && directionalSide === 'NEUTRAL') {
-      if (lockedSignalRef.current !== null) {
-        lockedSignalRef.current = null;
-        setLockedActiveSignal(null);
+      if (currentLockedForSelected !== null) {
+        const nextSig = { ...lockedSignalBySymbolRef.current };
+        delete nextSig[selectedSymKey];
+        lockedSignalBySymbolRef.current = nextSig;
+        setLockedSignalsBySymbol(nextSig);
       }
       return;
     }
     if (!hasLiveMarkets || !(candidateEntry > 0)) return;
-    if (signalCooldownRef.current && Date.now() < signalCooldownRef.current.until) {
+    const cooldownForSelected = signalCooldownBySymbolRef.current[selectedSymKey];
+    if (cooldownForSelected && Date.now() < cooldownForSelected.until) {
       return;
     }
     const needsNewLock =
-      !lockedSignalRef.current ||
-      lockedSignalRef.current.id !== matrixSetupKey ||
-      lockedSignalRef.current.symbol !== selectedSymbol ||
-      lockedSignalRef.current.direction !== defaultSide;
+      !currentLockedForSelected ||
+      currentLockedForSelected.id !== matrixSetupKey ||
+      currentLockedForSelected.symbol !== selectedSymbol ||
+      currentLockedForSelected.direction !== defaultSide;
 
     if (needsNewLock) {
       const snapshot: LockedSignalSnapshot = {
@@ -751,8 +790,12 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
         convictionPct,
         timestamp: Date.now(),
       };
-      lockedSignalRef.current = snapshot;
-      setLockedActiveSignal(snapshot);
+      const nextSig = {
+        ...lockedSignalBySymbolRef.current,
+        [selectedSymKey]: snapshot,
+      };
+      lockedSignalBySymbolRef.current = nextSig;
+      setLockedSignalsBySymbol(nextSig);
     }
   }, [
     isStrictMicro15Mode,
@@ -760,6 +803,7 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
     hasLiveMarkets,
     matrixSetupKey,
     selectedSymbol,
+    selectedSymKey,
     defaultSide,
     candidateEntry,
     candidateStop,
@@ -771,18 +815,19 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
     refreshVersion,
   ]);
 
+  const lockedForSelected = lockedSignalsBySymbol[selectedSymKey] ?? null;
   const activeLockedSnapshot =
     !(isStrictMicro15Mode && directionalSide === 'NEUTRAL') &&
-    lockedActiveSignal &&
-    lockedActiveSignal.id === matrixSetupKey &&
-    lockedActiveSignal.symbol === selectedSymbol &&
-    lockedActiveSignal.direction === defaultSide
-      ? lockedActiveSignal
+    lockedForSelected &&
+    lockedForSelected.id === matrixSetupKey &&
+    lockedForSelected.symbol === selectedSymbol &&
+    lockedForSelected.direction === defaultSide
+      ? lockedForSelected
       : null;
 
   const hasActivePositionForSymbol = useMemo(
-    () => positions.some((p) => p.symbol === selectedSymbol),
-    [positions, selectedSymbol]
+    () => positions.some((p) => normalizeAutoSymbolKey(p.symbol) === selectedSymKey),
+    [positions, selectedSymKey]
   );
 
   // Auto-refresh AI Command Signal every 5 minutes on candle close so it never stalls at OVERDUE
@@ -800,7 +845,8 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
         ? nowTick - activeLockedSnapshot.timestamp
         : 0;
     const isPast5mWindow = activeAgeMs >= 5 * 60 * 1000;
-    const inActiveCooldown = Boolean(signalCooldownRef.current && nowTick < signalCooldownRef.current.until);
+    const selectedCooldown = signalCooldownBySymbolRef.current[selectedSymKey];
+    const inActiveCooldown = Boolean(selectedCooldown && nowTick < selectedCooldown.until);
 
     if (!hasActivePositionForSymbol && !inActiveCooldown && (is5mCandleClose || isPast5mWindow)) {
       refreshLockedSignal();
@@ -809,6 +855,7 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
     nowTick,
     hasLiveMarkets,
     hasActivePositionForSymbol,
+    selectedSymKey,
     activeLockedSnapshot?.timestamp,
     refreshLockedSignal,
   ]);
@@ -834,7 +881,16 @@ export const AiMatrixCorrelationProvider: React.FC<AiMatrixCorrelationProviderPr
     if (signalValidity.breachType === 'SL_INVALIDATED' && handledPreEntryBreachRef.current[key] !== 'SL') {
       handledPreEntryBreachRef.current[key] = 'SL';
       startSignalCooldown('SL', SIGNAL_SL_COOLDOWN_MS, activeLockedSnapshot.symbol);
-      speakSoftFemaleVoice('Signal invalidated. Stop loss level breached. Scanning for next structure.');
+      speakSoftFemaleVoice('Signal invalidated. Stop loss level breached. Scanning for next structure.', {
+        eventKey: buildVoiceAlertDedupeKey({
+          symbol: activeLockedSnapshot.symbol,
+          alertType: 'SIGNAL_SL_INVALIDATED',
+          direction: activeLockedSnapshot.direction,
+          barCloseTime: activeLockedSnapshot.timestamp,
+          signalId: activeLockedSnapshot.id,
+        }),
+        urgent: true,
+      });
       if (onSendNotification) {
         onSendNotification(
           'Signal Invalidated · SL Breached',

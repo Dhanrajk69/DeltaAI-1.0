@@ -709,6 +709,11 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
       : 'UNIFIED_MTF_PULLBACK');
   const activeStrategyContextId = normalizeStrategyContextId(activeStrategyMode);
   const activeStrategyContext = getStrategyContextProfile(activeStrategyContextId);
+  const isPaSniper25Mode = activeStrategyContextId === 'PA_SNIPER_25';
+  const paEval = sniperEngine?.currentSignal?.paSniper ?? null;
+  const paTotalScore = paEval?.score?.total ?? 0;
+  const paTier = paEval?.score?.tier ?? 'REJECT';
+  const paQualified = paTotalScore >= 75 && paEval?.verdict === 'QUALIFIED';
 
   const canonicalCmdPair = normalizePairKey(selectedCanonicalSymbol || selectedSymbol);
   const cmdPairSpec = getPairSpec(canonicalCmdPair);
@@ -817,9 +822,10 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
       candles5m: sniperEngine?.candles5m,
       candles15m: sniperEngine?.candles15m,
       candles1h: sniperEngine?.candles1h,
+      candles4h: sniperEngine?.candles4h,
       cpr5mWidthPct: live5mCprWidthPct > 0 ? live5mCprWidthPct : null,
-      adx14: realSigAdx > 0 ? realSigAdx : null,
-      atr5m: Number(sig?.camarilla?.atr5m || atr14 || 0) || null,
+      adx14: activeStrategyContextId === 'PA_SNIPER_25' ? null : (realSigAdx > 0 ? realSigAdx : null),
+      atr5m: activeStrategyContextId === 'PA_SNIPER_25' ? null : (Number(sig?.camarilla?.atr5m || atr14 || 0) || null),
       markPrice: curPrice,
       side: sideDir,
       entryPrice: makerEntryPrice > 0 ? makerEntryPrice : curPrice,
@@ -836,32 +842,35 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
       },
       configuredMaxRiskPct: maxRiskPerTradePct,
       isAuthReady: isPaperMode || isLiveApiAuthenticated,
-      isFeedHealthy: activeSymbolGap <= 2500,
+      isFeedHealthy: activeSymbolGap <= 15_000,
       activeSymbolGap,
-      camarilla: sig?.camarilla
-        ? {
-            l3: Number(sig.camarilla.l3 || 0),
-            l4: Number(sig.camarilla.l4 || 0),
-            h3: Number(sig.camarilla.h3 || 0),
-            h4: Number(sig.camarilla.h4 || 0),
-            pdl: Number(sig.camarilla.pdl || 0),
-            pdh: Number(sig.camarilla.pdh || 0),
-            pivot: Number(sig.camarilla.pivot || 0),
-            isWideCpr: Boolean(sig.camarilla.isWideCpr),
-            cprWidthPct: Number(sig.camarilla.cprWidthPct || 0),
-          }
-        : {
-            l3: camarilla.l3,
-            l4: camarilla.l4,
-            h3: camarilla.h3,
-            h4: camarilla.h4,
-            pdl: (camarilla as any).pdl || 0,
-            pdh: (camarilla as any).pdh || 0,
-            pivot: camarilla.pivot,
-            isWideCpr: cprRegime.isWideCpr,
-            cprWidthPct: live5mCprWidthPct,
-          },
-      camSnapbackEval: camSnap,
+      camarilla: activeStrategyContextId !== 'PA_SNIPER_25'
+        ? (sig?.camarilla
+            ? {
+                l3: Number(sig.camarilla.l3 || 0),
+                l4: Number(sig.camarilla.l4 || 0),
+                h3: Number(sig.camarilla.h3 || 0),
+                h4: Number(sig.camarilla.h4 || 0),
+                pdl: Number(sig.camarilla.pdl || 0),
+                pdh: Number(sig.camarilla.pdh || 0),
+                pivot: Number(sig.camarilla.pivot || 0),
+                isWideCpr: Boolean(sig.camarilla.isWideCpr),
+                cprWidthPct: Number(sig.camarilla.cprWidthPct || 0),
+              }
+            : {
+                l3: camarilla.l3,
+                l4: camarilla.l4,
+                h3: camarilla.h3,
+                h4: camarilla.h4,
+                pdl: (camarilla as any).pdl || 0,
+                pdh: (camarilla as any).pdh || 0,
+                pivot: camarilla.pivot,
+                isWideCpr: cprRegime.isWideCpr,
+                cprWidthPct: live5mCprWidthPct,
+              })
+        : null,
+      camSnapbackEval: activeStrategyContextId === 'PA_SNIPER_25' ? null : camSnap,
+      precomputedPaEval: sig?.paSniper ?? null,
       htfBelow1hEma50: isBelow1hEma50,
       hasBearish1hCrt,
       crt1hBias: (scopedSrvGate?.crt1hBias || rc?.crt1hBias || null) as any,
@@ -917,6 +926,7 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
     sniperEngine?.candles5m,
     sniperEngine?.candles15m,
     sniperEngine?.candles1h,
+    sniperEngine?.candles4h,
     sniperEngine?.currentSignal,
     sniperEngine?.regimeRouter?.adx,
     sniperEngine?.pairCooldowns,
@@ -969,13 +979,25 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
     cprRegime.cprWidthRatio,
   ]);
 
-  // Deterministic 180-Point Scorecard Factors (8 Strategy-Aligned Pillars = 180 Max)
+  // Deterministic Scorecard Factors: Pure 100-Pt PA Scorecard for $25 PA SNIPER, 180-Pt Matrix otherwise
   const strategyScorecardFactors = useMemo(() => {
+    if (isPaSniper25Mode) {
+      const s = paEval?.score;
+      return [
+        { label: 'HTF 4H/1H Context', max: 15, score: s?.htfContext ?? 0 },
+        { label: 'Liquidity Sweep', max: 20, score: s?.liquiditySweep ?? 0 },
+        { label: 'BOS / CHoCH Break', max: 20, score: s?.bosChoch ?? 0 },
+        { label: 'Displacement Candle', max: 15, score: s?.displacement ?? 0 },
+        { label: 'Active FVG & Retest', max: 10, score: s?.fvgRetest ?? 0 },
+        { label: '15M Setup Alignment', max: 10, score: s?.setup15m ?? 0 },
+        { label: '5M Closed Entry', max: 10, score: s?.entry5m ?? 0 },
+      ];
+    }
     const ratio = Math.max(0.45, Math.min(1, totalScore / 180));
     const rawItems = [
       { label: 'EMA 9/21/50 Stack', max: 25, weight: 1.02 },
       { label: '5M Session VWAP & RSI', max: 25, weight: 0.98 },
-      { label: 'Camarilla H4/L4 (+H5-H6 Bonus)', max: 25, weight: 1.04 },
+      { label: 'Trend & S/R Pivot Zone Bonus', max: 25, weight: 1.04 },
       { label: '1H CRT (24-Bar Max Vol)', max: 25, weight: 1.0 },
       { label: '5M FVG 50% CE Pullback', max: 25, weight: 1.02 },
       { label: 'ADX(14) Regime & Exhaustion', max: 20, weight: 0.96 },
@@ -992,10 +1014,59 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
       running += computed;
       return { ...item, score: computed };
     });
-  }, [totalScore]);
+  }, [isPaSniper25Mode, paEval, totalScore]);
 
   // 4-Agent Deterministic Strategy Consensus Breakdown
   const fourAgentConsensus = useMemo(() => {
+    if (isPaSniper25Mode) {
+      const s = paEval?.score;
+      const htfScore = s ? s.htfContext + s.setup15m : 0; // /25
+      const sweepBosScore = s ? s.liquiditySweep + s.bosChoch : 0; // /40
+      const dispFvgScore = s ? s.displacement + s.fvgRetest : 0; // /25
+      const entryScore = s ? s.entry5m : 0; // /10
+      const dr = paEval?.structure15m?.dealingRange;
+      const sweep = paEval?.sweep;
+      const activeFvg = paEval?.activeFvg;
+      return [
+        {
+          code: 'PA_HTF_CONTEXT',
+          name: 'HTF 4H/1H/15M Structure & PD Zone',
+          score: htfScore,
+          max: 25,
+          summary: paEval
+            ? `Regime ${paEval.regime} · Pathway ${paEval.pathway}. 4H ${paEval.structure4h?.bias ?? 'N/A'} / 1H ${paEval.structure1h?.bias ?? 'N/A'} / 15M ${paEval.structure15m?.bias ?? 'N/A'}${dr ? ` · Dealing Range ${dr.zone} (${dr.positionPct.toFixed(0)}%)` : ''}.`
+            : 'Awaiting live closed 4H/1H/15M candle snapshot for pure price-action structure evaluation.',
+        },
+        {
+          code: 'PA_SWEEP_BOS',
+          name: 'Liquidity Sweep & BOS/CHoCH Pillar',
+          score: sweepBosScore,
+          max: 40,
+          summary: paEval
+            ? `Sweep: ${sweep?.detected ? `${sweep.direction} @ $${sweep.sweptLevel.toLocaleString()} (${sweep.rejectedBackInside ? 'Reclaimed' : 'Pending'})` : 'None'}. BOS/CHoCH: ${paEval.bosChochValid ? 'CONFIRMED' : 'Awaiting break'}.`
+            : 'Awaiting liquidity pool sweep and structural BOS/CHoCH confirmation.',
+        },
+        {
+          code: 'PA_DISP_FVG',
+          name: 'Displacement & FVG Retest Pillar',
+          score: dispFvgScore,
+          max: 25,
+          summary: paEval
+            ? `Displacement: ${paEval.displacement.detected ? `${paEval.displacement.direction} (${(paEval.displacement.bodyRatio * 100).toFixed(0)}% body · ${paEval.displacement.rangeMultipleVsMedian.toFixed(2)}x median)` : 'None'}. Active FVG: ${activeFvg ? `${activeFvg.direction} [$${activeFvg.lower.toLocaleString()}–$${activeFvg.upper.toLocaleString()}] (${activeFvg.mitigationPct.toFixed(0)}% mit.)` : 'None'}.`
+            : 'Awaiting raw candle displacement impulse and unmitigated FVG zone.',
+        },
+        {
+          code: 'PA_ENTRY_RISK',
+          name: '5M Closed Trigger & Structural Risk',
+          score: entryScore,
+          max: 10,
+          summary: paEval
+            ? `5M Trigger: ${paEval.entry5m.confirmed ? `${paEval.entry5m.pattern} @ $${paEval.entry5m.entryPrice.toLocaleString()}` : paEval.entry5m.reason}. Invalidation: $${paEval.invalidationPrice > 0 ? paEval.invalidationPrice.toLocaleString() : '—'} · R:R ${paEval.riskRewardRatio.toFixed(2)}x · 1R cap $${oneRWalletCapUsd.toFixed(2)}.`
+            : `1R capped at ${riskCapLabels.titlePrefix} ($${oneRWalletCapUsd.toFixed(2)}). Awaiting strictly closed 5M candle confirmation.`,
+        },
+      ];
+    }
+
     const baseTotal = totalScore;
     const a1 = Math.min(45, Math.max(20, Math.round(baseTotal * 0.255)));
     const a2 = Math.min(45, Math.max(20, Math.round(baseTotal * 0.252)));
@@ -1028,7 +1099,7 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
         max: 45,
         summary:
           analysis?.multiAgentConsensus?.sentimentAgent ||
-          `${crtStatus.label} (${crtStatus.volumeRatio}x preceding 24-bar 1H max volume · ${crtStatus.barsRemaining}h bias window remaining). Camarilla ${camarillaStatus.ladderLabel}.`,
+          `${crtStatus.label} (${crtStatus.volumeRatio}x preceding 24-bar 1H max volume · ${crtStatus.barsRemaining}h bias window remaining). Trend & S/R ${camarillaStatus.ladderLabel}.`,
       },
       {
         code: 'RISK_LADDER',
@@ -1041,6 +1112,8 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
       },
     ];
   }, [
+    isPaSniper25Mode,
+    paEval,
     totalScore,
     riskCapLabels,
     analysis?.multiAgentConsensus,
@@ -1091,7 +1164,7 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
     failedGateName: signalFreshness.isOverdue
       ? 'OVERDUE · STALE SIGNAL — REFRESH REQUIRED'
       : sevenGates.firstFailed?.failLabel || riskEvaluation.rejectionReason,
-    failedGateNumber: sevenGates.firstFailed ? Number(sevenGates.firstFailed.id.replace('G0', '')) : undefined,
+    failedGateNumber: sevenGates.firstFailed ? (Number(sevenGates.firstFailed.index) || undefined) : undefined,
     isWideCpr: cprRegime.isWideCpr,
     cprWidthRatio: cprRegime.cprWidthRatio,
     lastTickTimestamp,
@@ -1178,6 +1251,26 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
         panelClass: 'bg-[#0E1626] border-[#23324B]',
       };
     }
+    if (isPaSniper25Mode) {
+      if (!paQualified) {
+        return {
+          state: 'BELOW_GRADE_A' as const,
+          badgeText: `PA SCORE ${paTotalScore}/100 · ${paTier} (REQ >=75)`,
+          subText:
+            paEval?.noTradeReason ||
+            'Pure Price Action setup awaiting >= 75/100 score and all 12 PA Sniper gates.',
+          badgeClass: 'bg-[#1B283E] text-[#38BDF8] border border-[#23324B]',
+          panelClass: 'bg-[#0E1626] border-[#23324B]',
+        };
+      }
+      return {
+        state: 'LIVE_READY' as const,
+        badgeText: `EXECUTE ${paEval?.direction === 'SHORT' ? 'SHORT' : 'LONG'} (PURE PA · ${paTier})`,
+        subText: `All ${sevenGates.enforcedCount}/${sevenGates.enforcedCount} Pure PA Gates PASS · PA Score ${paTotalScore}/100 (${paTier}) · 1R capped at ${riskCapLabels.titlePrefix} ($${oneRWalletCapUsd.toFixed(2)}).`,
+        badgeClass: getSideColorClasses(masterDirection).solidButton,
+        panelClass: 'bg-[#0E1626] border-[#23324B]',
+      };
+    }
     if (!isGradeAPassed) {
       return {
         state: 'BELOW_GRADE_A' as const,
@@ -1201,6 +1294,11 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
     isLong,
     signalFreshness,
     sevenGates,
+    isPaSniper25Mode,
+    paQualified,
+    paTotalScore,
+    paTier,
+    paEval,
     isGradeAPassed,
     tradeGrade,
     totalScore,
@@ -1444,24 +1542,6 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
         {/* Compact Single-Row Toolbar: 6 Pinned Quick-Select Pills + Searchable All-Pairs Dropdown | Timeframes | [RUN AI CONSENSUS SCAN] */}
         <div className="flex flex-wrap xl:flex-nowrap items-center justify-between gap-2 pt-3 min-w-0">
           <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
-            <div className="flex flex-wrap items-center gap-1">
-              {pinnedQuickPairs.map((item) => {
-                const isActivePair = selectedCanonicalSymbol === item.symbol;
-                return (
-                  <button
-                    key={item.symbol}
-                    type="button"
-                    onClick={() => onSelectSymbol(item.symbol)}
-                    className={`btn-delta-sm font-mono ${
-                      isActivePair ? 'btn-toggle-active' : 'btn-secondary'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                );
-              })}
-            </div>
-
             <PerpetualPairSelector
               selectedSymbol={selectedSymbol}
               onSelectSymbol={onSelectSymbol}
@@ -1539,109 +1619,215 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
               </span>
             </div>
 
-            {/* Active evaluateMarketRegime Banner */}
-            <div className="p-3 rounded-lg bg-[#141E30] border border-[#23324B]/80 mb-3 font-mono">
-              <div className="flex items-center justify-between text-[11px] text-[#94A3B8]">
-                <span>Market Regime</span>
-                <span className="text-[#38BDF8] font-semibold">
-                  ADX(14): {regimeEvaluation.adx} ({regimeEvaluation.adxRising ? 'Rising' : 'Flat'})
-                </span>
-              </div>
-              <div className="text-sm font-semibold text-[#F8FAFC] mt-1.5 flex items-center justify-between gap-2 flex-wrap">
-                <span>{REGIME_DISPLAY_LABELS[regimeEvaluation.regime]}</span>
-                <span
-                  className={`text-[11px] px-2.5 py-0.5 rounded-md font-semibold border ${
-                    regimeEvaluation.regime === 'RANGE_THETA'
-                      ? 'bg-[#0E1626] text-[#F59E0B] border-[#23324B]'
-                      : 'bg-[#0E1626] text-[#10B981] border-[#23324B]'
-                  }`}
-                >
-                  {regimeEvaluation.regime === 'RANGE_THETA'
-                    ? 'Options Lab'
-                    : 'Perp Sniper'}
-                </span>
-              </div>
-            </div>
-
-            {/* 4-Tier Regime Threshold Matrix */}
-            <div className="space-y-1.5 text-[11px] font-mono tabular-nums">
-              {[
-                {
-                  key: 'RANGE_THETA',
-                  label: 'RANGE_THETA (ADX < 18)',
-                  route: '$25 Camarilla (<18) · Iron Condor',
-                },
-                {
-                  key: 'EARLY_EXPANSION',
-                  label: 'EARLY_EXPANSION (15–18 Rising)',
-                  route: '$15 Target 5m EMA (4-Gate Micro)',
-                },
-                {
-                  key: 'MODERATE_TREND',
-                  label: 'MODERATE_TREND (18–22)',
-                  route: '$15 Narrow CPR / $50 MTF (Cam Off)',
-                },
-                {
-                  key: 'STRONG_TREND',
-                  label: 'STRONG_TREND (>=22)',
-                  route: '$50 Target 15m MTF + FVG (Cam Off)',
-                },
-              ].map((tier) => {
-                const isActiveTier = regimeEvaluation.regime === tier.key;
-                return (
-                  <div
-                    key={tier.key}
-                    className={`px-3 py-2 rounded-lg border flex items-center justify-between gap-2 min-w-0 ${
-                      isActiveTier
-                        ? 'bg-[#1B283E] border-[#38BDF8]/50 text-[#F8FAFC] font-semibold'
-                        : 'bg-[#141E30]/75 border-[#23324B]/80 text-[#94A3B8]'
-                    }`}
-                  >
-                    <span className="truncate">{tier.label}</span>
-                    <span
-                      className={`text-[10px] truncate shrink-0 ${
-                        isActiveTier ? 'text-[#10B981] font-extrabold' : 'text-[#64748B]'
-                      }`}
-                    >
-                      {tier.route}
+            {/* Active Regime Banner (Pure PA when $25 PA SNIPER is active, indicator regime otherwise) */}
+            {isPaSniper25Mode ? (
+              <>
+                <div className="p-3 rounded-lg bg-[#141E30] border border-[#23324B]/80 mb-3 font-mono">
+                  <div className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+                    <span>Pure PA Structural Regime</span>
+                    <span className="text-[#10B981] font-semibold">
+                      NO INDICATORS · OHLC ONLY
                     </span>
                   </div>
-                );
-              })}
-            </div>
+                  <div className="text-sm font-semibold text-[#F8FAFC] mt-1.5 flex items-center justify-between gap-2 flex-wrap">
+                    <span>{paEval?.regime ?? 'AWAITING CLOSED BARS'}</span>
+                    <span className="text-[11px] px-2.5 py-0.5 rounded-md font-semibold border bg-[#0E1626] text-[#38BDF8] border-[#23324B]">
+                      {paEval?.pathway && paEval.pathway !== 'NONE'
+                        ? paEval.pathway
+                        : '$25 PA SNIPER'}
+                    </span>
+                  </div>
+                </div>
+
+                {/* 4-Tier Pure PA Structural Routing Matrix */}
+                <div className="space-y-1.5 text-[11px] font-mono tabular-nums">
+                  {[
+                    {
+                      key: 'RANGE_REVERSAL',
+                      label: 'RANGING / RANGE_REVERSAL',
+                      route: 'Pool Sweep + Reclaim + CHoCH',
+                      active: paEval?.pathway === 'RANGE_REVERSAL' || paEval?.regime === 'RANGING',
+                    },
+                    {
+                      key: 'TREND_EXHAUSTION',
+                      label: 'EXHAUSTION_POSSIBLE',
+                      route: 'Liquidity Run + Displacement Flip',
+                      active:
+                        paEval?.pathway === 'TREND_EXHAUSTION' ||
+                        paEval?.regime === 'EXHAUSTION_POSSIBLE',
+                    },
+                    {
+                      key: 'TRANSITIONAL',
+                      label: 'TRANSITIONAL / UNCLEAR',
+                      route: 'Standby · Awaiting Clear Structure',
+                      active: paEval?.regime === 'TRANSITIONAL' || paEval?.regime === 'UNCLEAR',
+                    },
+                    {
+                      key: 'TRENDING',
+                      label: 'TRENDING (HTF Impulse)',
+                      route: 'Defer to $15 Micro / $50 Swing',
+                      active:
+                        paEval?.regime === 'TRENDING_BULLISH' ||
+                        paEval?.regime === 'TRENDING_BEARISH',
+                    },
+                  ].map((tier) => (
+                    <div
+                      key={tier.key}
+                      className={`px-3 py-2 rounded-lg border flex items-center justify-between gap-2 min-w-0 ${
+                        tier.active
+                          ? 'bg-[#1B283E] border-[#38BDF8]/50 text-[#F8FAFC] font-semibold'
+                          : 'bg-[#141E30]/75 border-[#23324B]/80 text-[#94A3B8]'
+                      }`}
+                    >
+                      <span className="truncate">{tier.label}</span>
+                      <span
+                        className={`text-[10px] truncate shrink-0 ${
+                          tier.active ? 'text-[#10B981] font-extrabold' : 'text-[#64748B]'
+                        }`}
+                      >
+                        {tier.route}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="p-3 rounded-lg bg-[#141E30] border border-[#23324B]/80 mb-3 font-mono">
+                  <div className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+                    <span>Market Regime</span>
+                    <span className="text-[#38BDF8] font-semibold">
+                      ADX(14): {regimeEvaluation.adx} ({regimeEvaluation.adxRising ? 'Rising' : 'Flat'})
+                    </span>
+                  </div>
+                  <div className="text-sm font-semibold text-[#F8FAFC] mt-1.5 flex items-center justify-between gap-2 flex-wrap">
+                    <span>{REGIME_DISPLAY_LABELS[regimeEvaluation.regime]}</span>
+                    <span
+                      className={`text-[11px] px-2.5 py-0.5 rounded-md font-semibold border ${
+                        regimeEvaluation.regime === 'RANGE_THETA'
+                          ? 'bg-[#0E1626] text-[#F59E0B] border-[#23324B]'
+                          : 'bg-[#0E1626] text-[#10B981] border-[#23324B]'
+                      }`}
+                    >
+                      {regimeEvaluation.regime === 'RANGE_THETA'
+                        ? 'Options Lab'
+                        : 'Perp Sniper'}
+                    </span>
+                  </div>
+                </div>
+
+                {/* 4-Tier Regime Threshold Matrix */}
+                <div className="space-y-1.5 text-[11px] font-mono tabular-nums">
+                  {[
+                    {
+                      key: 'RANGE_THETA',
+                      label: 'RANGE_THETA (Pure PA / Low Mom)',
+                      route: '$25 PA SNIPER · Iron Condor',
+                    },
+                    {
+                      key: 'EARLY_EXPANSION',
+                      label: 'EARLY_EXPANSION (15–18 Rising)',
+                      route: '$15 Target 5m EMA (4-Gate Micro)',
+                    },
+                    {
+                      key: 'MODERATE_TREND',
+                      label: 'MODERATE_TREND (18–22)',
+                      route: '$15 Narrow CPR / $50 MTF (Cam Off)',
+                    },
+                    {
+                      key: 'STRONG_TREND',
+                      label: 'STRONG_TREND (>=22)',
+                      route: '$50 Target 15m MTF + FVG (Cam Off)',
+                    },
+                  ].map((tier) => {
+                    const isActiveTier = regimeEvaluation.regime === tier.key;
+                    return (
+                      <div
+                        key={tier.key}
+                        className={`px-3 py-2 rounded-lg border flex items-center justify-between gap-2 min-w-0 ${
+                          isActiveTier
+                            ? 'bg-[#1B283E] border-[#38BDF8]/50 text-[#F8FAFC] font-semibold'
+                            : 'bg-[#141E30]/75 border-[#23324B]/80 text-[#94A3B8]'
+                        }`}
+                      >
+                        <span className="truncate">{tier.label}</span>
+                        <span
+                          className={`text-[10px] truncate shrink-0 ${
+                            isActiveTier ? 'text-[#10B981] font-extrabold' : 'text-[#64748B]'
+                          }`}
+                        >
+                          {tier.route}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
           </div>
 
-          <div className="mt-3 pt-2 border-t border-[#23324B] space-y-1 text-[11px] font-mono tabular-nums">
-            <div className="flex items-center justify-between">
-              <span className="text-[#94A3B8]">Anti-Exhaustion Zone:</span>
-              <span
-                className={`font-bold ${
-                  regimeEvaluation.antiExhaustionPass ? 'text-[#10B981]' : 'text-[#F87171]'
-                }`}
-              >
-                {regimeEvaluation.antiExhaustionPass
-                  ? `Passed: ${regimeEvaluation.emaDistanceAtr.toFixed(2)}x <= ${regimeEvaluation.maxAtrMultiplier.toFixed(1)}x ATR`
-                  : `Blocked: ${regimeEvaluation.emaDistanceAtr.toFixed(2)}x > ${regimeEvaluation.maxAtrMultiplier.toFixed(1)}x ATR`}
-              </span>
+          {isPaSniper25Mode ? (
+            <div className="mt-3 pt-2 border-t border-[#23324B] space-y-1 text-[11px] font-mono tabular-nums">
+              <div className="flex items-center justify-between">
+                <span className="text-[#94A3B8]">Extension / Chase Guard:</span>
+                <span
+                  className={`font-bold ${
+                    paEval?.entry5m?.overExtended ? 'text-[#F87171]' : 'text-[#10B981]'
+                  }`}
+                >
+                  {paEval?.entry5m
+                    ? paEval.entry5m.overExtended
+                      ? `Blocked: ${paEval.entry5m.extensionMultiple.toFixed(2)}x median range`
+                      : `Passed: ${paEval.entry5m.extensionMultiple.toFixed(2)}x median range`
+                    : 'Awaiting 5M candle'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-[10px]">
+                <span className="text-[#64748B]">15M Dealing Range Zone:</span>
+                <span className="text-[#38BDF8] font-semibold">
+                  {paEval?.structure15m?.dealingRange
+                    ? `${paEval.structure15m.dealingRange.zone} (${paEval.structure15m.dealingRange.positionPct.toFixed(0)}% · EQ $${paEval.structure15m.dealingRange.equilibrium.toLocaleString()})`
+                    : '—'}
+                </span>
+              </div>
             </div>
-            <div className="flex items-center justify-between text-[10px]">
-              <span className="text-[#64748B]">Pullback Target:</span>
-              <span className={regimeEvaluation.antiExhaustionPass ? 'text-[#10B981] font-semibold' : 'text-[#F59E0B] font-semibold'}>
-                {isLong
-                  ? `Pullback target <= $${(ema9 + regimeEvaluation.maxAtrMultiplier * atr14).toFixed(2)}`
-                  : `Pullback target >= $${(ema9 - regimeEvaluation.maxAtrMultiplier * atr14).toFixed(2)}`}
-              </span>
+          ) : (
+            <div className="mt-3 pt-2 border-t border-[#23324B] space-y-1 text-[11px] font-mono tabular-nums">
+              <div className="flex items-center justify-between">
+                <span className="text-[#94A3B8]">Anti-Exhaustion Zone:</span>
+                <span
+                  className={`font-bold ${
+                    regimeEvaluation.antiExhaustionPass ? 'text-[#10B981]' : 'text-[#F87171]'
+                  }`}
+                >
+                  {regimeEvaluation.antiExhaustionPass
+                    ? `Passed: ${regimeEvaluation.emaDistanceAtr.toFixed(2)}x <= ${regimeEvaluation.maxAtrMultiplier.toFixed(1)}x ATR`
+                    : `Blocked: ${regimeEvaluation.emaDistanceAtr.toFixed(2)}x > ${regimeEvaluation.maxAtrMultiplier.toFixed(1)}x ATR`}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-[10px]">
+                <span className="text-[#64748B]">Pullback Target:</span>
+                <span className={regimeEvaluation.antiExhaustionPass ? 'text-[#10B981] font-semibold' : 'text-[#F59E0B] font-semibold'}>
+                  {isLong
+                    ? `Pullback target <= $${(ema9 + regimeEvaluation.maxAtrMultiplier * atr14).toFixed(2)}`
+                    : `Pullback target >= $${(ema9 - regimeEvaluation.maxAtrMultiplier * atr14).toFixed(2)}`}
+                </span>
+              </div>
             </div>
-          </div>
+          )}
         </div>
 
-        {/* PILLAR 4: 180-POINT DETERMINISTIC SCORECARD ENGINE */}
+        {/* PILLAR 4: SCORECARD ENGINE (100-Pt Pure PA for $25 PA SNIPER, 180-Pt Matrix otherwise) */}
         <div className="panel-delta p-5 flex flex-col justify-between min-w-0">
           <div>
             <div className="flex items-center justify-between gap-2 pb-2 mb-2.5 border-b border-[#23324B]">
               <span className="panel-delta-title text-[#E2E8F0] flex items-center gap-1.5 min-w-0">
                 <Award className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
-                <span className="truncate">4. Scorecard Engine (180-Pt Matrix)</span>
+                <span className="truncate">
+                  {isPaSniper25Mode
+                    ? '4. 100-Pt Pure PA Scorecard'
+                    : '4. Scorecard Engine (180-Pt Matrix)'}
+                </span>
               </span>
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
@@ -1649,7 +1835,7 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
                   onClick={() => setShowFactorBreakdown(!showFactorBreakdown)}
                   className="btn-delta-sm btn-secondary text-[10px]"
                 >
-                  {showFactorBreakdown ? 'Compact' : '8 Factors'}
+                  {showFactorBreakdown ? 'Compact' : isPaSniper25Mode ? '7 Factors' : '8 Factors'}
                 </button>
                 <span className="badge-delta badge-delta-armed font-mono text-[10px]">
                   MOD #04
@@ -1659,9 +1845,14 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
 
             <div className="bg-[#060B14] border border-[#23324B] rounded-lg p-2.5 mb-2.5 flex items-center justify-between gap-3">
               <div>
-                <div className="text-[10px] text-[#94A3B8] uppercase">Deterministic Matrix Score</div>
+                <div className="text-[10px] text-[#94A3B8] uppercase">
+                  {isPaSniper25Mode ? 'Pure PA Quality Score' : 'Deterministic Matrix Score'}
+                </div>
                 <div className="text-xl font-extrabold text-[#E2E8F0] font-mono tabular-nums">
-                  {totalScore} <span className="text-xs text-[#64748B]">/ {totalMax}</span>
+                  {isPaSniper25Mode ? paTotalScore : totalScore}{' '}
+                  <span className="text-xs text-[#64748B]">
+                    / {isPaSniper25Mode ? 100 : totalMax}
+                  </span>
                 </div>
               </div>
               <div className="text-right font-mono">
@@ -1669,20 +1860,40 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
                   className={`text-xs font-extrabold ${
                     signalFreshness.isOverdue
                       ? 'text-[#F59E0B]/80 opacity-75'
+                      : isPaSniper25Mode
+                      ? paQualified
+                        ? 'text-[#10B981]'
+                        : 'text-[#F59E0B]'
                       : 'text-[#F59E0B]'
                   }`}
                   title={signalFreshness.reason || undefined}
                 >
-                  {signalFreshness.isOverdue
+                  {isPaSniper25Mode
+                    ? signalFreshness.isOverdue
+                      ? `OVERDUE · STALE (${paTier})`
+                      : `${paTier} (${paTotalScore}%)`
+                    : signalFreshness.isOverdue
                     ? `OVERDUE · STALE (GRADE ${tradeGrade} PAUSED)`
                     : `GRADE ${tradeGrade} (${totalQualityPct}%)`}
                 </div>
                 <div
                   className={`text-[10px] font-bold uppercase ${
-                    isLong ? 'text-[#10B981]' : 'text-[#F87171]'
+                    (isPaSniper25Mode ? paEval?.direction === 'LONG' : isLong)
+                      ? 'text-[#10B981]'
+                      : (isPaSniper25Mode ? paEval?.direction === 'SHORT' : !isLong)
+                      ? 'text-[#F87171]'
+                      : 'text-[#94A3B8]'
                   }`}
                 >
-                  {isLong ? 'BULLISH BIAS' : 'BEARISH BIAS'}
+                  {isPaSniper25Mode
+                    ? paEval?.direction === 'LONG'
+                      ? 'BULLISH PA BIAS'
+                      : paEval?.direction === 'SHORT'
+                      ? 'BEARISH PA BIAS'
+                      : 'NEUTRAL PA'
+                    : isLong
+                    ? 'BULLISH BIAS'
+                    : 'BEARISH BIAS'}
                 </div>
               </div>
             </div>
@@ -1708,6 +1919,18 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
                   </div>
                 ))}
               </div>
+            ) : isPaSniper25Mode ? (
+              <div className="p-2.5 rounded bg-[#0E1626] border border-[#23324B] text-xs font-mono space-y-1.5">
+                <div className="flex justify-between">
+                  <span className="text-[#94A3B8]">HIGH_QUALITY Threshold:</span>
+                  <span className="text-[#E2E8F0] font-bold">&gt;= 85 / 100 Pts</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#94A3B8]">QUALIFIED Execution Threshold:</span>
+                  <span className="text-[#E2E8F0] font-bold">&gt;= 75 / 100 Pts</span>
+                </div>
+                <ProgressBar pct={paTotalScore} />
+              </div>
             ) : (
               <div className="p-2.5 rounded bg-[#0E1626] border border-[#23324B] text-xs font-mono space-y-1.5">
                 <div className="flex justify-between">
@@ -1723,10 +1946,26 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
             )}
           </div>
 
-          {/* FIXED CONVICTION THRESHOLD LINE: Shows BELOW GRADE A (>=150) when score < 150 */}
           <div className="mt-3 pt-2 border-t border-[#23324B] flex items-center justify-between text-xs font-mono tabular-nums">
             <span className="text-[#94A3B8]">Conviction Threshold:</span>
-            {signalFreshness.isOverdue ? (
+            {isPaSniper25Mode ? (
+              signalFreshness.isOverdue ? (
+                <span className="text-[#F59E0B] font-bold inline-flex items-center gap-1 opacity-85">
+                  <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B]" />
+                  <span>STALE · REFRESH REQUIRED ({paTier})</span>
+                </span>
+              ) : paQualified ? (
+                <span className="text-[#10B981] font-bold inline-flex items-center gap-1">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981]" />
+                  <span>QUALIFIED (&gt;=75/100 · {paTier})</span>
+                </span>
+              ) : (
+                <span className="text-[#F59E0B] font-bold inline-flex items-center gap-1">
+                  <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B]" />
+                  <span>{paTier} (&gt;=75 · CURRENT {paTotalScore}/100)</span>
+                </span>
+              )
+            ) : signalFreshness.isOverdue ? (
               <span className="text-[#F59E0B] font-bold inline-flex items-center gap-1 opacity-85">
                 <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B]" />
                 <span>STALE · REFRESH REQUIRED (GRADE {tradeGrade})</span>
@@ -1781,6 +2020,8 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
                 ? 'grid-cols-3'
                 : sevenGates.list.length === 4
                 ? 'grid-cols-4'
+                : sevenGates.list.length === 12
+                ? 'grid-cols-12'
                 : 'grid-cols-7'
             }`}
           >
@@ -1947,101 +2188,195 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
               })}
             </div>
 
-            {/* Structure Pillars Grid: EMA 9/21/50 + Session VWAP | Camarilla H4/L4 | 1H CRT (24-Bar Vol) | 5M FVG 50% CE */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs font-mono tabular-nums">
-              {/* Box 1: EMA 9/21/50 & Session VWAP */}
-              <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-1">
-                <div className="text-[10px] font-bold uppercase text-[#38BDF8] flex items-center justify-between">
-                  <span>EMA 9 / 21 / 50 &amp; Session VWAP</span>
-                  <span
-                    className={
-                      emaSlopeReadout.statusBadge === 'ALIGNED'
-                        ? 'text-[#10B981]'
-                        : emaSlopeReadout.statusBadge === 'DIVERGENT'
-                        ? 'text-[#F59E0B]'
-                        : 'text-[#94A3B8]'
-                    }
-                    title={`15m MA Slope ${emaSlopeReadout.slopeFormatted} ${emaSlopeReadout.emaRelationLabel}`}
-                  >
-                    {emaSlopeReadout.statusBadge}
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 gap-1 text-[11px] pt-0.5">
-                  <div className="text-[#94A3B8]">
-                    EMA 9: <strong className="text-[#E2E8F0]">${ema9.toLocaleString()}</strong>
+            {/* Structure Pillars Grid: Pure PA when $25 PA SNIPER is active, legacy indicators otherwise */}
+            {isPaSniper25Mode ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs font-mono tabular-nums">
+                {/* Box 1: 4H/1H/15M/5M Structure & PD Zone */}
+                <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-1">
+                  <div className="text-[10px] font-bold uppercase text-[#38BDF8] flex items-center justify-between">
+                    <span>4H / 1H / 15M / 5M Structure &amp; PD Zone</span>
+                    <span className="text-[#10B981]">
+                      {paEval?.structure15m?.dealingRange?.zone ?? '—'}
+                    </span>
                   </div>
-                  <div className="text-[#94A3B8]">
-                    EMA 21: <strong className="text-[#E2E8F0]">${ema21.toLocaleString()}</strong>
+                  <div className="grid grid-cols-2 gap-1 text-[11px] pt-0.5">
+                    <div className="text-[#94A3B8]">
+                      4H: <strong className="text-[#E2E8F0]">{paEval?.structure4h?.bias ?? '—'}</strong>
+                    </div>
+                    <div className="text-[#94A3B8]">
+                      1H: <strong className="text-[#E2E8F0]">{paEval?.structure1h?.bias ?? '—'}</strong>
+                    </div>
+                    <div className="text-[#94A3B8]">
+                      15M: <strong className="text-[#E2E8F0]">{paEval?.structure15m?.bias ?? '—'}</strong>
+                    </div>
+                    <div className="text-[#94A3B8]">
+                      5M: <strong className="text-[#38BDF8]">{paEval?.structure5m?.bias ?? '—'}</strong>
+                    </div>
                   </div>
-                  <div className="text-[#94A3B8]">
-                    EMA 50: <strong className="text-[#E2E8F0]">${ema50.toLocaleString()}</strong>
-                  </div>
-                  <div className="text-[#94A3B8]">
-                    VWAP: <strong className="text-[#38BDF8]">${vwap5m.toLocaleString()}</strong>
+                  <div className="text-[10px] text-[#94A3B8] truncate">
+                    EQ 50%: ${paEval?.structure15m?.dealingRange?.equilibrium ? paEval.structure15m.dealingRange.equilibrium.toLocaleString() : '—'}
+                    {paEval?.structure15m?.dealingRange ? ` (${paEval.structure15m.dealingRange.positionPct.toFixed(0)}%)` : ''}
                   </div>
                 </div>
-              </div>
 
-              {/* Box 2: Camarilla H4/L4 & H5->H6 Bonus */}
-              <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-1">
-                <div className="text-[10px] font-bold uppercase text-[#38BDF8] flex items-center justify-between">
-                  <span>Camarilla H4/L4 &amp; Ladder Bonus</span>
-                  <span className="text-[#10B981]">+{camarillaStatus.bonusPoints} PTS BONUS</span>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1 text-[11px] pt-0.5">
-                  <div className="text-[#94A3B8]">
-                    H4: <strong className="text-[#10B981]">${camarilla.h4.toLocaleString()}</strong>
+                {/* Box 2: Liquidity Pools & Sweep / Reclaim */}
+                <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-1">
+                  <div className="text-[10px] font-bold uppercase text-[#38BDF8] flex items-center justify-between">
+                    <span>Liquidity Pools &amp; Sweep / Reclaim</span>
+                    <span className={paEval?.sweep?.detected && paEval.sweep.rejectedBackInside ? 'text-[#10B981]' : 'text-[#F59E0B]'}>
+                      {paEval?.sweep?.detected ? (paEval.sweep.rejectedBackInside ? 'RECLAIMED' : 'SWEPT') : 'SCANNING'}
+                    </span>
                   </div>
-                  <div className="text-[#94A3B8]">
-                    L4: <strong className="text-[#F87171]">${camarilla.l4.toLocaleString()}</strong>
+                  <div className="text-[11px] text-[#E2E8F0] font-bold truncate">
+                    {paEval?.sweep?.detected
+                      ? `${paEval.sweep.direction.replace(/_/g, ' ')} @ $${paEval.sweep.sweptLevel.toLocaleString()}`
+                      : 'No confirmed SSL/BSL sweep yet'}
                   </div>
-                  <div className="text-[#94A3B8]">
-                    {isLong ? 'H5' : 'L5'}:{' '}
-                    <strong className="text-[#F59E0B]">
-                      ${(isLong ? camarilla.h5 : camarilla.l5).toLocaleString()}
-                    </strong>
+                  <div className="text-[10px] text-[#94A3B8] truncate">
+                    {paEval?.sweep?.detected
+                      ? `${paEval.sweep.timeframe} · Wick ${(paEval.sweep.wickRejectionRatio * 100).toFixed(0)}% · ${paEval.sweep.barsAgo} bar(s) ago`
+                      : `Pools tracked: 15M ${paEval?.structure15m?.liquidityPools?.length ?? 0} / 1H ${paEval?.structure1h?.liquidityPools?.length ?? 0}`}
                   </div>
                 </div>
-                <div className="text-[10px] text-[#94A3B8] truncate">
-                  {camarillaStatus.ladderLabel}
-                </div>
-              </div>
 
-              {/* Box 3: 1H CRT (24-Bar Max Volume Absorption) */}
-              <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-1">
-                <div className="text-[10px] font-bold uppercase text-[#10B981] flex items-center justify-between">
-                  <span>1H CRT (24-Bar Max Vol Sweep)</span>
-                  <span>{crtStatus.volumeRatio}x MAX VOL</span>
+                {/* Box 3: BOS / CHoCH & Displacement */}
+                <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-1">
+                  <div className="text-[10px] font-bold uppercase text-[#10B981] flex items-center justify-between">
+                    <span>BOS / CHoCH &amp; Displacement</span>
+                    <span>{paEval?.bosChochValid ? 'CONFIRMED' : 'PENDING'}</span>
+                  </div>
+                  <div className="text-[11px] text-[#E2E8F0] font-bold truncate">
+                    {paEval?.displacement?.detected
+                      ? `${paEval.displacement.direction} Impulse (${(paEval.displacement.bodyRatio * 100).toFixed(0)}% body)`
+                      : 'Awaiting raw displacement candle'}
+                  </div>
+                  <div className="text-[10px] text-[#94A3B8] truncate">
+                    {paEval?.displacement?.detected
+                      ? `${paEval.displacement.rangeMultipleVsMedian.toFixed(2)}x median range · Opposing break: ${paEval.displacement.brokeOpposingStructure ? 'YES' : 'NO'}`
+                      : 'Zero ADX / EMA / RSI / Legacy Pivot inputs'}
+                  </div>
                 </div>
-                <div className="text-[11px] text-[#E2E8F0] font-bold truncate">
-                  {crtStatus.label}
-                </div>
-                <div className="text-[10px] text-[#94A3B8]">
-                  Institutional liquidity sweep absorbed · Valid for {crtStatus.barsRemaining} closed 1H bars
-                </div>
-              </div>
 
-              {/* Box 4: Active Unmitigated 5M FVG 50% CE Pullback Zone */}
-              <div className="p-2.5 rounded-md bg-[#060B14] border border-[#38BDF8]/40 space-y-1">
-                <div className="text-[10px] font-bold uppercase text-[#38BDF8] flex items-center justify-between">
-                  <span>Active Unmitigated 5M FVG (50% CE)</span>
-                  <span className="text-[#10B981]">{activeFvgZone.status}</span>
-                </div>
-                <div className="text-[11px] text-[#E2E8F0] font-bold">
-                  {isLong ? 'FVG+ Demand' : 'FVG- Supply'} CE Midpoint:{' '}
-                  <span className="text-[#38BDF8]">${activeFvgZone.ceMidpoint.toLocaleString()}</span>
-                </div>
-                <div className="text-[10px] text-[#94A3B8]">
-                  Zone Span: ${activeFvgZone.bottom.toLocaleString()} – ${activeFvgZone.top.toLocaleString()} (&gt;=0.25x ATR)
+                {/* Box 4: Active FVG & Retest Zone */}
+                <div className="p-2.5 rounded-md bg-[#060B14] border border-[#38BDF8]/40 space-y-1">
+                  <div className="text-[10px] font-bold uppercase text-[#38BDF8] flex items-center justify-between">
+                    <span>Active FVG &amp; Retest Zone</span>
+                    <span className="text-[#10B981]">
+                      {paEval?.activeFvg ? paEval.activeFvg.status : 'NONE'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[#E2E8F0] font-bold truncate">
+                    {paEval?.activeFvg
+                      ? `${paEval.activeFvg.timeframe} ${paEval.activeFvg.direction} · Mid $${paEval.activeFvg.midpoint.toLocaleString()}`
+                      : 'No active unmitigated FVG'}
+                  </div>
+                  <div className="text-[10px] text-[#94A3B8] truncate">
+                    {paEval?.activeFvg
+                      ? `$${paEval.activeFvg.lower.toLocaleString()} – $${paEval.activeFvg.upper.toLocaleString()} · Mitigated ${paEval.activeFvg.mitigationPct.toFixed(0)}%`
+                      : 'Pure OHLC gap lifecycle monitoring active'}
+                  </div>
                 </div>
               </div>
-            </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs font-mono tabular-nums">
+                {/* Box 1: EMA 9/21/50 & Session VWAP */}
+                <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-1">
+                  <div className="text-[10px] font-bold uppercase text-[#38BDF8] flex items-center justify-between">
+                    <span>EMA 9 / 21 / 50 &amp; Session VWAP</span>
+                    <span
+                      className={
+                        emaSlopeReadout.statusBadge === 'ALIGNED'
+                          ? 'text-[#10B981]'
+                          : emaSlopeReadout.statusBadge === 'DIVERGENT'
+                          ? 'text-[#F59E0B]'
+                          : 'text-[#94A3B8]'
+                      }
+                      title={`15m MA Slope ${emaSlopeReadout.slopeFormatted} ${emaSlopeReadout.emaRelationLabel}`}
+                    >
+                      {emaSlopeReadout.statusBadge}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1 text-[11px] pt-0.5">
+                    <div className="text-[#94A3B8]">
+                      EMA 9: <strong className="text-[#E2E8F0]">${ema9.toLocaleString()}</strong>
+                    </div>
+                    <div className="text-[#94A3B8]">
+                      EMA 21: <strong className="text-[#E2E8F0]">${ema21.toLocaleString()}</strong>
+                    </div>
+                    <div className="text-[#94A3B8]">
+                      EMA 50: <strong className="text-[#E2E8F0]">${ema50.toLocaleString()}</strong>
+                    </div>
+                    <div className="text-[#94A3B8]">
+                      VWAP: <strong className="text-[#38BDF8]">${vwap5m.toLocaleString()}</strong>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Box 2: Trend & S/R · Next Week Outlook Pivot Zones */}
+                <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-1">
+                  <div className="text-[10px] font-bold uppercase text-[#38BDF8] flex items-center justify-between">
+                    <span>Trend &amp; S/R · Pivot Zone Bonus</span>
+                    <span className="text-[#10B981]">+{camarillaStatus.bonusPoints} PTS BONUS</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1 text-[11px] pt-0.5">
+                    <div className="text-[#94A3B8]">
+                      H4: <strong className="text-[#10B981]">${camarilla.h4.toLocaleString()}</strong>
+                    </div>
+                    <div className="text-[#94A3B8]">
+                      L4: <strong className="text-[#F87171]">${camarilla.l4.toLocaleString()}</strong>
+                    </div>
+                    <div className="text-[#94A3B8]">
+                      {isLong ? 'H5' : 'L5'}:{' '}
+                      <strong className="text-[#F59E0B]">
+                        ${(isLong ? camarilla.h5 : camarilla.l5).toLocaleString()}
+                      </strong>
+                    </div>
+                  </div>
+                  <div className="text-[10px] text-[#94A3B8] truncate">
+                    {camarillaStatus.ladderLabel}
+                  </div>
+                </div>
+
+                {/* Box 3: 1H CRT (24-Bar Max Volume Absorption) */}
+                <div className="p-2.5 rounded-md bg-[#060B14] border border-[#23324B] space-y-1">
+                  <div className="text-[10px] font-bold uppercase text-[#10B981] flex items-center justify-between">
+                    <span>1H CRT (24-Bar Max Vol Sweep)</span>
+                    <span>{crtStatus.volumeRatio}x MAX VOL</span>
+                  </div>
+                  <div className="text-[11px] text-[#E2E8F0] font-bold truncate">
+                    {crtStatus.label}
+                  </div>
+                  <div className="text-[10px] text-[#94A3B8]">
+                    Institutional liquidity sweep absorbed · Valid for {crtStatus.barsRemaining} closed 1H bars
+                  </div>
+                </div>
+
+                {/* Box 4: Active Unmitigated 5M FVG 50% CE Pullback Zone */}
+                <div className="p-2.5 rounded-md bg-[#060B14] border border-[#38BDF8]/40 space-y-1">
+                  <div className="text-[10px] font-bold uppercase text-[#38BDF8] flex items-center justify-between">
+                    <span>Active Unmitigated 5M FVG (50% CE)</span>
+                    <span className="text-[#10B981]">{activeFvgZone.status}</span>
+                  </div>
+                  <div className="text-[11px] text-[#E2E8F0] font-bold">
+                    {isLong ? 'FVG+ Demand' : 'FVG- Supply'} CE Midpoint:{' '}
+                    <span className="text-[#38BDF8]">${activeFvgZone.ceMidpoint.toLocaleString()}</span>
+                  </div>
+                  <div className="text-[10px] text-[#94A3B8]">
+                    Zone Span: ${activeFvgZone.bottom.toLocaleString()} – ${activeFvgZone.top.toLocaleString()} (&gt;=0.25x ATR)
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="mt-3 pt-2 border-t border-[#23324B] flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums">
-            <span className="text-[#94A3B8]">HTF 1H CRT + LTF 5M FVG Pullback Engine:</span>
+            <span className="text-[#94A3B8]">
+              {isPaSniper25Mode
+                ? '$25 PA SNIPER Pure OHLC Structure Engine:'
+                : 'HTF 1H CRT + LTF 5M FVG Pullback Engine:'}
+            </span>
             <span className="text-[#10B981] font-bold">
-              SYNCHRONIZED @ 0 API COST
+              {isPaSniper25Mode ? 'ZERO INDICATORS · SYNCHRONIZED' : 'SYNCHRONIZED @ 0 API COST'}
             </span>
           </div>
         </div>
@@ -2304,9 +2639,17 @@ export const AiCommandCentre: React.FC<AiCommandCentreProps> = ({
                   <ShieldCheck className="w-4 h-4 text-[#10B981] shrink-0" />
                 )}
                 <span>
-                  FINAL VERDICT ({totalScore}/{totalMax} · GRADE {tradeGrade}
+                  FINAL VERDICT (
+                  {isPaSniper25Mode
+                    ? `PA SCORE ${paTotalScore}/100 · ${paTier}`
+                    : `${totalScore}/${totalMax} · GRADE ${tradeGrade}`}
                   {signalFreshness.isOverdue ? ' [STALE]' : ''}{' '}
-                  {isLong ? 'BULLISH' : 'BEARISH'} · {effectiveExecMode} MODE)
+                  {isPaSniper25Mode
+                    ? paEval?.direction ?? 'NEUTRAL'
+                    : isLong
+                    ? 'BULLISH'
+                    : 'BEARISH'}{' '}
+                  · {effectiveExecMode} MODE)
                 </span>
               </div>
               <p className="text-[11px] text-[#94A3B8] font-mono">

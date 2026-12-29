@@ -227,6 +227,11 @@ export const OptionsLivePriceTracker: React.FC<OptionsLivePriceTrackerProps> = (
             <div className={`text-[9.5px] truncate ${getPnlTextClass(liveProfitInr)} opacity-85`}>
               {formatProfitCounterInr(liveProfitInr)} ({netStrategyPnlPct >= 0 ? '+' : ''}{netStrategyPnlPct.toFixed(1)}%)
             </div>
+            {isPositionActive && (
+              <div className="text-[9px] text-[#F59E0B] font-sans font-medium leading-tight">
+                Open (not in Trade History until closed) · incl. est. fees
+              </div>
+            )}
           </div>
 
           <div className={`space-y-0.5 min-w-0 ${compact ? 'text-right' : 'text-right sm:text-left'}`}>

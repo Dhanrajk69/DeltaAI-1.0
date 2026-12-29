@@ -27,6 +27,7 @@ interface OptionsPayoffChartProps {
   targetBasisLabel?: string;
   payoffMetrics?: OptionsPayoffMetrics | null;
   compact?: boolean;
+  tradingMode?: 'PAPER' | 'LIVE';
 }
 
 interface PayoffPoint {
@@ -49,7 +50,9 @@ export const OptionsPayoffChart: React.FC<OptionsPayoffChartProps> = React.memo(
   targetBasisLabel,
   payoffMetrics: sharedPayoffMetrics = null,
   compact = false,
+  tradingMode = 'LIVE',
 }) => {
+  const isPaperMode = tradingMode === 'PAPER';
   const [hoveredPoint, setHoveredPoint] = useState<PayoffPoint | null>(null);
   const [mousePos, setMousePos] = useState<{ x: number; y: number } | null>(null);
   const [showT0Curve, setShowT0Curve] = useState<boolean>(true);
@@ -685,14 +688,23 @@ export const OptionsPayoffChart: React.FC<OptionsPayoffChartProps> = React.memo(
           <div className="font-bold text-[#F59E0B] text-xs mt-0.5 truncate">
             {hasLegs
               ? breakevens.length > 0
-                ? breakevens.map((b) => `$${b.toLocaleString()}`).join(' | ')
+                ? breakevens
+                    .map((b) =>
+                      `$${b.toLocaleString(undefined, {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}`
+                    )
+                    .join(' | ')
                 : 'N/A (Defined Range)'
               : 'No Legs Staged'}
           </div>
         </div>
 
         <div className="rounded-md bg-[#141E30] border border-[#23324B] p-2 shadow-none">
-          <span className="text-[10px] text-[#94A3B8] uppercase block">Live Spot PnL (₹ / $)</span>
+          <span className="text-[10px] text-[#94A3B8] uppercase block">
+            {isPaperMode ? 'PAPER SPOT PNL (₹ / $)' : 'LIVE SPOT PNL (₹ / $)'}
+          </span>
           {isPositionActive ? (
             <>
               <span className={`font-extrabold text-xs mt-0.5 block ${unrealisedPnl > 0 ? 'text-[#10B981]' : unrealisedPnl < 0 ? 'text-[#F87171]' : 'text-[#E2E8F0]'}`}>
@@ -1064,7 +1076,7 @@ export const OptionsPayoffChart: React.FC<OptionsPayoffChartProps> = React.memo(
                 fontWeight="extrabold"
                 fill="#38BDF8"
               >
-                LIVE: {currencyPrefix}{currentSpot.toLocaleString(undefined, { minimumFractionDigits: 1 })}
+                {isPaperMode ? 'PAPER' : 'LIVE'}: {currencyPrefix}{currentSpot.toLocaleString(undefined, { minimumFractionDigits: 1 })}
               </text>
             </g>
           )}
@@ -1234,12 +1246,16 @@ export const OptionsPayoffChart: React.FC<OptionsPayoffChartProps> = React.memo(
           {showT0Curve && (
             <div className="flex items-center gap-1.5">
               <span className="w-4 h-0.5 border-t border-dashed border-[#38BDF8]" />
-              <span className="text-[#38BDF8] font-semibold">T+0 Live Estimate</span>
+              <span className="text-[#38BDF8] font-semibold">
+                {isPaperMode ? 'T+0 Paper Estimate' : 'T+0 Live Estimate'}
+              </span>
             </div>
           )}
           <div className="flex items-center gap-1.5">
             <span className="w-2.5 h-2.5 rounded-full bg-[#38BDF8]" />
-            <span className="text-[#E2E8F0]">Live Spot Marker</span>
+            <span className="text-[#E2E8F0]">
+              {isPaperMode ? 'Spot Marker (Paper)' : 'Live Spot Marker'}
+            </span>
           </div>
           <div className="flex items-center gap-1.5">
             <span className="w-2.5 h-2.5 rounded-full bg-[#F59E0B]" />

@@ -7,7 +7,12 @@ import {
   VOICE_ENABLED_STORAGE_KEY,
   VOICE_SETTINGS_EVENT,
   DEFAULT_VOICE_CADENCE,
+  MAX_ANNOUNCED_VOICE_KEYS,
   speakVoiceAlert,
+  announceTestVoice,
+  buildVoiceAlertDedupeKey,
+  hasAnnouncedVoiceEvent,
+  markVoiceEventAnnounced,
   clearVoiceAlertQueue,
   ensureVoiceAutoplayUnlock,
   isVoiceAlertsEnabled,
@@ -29,11 +34,19 @@ export interface AnnounceOptionsStrategyParams {
   targetStrike?: number;
   strikeType?: 'Call' | 'Put' | string;
   signalSide?: 'LONG' | 'SHORT' | 'NEUTRAL' | string;
+  symbol?: string;
+  mode?: 'PAPER' | 'LIVE' | string;
+  barCloseTime?: string | number | null;
+  signalId?: string | number | null;
+  dedupeKey?: string;
 }
 
 export interface DetailedSignalParams {
   symbol: string;
   side: 'LONG' | 'SHORT';
+  mode?: 'PAPER' | 'LIVE' | string;
+  barCloseTime?: string | number | null;
+  signalId?: string | number | null;
   entryPrice?: number;
   stopLoss?: number;
   tp1?: number;
@@ -66,7 +79,7 @@ const ASSET_SPEECH_NAMES: Record<string, string> = {
   LTC: 'Litecoin',
 };
 
-export const MAX_SIGNAL_ANNOUNCEMENTS = 3;
+export const MAX_SIGNAL_ANNOUNCEMENTS = 1;
 export const SIGNAL_REPEAT_PAUSE_MS = 8000;
 export const SIGNAL_REPEAT_FALLBACK_MS = 15000;
 
@@ -307,7 +320,17 @@ export function buildDetailedSignalAnnouncement(params: DetailedSignalParams): s
 
 export function speakSoftFemaleVoice(
   text: string,
-  options?: { rate?: number; pitch?: number; volume?: number; force?: boolean; onEnd?: () => void }
+  options?: {
+    rate?: number;
+    pitch?: number;
+    volume?: number;
+    force?: boolean;
+    urgent?: boolean;
+    eventKey?: string;
+    mode?: 'PAPER' | 'LIVE' | string;
+    bypassCooldown?: boolean;
+    onEnd?: () => void;
+  }
 ): boolean {
   activeUtteranceToken += 1;
   const myToken = activeUtteranceToken;
@@ -316,6 +339,10 @@ export function speakSoftFemaleVoice(
     pitch: options?.pitch ?? SOFT_FEMALE_VOICE_CADENCE.pitch,
     volume: options?.volume ?? SOFT_FEMALE_VOICE_CADENCE.volume,
     force: options?.force,
+    urgent: options?.urgent,
+    eventKey: options?.eventKey,
+    mode: options?.mode,
+    bypassCooldown: options?.bypassCooldown,
     onEnd: options?.onEnd
       ? () => {
           if (myToken !== activeUtteranceToken) return;
@@ -326,15 +353,19 @@ export function speakSoftFemaleVoice(
 }
 
 export function buildSignalVoiceKey(params: DetailedSignalParams): string {
-  return (
-    params.dedupeKey ||
-    `${params.symbol}-${params.side}-${Math.round(params.entryPrice || 0)}`
-  );
+  return buildVoiceAlertDedupeKey({
+    mode: params.mode,
+    symbol: params.symbol,
+    alertType: 'SIGNAL',
+    direction: params.side,
+    barCloseTime: params.barCloseTime,
+    signalId: params.signalId || params.dedupeKey,
+  });
 }
 
 export function announceDetailedSignalGlobal(
   params: DetailedSignalParams,
-  options?: { force?: boolean }
+  options?: { force?: boolean; bypassCooldown?: boolean }
 ): string {
   const script = buildDetailedSignalAnnouncement(params);
   const nextSignalKey = buildSignalVoiceKey(params);
@@ -343,91 +374,24 @@ export function announceDetailedSignalGlobal(
     return script;
   }
 
-  // Strictly block re-triggering or resetting repeats while the exact same signal remains active
-  if (nextSignalKey === activeSignalKeyState) {
-    if (announcementCountState >= MAX_SIGNAL_ANNOUNCEMENTS) {
-      if (repeatTimerState) {
-        clearTimeout(repeatTimerState);
-        repeatTimerState = null;
-      }
-      if (fallbackTimerState) {
-        clearTimeout(fallbackTimerState);
-        fallbackTimerState = null;
-      }
+  // Never repeat a signal that was already spoken or remains active
+  if (!options?.bypassCooldown) {
+    if (nextSignalKey === activeSignalKeyState || hasAnnouncedVoiceEvent(nextSignalKey, params.mode)) {
+      return script;
     }
-    return script;
   }
 
-  // Genuinely new signal arrived: cancel prior timers/speech, reset count = 0, store new activeSignalKey
   clearSignalVoiceRepeats();
-  announcementCountState = 0;
+  announcementCountState = 1;
   activeSignalKeyState = nextSignalKey;
-  const currentGen = signalGenerationState;
 
-  const triggerPlay = () => {
-    if (
-      currentGen !== signalGenerationState ||
-      nextSignalKey !== activeSignalKeyState ||
-      announcementCountState >= MAX_SIGNAL_ANNOUNCEMENTS
-    ) {
-      if (repeatTimerState) {
-        clearTimeout(repeatTimerState);
-        repeatTimerState = null;
-      }
-      if (fallbackTimerState) {
-        clearTimeout(fallbackTimerState);
-        fallbackTimerState = null;
-      }
-      return;
-    }
+  speakSoftFemaleVoice(script, {
+    ...options,
+    eventKey: nextSignalKey,
+    mode: params.mode,
+    urgent: true,
+  });
 
-    if (!options?.force && !isVoicePreferenceEnabled()) {
-      clearSignalVoiceRepeats();
-      return;
-    }
-
-    announcementCountState += 1;
-    const playIndex = announcementCountState;
-
-    let completed = false;
-    const handleComplete = () => {
-      if (completed) return;
-      completed = true;
-      if (fallbackTimerState) {
-        clearTimeout(fallbackTimerState);
-        fallbackTimerState = null;
-      }
-      if (currentGen !== signalGenerationState || nextSignalKey !== activeSignalKeyState) {
-        return;
-      }
-      if (playIndex < MAX_SIGNAL_ANNOUNCEMENTS) {
-        if (repeatTimerState) clearTimeout(repeatTimerState);
-        repeatTimerState = setTimeout(() => {
-          repeatTimerState = null;
-          triggerPlay();
-        }, SIGNAL_REPEAT_PAUSE_MS);
-      } else if (repeatTimerState) {
-        clearTimeout(repeatTimerState);
-        repeatTimerState = null;
-      }
-    };
-
-    const started = speakSoftFemaleVoice(script, {
-      ...options,
-      onEnd: handleComplete,
-    });
-
-    if (started && playIndex < MAX_SIGNAL_ANNOUNCEMENTS) {
-      if (fallbackTimerState) clearTimeout(fallbackTimerState);
-      fallbackTimerState = setTimeout(() => {
-        fallbackTimerState = null;
-        handleComplete();
-      }, SIGNAL_REPEAT_FALLBACK_MS);
-    }
-  };
-
-  // Play 1 of 3 immediately
-  triggerPlay();
   return script;
 }
 
@@ -454,6 +418,20 @@ export function useVoiceAlerts() {
   const activeSignalKeyRef = useRef<string>(activeSignalKeyState);
   const announcementCountRef = useRef<number>(announcementCountState);
   const repeatTimerRef = useRef<ReturnType<typeof setTimeout> | null>(repeatTimerState);
+  const spokenKeysRef = useRef<Set<string>>(new Set());
+
+  const recordSpokenKeyInHook = useCallback((key?: string, mode?: 'PAPER' | 'LIVE' | string) => {
+    if (!key) return;
+    markVoiceEventAnnounced(key, mode);
+    const set = spokenKeysRef.current;
+    if (set.has(key)) set.delete(key);
+    set.add(key);
+    while (set.size > MAX_ANNOUNCED_VOICE_KEYS) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  }, []);
 
   const setVoiceEnabled = useCallback((next: boolean) => {
     setVoiceAlertsEnabledMemory(next);
@@ -520,15 +498,39 @@ export function useVoiceAlerts() {
   }, []);
 
   const speakMessage = useCallback(
-    (text: string, options?: { rate?: number; pitch?: number; volume?: number; force?: boolean }) => {
+    (
+      text: string,
+      options?: {
+        rate?: number;
+        pitch?: number;
+        volume?: number;
+        force?: boolean;
+        urgent?: boolean;
+        eventKey?: string;
+        mode?: 'PAPER' | 'LIVE' | string;
+        bypassCooldown?: boolean;
+      }
+    ) => {
       if (!options?.force && (!voiceEnabled || isGlobalAudioMuted())) return false;
-      return speakSoftFemaleVoice(text, { ...options, force: true });
+      if (
+        options?.eventKey &&
+        !options?.bypassCooldown &&
+        (spokenKeysRef.current.has(options.eventKey) ||
+          hasAnnouncedVoiceEvent(options.eventKey, options.mode))
+      ) {
+        return false;
+      }
+      const spoken = speakSoftFemaleVoice(text, options);
+      if (spoken && options?.eventKey) {
+        recordSpokenKeyInHook(options.eventKey, options.mode);
+      }
+      return spoken;
     },
-    [voiceEnabled]
+    [voiceEnabled, recordSpokenKeyInHook]
   );
 
   const testSoftFemaleVoice = useCallback(() => {
-    return speakSoftFemaleVoice(TEST_SOFT_FEMALE_VOICE_PHRASE, { force: true });
+    return announceTestVoice();
   }, []);
 
   const announceDetailedSignal = useCallback(
@@ -539,9 +541,10 @@ export function useVoiceAlerts() {
       activeSignalKeyRef.current = activeSignalKeyState;
       announcementCountRef.current = announcementCountState;
       repeatTimerRef.current = repeatTimerState;
+      recordSpokenKeyInHook(activeSignalKeyState, params.mode);
       return res;
     },
-    [voiceEnabled]
+    [voiceEnabled, recordSpokenKeyInHook]
   );
 
   /**
@@ -559,6 +562,11 @@ export function useVoiceAlerts() {
       targetStrike,
       strikeType,
       signalSide,
+      symbol,
+      mode,
+      barCloseTime,
+      signalId,
+      dedupeKey,
     }: AnnounceOptionsStrategyParams): string => {
       // 1. Directly resolve active announced strategy
       let activeAnnouncedStrategy = intradayMode
@@ -598,7 +606,16 @@ export function useVoiceAlerts() {
         .replace(/\s+/g, ' ')
         .trim();
 
-      speakMessage(message);
+      const eventKey = buildVoiceAlertDedupeKey({
+        mode,
+        symbol: symbol || 'BTCUSD',
+        alertType: 'OPTIONS_STRATEGY_ARMED',
+        direction: signalSide,
+        barCloseTime,
+        signalId: dedupeKey || signalId || activeAnnouncedStrategy,
+      });
+
+      speakMessage(message, { eventKey, mode });
       return message;
     },
     [speakMessage]

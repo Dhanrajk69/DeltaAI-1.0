@@ -75,6 +75,8 @@ export const PositionsTable: React.FC<PositionsTableProps> = ({
   const activeTableStrategyType =
     sniperStrategyMode === 'EMA_9_21_MOMENTUM_5M'
       ? 'PERP_MICRO_15'
+      : sniperStrategyMode === 'PA_SNIPER_25'
+      ? 'PERP_PA_SNIPER_25'
       : sniperStrategyMode === 'CAMARILLA_SNAPBACK_25'
       ? 'PERP_CAMARILLA_25'
       : sniperStrategyMode === 'SMC_FVG_SWEEP'

@@ -338,17 +338,149 @@ test('evaluateUnifiedGates $15 MICRO Gate 01 distinguishes Fresh Cross vs 3-bar 
   assert.equal(lag2Short.gates[0].status, 'PASSED');
   assert.equal(lag2Short.gates[0].readout, 'Crossed (2 bars ago)');
 
-  // 2 bars ago + RSI > 70 -> fails Cross Window check with clear distinction
-  const overboughtLong = evaluateUnifiedGates('$15 MICRO', mkInput(buildCrossBars('LONG', 2), 'LONG', 74));
+  // 2 bars ago + RSI 74 (<= 78 anti-chase cap) -> PASSES
+  const rsi74Long = evaluateUnifiedGates('$15 MICRO', mkInput(buildCrossBars('LONG', 2), 'LONG', 74));
+  assert.equal(rsi74Long.gates[0].passed, true);
+  assert.equal(rsi74Long.gates[0].status, 'PASSED');
+  assert.equal(rsi74Long.gates[0].readout, 'Crossed (2 bars ago)');
+
+  // 2 bars ago + RSI > 78 -> blocked by anti-chase cap
+  const overboughtLong = evaluateUnifiedGates('$15 MICRO', mkInput(buildCrossBars('LONG', 2), 'LONG', 81));
   assert.equal(overboughtLong.gates[0].passed, false);
   assert.equal(overboughtLong.gates[0].status, 'WAITING');
-  assert.match(overboughtLong.gates[0].readout, /RSI 74 Out of 30–70/);
+  assert.match(overboughtLong.gates[0].readout, /RSI 81 Anti-Chase Cap/);
 
-  // 3 bars ago -> outside last 3 closed 5m candles window (0, 1, 2) without Trend BOS
+  // 2 bars ago (SHORT) + RSI < 22 -> blocked by anti-chase cap
+  const oversoldShort = evaluateUnifiedGates('$15 MICRO', mkInput(buildCrossBars('SHORT', 2), 'SHORT', 19));
+  assert.equal(oversoldShort.gates[0].passed, false);
+  assert.equal(oversoldShort.gates[0].status, 'WAITING');
+  assert.match(oversoldShort.gates[0].readout, /RSI 19 Anti-Chase Cap/);
+
+  // 3 bars ago without pullback near EMA 9/21 or Trend BOS -> stays Waiting 5M Cross
   const expiredLong = evaluateUnifiedGates('$15 MICRO', mkInput(buildCrossBars('LONG', 3), 'LONG', 55));
   assert.equal(expiredLong.gates[0].passed, false);
   assert.equal(expiredLong.gates[0].status, 'WAITING');
   assert.equal(expiredLong.gates[0].readout, 'Waiting 5M Cross');
+});
+
+test('$15 MICRO Gate 01 passes EMA 9/21 pullback continuation and Gate 02 enforces 0.40% 5M CPR ceiling', async () => {
+  const { resolveCprRouteTier } = await import('../src/utils/liveSetupState');
+  const { evaluateAutoRegimeStateMachine } = await import('../src/utils/regimeGates');
+
+  // Build aligned LONG trend established > 3 bars ago, then pullback touching EMA9/EMA21 and closing bullish back above EMA9
+  const baseSec = 1_700_000_000;
+  const pbBars: any[] = [];
+  let px = 85000;
+  for (let i = 0; i < 24; i++) {
+    px -= 15;
+    pbBars.push({ time: baseSec + i * 300, open: px + 6, high: px + 14, low: px - 14, close: px, volume: 1000 });
+  }
+  // Bull cross impulse
+  px += 380;
+  pbBars.push({ time: baseSec + pbBars.length * 300, open: px - 300, high: px + 15, low: px - 15, close: px, volume: 1500 });
+  // 5 steady bars (so cross is 5+ bars ago) keeping EMA9 > EMA21
+  for (let i = 0; i < 5; i++) {
+    px += 6;
+    pbBars.push({ time: baseSec + pbBars.length * 300, open: px - 3, high: px + 12, low: px - 12, close: px, volume: 900 });
+  }
+  // Pullback bar dips down near EMA9/EMA21 and closes bullish back above EMA9
+  const pullbackLow = px - 220;
+  const pullbackClose = px + 10;
+  pbBars.push({
+    time: baseSec + pbBars.length * 300,
+    open: px - 15,
+    high: pullbackClose + 12,
+    low: pullbackLow,
+    close: pullbackClose,
+    volume: 950,
+  });
+  // Forming tail bar
+  pbBars.push({
+    time: baseSec + pbBars.length * 300,
+    open: pullbackClose,
+    high: pullbackClose + 5,
+    low: pullbackClose - 5,
+    close: pullbackClose,
+    volume: 400,
+  });
+
+  // Gate 01 passes via pullback continuation AND Gate 02 passes at 0.35% (< 0.40%)
+  const pass35 = evaluateUnifiedGates('$15 MICRO', {
+    symbol: 'BTCUSD',
+    candles5m: pbBars,
+    cpr5mWidthPct: 0.35,
+    rsi14: 66,
+    side: 'LONG',
+    entryPrice: 85000,
+    stopLossPrice: 84700,
+    walletBalance: 500,
+    contracts: 5,
+    leverage: 10,
+    dailyRiskCap: baseRiskCap,
+    isAuthReady: true,
+    isFeedHealthy: true,
+  });
+  assert.equal(pass35.gates[0].passed, true);
+  assert.equal(pass35.gates[0].readout, 'Pullback Cont OK');
+  assert.equal(pass35.gates[1].passed, true);
+  assert.match(pass35.gates[1].readout, /<0\.40% OK/);
+  assert.match(pass35.gates[2].label, /0\.25%–0\.45%/);
+
+  // Pullback continuation blocked if RSI > 78
+  const blockedRsi = evaluateUnifiedGates('$15 MICRO', {
+    symbol: 'BTCUSD',
+    candles5m: pbBars,
+    cpr5mWidthPct: 0.35,
+    rsi14: 79,
+    side: 'LONG',
+    entryPrice: 85000,
+    stopLossPrice: 84700,
+    walletBalance: 500,
+    contracts: 5,
+    leverage: 10,
+    dailyRiskCap: baseRiskCap,
+    isAuthReady: true,
+    isFeedHealthy: true,
+  });
+  assert.equal(blockedRsi.gates[0].passed, false);
+  assert.match(blockedRsi.gates[0].readout, /RSI 79 Anti-Chase Cap/);
+
+  // Gate 02 blocks at 0.40% (>= 0.40%)
+  const block40 = evaluateUnifiedGates('$15 MICRO', {
+    symbol: 'BTCUSD',
+    candles5m: pbBars,
+    cpr5mWidthPct: 0.40,
+    rsi14: 60,
+    side: 'LONG',
+    entryPrice: 85000,
+    stopLossPrice: 84700,
+    walletBalance: 500,
+    contracts: 5,
+    leverage: 10,
+    dailyRiskCap: baseRiskCap,
+    isAuthReady: true,
+    isFeedHealthy: true,
+  });
+  assert.equal(block40.gates[1].passed, false);
+  assert.equal(block40.gates[1].status, 'BLOCKED');
+  assert.match(block40.gates[1].readout, />=0\.40%/);
+
+  // AUTO REGIME & resolveCprRouteTier route >= 0.40% CPR moves to $50 SWING automatically
+  const routeUnder = resolveCprRouteTier(0.35, { adx14: 22, is15mMtfAligned: false });
+  assert.equal(routeUnder.recommendedStrategyMode, 'EMA_9_21_MOMENTUM_5M');
+
+  const routeOver = resolveCprRouteTier(0.42, { adx14: 22, is15mMtfAligned: false });
+  assert.equal(routeOver.recommendedStrategyMode, 'UNIFIED_MTF_PULLBACK');
+
+  const autoRegimeOver = evaluateAutoRegimeStateMachine({
+    autoRegimeEnabled: true,
+    manualSelectedStrategy: 'EMA_9_21_MOMENTUM_5M',
+    closedCandleAdx: 22,
+    closedCandleTs: 1_700_005_000,
+    isCandleClosed: true,
+    cpr5mWidthPct: 0.42,
+  });
+  assert.equal(autoRegimeOver.selectedStrategy, 'UNIFIED_MTF_PULLBACK');
 });
 
 test('resolveUnifiedMicroGate01Direction and buildLiveSetupState propagate Trend BOS OK and 3-bar cross to allGatesPassed', () => {

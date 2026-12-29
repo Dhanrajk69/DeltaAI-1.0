@@ -30,6 +30,8 @@ import {
   resolveEffectiveDailyRiskCap,
 } from '../utils/strategyContext';
 import { BtcStrategyReportModal } from './BtcStrategyReportModal';
+import { MicroQualityPanel } from './MicroQualityPanel';
+import { PaSniperPerformancePanel } from './PaSniperPerformancePanel';
 import { useSl70OptionRescueStatus } from '../hooks/useSl70OptionRescueStatus';
 import {
   SniperModeBar,
@@ -132,6 +134,9 @@ interface IntradaySniperEngineProps {
   harvestTargetHit?: boolean;
   cycleWindowRemaining?: string;
   isTransitionWindow?: boolean;
+  harvestWindowPauseEnabled?: boolean;
+  setHarvestWindowPauseEnabled?: (val: boolean) => void;
+  isHarvestWindowClockActive?: boolean;
   manualLotSize?: number | null;
   setManualLotSize?: (lot: number | null) => void;
   pendingLimitOrder?: {
@@ -151,6 +156,7 @@ interface IntradaySniperEngineProps {
   candles5m?: any[];
   candles15m?: any[];
   candles1h?: any[];
+  candles4h?: any[];
   serverGateEvaluation?: any;
   activeSymbolGap?: number;
 }
@@ -294,6 +300,9 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
   harvestTargetHit = false,
   cycleWindowRemaining = '30m 00s',
   isTransitionWindow = false,
+  harvestWindowPauseEnabled = false,
+  setHarvestWindowPauseEnabled: _setHarvestWindowPauseEnabled,
+  isHarvestWindowClockActive: _isHarvestWindowClockActive = false,
   manualLotSize,
   setManualLotSize,
   pendingLimitOrder,
@@ -303,6 +312,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
   candles5m: propCandles5m,
   candles15m: propCandles15m,
   candles1h: propCandles1h,
+  candles4h: propCandles4h,
   serverGateEvaluation: propServerGateEvaluation,
   activeSymbolGap: propActiveSymbolGap,
 }) => {
@@ -322,7 +332,8 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
   const activeStrategyContextId = normalizeStrategyContextId(activeStrategyMode);
   const activeStrategyContext = getStrategyContextProfile(activeStrategyContextId);
   const isEma921Mode = activeStrategyContextId === 'EMA_9_21_MOMENTUM_5M';
-  const isCamarilla25Mode = activeStrategyContextId === 'CAMARILLA_SNAPBACK_25';
+  const isPaSniper25Mode = activeStrategyContextId === 'PA_SNIPER_25';
+  const isCamarilla25Mode = !isPaSniper25Mode && activeStrategyContextId === 'CAMARILLA_SNAPBACK_25';
   const isSmcFvgMode = activeStrategyContextId === 'SMC_FVG_SWEEP';
   const isPaper = tradingMode === 'PAPER';
   const isBypassActive = Boolean(isPaper && (bypassHtfFilter || currentSignal.riskChecks.bypassActive));
@@ -612,9 +623,9 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
     : exposureMode;
   const activeScalpTier: SniperScalpTier = isTradeForSelected && activeTrade
     ? (activeTrade.scalpTier || (activeTrade.exposureMode === 'MICRO_15' ? 'TIER_15' : activeTrade.exposureMode === 'MICRO_25' ? 'TIER_25' : 'TIER_50'))
-    : (propScalpTier || currentSignal.scalpTier || (isEma921Mode ? 'TIER_15' : isCamarilla25Mode ? 'TIER_25' : effectiveExposureMode === 'MICRO_15' ? 'TIER_15' : effectiveExposureMode === 'MICRO_25' ? 'TIER_25' : 'TIER_50'));
+    : (propScalpTier || currentSignal.scalpTier || (isEma921Mode ? 'TIER_15' : (isPaSniper25Mode || isCamarilla25Mode) ? 'TIER_25' : effectiveExposureMode === 'MICRO_15' ? 'TIER_15' : effectiveExposureMode === 'MICRO_25' ? 'TIER_25' : 'TIER_50'));
   const isMicro15 = activeScalpTier === 'TIER_15' || effectiveExposureMode === 'MICRO_15' || isEma921Mode;
-  const isMicro25 = activeScalpTier === 'TIER_25' || effectiveExposureMode === 'MICRO_25' || isCamarilla25Mode;
+  const isMicro25 = !isMicro15 && (activeScalpTier === 'TIER_25' || effectiveExposureMode === 'MICRO_25' || isPaSniper25Mode || isCamarilla25Mode);
   const isMicro50 = !isMicro15 && !isMicro25;
   const isMicroScalp = isMicro15 || isMicro25 || isMicro50;
 
@@ -662,7 +673,17 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
     entryPrice: plannedEntry,
     contracts: Math.max(1, effectiveContractsCount || 1),
     symbol: selectedSymbol,
-    strategyType: isMicro15 ? 'PERP_MICRO_15' : isMicro25 ? 'PERP_CAMARILLA_25' : isSmcFvgMode ? 'PERP_SMC_FVG_SWEEP' : 'PERP_STANDARD_50',
+    strategyType: isMicro15
+      ? 'PERP_MICRO_15'
+      : isPaSniper25Mode
+      ? 'PERP_PA_SNIPER_25'
+      : isCamarilla25Mode
+      ? 'PERP_CAMARILLA_25'
+      : isMicro25
+      ? 'PERP_PA_SNIPER_25'
+      : isSmcFvgMode
+      ? 'PERP_SMC_FVG_SWEEP'
+      : 'PERP_STANDARD_50',
     usdInrRate: liveUsdInrRate,
   });
 
@@ -724,7 +745,17 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
             ? Math.abs(effectiveEntry - effectiveInitialStopLoss)
             : undefined,
         atr5m: currentSignal.camarilla?.atr5m,
-        strategyType: isMicro15 ? 'PERP_MICRO_15' : isMicro25 ? 'PERP_CAMARILLA_25' : isSmcFvgMode ? 'PERP_SMC_FVG_SWEEP' : 'PERP_STANDARD_50',
+        strategyType: isMicro15
+          ? 'PERP_MICRO_15'
+          : isPaSniper25Mode
+          ? 'PERP_PA_SNIPER_25'
+          : isCamarilla25Mode
+          ? 'PERP_CAMARILLA_25'
+          : isMicro25
+          ? 'PERP_PA_SNIPER_25'
+          : isSmcFvgMode
+          ? 'PERP_SMC_FVG_SWEEP'
+          : 'PERP_STANDARD_50',
         usdInrRate: liveUsdInrRate,
       }),
     [
@@ -901,6 +932,11 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
     : Array.isArray((currentSignal as any)?.candles1h)
     ? (currentSignal as any).candles1h
     : [];
+  const candles4hArr = Array.isArray(propCandles4h) && propCandles4h.length > 0
+    ? propCandles4h
+    : Array.isArray((currentSignal as any)?.candles4h)
+    ? (currentSignal as any).candles4h
+    : [];
 
   const activeSrvGate = propServerGateEvaluation ?? ctxServerGateEvaluation;
   const scopedSrvGate =
@@ -947,9 +983,10 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
       candles5m: candles5mArr,
       candles15m: candles15mArr,
       candles1h: candles1hArr,
+      candles4h: candles4hArr,
       cpr5mWidthPct: micro5mCprVal > 0 ? micro5mCprVal : null,
-      adx14: unifiedAdx > 0 ? unifiedAdx : null,
-      atr5m: atr5mLive > 0 ? atr5mLive : null,
+      adx14: isPaSniper25Mode ? null : (unifiedAdx > 0 ? unifiedAdx : null),
+      atr5m: isPaSniper25Mode ? null : (atr5mLive > 0 ? atr5mLive : null),
       markPrice: livePrice,
       side: effectiveSignal,
       entryPrice: effectiveEntry,
@@ -968,9 +1005,9 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
       },
       configuredMaxRiskPct: maxRiskPerTradePct,
       isAuthReady: tradingMode === 'PAPER' || !isLiveUnverified,
-      isFeedHealthy: effectiveSymbolGap <= 2500,
+      isFeedHealthy: effectiveSymbolGap <= 15_000,
       activeSymbolGap: effectiveSymbolGap,
-      camarilla: camarilla
+      camarilla: !isPaSniper25Mode && camarilla
         ? {
             l3: Number(camarilla.l3 || 0),
             l4: Number(camarilla.l4 || 0),
@@ -983,7 +1020,8 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
             cprWidthPct: Number(camarilla.cpr5mWidthPct ?? (camarilla as any).cprWidthPct ?? camarilla.cprWidthRatio ?? 0),
           }
         : null,
-      camSnapbackEval: camSnap,
+      camSnapbackEval: isPaSniper25Mode ? null : camSnap,
+      precomputedPaEval: currentSignal?.paSniper ?? null,
       htfBelow1hEma50: isBelow1hEma50,
       hasBearish1hCrt,
       crt1hBias: (scopedSrvGate?.crt1hBias || rc?.crt1hBias || null) as any,
@@ -1009,6 +1047,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
     candles5mArr,
     candles15mArr,
     candles1hArr,
+    candles4hArr,
     micro5mCprVal,
     livePrice,
     effectiveSignal,
@@ -1752,7 +1791,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                   Perpetuals Execution Control
                 </span>
                 <span className="text-xs font-mono-numbers text-[#94A3B8]">
-                  · {tradingMode} · {isSmcFvgMode ? 'SMC FVG Sweep · 24H Liquidity + 50% CE' : isEma921Mode ? '$15 Micro · Pure 5M EMA 9/21 (3-Gate)' : isCamarilla25Mode ? '$25 Camarilla Snapback' : '$50 Swing · 15M MTF (4-Gate)'}
+                  · {tradingMode} · {isSmcFvgMode ? 'SMC FVG Sweep · 24H Liquidity + 50% CE' : isEma921Mode ? '$15 Micro · Pure 5M EMA 9/21 (3-Gate)' : isPaSniper25Mode ? '$25 PA SNIPER — Pure Price Action (12-Gate)' : isCamarilla25Mode ? '$25 Trend & S/R Pivot' : '$50 Swing · 15M MTF (4-Gate)'}
                 </span>
                 <SignalFreshnessHeaderBadge
                   effectiveSignalTimestamp={effectiveSignalTimestamp}
@@ -1763,7 +1802,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                 />
               </div>
               <div className="text-[11px] text-[#94A3B8] font-mono-numbers mt-0.5 break-words tabular-nums">
-                {isSmcFvgMode ? '24H Liquidity Sweep + 50% FVG CE Retest · Independent Strategy' : isEma921Mode ? '5M EMA 9/21 Cross · Narrow 5M CPR (<0.25%) · Anti-Whipsaw ATR Floor' : isCamarilla25Mode ? 'L3/L4/H3/H4 Snapback · ADX < 18 · Anti-Whipsaw ATR Floor' : '1H Trend & 15M EMA Pullback · ADX >= 20 · Anti-Whipsaw ATR Floor'}
+                {isSmcFvgMode ? '24H Liquidity Sweep + 50% FVG CE Retest' : isEma921Mode ? '5M EMA 9/21 Cross / Pullback · 5M CPR (<0.40%) · 5m SL (0.25%–0.45%)' : isPaSniper25Mode ? '4H/1H/15M/5M Liquidity Sweep + BOS/CHoCH + Displacement + FVG + PD Zone' : isCamarilla25Mode ? 'Daily S/R Pivot Mean Reversion' : '1H Trend & 15M EMA Pullback · ADX >= 20 · Anti-Whipsaw ATR Floor'}
               </div>
             </div>
           </div>
@@ -1780,7 +1819,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                 onSelectStrategy={(mode) => {
                   if (setAutoRegimeEnabled) void setAutoRegimeEnabled(false);
                   setSniperStrategyMode(mode);
-                  if (mode === 'CAMARILLA_SNAPBACK_25' || mode === 'EMA_9_21_MOMENTUM_5M') {
+                  if (mode === 'PA_SNIPER_25' || mode === 'CAMARILLA_SNAPBACK_25' || mode === 'EMA_9_21_MOMENTUM_5M') {
                     setSelectedTimeframe('5m');
                   }
                 }}
@@ -2021,17 +2060,156 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
           ═══════════════════════════════════════════════════════════ */}
       <div className="order-4 grid grid-cols-1 xl:grid-cols-2 gap-4 items-start min-w-0 max-w-full">
       <div className="xl:order-2 space-y-4 min-w-0 max-w-full">
-        {/* Camarilla Visual Price-Position Gauge */}
-        <CamarillaPriceGauge
-          camarilla={camarilla}
-          currentPrice={livePrice}
-          direction={effectiveSignal}
-          currencyPrefix="$"
-          timeframe={selectedTimeframe}
-          virginCprZones={camarilla.virginCprZones}
-          nearestVirginCpr={camarilla.nearestVirginCpr}
-          dailyAnchor={dailyAnchor}
-        />
+        {/* Pure Price Action & 12-Gate Intelligence Panel ($25 PA SNIPER) OR Camarilla Visual Gauge */}
+        {isPaSniper25Mode ? (
+          (() => {
+            const pa = currentSignal?.paSniper;
+            const scoreTotal = Number(pa?.score?.total ?? 0);
+            const scoreTier = pa?.score?.tier || 'REJECT';
+            const activeFvg = pa?.activeFvg;
+            const fvgText = activeFvg
+              ? `$${activeFvg.lower.toFixed(1)}–$${activeFvg.upper.toFixed(1)} (${activeFvg.mitigationPct?.toFixed(0) ?? 0}% mit)`
+              : 'NONE';
+            const pdZone = pa?.structure15m?.dealingRange?.zone || pa?.structure4h?.dealingRange?.zone || '—';
+            const pdPct = pa?.structure15m?.dealingRange?.positionPct ?? pa?.structure4h?.dealingRange?.positionPct;
+            const waitReason =
+              pa?.verdict === 'QUALIFIED' && pa.direction !== 'NEUTRAL'
+                ? `${pa.direction} READY (${pa.pathway || 'PURE_PA'})`
+                : pa?.hardNoTradeReasons?.[0] || unifiedSniperGatesRes.blockReason || 'Awaiting closed 5M PA confirmation';
+            return (
+              <div className="panel-delta p-4 space-y-3 font-mono-numbers" data-testid="pa-sniper-intel-panel">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#23324B]">
+                  <div>
+                    <h3 className="text-xs font-bold text-[#F8FAFC] uppercase tracking-wider">
+                      $25 PA SNIPER — Pure Price Action &amp; 12-Gate Engine
+                    </h3>
+                    <p className="text-[10px] text-[#94A3B8]">
+                      4H/1H/15M/5M structure, liquidity sweeps, BOS/CHoCH, displacement &amp; FVG · Zero ADX/RSI/EMA/Legacy Pivots/ATR
+                    </p>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                      scoreTotal >= 85
+                        ? 'bg-[#064E3B]/40 text-[#10B981] border-[#10B981]/50'
+                        : scoreTotal >= 75
+                        ? 'bg-[#1B283E] text-[#38BDF8] border-[#38BDF8]/50'
+                        : 'bg-[#0E1626] text-[#F59E0B] border-[#23324B]'
+                    }`}
+                  >
+                    PA SCORE {scoreTotal}/100 · {scoreTier}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2 text-[10.5px]">
+                  <div className="p-2 rounded bg-[#060B14] border border-[#23324B]">
+                    <span className="text-[9px] text-[#94A3B8] uppercase block">Regime / Pathway</span>
+                    <strong className="text-[#E2E8F0]">{pa?.regime || 'WAIT'}</strong>
+                    <span className="text-[9px] text-[#38BDF8] block truncate">{pa?.pathway || 'NONE'}</span>
+                  </div>
+                  <div className="p-2 rounded bg-[#060B14] border border-[#23324B]">
+                    <span className="text-[9px] text-[#94A3B8] uppercase block">4H / 1H / 15M Bias</span>
+                    <strong className="text-[#E2E8F0]">
+                      {pa?.structure4h?.bias || '—'} / {pa?.structure1h?.bias || '—'} / {pa?.structure15m?.bias || '—'}
+                    </strong>
+                    <span className="text-[9px] text-[#94A3B8] block truncate">5M: {pa?.structure5m?.bias || '—'}</span>
+                  </div>
+                  <div className="p-2 rounded bg-[#060B14] border border-[#23324B]">
+                    <span className="text-[9px] text-[#94A3B8] uppercase block">Dealing Range / PD</span>
+                    <strong className="text-[#E2E8F0]">{pdZone}</strong>
+                    <span className="text-[9px] text-[#94A3B8] block tabular-nums">
+                      {typeof pdPct === 'number' ? `${pdPct.toFixed(1)}% of range` : 'Equilibrium —'}
+                    </span>
+                  </div>
+                  <div className="p-2 rounded bg-[#060B14] border border-[#23324B]">
+                    <span className="text-[9px] text-[#94A3B8] uppercase block">Liquidity Sweep</span>
+                    <strong className={pa?.sweep?.detected ? 'text-[#10B981]' : 'text-[#94A3B8]'}>
+                      {pa?.sweep?.detected ? `${pa.sweep.direction} ${pa.sweep.rejectedBackInside ? 'RECLAIMED' : 'UNRECLAIMED'}` : 'NONE'}
+                    </strong>
+                    <span className="text-[9px] text-[#94A3B8] block truncate">{pa?.sweep?.poolType || 'BSL/SSL watch'}</span>
+                  </div>
+                  <div className="p-2 rounded bg-[#060B14] border border-[#23324B]">
+                    <span className="text-[9px] text-[#94A3B8] uppercase block">BOS / CHoCH</span>
+                    <strong className={pa?.bosChochValid ? 'text-[#10B981]' : 'text-[#94A3B8]'}>
+                      {pa?.bosChochValid ? 'CONFIRMED' : 'PENDING'}
+                    </strong>
+                    <span className="text-[9px] text-[#94A3B8] block truncate">
+                      {pa?.structure5m?.lastChoch?.direction || pa?.structure5m?.lastBos?.direction || 'Awaiting shift'}
+                    </span>
+                  </div>
+                  <div className="p-2 rounded bg-[#060B14] border border-[#23324B]">
+                    <span className="text-[9px] text-[#94A3B8] uppercase block">Displacement</span>
+                    <strong className={pa?.displacement?.detected ? 'text-[#10B981]' : 'text-[#94A3B8]'}>
+                      {pa?.displacement?.detected ? `${pa.displacement.direction} OK` : 'NOT YET'}
+                    </strong>
+                    <span className="text-[9px] text-[#94A3B8] block truncate">
+                      {pa?.displacement?.bodyRatio ? `Body ${(pa.displacement.bodyRatio * 100).toFixed(0)}%` : 'Body/Range —'}
+                    </span>
+                  </div>
+                  <div className="p-2 rounded bg-[#060B14] border border-[#23324B]">
+                    <span className="text-[9px] text-[#94A3B8] uppercase block">FVG &amp; Retest</span>
+                    <strong className={pa?.fvgRetestValid ? 'text-[#10B981]' : 'text-[#94A3B8]'}>
+                      {pa?.fvgRetestValid ? 'VALID ZONE' : 'WAIT / NONE'}
+                    </strong>
+                    <span className="text-[9px] text-[#94A3B8] block truncate" title={fvgText}>{fvgText}</span>
+                  </div>
+                  <div className="p-2 rounded bg-[#060B14] border border-[#23324B]">
+                    <span className="text-[9px] text-[#94A3B8] uppercase block">Last Closed 5M</span>
+                    <strong className="text-[#E2E8F0] tabular-nums">
+                      {pa?.lastClosed5mTimeMs ? new Date(pa.lastClosed5mTimeMs).toISOString().slice(11, 19) + 'Z' : '—'}
+                    </strong>
+                    <span className="text-[9px] text-[#F59E0B] block truncate" title={waitReason}>
+                      {waitReason}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Compact 12-Gate Status Strip */}
+                <div className="pt-2 border-t border-[#23324B]">
+                  <div className="flex items-center justify-between text-[10px] text-[#94A3B8] mb-1.5">
+                    <span>12-GATE PROFILE ({activeStrategyPassedCount}/{activeStrategyGatesCount} PASSED)</span>
+                    <span className={unifiedSniperGatesRes.overallStatus === 'PASSED' ? 'text-[#10B981] font-bold' : 'text-[#F59E0B] font-bold'}>
+                      {unifiedSniperGatesRes.overallStatus}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-6 gap-1.5 text-[9.5px]">
+                    {unifiedSniperGatesRes.gates.map((g, idx) => (
+                      <div
+                        key={g.id}
+                        title={`${g.label}: ${g.detail}`}
+                        className={`px-1.5 py-1 rounded border truncate ${
+                          g.status === 'PASSED'
+                            ? 'bg-[#064E3B]/25 border-[#10B981]/40 text-[#10B981]'
+                            : g.status === 'BLOCKED'
+                            ? 'bg-[#7F1D1D]/25 border-[#F87171]/40 text-[#F87171]'
+                            : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8]'
+                        }`}
+                      >
+                        G{String(idx + 1).padStart(2, '0')} · {g.label.replace(/^G\d+\s*·\s*/, '')}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Live Paper Results & Historical Backtest View for $25 PA SNIPER */}
+                <PaSniperPerformancePanel
+                  defaultSymbol={selectedSymbol}
+                  exchangeRate={exchangeRate}
+                />
+              </div>
+            );
+          })()
+        ) : (
+          <CamarillaPriceGauge
+            camarilla={camarilla}
+            currentPrice={livePrice}
+            direction={effectiveSignal}
+            currencyPrefix="$"
+            timeframe={selectedTimeframe}
+            virginCprZones={camarilla.virginCprZones}
+            nearestVirginCpr={camarilla.nearestVirginCpr}
+            dailyAnchor={dailyAnchor}
+          />
+        )}
 
         {/* Visual Card & Progress Track Layout for FIBONACCI SWING STRUCTURE (Y-HL) */}
         {(() => {
@@ -2423,9 +2601,9 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                   <span>{unifiedSniperGatesRes.statusBannerLabel}</span>
                 </span>
                 <span className="text-[10px] text-[#E2E8F0] tabular-nums">
-                  {activeStrategyPassedCount}/{activeStrategyGatesCount} GATES · 5M CPR{' '}
-                  {unifiedSniperGatesRes.sharedMetrics.cpr5mWidthPct.toFixed(2)}% · ADX{' '}
-                  {unifiedSniperGatesRes.sharedMetrics.adx14.toFixed(1)}
+                  {isPaSniper25Mode
+                    ? `${activeStrategyPassedCount}/${activeStrategyGatesCount} GATES · PURE PA ${currentSignal?.paSniper?.score?.total ?? 0}/100`
+                    : `${activeStrategyPassedCount}/${activeStrategyGatesCount} GATES · 5M CPR ${unifiedSniperGatesRes.sharedMetrics.cpr5mWidthPct.toFixed(2)}% · ADX ${unifiedSniperGatesRes.sharedMetrics.adx14.toFixed(1)}`}
                 </span>
               </div>
               {unifiedSniperGatesRes.blockReason && (
@@ -2711,7 +2889,7 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                   </span>
                 </div>
                 <div className="px-2 py-1 rounded-md bg-[#060B14] border border-[#23324B]">
-                  <span className="text-[#64748B] block uppercase">5M CPR (&lt;0.25%)</span>
+                  <span className="text-[#64748B] block uppercase">5M CPR (&lt;0.40%)</span>
                   {(() => {
                     const cprPassed = Boolean(unifiedSniperGatesRes.gates[1]?.passed);
                     const cprVal = unifiedSniperGatesRes.sharedMetrics.cpr5mWidthPct;
@@ -3160,7 +3338,19 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
               (isTradeForSelected ? (activeTrade as any)?.contractsCount ?? (activeTrade as any)?.contracts : undefined) ??
               effectiveContractsCount
             }
-            strategyType={isMicro15 ? 'PERP_MICRO_15' : isMicro25 ? 'PERP_CAMARILLA_25' : isSmcFvgMode ? 'PERP_SMC_FVG_SWEEP' : 'PERP_STANDARD_50'}
+            strategyType={
+              isMicro15
+                ? 'PERP_MICRO_15'
+                : isPaSniper25Mode
+                ? 'PERP_PA_SNIPER_25'
+                : isCamarilla25Mode
+                ? 'PERP_CAMARILLA_25'
+                : isMicro25
+                ? 'PERP_PA_SNIPER_25'
+                : isSmcFvgMode
+                ? 'PERP_SMC_FVG_SWEEP'
+                : 'PERP_STANDARD_50'
+            }
             symbol={normalizePairKey(selectedSymbol)}
             activePositionSymbol={isTradeForSelected && activeTrade ? activeTrade.symbol : undefined}
             isTradeActive={isTradeForSelected}
@@ -3375,6 +3565,8 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
                   ? 'grid-cols-3'
                   : unifiedSniperGatesRes.gates.length === 4
                   ? 'grid-cols-4'
+                  : unifiedSniperGatesRes.gates.length === 12
+                  ? 'grid-cols-12'
                   : 'grid-cols-7'
               }`}
             >
@@ -3442,6 +3634,24 @@ export const IntradaySniperEngine: React.FC<IntradaySniperEngineProps> = React.m
           </div>
         </div>
       </CollapsibleTierPanel>
+
+      {isEma921Mode && (
+        <div className="xl:col-span-2 min-w-0">
+          <MicroQualityPanel
+            symbol={selectedSymbol}
+            tradingMode={tradingMode}
+            candles4h={candles4hArr}
+            candles1h={candles1hArr}
+            candles15m={candles15mArr}
+            candles5m={candles5mArr}
+            externalGateOutcome={{
+              evaluated: true,
+              passed: activeStrategyAllGatesPassed,
+              reason: unifiedSniperGatesRes.blockReason,
+            }}
+          />
+        </div>
+      )}
       </div>
 
       {/* ═══════════════════════════════════════════════════════════

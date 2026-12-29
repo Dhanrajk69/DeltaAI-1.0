@@ -60,6 +60,76 @@ export interface StrategyEmergencyEvaluation {
 }
 
 /**
+ * Single authoritative strategy drawdown percentage calculator:
+ *   drawdownPct = Math.abs(Math.min(0, netUnrealizedPnl)) / Math.abs(maxLoss) * 100
+ * Falls back to totalBasketMargin ONLY when maxLoss is undefined or 0.
+ * Never clamps tiny margins to $1.00 (which caused -$0.82 losses to report 82.3% drawdown).
+ */
+export function computeOptionsDrawdownPct(params: {
+  netUnrealizedPnlUsd: number;
+  maxDefinedLossUsd?: number | null;
+  totalBasketMarginUsd?: number | null;
+}): number {
+  const pnl = Number(params.netUnrealizedPnlUsd) || 0;
+  if (pnl >= 0) return 0;
+  const maxLossAbs =
+    typeof params.maxDefinedLossUsd === 'number' &&
+    Number.isFinite(params.maxDefinedLossUsd) &&
+    params.maxDefinedLossUsd !== 0
+      ? Math.abs(params.maxDefinedLossUsd)
+      : 0;
+  const marginFallbackAbs =
+    typeof params.totalBasketMarginUsd === 'number' &&
+    Number.isFinite(params.totalBasketMarginUsd) &&
+    params.totalBasketMarginUsd > 0
+      ? Math.abs(params.totalBasketMarginUsd)
+      : 0;
+  const denominator = maxLossAbs > 0 ? maxLossAbs : marginFallbackAbs;
+  if (!(denominator > 0)) return 0;
+  return +((Math.abs(Math.min(0, pnl)) / denominator) * 100).toFixed(2);
+}
+
+/**
+ * Resolves the single authoritative basket margin requirement shared across
+ * Options Lab Risk Gates, Strategy Risk Snapshot, and Leg cards.
+ * - Uses per-leg explicit margins when provided (live-chain previews).
+ * - Otherwise scales netSpreadMarginPerLotUsd by actual leg contract count
+ *   (so e.g. 4 legs x 50 cts x $0.50/lot = $25.00 total, $6.25 per leg).
+ * - Falls back to explicitBasketMarginUsd only when leg-based calculation is unavailable.
+ */
+export function resolveAuthoritativeBasketMarginUsd(params: {
+  legs?: Array<{ contracts?: number; netMarginRequiredUsd?: number | null }>;
+  netSpreadMarginPerLotUsd?: number | null;
+  explicitBasketMarginUsd?: number | null;
+}): number {
+  const legs = Array.isArray(params.legs) ? params.legs : [];
+  if (legs.length > 0) {
+    const legMarginSum = legs.reduce((sum, l) => {
+      const m = Number(l.netMarginRequiredUsd);
+      return Number.isFinite(m) && m > 0 ? sum + m : sum;
+    }, 0);
+    if (legMarginSum > 0) {
+      return +legMarginSum.toFixed(2);
+    }
+    const perLot = Number(params.netSpreadMarginPerLotUsd);
+    if (Number.isFinite(perLot) && perLot > 0) {
+      const maxLegContracts = legs.reduce(
+        (m, l) => Math.max(m, Math.abs(Number(l.contracts || 0))),
+        0
+      );
+      if (maxLegContracts > 0) {
+        return +(maxLegContracts * perLot).toFixed(2);
+      }
+    }
+  }
+  const explicit = Number(params.explicitBasketMarginUsd);
+  if (Number.isFinite(explicit) && explicit > 0) {
+    return +explicit.toFixed(2);
+  }
+  return 0;
+}
+
+/**
  * Estimates Delta Exchange India Options fees (maker or taker + 18% GST).
  * Note: Delta options fee is capped by both notional and premium rules depending on tier;
  * here we calculate the fee consistently on option premium notional with 18% GST fallback,
@@ -521,8 +591,11 @@ export function evaluateStrategyEmergencyRisk(params: {
   const reasons: string[] = [];
   const pm = params.payoffMetrics;
   const pnl = pm.estimatedNetPnlUsd;
-  const marginBase = Math.max(1, pm.marginRequiredUsd || Math.abs(pm.netDebitOrCreditUsd) || 1);
-  const strategyDrawdownPct = pnl < 0 ? +((Math.abs(pnl) / marginBase) * 100).toFixed(2) : 0;
+  const strategyDrawdownPct = computeOptionsDrawdownPct({
+    netUnrealizedPnlUsd: pnl,
+    maxDefinedLossUsd: pm.maxDefinedLossUsd,
+    totalBasketMarginUsd: pm.marginRequiredUsd,
+  });
 
   const totalEq = Math.max(0, Number(params.accountTotalWalletEquityUsd) || 0);
   const totalUsed = Math.max(0, Number(params.accountTotalMarginUsedUsd) || 0);

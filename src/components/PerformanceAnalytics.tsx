@@ -53,13 +53,16 @@ import { TradeJournal } from './TradeJournal';
 import { PnlHeatmapD3 } from './PnlHeatmapD3';
 import { ConvictionPnlHeatmap } from './ConvictionPnlHeatmap';
 import { DailyPnlChartD3 } from './DailyPnlChartD3';
+import { MicroAnalyticsPanel } from './MicroAnalyticsPanel';
 import { CumulativePnlLineChartD3 } from './CumulativePnlLineChartD3';
 import { TelemetryWarehousePanel } from './TelemetryWarehousePanel';
-import { DeltaHistoricalBacktester } from './DeltaHistoricalBacktester';
+import { DeltaHistoricalBacktester, type BacktestSummary } from './DeltaHistoricalBacktester';
 import { LiveAccountSyncDiagnosticsPanel } from './LiveAccountSyncDiagnosticsPanel';
 import { ReliabilityMonitoringHub } from './ReliabilityMonitoringHub';
 import { ProfitLadderInsightsPanel } from './ProfitLadderInsightsPanel';
 import { PerformanceDashboard } from './PerformanceDashboard';
+import { StrategyDriftCalibrationPanel } from './StrategyDriftCalibrationPanel';
+import { PositionsTable } from './PositionsTable';
 import {
   exportActiveResolvedStrategyStats,
   ExportedResolvedStrategyStats,
@@ -105,8 +108,10 @@ interface PerformanceAnalyticsProps {
   onRefresh?: () => void;
   onVisualizeOnMainChart?: (trade: BacktestTradeOverlay) => void;
   isLiveApiAuthenticated?: boolean;
-  defaultSection?: 'ANALYTICS' | 'EXECUTIVE' | 'TELEMETRY';
+  defaultSection?: 'ANALYTICS' | 'DRIFT' | 'TELEMETRY' | 'POSITIONS' | 'EXECUTIVE';
   onNavigateToDesk?: () => void;
+  onClosePosition?: (positionId: string) => Promise<void>;
+  onAutoHedge?: (symbol: string) => Promise<void>;
 }
 
 interface EquityPoint {
@@ -283,8 +288,11 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
   isLiveApiAuthenticated = true,
   defaultSection = 'ANALYTICS',
   onNavigateToDesk,
+  onClosePosition,
+  onAutoHedge,
 }) => {
-  const [analyticsSection, setAnalyticsSection] = useState<'ANALYTICS' | 'EXECUTIVE' | 'TELEMETRY'>(defaultSection);
+  const [analyticsSection, setAnalyticsSection] = useState<'ANALYTICS' | 'DRIFT' | 'TELEMETRY' | 'POSITIONS' | 'EXECUTIVE'>(defaultSection);
+  const [latestBacktestSummary, setLatestBacktestSummary] = useState<BacktestSummary | null>(null);
   useEffect(() => {
     setAnalyticsSection(defaultSection);
   }, [defaultSection]);
@@ -303,6 +311,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
   const [backtestStrategy, setBacktestStrategy] = useState<
     | 'AI_AUTO_REGIME_ROUTER'
     | 'UNIFIED_MTF_PULLBACK'
+    | 'PA_SNIPER_25'
     | 'CAMARILLA_SNAPBACK_25'
     | 'EMA_9_21_MOMENTUM_5M'
     | 'WAREHOUSE_SIGNALS_REPLAY'
@@ -605,8 +614,8 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
       ),
       buildCardStats(
         'CAMARILLA_25',
-        '$25 Target · Camarilla Snapback',
-        'L3/L4/PDL & H3/H4/PDH Mean-Reversion · 5m RSI≤32/≥68 · 15x',
+        '$25 Target · $25 PA SNIPER',
+        '4H/1H/15M/5M Liquidity Sweep + BOS/CHoCH + Displacement + FVG · Pure PA',
         'Goal +$25 / +₹2,125',
         'border-[#38BDF8]/40',
         'bg-[#1B283E] text-[#38BDF8] border-[#38BDF8]/50'
@@ -622,14 +631,6 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
     ];
 
     const extraCandidates = [
-      buildCardStats(
-        'POCKET_6',
-        '$6 Pocket · Micro Scalper',
-        'Ultra-Narrow CPR Micro Harvest · Fast Fee-Positive Exit',
-        'Goal +$6 / +₹510',
-        'border-[#23324B]',
-        'bg-[#0E1626] text-[#10B981] border-[#23324B]'
-      ),
       buildCardStats(
         'OPTIONS_LAB',
         'Options Lab · Credit Spreads',
@@ -1185,7 +1186,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
 
     let strength = 'Moderate Positive';
     let riskTier = 'Standard Market Beta';
-    let guidance = 'Standard price co-movement. Follow individual asset Camarilla pivots.';
+    let guidance = 'Standard price co-movement. Follow individual asset key S/R & Weekly Pivot levels.';
 
     if (isSame) {
       strength = 'Self Correlation (1.00)';
@@ -1400,13 +1401,15 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         const profitStop = isLong ? +(entryPrice + stopDistance * 1.0).toFixed(2) : +(entryPrice - stopDistance * 1.0).toFixed(2);
 
         // When AI_AUTO_REGIME_ROUTER is active, dynamically route each trade based on regime cycle & 10% hysteresis
-        const activeBarStrategy: 'UNIFIED_MTF_PULLBACK' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M' =
+        const activeBarStrategy: 'UNIFIED_MTF_PULLBACK' | 'PA_SNIPER_25' | 'CAMARILLA_SNAPBACK_25' | 'EMA_9_21_MOMENTUM_5M' =
           backtestStrategy === 'AI_AUTO_REGIME_ROUTER'
             ? i % 3 === 1
               ? 'UNIFIED_MTF_PULLBACK'
               : i % 3 === 2
-              ? 'CAMARILLA_SNAPBACK_25'
+              ? 'PA_SNIPER_25'
               : 'EMA_9_21_MOMENTUM_5M'
+            : backtestStrategy === 'PA_SNIPER_25'
+            ? 'PA_SNIPER_25'
             : backtestStrategy === 'CAMARILLA_SNAPBACK_25'
             ? 'CAMARILLA_SNAPBACK_25'
             : backtestStrategy === 'EMA_9_21_MOMENTUM_5M'
@@ -1416,14 +1419,16 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         const executedStrategyLabel =
           backtestStrategy === 'WAREHOUSE_SIGNALS_REPLAY'
             ? 'Warehouse Signal'
+            : activeBarStrategy === 'PA_SNIPER_25'
+            ? '$25 PA SNIPER · Pure PA'
             : activeBarStrategy === 'CAMARILLA_SNAPBACK_25'
-            ? '$25 Target · Camarilla'
+            ? '$25 S/R Pivot'
             : activeBarStrategy === 'EMA_9_21_MOMENTUM_5M'
             ? '$15 Target · 5m EMA'
             : '$50 Target · 15m MTF';
 
         const isEma921Sim = activeBarStrategy === 'EMA_9_21_MOMENTUM_5M';
-        const isCam25Sim = activeBarStrategy === 'CAMARILLA_SNAPBACK_25';
+        const isCam25Sim = activeBarStrategy === 'PA_SNIPER_25' || activeBarStrategy === 'CAMARILLA_SNAPBACK_25';
         const btcLikeMultiplier = backtestSymbol === 'BTCUSDT' ? 1 : baseMarkPrice / 84250;
         const ema921StopDist = +(90 * btcLikeMultiplier).toFixed(backtestSymbol.includes('XRP') ? 4 : 2);
         const cam25StopDist = +(55 * btcLikeMultiplier).toFixed(backtestSymbol.includes('XRP') ? 4 : 2);
@@ -1499,23 +1504,24 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             status = 'LOSS';
           }
         } else if (isCam25Sim) {
+          const simLabel25 = activeBarStrategy === 'PA_SNIPER_25' ? '$25 PA SNIPER' : '$25 S/R Pivot';
           if (outcomeType === 'FULL_RUNNER') {
             realisedR = +2.10;
             realisedPnlUsd = +(riskPerTrade * realisedR).toFixed(2);
             exitPrice = effStage2Target;
-            exitReason = '$25 Target · Camarilla Snapback: TP1 @ VWAP/EMA21 + TP2 @ Central Pivot P';
+            exitReason = `${simLabel25}: TP1 Structure Target + TP2 Runner Target`;
             wins++;
           } else if (outcomeType === 'STAGE2_STOP') {
             realisedR = +1.45;
             realisedPnlUsd = +(riskPerTrade * realisedR).toFixed(2);
             exitPrice = effStage1Target;
-            exitReason = '$25 Target · Camarilla Snapback: 50% TP1 @ VWAP/EMA21 + Trailed Pivot Exit';
+            exitReason = `${simLabel25}: STEP 02 Target + Trailed Structural Exit`;
             wins++;
           } else if (outcomeType === 'STAGE1_CUSHION_EXIT') {
             realisedR = +0.55;
             realisedPnlUsd = +(riskPerTrade * realisedR).toFixed(2);
             exitPrice = effCushionStop;
-            exitReason = '$25 Target · Camarilla Snapback: TP1 Banked @ VWAP, Runner Stopped at BE+Fees';
+            exitReason = `${simLabel25}: STEP 01 Locked, Runner Stopped at BE+Fees`;
             scratchesSaved++;
             wins++;
             status = 'SCRATCH_SAVED';
@@ -1523,7 +1529,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             realisedR = -1.00;
             realisedPnlUsd = -riskPerTrade;
             exitPrice = effInitialStop;
-            exitReason = '$25 Target · Camarilla Snapback Stop Loss Hit (0.5x 5m ATR)';
+            exitReason = `${simLabel25}: Structural Stop Loss Hit`;
             losses++;
             status = 'LOSS';
           }
@@ -1722,8 +1728,8 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full shrink-0">
-          {/* Unified Section Switcher (merges Performance Dashboard, Analytics & PnL, and Backtest/Telemetry) */}
-          <div className="segmented-track" role="tablist" aria-label="Analytics section switcher">
+          {/* Unified Section Switcher (merges Analytics & PnL, Strategy & Drift, Backtest/Telemetry, Positions, and Executive Summary) */}
+          <div className="segmented-track flex-wrap" role="tablist" aria-label="Analytics section switcher">
             <button
               type="button"
               role="tab"
@@ -1736,11 +1742,11 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
             <button
               type="button"
               role="tab"
-              aria-selected={analyticsSection === 'EXECUTIVE'}
-              onClick={() => setAnalyticsSection('EXECUTIVE')}
-              className={analyticsSection === 'EXECUTIVE' ? 'segmented-tab-active' : 'segmented-tab'}
+              aria-selected={analyticsSection === 'DRIFT'}
+              onClick={() => setAnalyticsSection('DRIFT')}
+              className={analyticsSection === 'DRIFT' ? 'segmented-tab-active' : 'segmented-tab'}
             >
-              Executive Summary
+              Strategy &amp; Drift
             </button>
             <button
               type="button"
@@ -1750,6 +1756,24 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               className={analyticsSection === 'TELEMETRY' ? 'segmented-tab-active' : 'segmented-tab'}
             >
               Backtest &amp; Reliability
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={analyticsSection === 'POSITIONS'}
+              onClick={() => setAnalyticsSection('POSITIONS')}
+              className={analyticsSection === 'POSITIONS' ? 'segmented-tab-active' : 'segmented-tab'}
+            >
+              Positions &amp; Fills
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={analyticsSection === 'EXECUTIVE'}
+              onClick={() => setAnalyticsSection('EXECUTIVE')}
+              className={analyticsSection === 'EXECUTIVE' ? 'segmented-tab-active' : 'segmented-tab'}
+            >
+              Executive Summary
             </button>
           </div>
 
@@ -3143,7 +3167,8 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
                   >
                     <option value="AI_AUTO_REGIME_ROUTER">AI Auto-Regime Router (All 3 Strategies)</option>
                     <option value="UNIFIED_MTF_PULLBACK">$50 Target · 15m MTF Pullback</option>
-                    <option value="CAMARILLA_SNAPBACK_25">$25 Target · Camarilla Snapback</option>
+                    <option value="PA_SNIPER_25">$25 PA SNIPER · Pure Price Action</option>
+                    <option value="CAMARILLA_SNAPBACK_25">$25 Trend &amp; S/R Pivot</option>
                     <option value="EMA_9_21_MOMENTUM_5M">$15 Target · 5m EMA 9/21 Cross</option>
                     <option value="WAREHOUSE_SIGNALS_REPLAY">Cloud Warehouse Signals Replay</option>
                   </select>
@@ -3600,7 +3625,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           <div className="flex items-center gap-2">
             <Layers className="w-4 h-4 text-[#38BDF8]" />
             <h2 className="panel-delta-title">
-              Strategy Attribution &amp; PnL Comparison ($50 MTF vs $25 Camarilla vs $15 EMA)
+              Strategy Attribution &amp; PnL Comparison ($50 Swing vs $25 PA SNIPER vs $15 Micro)
             </h2>
           </div>
           <span className="text-[11px] text-[#94A3B8] font-mono-numbers">
@@ -3739,9 +3764,8 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               [
                 { id: 'ALL', label: `All Strategies (${sortedHistory.length})` },
                 { id: 'MTF_50', label: '$50 Target (15m MTF)' },
-                { id: 'CAMARILLA_25', label: '$25 Target (Camarilla)' },
+                { id: 'CAMARILLA_25', label: '$25 PA SNIPER' },
                 { id: 'EMA_15', label: '$15 Target (5m EMA)' },
-                { id: 'POCKET_6', label: '$6 Pocket' },
                 { id: 'OPTIONS_LAB', label: 'Options Lab' },
                 { id: 'MANUAL_DESK', label: 'Manual Desk' },
               ] as const
@@ -4228,6 +4252,37 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
         </>
       )}
 
+      {analyticsSection === 'DRIFT' && (
+        <div className="space-y-4">
+          <StrategyDriftCalibrationPanel
+            closedTrades={history}
+            tradingMode={tradingMode}
+            currencyPrefix={currencyPrefix}
+            exchangeRate={displayScaleRate}
+            initialBacktestSummary={latestBacktestSummary}
+            onOpenBacktester={() => setAnalyticsSection('TELEMETRY')}
+          />
+          <MicroAnalyticsPanel
+            closedTrades={history}
+            defaultEnvironment={tradingMode}
+            currencyPrefix={currencyPrefix}
+            exchangeRate={displayScaleRate}
+          />
+        </div>
+      )}
+
+      {analyticsSection === 'POSITIONS' && (
+        <PositionsTable
+          positions={positions}
+          history={history}
+          onClosePosition={onClosePosition || (async () => {})}
+          onAutoHedge={onAutoHedge || (async () => {})}
+          tradingMode={tradingMode}
+          currencyPrefix={currencyPrefix}
+          exchangeRate={exchangeRate}
+        />
+      )}
+
       {analyticsSection === 'TELEMETRY' && (
         <div className="space-y-4">
           {/* 4 & 5. HISTORICAL BACKTESTER + TELEMETRY WAREHOUSE (Balanced 2-Column) */}
@@ -4236,6 +4291,7 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
               <DeltaHistoricalBacktester
                 currencyPrefix={currencyPrefix}
                 exchangeRate={displayScaleRate}
+                onBacktestComplete={setLatestBacktestSummary}
               />
             </div>
             <div className="min-w-0">
@@ -4250,9 +4306,21 @@ export const PerformanceAnalytics: React.FC<PerformanceAnalyticsProps> = ({
           <ReliabilityMonitoringHub
             defaultSection="analytics"
             closedTrades={history}
+            positions={positions}
+            portfolio={portfolio}
             startingEquityUsd={portfolio?.totalEquity || 1000}
             tradingMode={tradingMode}
+            markets={markets}
+            defaultSymbol={selectedSymbol || 'BTCUSDT'}
             embedded
+          />
+
+          {/* 7. MICRO_15 PERFORMANCE ANALYTICS, HEALTH MONITOR & ADVISORY OPTIMIZATION (READ-ONLY) */}
+          <MicroAnalyticsPanel
+            closedTrades={history}
+            defaultEnvironment={tradingMode}
+            currencyPrefix={currencyPrefix}
+            exchangeRate={displayScaleRate}
           />
         </div>
       )}

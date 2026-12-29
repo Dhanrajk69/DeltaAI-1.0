@@ -595,7 +595,7 @@ export interface WatchdogAlert {
     | 'STOP_SYNC_UNVERIFIED'
     | 'POSITION_UPDATE_STALE'
     | 'RECONCILIATION_DISCREPANCY';
-  severity: 'CRITICAL' | 'WARNING';
+  severity: 'CRITICAL' | 'WARNING' | 'INFO';
   message: string;
   triggeredAt: number;
 }
@@ -759,8 +759,8 @@ export class ExecutionWatchdogMonitor {
       alerts.push({
         id: `wd-lat-${nowMs}`,
         code: 'HIGH_API_LATENCY',
-        severity: 'WARNING',
-        message: `Exchange API p95 latency elevated (${p95ApiLatencyMs}ms > ${this.thresholds.maxApiLatencyMs}ms).`,
+        severity: 'INFO',
+        message: `Exchange API p95 latency informational (${p95ApiLatencyMs}ms > ${this.thresholds.maxApiLatencyMs}ms).`,
         triggeredAt: nowMs,
       });
     }
@@ -1593,8 +1593,11 @@ function normalizeStrategyBucket(t: AnalyticsTradeInput): { key: string; label: 
   if (raw.includes('MICRO') || raw.includes('EMA_9_21') || raw.includes('$15') || raw.includes('TIER_15')) {
     return { key: 'EMA_9_21_MOMENTUM_5M', label: '$15 Micro · 5m EMA' };
   }
+  if (raw.includes('PA_SNIPER') || raw.includes('PA SNIPER')) {
+    return { key: 'PA_SNIPER_25', label: '$25 PA SNIPER · Pure PA' };
+  }
   if (raw.includes('SNAPBACK') || raw.includes('CAMARILLA') || raw.includes('$25') || raw.includes('TIER_25')) {
-    return { key: 'CAMARILLA_SNAPBACK_25', label: '$25 Snapback · Camarilla' };
+    return { key: 'PA_SNIPER_25', label: '$25 PA SNIPER · Pure PA' };
   }
   if (raw.includes('SWING') || raw.includes('MTF') || raw.includes('$50') || raw.includes('STANDARD_50') || raw.includes('TIER_50')) {
     return { key: 'UNIFIED_MTF_PULLBACK', label: '$50 Swing · 15m/1H MTF' };
@@ -1826,7 +1829,7 @@ export function computeStrategyAnalyticsDashboard(params: {
 
   const buckets = new Map<string, { label: string; rows: AnalyticsTradeInput[] }>([
     ['EMA_9_21_MOMENTUM_5M', { label: '$15 Micro · 5m EMA', rows: [] }],
-    ['CAMARILLA_SNAPBACK_25', { label: '$25 Snapback · Camarilla', rows: [] }],
+    ['PA_SNIPER_25', { label: '$25 PA SNIPER · Pure PA', rows: [] }],
     ['UNIFIED_MTF_PULLBACK', { label: '$50 Swing · 15m/1H MTF', rows: [] }],
     ['SMC_FVG_SWEEP', { label: 'SMC FVG Sweep', rows: [] }],
     ['OPTIONS_LAB', { label: 'Options Lab', rows: [] }],
@@ -2464,6 +2467,15 @@ export interface CentralTradeOrchestrationRequest {
     maxAggregateStopRiskPct?: number;
   };
   nowMs?: number;
+  /** Pre-sized contracts computed by the authoritative instrument-aware sizing engine */
+  requestedContracts?: number;
+  /**
+   * When true, preserves requestedContracts (strategy defaults 50/75/100/100 clamped only by
+   * hard margin, exposure, liquidity, and exchange caps) instead of overwriting with
+   * validateUnifiedTradeRisk().recommendedContracts (riskBudget / slDistance).
+   * Operational, kill-switch, freshness, conflict, leverage, margin & exposure gates stay active.
+   */
+  preserveRequestedContracts?: boolean;
 }
 
 export interface CentralTradeOrchestrationResult {
@@ -2610,13 +2622,44 @@ export function authorizeCentralTradeExecution(
   }
 
   // 6. Independent Deterministic Risk Guardian (AI-independent!)
+  const preserveRequested =
+    req.preserveRequestedContracts === true &&
+    typeof req.requestedContracts === 'number' &&
+    Number.isFinite(req.requestedContracts) &&
+    req.requestedContracts >= 1;
   const riskValidation = validateUnifiedTradeRisk({
     ...req.riskGuardian,
     marketDataAgeMs: mdResult.tickAgeMs >= 0 ? mdResult.tickAgeMs : req.riskGuardian.marketDataAgeMs,
   });
-  if (!riskValidation.approved || riskValidation.recommendedContracts < 1) {
+  const blockedByHardRiskGuard =
+    !riskValidation.approved &&
+    !(preserveRequested && riskValidation.code === 'MIN_QTY_EXCEEDS_RISK_LIMIT');
+  if (blockedByHardRiskGuard || (!preserveRequested && riskValidation.recommendedContracts < 1)) {
     return reject(riskValidation.code, riskValidation.reason, conflictCheck, riskValidation);
   }
+
+  const effectiveApprovedContracts = preserveRequested
+    ? Math.floor(Number(req.requestedContracts))
+    : riskValidation.recommendedContracts;
+  const dynMult = Math.max(
+    1e-10,
+    Number(riskValidation.contractMultiplier || req.riskGuardian.contractMultiplier || 0)
+  );
+  const dynEntry = Math.max(0, Number(req.riskGuardian.entryPrice || 0));
+  const dynLev = Math.max(1, Number(req.riskGuardian.leverage || 1));
+  const proposedNotionalUsd = preserveRequested
+    ? +(effectiveApprovedContracts * dynMult * dynEntry).toFixed(2)
+    : riskValidation.notionalUsd;
+  const proposedMarginUsd = preserveRequested
+    ? +(proposedNotionalUsd / dynLev).toFixed(4)
+    : riskValidation.requiredMarginUsd;
+  const proposedMaxLossUsd = preserveRequested
+    ? +(
+        effectiveApprovedContracts *
+        dynMult *
+        Math.abs(dynEntry - Number(req.riskGuardian.stopLossPrice || dynEntry))
+      ).toFixed(4)
+    : riskValidation.totalWorstCaseLossUsd;
 
   // 7. Centralized Account Capital Exposure & Capital Reservation Gate (prevents multi-strategy double-spend)
   const reservedExposure = evaluateAccountCapitalExposure({
@@ -2631,9 +2674,9 @@ export function authorizeCentralTradeExecution(
     proposedTrade: {
       symbol: sym,
       strategyId: req.strategyId,
-      notionalUsd: riskValidation.notionalUsd,
-      marginUsd: riskValidation.requiredMarginUsd,
-      estimatedMaxLossUsd: riskValidation.totalWorstCaseLossUsd,
+      notionalUsd: proposedNotionalUsd,
+      marginUsd: proposedMarginUsd,
+      estimatedMaxLossUsd: proposedMaxLossUsd,
     },
   });
   req.hub.lastCapitalExposure = reservedExposure;
@@ -2650,9 +2693,9 @@ export function authorizeCentralTradeExecution(
 
   // 8. Authorize & advance state machine to APPROVED
   req.hub.positionStates.transition(req.tradeId, 'APPROVED', {
-    requestedContracts: riskValidation.recommendedContracts,
+    requestedContracts: effectiveApprovedContracts,
     configVersionId: activeCfgVer,
-    note: `Central orchestrator approved ${riskValidation.recommendedContracts} ${sym} cts (${req.strategyId})`,
+    note: `Central orchestrator approved ${effectiveApprovedContracts} ${sym} cts (${req.strategyId})`,
     idempotencyKey: `app:${req.signalId}`,
     nowMs,
   });
@@ -2666,8 +2709,8 @@ export function authorizeCentralTradeExecution(
       mode: req.mode,
       configVersionId: activeCfgVer,
       signalId: req.signalId,
-      contracts: riskValidation.recommendedContracts,
-      summary: `ORCHESTRATOR APPROVED: ${sym} ${req.side} ${riskValidation.recommendedContracts} cts (MD Confidence ${mdResult.confidenceScore}/100, Worst-Case Risk $${riskValidation.totalWorstCaseLossUsd.toFixed(2)})`,
+      contracts: effectiveApprovedContracts,
+      summary: `ORCHESTRATOR APPROVED: ${sym} ${req.side} ${effectiveApprovedContracts} cts (MD Confidence ${mdResult.confidenceScore}/100, Worst-Case Risk $${proposedMaxLossUsd.toFixed(2)})`,
       timestampMs: nowMs,
     });
   } catch {
@@ -2679,12 +2722,12 @@ export function authorizeCentralTradeExecution(
     tradeId: req.tradeId,
     state: 'APPROVED',
     code: 'APPROVED',
-    reason: `Authorized ${riskValidation.recommendedContracts} ${sym} contract(s) via Central Trade Orchestrator.`,
+    reason: `Authorized ${effectiveApprovedContracts} ${sym} contract(s) via Central Trade Orchestrator.`,
     marketDataValidation: mdResult,
     conflictCheck,
     riskValidation,
     capitalExposureReport: reservedExposure,
-    approvedContracts: riskValidation.recommendedContracts,
+    approvedContracts: effectiveApprovedContracts,
     configVersionId: activeCfgVer,
   };
 }
@@ -2697,20 +2740,33 @@ export interface ReliabilityRuntimeHub {
   dataDir: string;
   recovery: DisasterRecoveryManager;
   watchdog: ExecutionWatchdogMonitor;
+  watchdogsByMode: {
+    LIVE: ExecutionWatchdogMonitor;
+    PAPER: ExecutionWatchdogMonitor;
+  };
+  getWatchdogForMode: (mode: 'LIVE' | 'PAPER') => ExecutionWatchdogMonitor;
   journal: TradeJournalStore;
   configVersions: StrategyConfigVersionStore;
   positionStates: PositionStateMachineStore;
   emergencyConfig: EmergencyProtectionConfig;
   lastReconciliation: ExchangeReconciliationResult | null;
+  lastReconciliationByMode: {
+    LIVE: ExchangeReconciliationResult | null;
+    PAPER: ExchangeReconciliationResult | null;
+  };
   lastCapitalExposure: AccountCapitalExposureReport | null;
   lastMarketDataValidationBySymbol: Record<string, MarketDataValidationResult>;
   lastEmergencyActions: EmergencyProtectionAction[];
   setEmergencyConfig: (patch: Partial<EmergencyProtectionConfig>, updatedBy?: string) => EmergencyProtectionConfig;
   recordEmergencyAction: (action: EmergencyProtectionAction) => void;
-  getPublicStatus: () => {
+  getPublicStatus: (mode?: 'LIVE' | 'PAPER') => {
     reconciliation: ExchangeReconciliationResult | null;
     recovery: DisasterRecoveryRuntimeState;
     watchdog: WatchdogSnapshot;
+    watchdogsByMode: {
+      LIVE: WatchdogSnapshot;
+      PAPER: WatchdogSnapshot;
+    };
     watchdogAlertHistory: WatchdogAlert[];
     emergencyConfig: EmergencyProtectionConfig;
     recentEmergencyActions: EmergencyProtectionAction[];
@@ -2733,6 +2789,10 @@ export function getOrCreateReliabilityHub(dataDir: string): ReliabilityRuntimeHu
 
   const recovery = new DisasterRecoveryManager(dataDir);
   const watchdog = new ExecutionWatchdogMonitor();
+  const watchdogsByMode = {
+    LIVE: new ExecutionWatchdogMonitor(),
+    PAPER: new ExecutionWatchdogMonitor(),
+  };
   const journal = new TradeJournalStore(dataDir);
   const configVersions = new StrategyConfigVersionStore(dataDir);
   const positionStates = new PositionStateMachineStore(dataDir);
@@ -2765,11 +2825,19 @@ export function getOrCreateReliabilityHub(dataDir: string): ReliabilityRuntimeHu
     dataDir,
     recovery,
     watchdog,
+    watchdogsByMode,
+    getWatchdogForMode(mode) {
+      return mode === 'PAPER' ? watchdogsByMode.PAPER : watchdogsByMode.LIVE;
+    },
     journal,
     configVersions,
     positionStates,
     emergencyConfig,
     lastReconciliation: null,
+    lastReconciliationByMode: {
+      LIVE: null,
+      PAPER: null,
+    },
     lastCapitalExposure: null,
     lastMarketDataValidationBySymbol: {},
     lastEmergencyActions: [],
@@ -2823,15 +2891,18 @@ export function getOrCreateReliabilityHub(dataDir: string): ReliabilityRuntimeHu
         },
       });
     },
-    getPublicStatus() {
-      const wd = watchdog.evaluate();
+    getPublicStatus(mode?: 'LIVE' | 'PAPER') {
+      const wd = mode ? watchdogsByMode[mode].evaluate() : watchdog.evaluate();
+      const liveWd = watchdogsByMode.LIVE.evaluate();
+      const paperWd = watchdogsByMode.PAPER.evaluate();
+      const effectiveRec = mode ? hub.lastReconciliationByMode[mode] ?? hub.lastReconciliation : hub.lastReconciliation;
       const recState = recovery.getState();
       const pauseReasons: string[] = [];
-      if (recState.executionBlockedUntilReconciled) {
+      if (recState.executionBlockedUntilReconciled && mode !== 'PAPER') {
         pauseReasons.push(`Recovery: ${recState.lastRecoverySummary}`);
       }
-      if (hub.lastReconciliation?.newEntriesPaused && hub.lastReconciliation.pauseReason) {
-        pauseReasons.push(hub.lastReconciliation.pauseReason);
+      if (effectiveRec?.newEntriesPaused && effectiveRec.pauseReason) {
+        pauseReasons.push(effectiveRec.pauseReason);
       }
       if (wd.entriesRecommendedPaused) {
         for (const a of wd.alerts.filter((al) => al.severity === 'CRITICAL')) {
@@ -2840,10 +2911,14 @@ export function getOrCreateReliabilityHub(dataDir: string): ReliabilityRuntimeHu
       }
       const cfgSnap = configVersions.getSnapshot();
       return {
-        reconciliation: hub.lastReconciliation,
+        reconciliation: effectiveRec,
         recovery: recState,
         watchdog: wd,
-        watchdogAlertHistory: watchdog.getAlertHistory().slice(0, 25),
+        watchdogsByMode: {
+          LIVE: liveWd,
+          PAPER: paperWd,
+        },
+        watchdogAlertHistory: (mode ? watchdogsByMode[mode] : watchdog).getAlertHistory().slice(0, 25),
         emergencyConfig: { ...hub.emergencyConfig },
         recentEmergencyActions: [...hub.lastEmergencyActions],
         marketDataValidation: { ...hub.lastMarketDataValidationBySymbol },

@@ -1,6 +1,6 @@
 // DeltaAI Trading Terminal — Network-First PWA Service Worker with Android Web Push Support
-const SW_VERSION = 'deltaai-pwa-v3';
-const CACHE_NAME = 'deltaai-cache-v3';
+const SW_VERSION = 'deltaai-pwa-v4';
+const CACHE_NAME = 'deltaai-cache-v4';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting());
@@ -132,6 +132,7 @@ self.addEventListener('fetch', (event) => {
     url.pathname.startsWith('/ws/') ||
     url.pathname.startsWith('/@vite') ||
     url.pathname.startsWith('/@react-refresh') ||
+    url.pathname.startsWith('/src/') ||
     url.pathname.startsWith('/node_modules/')
   ) {
     return;

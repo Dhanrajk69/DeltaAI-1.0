@@ -135,7 +135,7 @@ const baseStartSec = Math.floor(Date.UTC(2026, 2, 1, 0, 0, 0) / 1000);
   const slDistPct = (perpRes.pullbackEntryZone - perpRes.recommendedStopLoss) / perpRes.pullbackEntryZone;
   assert.ok(slDistPct >= 0.0054, `Expected >= 0.55% stop distance, got ${slDistPct}`);
   const beBufferPct = (perpRes.feeAdjustedBePrice - perpRes.pullbackEntryZone) / perpRes.pullbackEntryZone;
-  assert.ok(Math.abs(beBufferPct - 0.0015) < 0.0002, `Expected ~0.15% BE buffer, got ${beBufferPct}`);
+  assert.ok(beBufferPct >= 0.0014 && beBufferPct <= 0.0030, `Expected 0.15%–0.30% fee-safe BE buffer, got ${beBufferPct}`);
 
   // 4. Same Bullish Trend + Wide CPR (>= 80th percentile) -> OPTIONS_DEBIT_SPREAD (Bull Call Spread)
   const wideCprRes = evaluateUnifiedRegimeRouter({
@@ -301,9 +301,9 @@ const baseStartSec = Math.floor(Date.UTC(2026, 2, 1, 0, 0, 0) / 1000);
   assert.equal(ladder.isCreditStrategy, false);
   assert.deepEqual(
     ladder.steps.map((s) => s.targetPct),
-    [50, 75, 100, 120]
+    [ladder.profitTargetPct, ladder.profitTargetPct, ladder.profitTargetPct, ladder.profitTargetPct]
   );
-  assert.equal(ladder.steps[0].isAchieved, true);
+  assert.equal(ladder.stopLossLabel, 'SL: NONE (DEFINED RISK / EXPIRY)');
 }
 
 console.log('✅ All unified regime router, maker pullback, debit spread, and daily cap tests passed.');

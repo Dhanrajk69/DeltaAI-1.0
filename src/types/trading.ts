@@ -257,6 +257,8 @@ export interface EffectiveContractsParams {
   markPrice: number;
   slDistanceUsd?: number;
   leverage?: number;
+  strategyMode?: string;
+  defaultFixedContracts?: number;
 }
 
 export interface EffectiveContractsResult {
@@ -273,7 +275,14 @@ export interface EffectiveContractsResult {
   requiredMarginUsd: number;
   marginUtilPct: number;
   projectedRiskUsd: number;
-  limitingFactor: 'RISK' | 'MARGIN' | 'MIN_ONE' | 'FIXED_OVERRIDE';
+  limitingFactor:
+    | 'RISK'
+    | 'MARGIN'
+    | 'EXPOSURE'
+    | 'LIQUIDITY'
+    | 'VOLATILITY'
+    | 'MIN_ONE'
+    | 'FIXED_OVERRIDE';
 }
 
 export interface CapitalAllocationContextType {

@@ -24,8 +24,16 @@ import {
   type SideColorClasses,
 } from '../utils/themeColors';
 import {
+  DEFAULT_SNIPER_AUTO_PAIRS,
+  PAPER_DATA_RESET_EVENT,
+  readSniperAutoPairs,
+  writeSniperAutoPairs,
+} from '../utils/modeStorage';
+import { filterAuditLogsByMode } from '../utils/modeIsolation';
+import {
   seedAnnouncedVoiceEvents,
   hasAnnouncedVoiceEvent,
+  buildVoiceAlertDedupeKey,
   announceOrderExecuted,
   announceStopLossHit,
   announceProfitBooked,
@@ -283,8 +291,9 @@ export interface GlobalTradingContextType {
   updateLockedLadderState: (params: UpdateLockedLadderParams) => LockedLadderState;
   clearLockedLadderState: (symbol?: string, positionKey?: string) => void;
 
-  // Per-pair Auto-Pilot state map (single source of truth; no global autoPilotArmed)
+  // Per-pair Auto-Pilot state map (strictly partitioned by mode: sniperAutoPairs_paper vs sniperAutoPairs_live)
   autoPilotByPair: Record<string, boolean>;
+  autoPilotBySymbol: Record<'PAPER' | 'LIVE', Record<string, boolean>>;
   toggleAutoPilotForPair: (pair: string, armed: boolean) => Promise<boolean>;
   autoPilotArmBlockReason: string | null;
   clearAutoPilotArmBlockReason: () => void;
@@ -453,12 +462,28 @@ const GlobalTradingContext = createContext<GlobalTradingContextType | undefined>
 export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [activeSymbol, setActiveSymbolState] = useState<string>('BTCUSD');
   const [activeStrategy, setActiveStrategyState] = useState<TradingStrategyMode>('SNIPER_50');
-  const [executionMode, setExecutionMode] = useState<ExecutionMode>('LIVE');
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>(() => {
+    if (typeof window === 'undefined') return 'PAPER';
+    return window.localStorage.getItem('deltaai_trading_mode') === 'LIVE' ? 'LIVE' : 'PAPER';
+  });
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleModeChange = (e: Event) => {
+      const next = (e as CustomEvent)?.detail?.mode;
+      if (next === 'LIVE' || next === 'PAPER') {
+        setExecutionMode(next);
+      }
+    };
+    window.addEventListener('delta:trading-mode-changed', handleModeChange);
+    return () => window.removeEventListener('delta:trading-mode-changed', handleModeChange);
+  }, []);
   const [masterSignal, setMasterSignal] = useState<MasterSignalDirection>('NEUTRAL');
   const [isAutoRegime, setIsAutoRegime] = useState<boolean>(true);
   const [globalLeverage, setGlobalLeverage] = useState<number>(25);
 
-  const lastAutoPilotToggleTsRef = useRef<number>(0);
+  const executionModeRef = useRef<ExecutionMode>(executionMode);
+  executionModeRef.current = executionMode;
+  const lastAutoPilotToggleTsRef = useRef<Record<'PAPER' | 'LIVE', number>>({ PAPER: 0, LIVE: 0 });
   const lastHedgeTriggerUpdateTsRef = useRef<number>(0);
   const lastTrailingOffsetUpdateTsRef = useRef<number>(0);
   const lastBlackoutGuardUpdateTsRef = useRef<number>(0);
@@ -466,27 +491,48 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
   const lastEntryOrderTypeUpdateTsRef = useRef<number>(0);
   const lastOptionsAutoRollUpdateTsRef = useRef<number>(0);
 
-  const [autoPilotByPair, setAutoPilotByPair] = useState<Record<string, boolean>>(() => {
-    if (typeof window === 'undefined') return { ...DEFAULT_AUTO_PILOT_BY_PAIR };
+  const [autoPilotBySymbol, setAutoPilotBySymbol] = useState<
+    Record<'PAPER' | 'LIVE', Record<string, boolean>>
+  >(() => {
+    if (typeof window === 'undefined') {
+      return {
+        PAPER: { ...DEFAULT_SNIPER_AUTO_PAIRS },
+        LIVE: { ...DEFAULT_SNIPER_AUTO_PAIRS },
+      };
+    }
     try {
       // Remove legacy global auto-pilot keys so no global boolean can ever override per-pair state
       localStorage.removeItem('deltaai_perp_auto_mode');
       localStorage.removeItem('deltaai_sniper_autopilot_armed');
       localStorage.removeItem('deltaai_auto_command_enabled');
       localStorage.removeItem('deltaai_autopilot_armed');
-
-      const raw = localStorage.getItem('deltaai_autopilot_by_pair');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          const normalized = normalizeAutoPilotMap(parsed);
-          localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(normalized));
-          return normalized;
-        }
-      }
     } catch {}
-    return { ...DEFAULT_AUTO_PILOT_BY_PAIR };
+    return {
+      PAPER: readSniperAutoPairs('PAPER'),
+      LIVE: readSniperAutoPairs('LIVE'),
+    };
   });
+
+  const autoPilotByPair = useMemo(
+    () => autoPilotBySymbol[executionMode] || { ...DEFAULT_SNIPER_AUTO_PAIRS },
+    [autoPilotBySymbol, executionMode]
+  );
+
+  // Immediately reload active mode's Sniper AUTO watchlist on mode switch (zero stale badges)
+  useEffect(() => {
+    const mode = executionMode;
+    const loaded = readSniperAutoPairs(mode);
+    setAutoPilotBySymbol((prev) => ({
+      ...prev,
+      [mode]: loaded,
+    }));
+    setServerEngineArmedPairs(
+      Object.entries(loaded)
+        .filter(([, armed]) => armed === true)
+        .map(([p]) => normalizePairKey(p))
+    );
+    setAutoPilotArmBlockReason(null);
+  }, [executionMode]);
 
   const [capitalAllocationMode, setCapitalAllocationModeState] = useState<'risk_margin' | 'fixed_lots'>('risk_margin');
   const [lotSizeByPair, setLotSizeByPairState] = useState<Record<string, number>>(() => ({
@@ -587,7 +633,8 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
   });
 
   const [postSlCooldownByPair, setPostSlCooldownByPair] = useState<Record<string, number>>({});
-  const [serverGateEvaluation, setServerGateEvaluation] = useState<any | null>(null);
+  const [rawServerGateEvaluation, setRawServerGateEvaluation] = useState<any | null>(null);
+  const [serverGateEvaluationByPair, setServerGateEvaluationByPair] = useState<Record<string, any>>({});
   const [serverAutoDiagnostic, setServerAutoDiagnostic] = useState<{
     state: 'READY' | 'EXECUTING' | 'SKIPPED' | 'MANAGING' | 'STANDBY';
     label: string;
@@ -618,6 +665,58 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
   const [serverAutoAuditLogs, setServerAutoAuditLogs] = useState<any[]>([]);
   const [serverTradingMode, setServerTradingMode] = useState<'LIVE' | 'PAPER'>('LIVE');
   const [serverProfitLadderState, setServerProfitLadderState] = useState<any | null>(null);
+
+  // Immediately clear previous-mode server diagnostics & audit logs on every Paper <-> Live switch
+  useEffect(() => {
+    setServerAutoAuditLogs([]);
+    setServerPairDiagnostics({});
+    setServerGateEvaluationByPair({});
+    setRawServerGateEvaluation(null);
+    setServerAutoDiagnostic(null);
+    setServerLastExecution(null);
+    setServerProfitLadderState(null);
+    const pollMode = executionMode;
+    let active = true;
+    fetch(`/api/server-auto-engine/status?mode=${pollMode}&_t=${Date.now()}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data || executionModeRef.current !== pollMode) return;
+        const statusObj = data?.status || data;
+        if (Array.isArray(statusObj?.recentAuditLogs)) {
+          setServerAutoAuditLogs(filterAuditLogsByMode(statusObj.recentAuditLogs, pollMode));
+        }
+        const diag = statusObj?.diagnosticStatus || data?.diagnosticStatus;
+        if (diag && typeof diag === 'object' && diag.label) {
+          setServerAutoDiagnostic(diag);
+        }
+        const rawPairDiags = statusObj?.pairDiagnostics || data?.pairDiagnostics;
+        if (rawPairDiags && typeof rawPairDiags === 'object') {
+          const cleaned: Record<string, any> = {};
+          for (const [k, v] of Object.entries(rawPairDiags)) {
+            if (v && typeof v === 'object') cleaned[normalizePairKey(k)] = v;
+          }
+          setServerPairDiagnostics(cleaned);
+        }
+        const gateEvalByPair = statusObj?.lastGateEvaluationByPair || data?.lastGateEvaluationByPair;
+        if (gateEvalByPair && typeof gateEvalByPair === 'object') {
+          const cleanedGates: Record<string, any> = {};
+          for (const [k, v] of Object.entries(gateEvalByPair)) {
+            if (v && typeof v === 'object') cleanedGates[normalizePairKey(k)] = v;
+          }
+          setServerGateEvaluationByPair(cleanedGates);
+        }
+        if (statusObj?.tradingMode === 'LIVE' || statusObj?.tradingMode === 'PAPER') {
+          setServerTradingMode(statusObj.tradingMode);
+        }
+        if (statusObj && 'profitLadderState' in statusObj) {
+          setServerProfitLadderState(statusObj.profitLadderState ?? null);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [executionMode]);
   const [pendingOptionsLabRoute, setPendingOptionsLabRoute] =
     useState<RangeThetaOptionsRecommendation | null>(null);
 
@@ -659,6 +758,22 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
   });
 
   const [optionsRollCountByGroup, setOptionsRollCountByGroup] = useState<Record<string, number>>({});
+
+  const serverGateEvaluation = useMemo(() => {
+    const canonicalActive = normalizePairKey(activeSymbol);
+    const byPairMatch = serverGateEvaluationByPair[canonicalActive] ?? serverGateEvaluationByPair[activeSymbol];
+    if (byPairMatch && typeof byPairMatch === 'object') {
+      return byPairMatch;
+    }
+    if (
+      rawServerGateEvaluation &&
+      typeof rawServerGateEvaluation === 'object' &&
+      (!rawServerGateEvaluation.symbol || normalizePairKey(rawServerGateEvaluation.symbol) === canonicalActive)
+    ) {
+      return rawServerGateEvaluation;
+    }
+    return null;
+  }, [activeSymbol, serverGateEvaluationByPair, rawServerGateEvaluation]);
 
   const marketRegime: MarketRegimeState = useMemo(() => {
     if (!isAutoRegime) return 'TREND';
@@ -733,18 +848,26 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       };
     };
 
-    fetch('/api/auto-engine/state', { cache: 'no-store' })
+    const requestMode: 'PAPER' | 'LIVE' = executionMode;
+    fetch(`/api/auto-engine/state?mode=${requestMode}`, { cache: 'no-store' })
       .then((res) => res.json())
       .then((data) => {
-        if (data?.success && data?.autoPilotByPair) {
-          if (Date.now() - lastAutoPilotToggleTsRef.current < 3000) return;
-          const normalized = normalizeAutoPilotMap(data.autoPilotByPair);
-          setAutoPilotByPair(normalized);
-          try {
-            localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(normalized));
-          } catch {}
+        if (!mounted || executionModeRef.current !== requestMode) return;
+        const modeMapRaw =
+          requestMode === 'PAPER'
+            ? data?.sniperAutoPairs_paper ?? data?.autoPilotBySymbol?.PAPER ?? data?.autoPilotByPair
+            : data?.sniperAutoPairs_live ?? data?.autoPilotBySymbol?.LIVE ?? data?.autoPilotByPair;
+        if (data?.success && modeMapRaw && typeof modeMapRaw === 'object') {
+          if (Date.now() - lastAutoPilotToggleTsRef.current[requestMode] < 3000) return;
+          const normalized = writeSniperAutoPairs(requestMode, modeMapRaw);
+          setAutoPilotBySymbol((prev) => ({ ...prev, [requestMode]: normalized }));
+          setServerEngineArmedPairs(
+            Object.entries(normalized)
+              .filter(([, armed]) => armed === true)
+              .map(([p]) => normalizePairKey(p))
+          );
         }
-        if (data?.engineState && Date.now() - lastAutoPilotToggleTsRef.current >= 3000) {
+        if (data?.engineState && Date.now() - lastAutoPilotToggleTsRef.current[requestMode] >= 3000) {
           const snap = buildRearmSnapshot(data.engineState, data.rearmSchedule);
           if (snap) setEngineRearmState(snap);
         }
@@ -763,22 +886,31 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     let mounted = true;
     const pollServerHeartbeat = async () => {
       try {
-        const res = await fetch(`/api/server-auto-engine/status?_t=${Date.now()}`, { cache: 'no-store' });
-        if (!res.ok || !mounted) return;
+        const pollMode: 'PAPER' | 'LIVE' = executionModeRef.current;
+        const res = await fetch(`/api/server-auto-engine/status?mode=${pollMode}&_t=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok || !mounted || executionModeRef.current !== pollMode) return;
         const data = await res.json();
+        if (!mounted || executionModeRef.current !== pollMode) return;
         const statusObj = data?.status || data;
         const tick = Number(statusObj?.lastEngineTickAt || statusObj?.lastCheckMs || 0);
         if (tick > 0) setLastEngineTickAt(tick);
         if (typeof statusObj?.headlessActive === 'boolean') setHeadlessEngineActive(statusObj.headlessActive);
-        const withinTogglePause = Date.now() - lastAutoPilotToggleTsRef.current < 3000;
-        if (!withinTogglePause) {
-          if (Array.isArray(statusObj?.armedPairs)) setServerEngineArmedPairs(statusObj.armedPairs);
-          if (statusObj?.autoPilotByPair && typeof statusObj.autoPilotByPair === 'object') {
-            const normalized = normalizeAutoPilotMap(statusObj.autoPilotByPair);
-            setAutoPilotByPair(normalized);
-            try {
-              localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(normalized));
-            } catch {}
+        const withinTogglePause = Date.now() - lastAutoPilotToggleTsRef.current[pollMode] < 3000;
+        if (!withinTogglePause && executionModeRef.current === pollMode) {
+          const modeMapRaw =
+            pollMode === 'PAPER'
+              ? statusObj?.sniperAutoPairs_paper ?? statusObj?.autoPilotBySymbol?.PAPER ?? statusObj?.autoPilotByPair
+              : statusObj?.sniperAutoPairs_live ?? statusObj?.autoPilotBySymbol?.LIVE ?? statusObj?.autoPilotByPair;
+          if (modeMapRaw && typeof modeMapRaw === 'object') {
+            const normalized = writeSniperAutoPairs(pollMode, modeMapRaw);
+            setAutoPilotBySymbol((prev) => ({ ...prev, [pollMode]: normalized }));
+            setServerEngineArmedPairs(
+              Object.entries(normalized)
+                .filter(([, armed]) => armed === true)
+                .map(([p]) => normalizePairKey(p))
+            );
+          } else if (Array.isArray(statusObj?.armedPairs)) {
+            setServerEngineArmedPairs(statusObj.armedPairs);
           }
           const diag = statusObj?.diagnosticStatus || data?.diagnosticStatus;
           if (diag && typeof diag === 'object' && diag.label) {
@@ -805,15 +937,32 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
             }
           }
         }
+        const gateEvalByPair = statusObj?.lastGateEvaluationByPair || data?.lastGateEvaluationByPair;
+        if (gateEvalByPair && typeof gateEvalByPair === 'object') {
+          const cleanedGates: Record<string, any> = {};
+          for (const [k, v] of Object.entries(gateEvalByPair)) {
+            if (v && typeof v === 'object') {
+              cleanedGates[normalizePairKey(k)] = v;
+            }
+          }
+          setServerGateEvaluationByPair(cleanedGates);
+        }
         const gateEval = statusObj?.lastGateEvaluation || data?.lastGateEvaluation;
         if (gateEval && typeof gateEval === 'object') {
-          setServerGateEvaluation(gateEval);
+          setRawServerGateEvaluation(gateEval);
+          if (gateEval.symbol) {
+            const symKey = normalizePairKey(gateEval.symbol);
+            setServerGateEvaluationByPair((prev) => ({
+              ...prev,
+              [symKey]: gateEval,
+            }));
+          }
         }
         if (statusObj?.lastExecution && typeof statusObj.lastExecution === 'object') {
           setServerLastExecution(statusObj.lastExecution);
         }
         if (Array.isArray(statusObj?.recentAuditLogs)) {
-          setServerAutoAuditLogs(statusObj.recentAuditLogs);
+          setServerAutoAuditLogs(filterAuditLogsByMode(statusObj.recentAuditLogs, pollMode));
         }
         if (statusObj?.tradingMode === 'LIVE' || statusObj?.tradingMode === 'PAPER') {
           setServerTradingMode(statusObj.tradingMode);
@@ -828,6 +977,13 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     const hbTimer = setInterval(() => {
       void pollServerHeartbeat();
     }, 10_000);
+    const onVisibilityRefresh = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void pollServerHeartbeat();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityRefresh);
+    window.addEventListener('focus', onVisibilityRefresh);
 
     const handleSyncHeartbeat = (evt: Event) => {
       const detail = (evt as CustomEvent)?.detail;
@@ -838,21 +994,28 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
         setHeadlessEngineActive(detail.headlessEngineActive);
       }
       if (Array.isArray(detail.armedPairs)) {
-        setServerEngineArmedPairs(detail.armedPairs);
+        if (!detail.tradingMode || String(detail.tradingMode).toUpperCase() === executionModeRef.current) {
+          setServerEngineArmedPairs(detail.armedPairs);
+        }
       }
     };
     window.addEventListener('delta:server-engine-heartbeat', handleSyncHeartbeat as EventListener);
 
     // Real-time deduplicated English Voice Notification engine listening to /api/delta/sync snapshots & audit logs
-    let voiceBaselineSeeded = false;
-    const seenOpenPosKeys = new Set<string>();
+    const baselineSeededByMode: Record<'PAPER' | 'LIVE', boolean> = { PAPER: false, LIVE: false };
+    const seenOpenPosKeysByMode: Record<'PAPER' | 'LIVE', Set<string>> = {
+      PAPER: new Set<string>(),
+      LIVE: new Set<string>(),
+    };
 
     const handleVoiceSyncSnapshot = (evt: Event) => {
       const detail = (evt as CustomEvent)?.detail;
       if (!detail || typeof detail !== 'object') return;
+      const modeForSnapshot: 'PAPER' | 'LIVE' = executionModeRef.current === 'LIVE' ? 'LIVE' : 'PAPER';
       const incomingPositions: any[] = Array.isArray(detail.positions) ? detail.positions : [];
       const incomingFills: any[] = Array.isArray(detail.tradeHistory) ? detail.tradeHistory : [];
       const incomingLogs: any[] = Array.isArray(detail.logs) ? detail.logs : [];
+      const seenOpenPosKeys = seenOpenPosKeysByMode[modeForSnapshot];
 
       const activeOpenSymbols = new Set<string>();
       const currentPosEntries: Array<{ key: string; sym: string; side: 'LONG' | 'SHORT'; qty: number; entryPrice: number }> = [];
@@ -863,14 +1026,21 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
         const side: 'LONG' | 'SHORT' = String(p?.side || '').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
         const entryPrice = Number(p?.entryPrice || p?.entry_price || 0);
         const qty = Math.max(1, Math.round(Math.abs(Number(p?.contracts || p?.size || 1))));
-        const key = `pos-open:${sym}:${side}:${entryPrice.toFixed(1)}`;
+        const stablePosId = String(p?.positionId || p?.id || p?.orderId || `${Math.round(entryPrice)}`);
+        const key = buildVoiceAlertDedupeKey({
+          mode: modeForSnapshot,
+          symbol: sym,
+          alertType: 'POS_OPEN',
+          direction: side,
+          orderId: stablePosId,
+        });
         activeOpenSymbols.add(sym);
         currentPosEntries.push({ key, sym, side, qty, entryPrice });
       }
 
       // First snapshot on mount: seed all existing historical IDs so page refreshes NEVER replay old trades
-      if (!voiceBaselineSeeded) {
-        voiceBaselineSeeded = true;
+      if (!baselineSeededByMode[modeForSnapshot]) {
+        baselineSeededByMode[modeForSnapshot] = true;
         const seedIds: string[] = [];
         for (const pe of currentPosEntries) {
           seenOpenPosKeys.add(pe.key);
@@ -878,13 +1048,33 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
         }
         for (const f of incomingFills) {
           const fid = String(f?.fillId || f?.orderId || f?.id || '').trim();
-          if (fid) seedIds.push(`fill:${fid}`);
+          if (fid) {
+            const sym = normalizePairKey(String(f?.symbol || 'BTCUSD'));
+            seedIds.push(
+              buildVoiceAlertDedupeKey({
+                mode: modeForSnapshot,
+                symbol: sym,
+                alertType: 'FILL',
+                orderId: fid,
+              })
+            );
+          }
         }
         for (const l of incomingLogs) {
           const lid = String(l?.id || '').trim();
-          if (lid) seedIds.push(`log:${lid}`);
+          if (lid) {
+            const sym = normalizePairKey(String(l?.symbol || 'BTCUSD'));
+            seedIds.push(
+              buildVoiceAlertDedupeKey({
+                mode: modeForSnapshot,
+                symbol: sym,
+                alertType: 'LOG',
+                eventId: lid,
+              })
+            );
+          }
         }
-        seedAnnouncedVoiceEvents(seedIds);
+        seedAnnouncedVoiceEvents(seedIds, modeForSnapshot);
         return;
       }
 
@@ -892,13 +1082,14 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       for (const pe of currentPosEntries) {
         if (!seenOpenPosKeys.has(pe.key)) {
           seenOpenPosKeys.add(pe.key);
-          if (!hasAnnouncedVoiceEvent(pe.key)) {
+          if (!hasAnnouncedVoiceEvent(pe.key, modeForSnapshot)) {
             announceOrderExecuted({
               eventId: pe.key,
               pair: pe.sym,
               side: pe.side,
               qty: pe.qty,
               price: pe.entryPrice,
+              mode: modeForSnapshot,
             });
           }
         }
@@ -909,36 +1100,48 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       for (const log of incomingLogs.slice(0, 15)) {
         const lid = String(log?.id || '').trim();
         if (!lid) continue;
-        const eventId = `log:${lid}`;
-        if (hasAnnouncedVoiceEvent(eventId)) continue;
+        const pair = normalizePairKey(String(log?.symbol || 'BTCUSD'));
+        const eventId = buildVoiceAlertDedupeKey({
+          mode: modeForSnapshot,
+          symbol: pair,
+          alertType: 'LOG',
+          eventId: lid,
+        });
+        if (hasAnnouncedVoiceEvent(eventId, modeForSnapshot)) continue;
         const ts = Number(log?.timestamp || 0);
         if (ts > 0 && ts < recentWindowMs) {
-          seedAnnouncedVoiceEvents([eventId]);
+          seedAnnouncedVoiceEvents([eventId], modeForSnapshot);
           continue;
         }
         const logType = String(log?.type || '').toUpperCase();
         const logCat = String(log?.category || '').toUpperCase();
         const titleUpper = String(log?.title || '').toUpperCase();
-        const pair = normalizePairKey(String(log?.symbol || 'BTCUSD'));
 
         if (logType === 'TRADE_ENTRY' || titleUpper.includes('AUTO-PILOT ENTRY')) {
           const entryPrice = Number(log?.price || log?.entryPrice || 0);
           const qty = Math.max(1, Math.round(Math.abs(Number(log?.contracts || log?.size || 1))));
           const side = String(log?.side || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
-          const posKey = `pos-open:${pair}:${side}:${entryPrice.toFixed(1)}`;
-          if (!hasAnnouncedVoiceEvent(posKey)) {
+          const stableOrderId = String(log?.positionId || log?.orderId || `${Math.round(entryPrice)}`);
+          const posKey = buildVoiceAlertDedupeKey({
+            mode: modeForSnapshot,
+            symbol: pair,
+            alertType: 'POS_OPEN',
+            direction: side,
+            orderId: stableOrderId,
+          });
+          if (!hasAnnouncedVoiceEvent(posKey, modeForSnapshot)) {
             seenOpenPosKeys.add(posKey);
-            seedAnnouncedVoiceEvents([posKey]);
-            announceOrderExecuted({ eventId, pair, side, qty, price: entryPrice });
+            seedAnnouncedVoiceEvents([posKey], modeForSnapshot);
+            announceOrderExecuted({ eventId, pair, side, qty, price: entryPrice, mode: modeForSnapshot });
           } else {
-            seedAnnouncedVoiceEvents([eventId]);
+            seedAnnouncedVoiceEvents([eventId], modeForSnapshot);
           }
         } else if (
           logType === 'OPTIONS_DELTA_ROLL' ||
           titleUpper.includes('0.50 DELTA ROLL') ||
           titleUpper.includes('DELTA ROLL EXECUTED')
         ) {
-          announceOptionsDeltaRoll({ eventId, pair });
+          announceOptionsDeltaRoll({ eventId, pair, mode: modeForSnapshot });
         } else if (
           logType === 'SL_RATCHET' ||
           logCat === 'PROFIT_LADDER' ||
@@ -962,12 +1165,12 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
             ? 'STEP 02'
             : 'STEP 01';
           if (newSl > 0) {
-            announceLadderStageUpdate({ eventId, pair, stepLabel, newStopLoss: newSl });
+            announceLadderStageUpdate({ eventId, pair, stepLabel, newStopLoss: newSl, mode: modeForSnapshot });
           } else {
-            seedAnnouncedVoiceEvents([eventId]);
+            seedAnnouncedVoiceEvents([eventId], modeForSnapshot);
           }
         } else {
-          seedAnnouncedVoiceEvents([eventId]);
+          seedAnnouncedVoiceEvents([eventId], modeForSnapshot);
         }
       }
 
@@ -975,11 +1178,17 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       for (const fill of incomingFills.slice(0, 15)) {
         const fid = String(fill?.fillId || fill?.orderId || fill?.id || '').trim();
         if (!fid) continue;
-        const eventId = `fill:${fid}`;
-        if (hasAnnouncedVoiceEvent(eventId)) continue;
+        const pair = normalizePairKey(String(fill?.symbol || 'BTCUSD'));
+        const eventId = buildVoiceAlertDedupeKey({
+          mode: modeForSnapshot,
+          symbol: pair,
+          alertType: 'FILL',
+          orderId: fid,
+        });
+        if (hasAnnouncedVoiceEvent(eventId, modeForSnapshot)) continue;
         const closedMs = Number(fill?.closedAt || 0);
         if (closedMs > 0 && closedMs < recentWindowMs) {
-          seedAnnouncedVoiceEvents([eventId]);
+          seedAnnouncedVoiceEvents([eventId], modeForSnapshot);
           continue;
         }
         const entryPx = Number(fill?.entryPrice || 0);
@@ -992,14 +1201,13 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
           (entryPx <= 0 || exitPx <= 0 || Math.abs(entryPx - exitPx) < 1e-6);
 
         if (isOpeningFill) {
-          seedAnnouncedVoiceEvents([eventId]);
+          seedAnnouncedVoiceEvents([eventId], modeForSnapshot);
           continue;
         }
 
-        const pair = normalizePairKey(String(fill?.symbol || 'BTCUSD'));
         const reasonUpper = String(fill?.reason || '').toUpperCase();
         if (netPnl < -0.05) {
-          announceStopLossHit({ eventId, pair, lossUsd: Math.abs(netPnl) });
+          announceStopLossHit({ eventId, pair, lossUsd: Math.abs(netPnl), mode: modeForSnapshot });
         } else if (netPnl > 0.05) {
           const isPartial =
             activeOpenSymbols.has(pair) ||
@@ -1016,12 +1224,12 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
               : reasonUpper.includes('TP1') || reasonUpper.includes('STEP 01')
               ? 'TP1'
               : 'partial target';
-            announcePartialProfitBooked({ eventId, pair, stage, profitUsd: netPnl });
+            announcePartialProfitBooked({ eventId, pair, stage, profitUsd: netPnl, mode: modeForSnapshot });
           } else {
-            announceProfitBooked({ eventId, pair, profitUsd: netPnl });
+            announceProfitBooked({ eventId, pair, profitUsd: netPnl, mode: modeForSnapshot });
           }
         } else {
-          seedAnnouncedVoiceEvents([eventId]);
+          seedAnnouncedVoiceEvents([eventId], modeForSnapshot);
         }
       }
     };
@@ -1031,27 +1239,37 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     return () => {
       mounted = false;
       clearInterval(hbTimer);
+      document.removeEventListener('visibilitychange', onVisibilityRefresh);
+      window.removeEventListener('focus', onVisibilityRefresh);
       window.removeEventListener('delta:server-engine-heartbeat', handleSyncHeartbeat as EventListener);
       window.removeEventListener('delta:sync-voice-snapshot', handleVoiceSyncSnapshot as EventListener);
     };
-  }, []);
+  }, [executionMode]);
 
   const toggleAutoPilotForPair = useCallback(async (pair: string, armed: boolean): Promise<boolean> => {
+    const targetMode: 'PAPER' | 'LIVE' = executionMode;
     const cleanPair = normalizePairKey(pair);
     const nextArmed = Boolean(armed);
-    // Pause background state-poll overwrites for 3 seconds while POST completes & settles
-    lastAutoPilotToggleTsRef.current = Date.now();
+    // Pause background state-poll overwrites for this mode ONLY for 3 seconds while POST settles
+    lastAutoPilotToggleTsRef.current[targetMode] = Date.now();
     setAutoPilotArmBlockReason(null);
 
-    setAutoPilotByPair((prev) => {
-      const nextMap: Record<string, boolean> = { ...DEFAULT_AUTO_PILOT_BY_PAIR, ...prev };
+    setAutoPilotBySymbol((prev) => {
+      const currentModeMap = prev[targetMode] || { ...DEFAULT_SNIPER_AUTO_PAIRS };
+      const nextMap: Record<string, boolean> = { ...DEFAULT_SNIPER_AUTO_PAIRS, ...currentModeMap };
       nextMap[cleanPair] = nextArmed;
-      if (typeof window !== 'undefined') {
-        try {
-          localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(nextMap));
-        } catch {}
+      const saved = writeSniperAutoPairs(targetMode, nextMap);
+      if (executionModeRef.current === targetMode) {
+        setServerEngineArmedPairs(
+          Object.entries(saved)
+            .filter(([, isOn]) => isOn === true)
+            .map(([p]) => normalizePairKey(p))
+        );
       }
-      return nextMap;
+      return {
+        ...prev,
+        [targetMode]: saved,
+      };
     });
 
     try {
@@ -1063,43 +1281,48 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
           armed: nextArmed,
           autoPilotArmed: nextArmed,
           preserveOtherPairs: true,
-          tradingMode: executionMode,
+          tradingMode: targetMode,
         }),
       });
       const data = await res.json().catch(() => ({}));
-      // Refresh 3-second poll pause timestamp upon POST completion so in-flight polls cannot snap state back
-      lastAutoPilotToggleTsRef.current = Date.now();
+      lastAutoPilotToggleTsRef.current[targetMode] = Date.now();
 
-      if (res.ok && data?.success && data?.autoPilotByPair) {
-        const serverMap = normalizeAutoPilotMap(data.autoPilotByPair);
-        setAutoPilotByPair(serverMap);
-        if (Array.isArray(data.armedPairs)) {
-          setServerEngineArmedPairs(data.armedPairs);
+      const serverModeMapRaw =
+        targetMode === 'PAPER'
+          ? data?.sniperAutoPairs_paper ?? data?.autoPilotBySymbol?.PAPER ?? data?.autoPilotByPair
+          : data?.sniperAutoPairs_live ?? data?.autoPilotBySymbol?.LIVE ?? data?.autoPilotByPair;
+
+      if (res.ok && data?.success && serverModeMapRaw && typeof serverModeMapRaw === 'object') {
+        const serverMap = writeSniperAutoPairs(targetMode, serverModeMapRaw);
+        setAutoPilotBySymbol((prev) => ({ ...prev, [targetMode]: serverMap }));
+        if (executionModeRef.current === targetMode) {
+          setServerEngineArmedPairs(
+            Object.entries(serverMap)
+              .filter(([, isOn]) => isOn === true)
+              .map(([p]) => normalizePairKey(p))
+          );
         }
-        if (typeof window !== 'undefined') {
-          try {
-            localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(serverMap));
-          } catch {}
-        }
-        if (nextArmed) {
-          // Immediately clear any residual local killSwitch / stopout latch so UI never reverts
+        if (nextArmed && targetMode === 'LIVE' && executionModeRef.current === 'LIVE') {
+          // Immediately clear any residual Live killSwitch / stopout latch so UI never reverts
           setIsKillSwitchActiveState(false);
           setCircuitBreakerTrippedState(false);
           setCircuitBreakerReasonState(null);
           setConsecutiveLossesState(0);
           setManualHardLockState(false);
+        }
+        if (nextArmed && executionModeRef.current === targetMode) {
           const next5mTs = Math.ceil((Date.now() + 1000) / 300_000) * 300_000;
           const dIst = new Date(next5mTs + 19_800_000);
           const nextIst = `${String(dIst.getUTCHours()).padStart(2, '0')}:${String(dIst.getUTCMinutes()).padStart(2, '0')} IST`;
           setServerAutoDiagnostic({
             state: 'READY',
             label: `READY: Fires on ${nextIst} close`,
-            reason: `Auto-Pilot armed for ${cleanPair}. Residual latches cleared and persisted to engine_state.json.`,
+            reason: `[${targetMode}] Auto-Pilot armed for ${cleanPair}.`,
             symbol: cleanPair,
             updatedAt: Date.now(),
           });
         }
-        if (data.engineState && typeof data.engineState === 'object') {
+        if (targetMode === 'LIVE' && data.engineState && typeof data.engineState === 'object') {
           const es = data.engineState;
           setEngineRearmState({
             autoPilotArmed: Boolean(es.autoPilotArmed),
@@ -1119,36 +1342,38 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
         return true;
       }
 
-      // Hard rule blocked arming — display exact reason next to the button & revert cleanly
+      // Hard rule blocked arming — display exact reason next to the button & revert ONLY targetMode cleanly
       const blockReason = String(
         data?.blockReason || data?.error || 'Auto-Pilot arming blocked by a hard risk rule.'
       );
-      setAutoPilotArmBlockReason(blockReason);
+      if (executionModeRef.current === targetMode) {
+        setAutoPilotArmBlockReason(blockReason);
+      }
 
-      if (data?.autoPilotByPair) {
-        const reverted = normalizeAutoPilotMap(data.autoPilotByPair);
-        setAutoPilotByPair(reverted);
-        try {
-          localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(reverted));
-        } catch {}
+      if (serverModeMapRaw && typeof serverModeMapRaw === 'object') {
+        const reverted = writeSniperAutoPairs(targetMode, serverModeMapRaw);
+        setAutoPilotBySymbol((prev) => ({ ...prev, [targetMode]: reverted }));
       } else {
-        const fallbackRes = await fetch('/api/auto-engine/state', { cache: 'no-store' }).catch(() => null);
+        const fallbackRes = await fetch(`/api/auto-engine/state?mode=${targetMode}`, { cache: 'no-store' }).catch(() => null);
         const fallbackJson = fallbackRes ? await fallbackRes.json().catch(() => null) : null;
-        if (fallbackJson?.success && fallbackJson?.autoPilotByPair) {
-          const reverted = normalizeAutoPilotMap(fallbackJson.autoPilotByPair);
-          setAutoPilotByPair(reverted);
-          try {
-            localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(reverted));
-          } catch {}
+        const fbRaw =
+          targetMode === 'PAPER'
+            ? fallbackJson?.sniperAutoPairs_paper ?? fallbackJson?.autoPilotByPair
+            : fallbackJson?.sniperAutoPairs_live ?? fallbackJson?.autoPilotByPair;
+        if (fallbackJson?.success && fbRaw && typeof fbRaw === 'object') {
+          const reverted = writeSniperAutoPairs(targetMode, fbRaw);
+          setAutoPilotBySymbol((prev) => ({ ...prev, [targetMode]: reverted }));
         }
       }
       return false;
     } catch (err: any) {
       console.warn('[GlobalTradingContext] Failed to sync autopilot toggle to server:', err);
-      setAutoPilotArmBlockReason(`Network error arming Auto-Pilot: ${err?.message || 'retry shortly'}`);
+      if (executionModeRef.current === targetMode) {
+        setAutoPilotArmBlockReason(`Network error arming Auto-Pilot: ${err?.message || 'retry shortly'}`);
+      }
       return false;
     }
-  }, []);
+  }, [executionMode]);
 
   const setAutoRearm1hEnabled = useCallback(async (enabled: boolean): Promise<boolean> => {
     const nextVal = Boolean(enabled);
@@ -1478,20 +1703,26 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   }, []);
 
+  const getStoredKillMode = (): 'PAPER' | 'LIVE' => {
+    if (typeof window === 'undefined') return 'PAPER';
+    return window.localStorage.getItem('deltaai_trading_mode') === 'LIVE' ? 'LIVE' : 'PAPER';
+  };
+
   const [isKillSwitchActive, setIsKillSwitchActiveState] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
+      const m = getStoredKillMode();
       const curSession = getCurrentSessionDate();
-      const savedSession = localStorage.getItem('deltaai_kill_switch_session_date');
-      const isManual = localStorage.getItem('deltaai_manual_hard_lock') === 'true';
+      const savedSession = localStorage.getItem(`killSwitchSessionDate_${m.toLowerCase()}`);
+      const isManual = localStorage.getItem(`manualHardLock_${m.toLowerCase()}`) === 'true';
       if (savedSession && savedSession !== curSession && !isManual) {
-        localStorage.setItem('deltaai_kill_switch_active', 'false');
-        localStorage.setItem('deltaai_circuit_breaker_tripped', 'false');
-        localStorage.setItem('deltaai_consecutive_losses', '0');
-        localStorage.setItem('deltaai_kill_switch_session_date', curSession);
+        localStorage.setItem(`killSwitch_${m.toLowerCase()}`, 'false');
+        localStorage.setItem(`circuitBreaker_${m.toLowerCase()}`, 'false');
+        localStorage.setItem(`consecutiveLosses_${m.toLowerCase()}`, '0');
+        localStorage.setItem(`killSwitchSessionDate_${m.toLowerCase()}`, curSession);
         return false;
       }
-      return localStorage.getItem('deltaai_kill_switch_active') === 'true';
+      return localStorage.getItem(`killSwitch_${m.toLowerCase()}`) === 'true';
     } catch {
       return false;
     }
@@ -1500,11 +1731,12 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
   const [circuitBreakerTripped, setCircuitBreakerTrippedState] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
+      const m = getStoredKillMode();
       const curSession = getCurrentSessionDate();
-      const savedSession = localStorage.getItem('deltaai_kill_switch_session_date');
-      const isManual = localStorage.getItem('deltaai_manual_hard_lock') === 'true';
+      const savedSession = localStorage.getItem(`killSwitchSessionDate_${m.toLowerCase()}`);
+      const isManual = localStorage.getItem(`manualHardLock_${m.toLowerCase()}`) === 'true';
       if (savedSession && savedSession !== curSession && !isManual) return false;
-      return localStorage.getItem('deltaai_circuit_breaker_tripped') === 'true';
+      return localStorage.getItem(`circuitBreaker_${m.toLowerCase()}`) === 'true';
     } catch {
       return false;
     }
@@ -1513,7 +1745,8 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
   const [circuitBreakerReason, setCircuitBreakerReasonState] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     try {
-      return localStorage.getItem('deltaai_circuit_breaker_reason');
+      const m = getStoredKillMode();
+      return localStorage.getItem(`circuitBreakerReason_${m.toLowerCase()}`);
     } catch {
       return null;
     }
@@ -1522,11 +1755,12 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
   const [consecutiveLosses, setConsecutiveLossesState] = useState<number>(() => {
     if (typeof window === 'undefined') return 0;
     try {
+      const m = getStoredKillMode();
       const curSession = getCurrentSessionDate();
-      const savedSession = localStorage.getItem('deltaai_kill_switch_session_date');
-      const isManual = localStorage.getItem('deltaai_manual_hard_lock') === 'true';
+      const savedSession = localStorage.getItem(`killSwitchSessionDate_${m.toLowerCase()}`);
+      const isManual = localStorage.getItem(`manualHardLock_${m.toLowerCase()}`) === 'true';
       if (savedSession && savedSession !== curSession && !isManual) return 0;
-      return Number(localStorage.getItem('deltaai_consecutive_losses') || 0);
+      return Number(localStorage.getItem(`consecutiveLosses_${m.toLowerCase()}`) || 0);
     } catch {
       return 0;
     }
@@ -1535,7 +1769,8 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
   const [manualHardLock, setManualHardLockState] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
-      return localStorage.getItem('deltaai_manual_hard_lock') === 'true';
+      const m = getStoredKillMode();
+      return localStorage.getItem(`manualHardLock_${m.toLowerCase()}`) === 'true';
     } catch {
       return false;
     }
@@ -1544,11 +1779,62 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
   const [killSwitchSessionDate, setKillSwitchSessionDateState] = useState<string>(() => {
     if (typeof window === 'undefined') return getCurrentSessionDate();
     try {
-      return localStorage.getItem('deltaai_kill_switch_session_date') || getCurrentSessionDate();
+      const m = getStoredKillMode();
+      return localStorage.getItem(`killSwitchSessionDate_${m.toLowerCase()}`) || getCurrentSessionDate();
     } catch {
       return getCurrentSessionDate();
     }
   });
+
+  // Immediately swap Kill Switch & Circuit Breaker state when executionMode switches (Paper <-> Live)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const suf = executionMode === 'LIVE' ? 'live' : 'paper';
+    const curSession = getCurrentSessionDate();
+    const readForMode = () => {
+      try {
+        const savedSession = localStorage.getItem(`killSwitchSessionDate_${suf}`);
+        const isManual = localStorage.getItem(`manualHardLock_${suf}`) === 'true';
+        if (savedSession && savedSession !== curSession && !isManual) {
+          localStorage.setItem(`killSwitch_${suf}`, 'false');
+          localStorage.setItem(`circuitBreaker_${suf}`, 'false');
+          localStorage.removeItem(`circuitBreakerReason_${suf}`);
+          localStorage.setItem(`consecutiveLosses_${suf}`, '0');
+          localStorage.setItem(`manualHardLock_${suf}`, 'false');
+          localStorage.setItem(`killSwitchSessionDate_${suf}`, curSession);
+          setIsKillSwitchActiveState(false);
+          setCircuitBreakerTrippedState(false);
+          setCircuitBreakerReasonState(null);
+          setConsecutiveLossesState(0);
+          setManualHardLockState(false);
+          setKillSwitchSessionDateState(curSession);
+          return;
+        }
+        setIsKillSwitchActiveState(localStorage.getItem(`killSwitch_${suf}`) === 'true');
+        setCircuitBreakerTrippedState(localStorage.getItem(`circuitBreaker_${suf}`) === 'true');
+        setCircuitBreakerReasonState(localStorage.getItem(`circuitBreakerReason_${suf}`));
+        setConsecutiveLossesState(Number(localStorage.getItem(`consecutiveLosses_${suf}`) || 0));
+        setManualHardLockState(isManual);
+        setKillSwitchSessionDateState(savedSession || curSession);
+      } catch {}
+    };
+    readForMode();
+    const handlePaperReset = () => {
+      if (executionMode === 'PAPER') {
+        setIsKillSwitchActiveState(false);
+        setCircuitBreakerTrippedState(false);
+        setCircuitBreakerReasonState(null);
+        setConsecutiveLossesState(0);
+        setManualHardLockState(false);
+        setKillSwitchSessionDateState(curSession);
+        const clearedPaper = writeSniperAutoPairs('PAPER', { ...DEFAULT_SNIPER_AUTO_PAIRS });
+        setAutoPilotBySymbol((prev) => ({ ...prev, PAPER: clearedPaper }));
+        setServerEngineArmedPairs([]);
+      }
+    };
+    window.addEventListener(PAPER_DATA_RESET_EVENT, handlePaperReset);
+    return () => window.removeEventListener(PAPER_DATA_RESET_EVENT, handlePaperReset);
+  }, [executionMode]);
 
   const [normalisationInfo, setNormalisationInfo] = useState<{ label: string; nextTs: number }>(() =>
     computeNormalisationCountdown()
@@ -2189,8 +2475,9 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
 
       const curSession = getCurrentSessionDate();
       if (typeof window !== 'undefined') {
-        const savedSession = localStorage.getItem('deltaai_kill_switch_session_date');
-        const isManual = localStorage.getItem('deltaai_manual_hard_lock') === 'true';
+        const suf = executionMode === 'LIVE' ? 'live' : 'paper';
+        const savedSession = localStorage.getItem(`killSwitchSessionDate_${suf}`);
+        const isManual = localStorage.getItem(`manualHardLock_${suf}`) === 'true';
         if (savedSession && savedSession !== curSession && !isManual) {
           setIsKillSwitchActiveState(false);
           setCircuitBreakerTrippedState(false);
@@ -2199,12 +2486,12 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
           setManualHardLockState(false);
           setKillSwitchSessionDateState(curSession);
           try {
-            localStorage.setItem('deltaai_kill_switch_active', 'false');
-            localStorage.setItem('deltaai_circuit_breaker_tripped', 'false');
-            localStorage.removeItem('deltaai_circuit_breaker_reason');
-            localStorage.setItem('deltaai_consecutive_losses', '0');
-            localStorage.setItem('deltaai_manual_hard_lock', 'false');
-            localStorage.setItem('deltaai_kill_switch_session_date', curSession);
+            localStorage.setItem(`killSwitch_${suf}`, 'false');
+            localStorage.setItem(`circuitBreaker_${suf}`, 'false');
+            localStorage.removeItem(`circuitBreakerReason_${suf}`);
+            localStorage.setItem(`consecutiveLosses_${suf}`, '0');
+            localStorage.setItem(`manualHardLock_${suf}`, 'false');
+            localStorage.setItem(`killSwitchSessionDate_${suf}`, curSession);
           } catch {}
         }
       }
@@ -2213,40 +2500,49 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     updateCountdownAndCheckSession();
     const interval = setInterval(updateCountdownAndCheckSession, 10000);
     return () => clearInterval(interval);
-  }, []);
+  }, [executionMode]);
 
   // Sync settings periodically from GET /api/settings
   const syncSettingsFromServer = useCallback(async () => {
     try {
+      const reqMode: 'PAPER' | 'LIVE' = executionModeRef.current;
       const res = await fetch('/api/settings', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (data?.success && data?.settings) {
           const s = data.settings;
           const curSession = getCurrentSessionDate();
-          if (Date.now() - lastAutoPilotToggleTsRef.current >= 3000) {
-            if (s.killSwitchSessionDate && s.killSwitchSessionDate !== curSession && !s.manualHardLock) {
-              setIsKillSwitchActiveState(false);
-              setCircuitBreakerTrippedState(false);
-              setCircuitBreakerReasonState(null);
-              setConsecutiveLossesState(0);
-              setManualHardLockState(false);
-              setKillSwitchSessionDateState(curSession);
-            } else {
-              setIsKillSwitchActiveState(Boolean(s.isKillSwitchActive));
-              setCircuitBreakerTrippedState(Boolean(s.circuitBreakerTripped));
-              if (s.circuitBreakerReason) setCircuitBreakerReasonState(s.circuitBreakerReason);
-              if (typeof s.consecutiveLosses === 'number') setConsecutiveLossesState(s.consecutiveLosses);
-              setManualHardLockState(Boolean(s.manualHardLock));
-              if (s.killSwitchSessionDate) setKillSwitchSessionDateState(s.killSwitchSessionDate);
+          if (Date.now() - lastAutoPilotToggleTsRef.current[reqMode] >= 3000) {
+            if (reqMode === 'LIVE') {
+              if (s.killSwitchSessionDate && s.killSwitchSessionDate !== curSession && !s.manualHardLock) {
+                setIsKillSwitchActiveState(false);
+                setCircuitBreakerTrippedState(false);
+                setCircuitBreakerReasonState(null);
+                setConsecutiveLossesState(0);
+                setManualHardLockState(false);
+                setKillSwitchSessionDateState(curSession);
+              } else {
+                setIsKillSwitchActiveState(Boolean(s.isKillSwitchActive));
+                setCircuitBreakerTrippedState(Boolean(s.circuitBreakerTripped));
+                if (s.circuitBreakerReason) setCircuitBreakerReasonState(s.circuitBreakerReason);
+                if (typeof s.consecutiveLosses === 'number') setConsecutiveLossesState(s.consecutiveLosses);
+                setManualHardLockState(Boolean(s.manualHardLock));
+                if (s.killSwitchSessionDate) setKillSwitchSessionDateState(s.killSwitchSessionDate);
+              }
             }
-            if (s.autoPilotByPair && typeof s.autoPilotByPair === 'object') {
-              const normalized = normalizeAutoPilotMap(s.autoPilotByPair);
-              setAutoPilotByPair(normalized);
-              try {
-                localStorage.setItem('deltaai_autopilot_by_pair', JSON.stringify(normalized));
-              } catch {}
-            }
+            const paperRaw = s.sniperAutoPairs_paper;
+            const liveRaw = s.sniperAutoPairs_live ?? s.autoPilotByPair;
+            setAutoPilotBySymbol((prev) => {
+              const nextPaper =
+                paperRaw && typeof paperRaw === 'object' && Date.now() - lastAutoPilotToggleTsRef.current.PAPER >= 3000
+                  ? writeSniperAutoPairs('PAPER', paperRaw)
+                  : prev.PAPER;
+              const nextLive =
+                liveRaw && typeof liveRaw === 'object' && Date.now() - lastAutoPilotToggleTsRef.current.LIVE >= 3000
+                  ? writeSniperAutoPairs('LIVE', liveRaw)
+                  : prev.LIVE;
+              return { PAPER: nextPaper, LIVE: nextLive };
+            });
           }
           if (typeof s.autoHedgeTriggerR === 'number' && Number.isFinite(s.autoHedgeTriggerR)) {
             if (Date.now() - lastHedgeTriggerUpdateTsRef.current >= 3000) {
@@ -2363,10 +2659,13 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     return () => clearInterval(timer);
   }, [syncSettingsFromServer]);
 
-  // Listen for reset or active events across window
+  // Listen for reset or active events across window (STRICTLY mode-scoped!)
   useEffect(() => {
     if (typeof window !== 'undefined') {
-      const handleReset = () => {
+      const handleReset = (e: any) => {
+        const eventMode = String(e?.detail?.mode || '').toUpperCase();
+        if (eventMode && eventMode !== executionModeRef.current) return;
+        if (!eventMode && executionModeRef.current !== 'PAPER') return;
         setIsKillSwitchActiveState(false);
         setCircuitBreakerTrippedState(false);
         setCircuitBreakerReasonState(null);
@@ -2374,6 +2673,9 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
         setManualHardLockState(false);
       };
       const handleActive = (e: any) => {
+        const eventMode = String(e?.detail?.mode || '').toUpperCase();
+        if (eventMode && eventMode !== executionModeRef.current) return;
+        if (!eventMode && executionModeRef.current !== 'LIVE') return;
         setIsKillSwitchActiveState(true);
         setCircuitBreakerTrippedState(true);
         if (e?.detail?.reason) setCircuitBreakerReasonState(e.detail.reason);
@@ -2399,50 +2701,61 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     setKillSwitchSessionDateState(curSession);
 
     try {
-      localStorage.setItem('deltaai_kill_switch_active', 'false');
-      localStorage.setItem('deltaai_circuit_breaker_tripped', 'false');
-      localStorage.removeItem('deltaai_circuit_breaker_reason');
-      localStorage.setItem('deltaai_consecutive_losses', '0');
-      localStorage.setItem('deltaai_manual_hard_lock', 'false');
-      localStorage.setItem('deltaai_kill_switch_session_date', curSession);
+      const suf = executionMode === 'LIVE' ? 'live' : 'paper';
+      localStorage.setItem(`killSwitch_${suf}`, 'false');
+      localStorage.setItem(`circuitBreaker_${suf}`, 'false');
+      localStorage.removeItem(`circuitBreakerReason_${suf}`);
+      localStorage.setItem(`consecutiveLosses_${suf}`, '0');
+      localStorage.setItem(`manualHardLock_${suf}`, 'false');
+      localStorage.setItem(`killSwitchSessionDate_${suf}`, curSession);
     } catch {}
 
-    // 1. Sync to ~/.deltaai-data/config.json via POST /api/settings
-    try {
-      await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
-        body: JSON.stringify({
-          resetKillSwitch: true,
-          isKillSwitchActive: false,
-          circuitBreakerTripped: false,
-          circuitBreakerReason: null,
-          manualHardLock: false,
-          consecutiveLosses: 0,
-          killSwitchSessionDate: curSession,
-          clientLabel: 'deactivate-reset-button',
-        }),
-      });
-    } catch (err) {
-      console.warn('[GlobalTradingContext] POST /api/settings error:', err);
+    // 1. Sync to ~/.deltaai-data/config.json via POST /api/settings (LIVE only for global breaker fields!)
+    if (executionMode === 'LIVE') {
+      try {
+        await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+          body: JSON.stringify({
+            resetKillSwitch: true,
+            isKillSwitchActive: false,
+            circuitBreakerTripped: false,
+            circuitBreakerReason: null,
+            manualHardLock: false,
+            consecutiveLosses: 0,
+            killSwitchSessionDate: curSession,
+            mode: 'LIVE',
+            tradingMode: 'LIVE',
+            clientLabel: 'deactivate-reset-button',
+          }),
+        });
+      } catch (err) {
+        console.warn('[GlobalTradingContext] POST /api/settings error:', err);
+      }
     }
 
-    // 2. Clear backend control-state.json
+    // 2. Clear backend control-state.json (mode-scoped)
     try {
       await fetch('/api/control-state/reset-kill-switch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
-        body: JSON.stringify({ clientLabel: 'deactivate-reset-button' }),
+        body: JSON.stringify({
+          mode: executionMode,
+          tradingMode: executionMode,
+          clientLabel: 'deactivate-reset-button',
+        }),
       });
     } catch {}
 
-    try {
-      await fetch('/api/control-state/reset-3sl', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
-        body: JSON.stringify({ acknowledge: true, clientLabel: 'deactivate-reset-button' }),
-      });
-    } catch {}
+    if (executionMode === 'LIVE') {
+      try {
+        await fetch('/api/control-state/reset-3sl', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+          body: JSON.stringify({ acknowledge: true, clientLabel: 'deactivate-reset-button' }),
+        });
+      } catch {}
+    }
 
     // 3. Show 10-second confirmation notification across applet
     if (typeof window !== 'undefined') {
@@ -2450,8 +2763,11 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
         new CustomEvent('delta:notification', {
           detail: {
             id: `kill-reset-${Date.now()}`,
-            title: 'KILL SWITCH & CIRCUIT BREAKER RESET',
-            message: 'Kill Switch deactivated. Circuit Breaker cleared and consecutive losses reset to 0.',
+            title: executionMode === 'PAPER' ? 'PAPER KILL SWITCH RESET' : 'KILL SWITCH & CIRCUIT BREAKER RESET',
+            message:
+              executionMode === 'PAPER'
+                ? 'Paper Kill Switch deactivated. Live safety state untouched.'
+                : 'Kill Switch deactivated. Circuit Breaker cleared and consecutive losses reset to 0.',
             type: 'SUCCESS',
             duration: 10000,
           },
@@ -2460,6 +2776,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       window.dispatchEvent(
         new CustomEvent('delta:kill-switch-reset', {
           detail: {
+            mode: executionMode,
             timestamp: Date.now(),
             sessionDate: curSession,
           },
@@ -2479,7 +2796,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
     }
 
     return true;
-  }, []);
+  }, [executionMode]);
 
   const triggerKillSwitch = useCallback(
     async (
@@ -2511,11 +2828,11 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       setManualHardLockState(isManual);
 
       try {
-        localStorage.setItem('deltaai_kill_switch_active', 'true');
-        localStorage.setItem('deltaai_circuit_breaker_tripped', 'true');
-        localStorage.setItem('deltaai_circuit_breaker_reason', reason);
-        localStorage.setItem('deltaai_manual_hard_lock', String(isManual));
-        localStorage.setItem('deltaai_kill_switch_session_date', curSession);
+        localStorage.setItem('killSwitch_live', 'true');
+        localStorage.setItem('circuitBreaker_live', 'true');
+        localStorage.setItem('circuitBreakerReason_live', reason);
+        localStorage.setItem('manualHardLock_live', String(isManual));
+        localStorage.setItem('killSwitchSessionDate_live', curSession);
       } catch {}
 
       try {
@@ -2528,6 +2845,8 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
             circuitBreakerReason: reason,
             manualHardLock: isManual,
             killSwitchSessionDate: curSession,
+            mode: 'LIVE',
+            tradingMode: 'LIVE',
             clientLabel: 'deterministic-trigger',
           }),
         });
@@ -2540,6 +2859,8 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
           body: JSON.stringify({
             active: true,
             manualHardLock: isManual,
+            mode: 'LIVE',
+            tradingMode: 'LIVE',
             clientLabel: 'deterministic-trigger',
           }),
         });
@@ -2560,6 +2881,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
         window.dispatchEvent(
           new CustomEvent('delta:kill-switch-active', {
             detail: {
+              mode: 'LIVE',
               reason,
               manualHardLock: isManual,
               sessionDate: curSession,
@@ -2617,7 +2939,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       case 'SNIPER_50':
         return '$50 Target (MTF Trend Scalp)';
       case 'SNIPER_25':
-        return '$25 Target (Camarilla Snapback)';
+        return '$25 Target ($25 PA SNIPER)';
       case 'SNIPER_15':
         return '$15 Target (Narrow CPR Micro)';
       case 'OPTIONS_LAB':
@@ -2672,6 +2994,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       updateLockedLadderState,
       clearLockedLadderState,
       autoPilotByPair,
+      autoPilotBySymbol,
       toggleAutoPilotForPair,
       autoPilotArmBlockReason,
       clearAutoPilotArmBlockReason,
@@ -2750,6 +3073,7 @@ export const GlobalTradingProvider: React.FC<{ children: React.ReactNode }> = ({
       updateLockedLadderState,
       clearLockedLadderState,
       autoPilotByPair,
+      autoPilotBySymbol,
       toggleAutoPilotForPair,
       autoPilotArmBlockReason,
       clearAutoPilotArmBlockReason,

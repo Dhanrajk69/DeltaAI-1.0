@@ -451,8 +451,11 @@ export function createAnalyticsWarehouse(baseDataDir?: string) {
       if (m.includes('$50 TARGET') || m.includes('15M MTF') || m === 'UNIFIED_MTF_PULLBACK' || m === 'STANDARD_50' || m === 'TIER_50' || r.includes('15M MTF') || r.includes('$50 TARGET') || r.includes('15M MAKER') || c.includes('STANDARD_50') || c.includes('TIER_50') || c.includes('MTF50')) {
         return '$50 Target · 15m MTF';
       }
+      if (m.includes('PA SNIPER') || m === 'PA_SNIPER_25' || r.includes('PA SNIPER') || c.includes('PA25') || c.includes('|P25|')) {
+        return '$25 PA SNIPER';
+      }
       if (m.includes('$25 TARGET') || m.includes('CAMARILLA') || m === 'CAMARILLA_SNAPBACK_25' || m === 'TIER_25' || m === 'MICRO_25' || r.includes('CAMARILLA SNAPBACK') || r.includes('$25 TARGET') || r.includes('$25 CAMARILLA') || c.includes('CAMARILLA') || c.includes('TIER_25')) {
-        return '$25 Target · Camarilla';
+        return '$25 PA SNIPER';
       }
       if (m.includes('$15 TARGET') || m.includes('5M EMA') || m === 'EMA_9_21_MOMENTUM_5M' || m === 'MICRO_15' || m === 'TIER_15' || r.includes('5M EMA 9/21') || r.includes('$15 TARGET') || r.includes('100PT SCALP') || c.includes('MICRO_15') || c.includes('TIER_15') || c.includes('EMA15')) {
         return '$15 Target · 5m EMA';

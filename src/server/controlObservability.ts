@@ -19,6 +19,7 @@ export const SHARED_CORE_VERSION = '2026.12.2-shared-core';
 
 export const CANONICAL_STRATEGY_IDS = [
   'EMA_9_21_MOMENTUM_5M',
+  'PA_SNIPER_25',
   'CAMARILLA_SNAPBACK_25',
   'UNIFIED_MTF_PULLBACK',
   'SMC_FVG_SWEEP',
@@ -179,6 +180,12 @@ export interface SystemHealthContextInput {
     lastScanMs?: number;
     lastError?: string | null;
     killSwitchActive?: boolean;
+    engineStatus?: string;
+    workerId?: string;
+    cycleSequence?: number;
+    serverBuildId?: string;
+    isStale?: boolean;
+    eventLoopLagP95Ms?: number;
   };
   controlState: Record<string, any> | null;
   notificationsConfigured: boolean;
@@ -289,9 +296,10 @@ export function buildSystemHealthReport(input: SystemHealthContextInput): System
   } else if (wd.consecutiveApiErrors >= 3) {
     exchangeStatus = 'DEGRADED';
     exchangeDetail = `${wd.consecutiveApiErrors} consecutive exchange API errors`;
-  } else if (wd.p95ApiLatencyMs >= 1500) {
-    exchangeStatus = 'WARNING';
-    exchangeDetail = `Elevated API p95 latency (${Math.round(wd.p95ApiLatencyMs)}ms)`;
+  } else if (wd.p95ApiLatencyMs > 0 || wd.avgApiLatencyMs > 0) {
+    exchangeDetail = `Delta Exchange India REST reachable · REST ${Math.round(
+      wd.avgApiLatencyMs || wd.p95ApiLatencyMs
+    )}ms (p95 ${Math.round(wd.p95ApiLatencyMs || wd.avgApiLatencyMs)}ms · info)`;
   }
 
   // 5. WebSocket Connections
@@ -319,12 +327,9 @@ export function buildSystemHealthReport(input: SystemHealthContextInput): System
   if (!wd.marketDataConnected) {
     feedStatus = 'OFFLINE';
     feedDetail = 'Market data feed disconnected';
-  } else if (feedAgeMs > 20_000) {
+  } else if (feedAgeMs >= 15_000) {
     feedStatus = 'DEGRADED';
-    feedDetail = `Stale feed (${Math.round(feedAgeMs / 1000)}s since last tick)`;
-  } else if (feedAgeMs > 8_000) {
-    feedStatus = 'WARNING';
-    feedDetail = `Delayed feed (${(feedAgeMs / 1000).toFixed(1)}s tick age)`;
+    feedDetail = `Stale feed (${(feedAgeMs / 1000).toFixed(1)}s since last WS tick ≥ 15s)`;
   }
 
   // 7. AI Services
@@ -335,21 +340,29 @@ export function buildSystemHealthReport(input: SystemHealthContextInput): System
     ? `Mode: ${aiMode} · Stage: ${aiStage} · Read-only / bounded`
     : `Mode: ${aiMode} · GEMINI_API_KEY missing (deterministic fallback active)`;
 
-  // 8. Strategy Engine
+  // 8. Strategy Engine (strictly separates process-online from verified 30s engine heartbeat)
   const hbAgeMs = input.autoEngineStatus.lastHeartbeatMs
     ? Math.max(0, nowMs - input.autoEngineStatus.lastHeartbeatMs)
     : wd.engineHeartbeatAgeMs;
+  const engLifecycle = String(input.autoEngineStatus.engineStatus || '').toUpperCase();
+  const isHbStale = Boolean(input.autoEngineStatus.isStale) || hbAgeMs > 30_000;
   let strategyStatus: ServiceHealthState = 'HEALTHY';
-  let strategyDetail = `Active · Last cycle ${(wd.lastCycleDurationMs || 0)}ms · Heartbeat ${(hbAgeMs / 1000).toFixed(1)}s ago`;
-  if (rec.executionBlockedUntilReconciled) {
+  let strategyDetail = `${engLifecycle || 'ENGINE_HEALTHY'} · Last cycle ${(wd.lastCycleDurationMs || 0)}ms · Heartbeat ${(hbAgeMs / 1000).toFixed(1)}s ago${
+    input.autoEngineStatus.workerId ? ` · Worker ${input.autoEngineStatus.workerId}` : ''
+  }${typeof input.autoEngineStatus.cycleSequence === 'number' ? ` #${input.autoEngineStatus.cycleSequence}` : ''}`;
+
+  if (engLifecycle === 'ENGINE_STOPPED') {
+    strategyStatus = 'OFFLINE';
+    strategyDetail = `ENGINE_STOPPED · Worker ${input.autoEngineStatus.workerId || 'unknown'} stopped`;
+  } else if (rec.executionBlockedUntilReconciled || engLifecycle === 'ENGINE_RECOVERING') {
     strategyStatus = 'RECOVERING';
-    strategyDetail = `Recovering: ${rec.lastRecoverySummary}`;
+    strategyDetail = `ENGINE_RECOVERING: ${rec.lastRecoverySummary}`;
+  } else if (isHbStale || engLifecycle === 'ENGINE_STALLED') {
+    strategyStatus = 'DEGRADED';
+    strategyDetail = `ENGINE_STALLED: Heartbeat stale (${Math.round(hbAgeMs / 1000)}s > 30s limit) — new entries suspended`;
   } else if (input.autoEngineStatus.killSwitchActive || input.controlState?.killSwitchActive) {
     strategyStatus = 'WARNING';
-    strategyDetail = 'Kill switch ACTIVE — automated entries halted';
-  } else if (hbAgeMs > 90_000) {
-    strategyStatus = 'DEGRADED';
-    strategyDetail = `Delayed engine heartbeat (${Math.round(hbAgeMs / 1000)}s)`;
+    strategyDetail = `Kill switch ACTIVE · Heartbeat fresh (${(hbAgeMs / 1000).toFixed(1)}s ago)`;
   } else if (input.autoEngineStatus.lastError) {
     strategyStatus = 'WARNING';
     strategyDetail = `Last warning: ${String(input.autoEngineStatus.lastError).slice(0, 90)}`;
@@ -970,10 +983,14 @@ export function buildPrioritizedAlerts(params: {
     );
   }
 
-  // Watchdog alerts mapped cleanly into tiers
+  // Watchdog alerts mapped cleanly into tiers (INFO stays LOW informational telemetry)
   for (const wAlert of relStatus.watchdog.alerts || []) {
     const tier: AlertSeverityTier =
-      wAlert.severity === 'CRITICAL' ? 'CRITICAL' : 'MEDIUM';
+      wAlert.severity === 'CRITICAL'
+        ? 'CRITICAL'
+        : wAlert.severity === 'INFO'
+        ? 'LOW'
+        : 'MEDIUM';
     pushAlert(
       `WD_${wAlert.code}`,
       tier,

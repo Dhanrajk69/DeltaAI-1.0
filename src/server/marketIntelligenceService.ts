@@ -104,7 +104,7 @@ export interface MarketIntelligenceSnapshot {
 }
 
 export interface StrategyQualityCandidateInput {
-  strategyId: 'EMA_9_21_MOMENTUM_5M' | 'CAMARILLA_SNAPBACK_25' | 'UNIFIED_MTF_PULLBACK' | 'SMC_FVG_SWEEP';
+  strategyId: 'EMA_9_21_MOMENTUM_5M' | 'PA_SNIPER_25' | 'CAMARILLA_SNAPBACK_25' | 'UNIFIED_MTF_PULLBACK' | 'SMC_FVG_SWEEP';
   label: string;
   deterministicPassed: boolean;
   deterministicReason?: string;

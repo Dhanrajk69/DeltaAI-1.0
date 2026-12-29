@@ -1,5 +1,6 @@
 import React, { Component, ErrorInfo, ReactNode } from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { frontendHealthTracker } from '../utils/frontendHealthTracker';
 
 interface Props {
   children: ReactNode;
@@ -62,6 +63,7 @@ export class ErrorBoundary extends Component<Props, State> {
       return;
     }
     console.error('[DeltaAI] UI Error caught by AppErrorBoundary:', error, errorInfo);
+    frontendHealthTracker.reportReactRenderError('AppErrorBoundary', msg);
 
     if (
       typeof window !== 'undefined' &&
@@ -106,10 +108,10 @@ export class ErrorBoundary extends Component<Props, State> {
 
             <button
               onClick={this.handleReset}
-              className="w-full py-3 px-4 bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#082F49] text-xs font-bold uppercase tracking-wider rounded-lg flex items-center justify-center gap-2 transition-colors cursor-pointer shadow-sm"
+              className="w-full py-3 px-4 bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#082F49] text-xs font-bold uppercase tracking-wider rounded-lg flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               <RefreshCw className="w-4 h-4" />
-              [Reload View]
+              Reload Terminal
             </button>
             <div className="text-[10px] font-mono text-[#64748B] text-center">
               DeltaAI Safe Recovery Engine

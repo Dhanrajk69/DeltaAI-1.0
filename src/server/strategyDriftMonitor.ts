@@ -163,7 +163,8 @@ function resolveStrategyKey(trade: Partial<ClosedTrade> & Record<string, any>): 
   const raw = String(trade.strategyMode || trade.strategyId || trade.strategy || 'UNCLASSIFIED').toUpperCase();
   if (raw.includes('FVG')) return 'SMC_FVG_SWEEP';
   if (raw.includes('15') || raw.includes('MICRO') || raw.includes('EMA')) return 'EMA_9_21_MOMENTUM_5M';
-  if (raw.includes('25') || raw.includes('CAMARILLA') || raw.includes('SNAPBACK')) return 'CAMARILLA_SNAPBACK_25';
+  if (raw.includes('PA SNIPER') || raw.includes('PA_SNIPER')) return 'PA_SNIPER_25';
+  if (raw.includes('25') || raw.includes('CAMARILLA') || raw.includes('SNAPBACK')) return 'PA_SNIPER_25';
   if (raw.includes('50') || raw.includes('SWING') || raw.includes('PULLBACK') || raw.includes('MTF')) return 'UNIFIED_MTF_PULLBACK';
   return raw || 'UNCLASSIFIED';
 }

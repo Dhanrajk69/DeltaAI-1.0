@@ -64,7 +64,7 @@ export const DEFAULT_LADDER_MANAGEMENT_CONFIG: LadderManagementConfig = {
     },
     SNAPBACK_25: {
       id: 'SNAPBACK_25',
-      label: '$25 Snapback',
+      label: '$25 PA SNIPER',
       targetUsd: 25,
       steps: { step00Pct: 25, step01Pct: 50, step02Pct: 75, step03Pct: 100 },
     },

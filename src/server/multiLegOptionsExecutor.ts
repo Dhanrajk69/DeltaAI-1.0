@@ -21,13 +21,17 @@ import {
   parseOptionContractSymbol,
 } from '../utils/optionsStrategyGrouper';
 import {
-  isOptionsLockActive,
+  findActiveOptionsLock,
   loadEngineState,
   releaseOptionsLockAtomic,
   tryAcquireOptionsLockAtomic,
   updateOptionsLockState,
   type OptionsLockLegRecord,
 } from './engineStateStore';
+import {
+  formatPerSymbolLockConflictMessage,
+  hasOpenOptionForSymbol,
+} from '../utils/unifiedConfluence';
 
 export const MIN_SAFE_OPTION_DTE_DAYS = 2;
 const ATOMIC_ROLLBACK_TIMEOUT_MS = 5000;
@@ -483,18 +487,36 @@ export async function executeMultiLegOptionsAtomic(
   const execStart = Date.now();
   const dataDir = params.dataDir || path.join(os.homedir(), '.deltaai-data');
   const engineState = loadEngineState(dataDir);
-  if (isOptionsLockActive(engineState.optionsStrategyLock)) {
+  const parsedFirstPre = parseOptionContractSymbol(params.legs[0]?.symbol);
+  const targetOptionSymbol =
+    params.legs.length === 1
+      ? String(params.legs[0]?.symbol || '').trim().toUpperCase()
+      : parsedFirstPre?.underlying
+      ? `${parsedFirstPre.underlying}USD`
+      : String(params.legs[0]?.symbol || 'BTCUSD').trim().toUpperCase();
+  const targetLegSymbols = params.legs.map((l) => String(l?.symbol || '').trim().toUpperCase()).filter(Boolean);
+  const activeLockConflict = findActiveOptionsLock(
+    engineState,
+    'LIVE',
+    parsedFirstPre?.underlying || targetOptionSymbol,
+    targetLegSymbols
+  );
+  if (activeLockConflict) {
     return {
       ok: false,
       code:
-        engineState.optionsStrategyLock.lifecycleState === 'RECOVERY_REQUIRED'
+        activeLockConflict.lifecycleState === 'RECOVERY_REQUIRED'
           ? 'RECOVERY_REQUIRED'
           : 'SINGLE_STRATEGY_LOCKED',
-      lifecycleState: engineState.optionsStrategyLock.lifecycleState,
+      lifecycleState: activeLockConflict.lifecycleState,
       error:
-        engineState.optionsStrategyLock.lifecycleState === 'RECOVERY_REQUIRED'
-          ? `RECOVERY_REQUIRED: Previous strategy (${engineState.optionsStrategyLock.activeStrategyName}) failed to flatten all legs. Resolve recovery exit before new strategy.`
-          : 'LOCKED: 1 ACTIVE STRATEGY IN PROGRESS — WAITING FOR EXIT/EXPIRY',
+        activeLockConflict.lifecycleState === 'RECOVERY_REQUIRED'
+          ? `RECOVERY_REQUIRED: Previous strategy (${activeLockConflict.activeStrategyName}) failed to flatten all legs. Resolve recovery exit before new strategy.`
+          : formatPerSymbolLockConflictMessage({
+              symbol: targetOptionSymbol,
+              assetType: 'option',
+              mode: 'LIVE',
+            }),
       executedLegs: [],
       failedLegs: [],
       rollbackExecuted: false,
@@ -508,18 +530,25 @@ export async function executeMultiLegOptionsAtomic(
     try {
       const posRes = await params.fetchSignedGet(params.apiKey, params.apiSecret, '/v2/positions/margined');
       const rows = posRes?.ok && Array.isArray(posRes.json?.result) ? posRes.json.result : [];
-      const activeOptionLegs = rows.filter((row: any) => {
-        const sz = Number(row?.size || 0);
-        if (!Number.isFinite(sz) || sz === 0) return false;
-        const sym = String(row?.product_symbol || row?.symbol || '').trim().toUpperCase();
-        const ctype = String(row?.contract_type || row?.product?.contract_type || '').toLowerCase();
-        return sym.startsWith('C-') || sym.startsWith('P-') || ctype.includes('option');
-      });
-      if (activeOptionLegs.length > 0) {
+      const matchingOptionLegs = rows.filter(
+        (row: any) =>
+          hasOpenOptionForSymbol(
+            [row],
+            parsedFirstPre?.underlying || targetOptionSymbol,
+            'LIVE',
+            'LIVE',
+            targetLegSymbols
+          )
+      );
+      if (matchingOptionLegs.length > 0) {
         return {
           ok: false,
           code: 'SINGLE_STRATEGY_LOCKED',
-          error: 'LOCKED: 1 ACTIVE STRATEGY IN PROGRESS — WAITING FOR EXIT/EXPIRY',
+          error: formatPerSymbolLockConflictMessage({
+            symbol: targetOptionSymbol,
+            assetType: 'option',
+            mode: 'LIVE',
+          }),
           executedLegs: [],
           failedLegs: [],
           rollbackExecuted: false,
@@ -617,7 +646,13 @@ export async function executeMultiLegOptionsAtomic(
     return {
       ok: false,
       code: 'SINGLE_STRATEGY_LOCKED',
-      error: lockAttempt.reason || 'LOCKED: 1 ACTIVE STRATEGY IN PROGRESS — WAITING FOR EXIT/EXPIRY',
+      error:
+        lockAttempt.reason ||
+        formatPerSymbolLockConflictMessage({
+          symbol: targetOptionSymbol,
+          assetType: 'option',
+          mode: 'LIVE',
+        }),
       executedLegs: [],
       failedLegs: [],
       rollbackExecuted: false,
@@ -723,7 +758,11 @@ export async function executeMultiLegOptionsAtomic(
     const rollbackClean = rb.results.every((entry) => entry.ok);
 
     if (rollbackClean) {
-      releaseOptionsLockAtomic(dataDir, 'ROLLED_BACK');
+      releaseOptionsLockAtomic(dataDir, 'ROLLED_BACK', Date.now(), {
+        mode: 'LIVE',
+        underlying: parsedFirst?.underlying || parsedFirstPre?.underlying || null,
+        strategyGroupId,
+      });
     } else {
       const unresolved = rb.results.filter((entry) => !entry.ok);
       updateOptionsLockState(dataDir, {

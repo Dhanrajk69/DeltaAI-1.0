@@ -111,7 +111,7 @@ type MarketRegimeLabel =
 
 const CANONICAL_STRATEGIES = [
   'EMA_9_21_MOMENTUM_5M',
-  'CAMARILLA_SNAPBACK_25',
+  'PA_SNIPER_25',
   'UNIFIED_MTF_PULLBACK',
   'SMC_FVG_SWEEP',
 ] as const;
@@ -125,14 +125,14 @@ const STRATEGY_SPECIFIC_SPEC_NOTES: Record<
   }
 > = {
   EMA_9_21_MOMENTUM_5M: {
-    coreRules: 'Closed 5m EMA 9/21 crossover + Narrow 5m CPR (<0.25%) · 1.0% Risk Cap & Anti-Whipsaw SL Floor',
-    idealRegime: 'Clean directional 5m momentum with tight CPR compression',
+    coreRules: 'Closed 5m EMA 9/21 cross or pullback continuation + 5m CPR (<0.40%) · 0.5%–1.0% Risk Cap & 5m SL (0.25%–0.45%)',
+    idealRegime: 'Clean directional 5m momentum with intraday CPR < 0.40%',
     watchPoints: 'Avoid dead chop (15m ADX < 15) and climax candles (>2.2x ATR)',
   },
-  CAMARILLA_SNAPBACK_25: {
-    coreRules: 'Daily UTC Camarilla L3/H3 zone test + 5m RSI <=34 / >=66 + PIN/ENG reversal candle (7-Gate)',
-    idealRegime: 'Strictly low-volatility range (ADX < 18)',
-    watchPoints: 'Disabled automatically when ADX(14) >= 18 trending expansion begins',
+  PA_SNIPER_25: {
+    coreRules: '4H/1H/15M/5M Liquidity Sweep + BOS/CHoCH + Displacement + FVG + PD Zone (12-Gate · Zero ADX/RSI/EMA/Legacy Pivots)',
+    idealRegime: 'Range sweeps with CHoCH shift or trend exhaustion reversals',
+    watchPoints: 'Never enters unconfirmed forming candles or strong unbroken trends',
   },
   UNIFIED_MTF_PULLBACK: {
     coreRules: '1H HTF trend + 15m EMA pullback alignment + ADX(14) >= 20 + Wide/Trending CPR (4-Gate)',
@@ -151,6 +151,23 @@ const fmtOptUsd = (v: number | null): string =>
 
 const fmtOptNum = (v: number | null, suffix = '', decimals = 2): string =>
   v === null || !Number.isFinite(v) ? 'N/A' : `${v.toFixed(decimals)}${suffix}`;
+
+const fmtPrice = (v: number | null | undefined): string => {
+  const num = Number(v);
+  if (!Number.isFinite(num) || num <= 0) return 'N/A';
+  const abs = Math.abs(num);
+  const decimals = abs >= 100 ? 2 : abs >= 1 ? 3 : 5;
+  return `$${num.toFixed(decimals)}`;
+};
+
+const getTradeNetPnlUsd = (t: ClosedTrade): number => {
+  if (typeof t.netStrategyPnlUsd === 'number' && Number.isFinite(t.netStrategyPnlUsd)) {
+    return t.netStrategyPnlUsd;
+  }
+  const raw = Number(t.realisedPnl || 0);
+  if (t.feesAlreadyDeducted) return raw;
+  return raw - Number(t.commission || 0);
+};
 
 const verdictBadgeClass = (verdict: AiVerdict): string => {
   switch (verdict) {
@@ -181,7 +198,7 @@ const verdictIcon = (verdict: AiVerdict) => {
 const inferTradeTimeframe = (trade: ClosedTrade): string => {
   const s = `${trade.strategyMode || ''} ${trade.reason || ''}`.toUpperCase();
   if (s.includes('5M') || s.includes('EMA') || s.includes('MICRO') || s.includes('$15')) return '5m';
-  if (s.includes('CAMARILLA') || s.includes('$25')) return '5m (Daily Pivots)';
+  if (s.includes('CAMARILLA') || s.includes('$25')) return '5m (Trend & S/R)';
   if (s.includes('SMC') || s.includes('FVG')) return '15m / 1H';
   if (s.includes('15M') || s.includes('MTF') || s.includes('$50')) return '15m / 1H';
   return 'N/A';
@@ -381,14 +398,7 @@ export const AiDecisionIntelligencePanel: React.FC<AiDecisionIntelligencePanelPr
       };
     }
 
-    const pnls = trades.map((t) => {
-      if (typeof t.netStrategyPnlUsd === 'number' && Number.isFinite(t.netStrategyPnlUsd)) {
-        return t.netStrategyPnlUsd;
-      }
-      const raw = Number(t.realisedPnl || 0);
-      if (t.feesAlreadyDeducted) return raw;
-      return raw - Number(t.commission || 0);
-    });
+    const pnls = trades.map(getTradeNetPnlUsd);
 
     const winsArr = pnls.filter((p) => p > 0);
     const lossesArr = pnls.filter((p) => p < 0);
@@ -414,12 +424,7 @@ export const AiDecisionIntelligencePanel: React.FC<AiDecisionIntelligencePanelPr
     let maxW = 0;
     let maxL = 0;
     for (const t of chrono) {
-      const p =
-        typeof t.netStrategyPnlUsd === 'number' && Number.isFinite(t.netStrategyPnlUsd)
-          ? t.netStrategyPnlUsd
-          : t.feesAlreadyDeducted
-          ? Number(t.realisedPnl || 0)
-          : Number(t.realisedPnl || 0) - Number(t.commission || 0);
+      const p = getTradeNetPnlUsd(t);
       equity += p;
       if (equity > peak) peak = equity;
       const dd = peak - equity;
@@ -500,7 +505,7 @@ export const AiDecisionIntelligencePanel: React.FC<AiDecisionIntelligencePanelPr
         items.push({
           severity: 'CAUTION',
           title: 'Negative Profit Factor Observed',
-          detail: `Profit factor is ${perfMetrics.profitFactor.toFixed(2)} across ${perfMetrics.total} trades. Review whether entries occurred outside each strategy's intended regime (e.g. Camarilla when ADX >= 18).`,
+          detail: `Profit factor is ${perfMetrics.profitFactor.toFixed(2)} across ${perfMetrics.total} trades. Review whether entries occurred outside each strategy's intended regime (e.g. $25 PA SNIPER without confirmed sweep & BOS/CHoCH).`,
         });
       } else if (perfMetrics.profitFactor !== null && perfMetrics.profitFactor >= 1.5) {
         items.push({
@@ -531,7 +536,7 @@ export const AiDecisionIntelligencePanel: React.FC<AiDecisionIntelligencePanelPr
       items.push({
         severity: 'INFO',
         title: 'Range-Regime Advisory',
-        detail: 'Current telemetry leans sideways. $25 Camarilla Snapback is designed for low-ADX ranges, whereas trend breakout entries may experience whipsaw.',
+        detail: 'Current telemetry leans sideways. $25 PA SNIPER evaluates pure price-action sweeps, BOS/CHoCH, and FVG structure independently of ADX, whereas trend breakouts may experience whipsaw.',
       });
     }
     return items;
@@ -551,6 +556,7 @@ export const AiDecisionIntelligencePanel: React.FC<AiDecisionIntelligencePanelPr
     if (!reviewTrade) return [];
     const openT = Number(reviewTrade.openedAt || 0);
     const closeT = Number(reviewTrade.closedAt || 0);
+    if (!(openT > 0) || !(closeT > 0)) return [];
     return scopedJournal.filter((j) => {
       if (String(j.symbol || '').toUpperCase() !== String(reviewTrade.symbol || '').toUpperCase()) return false;
       const jt = Date.parse(j.timestampUtc);
@@ -754,7 +760,7 @@ export const AiDecisionIntelligencePanel: React.FC<AiDecisionIntelligencePanelPr
               >
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <div className="text-xs font-semibold text-slate-100">{prof.tierLabel} · {prof.id === 'SMC_FVG_SWEEP' ? 'SMC FVG' : prof.id === 'EMA_9_21_MOMENTUM_5M' ? 'Micro' : prof.id === 'CAMARILLA_SNAPBACK_25' ? 'Snapback' : 'Swing'}</div>
+                    <div className="text-xs font-semibold text-slate-100">{prof.tierLabel} · {prof.id === 'SMC_FVG_SWEEP' ? 'SMC FVG' : prof.id === 'EMA_9_21_MOMENTUM_5M' ? 'Micro' : prof.id === 'PA_SNIPER_25' ? 'PA Sniper' : prof.id === 'CAMARILLA_SNAPBACK_25' ? 'S/R Pivot' : 'Swing'}</div>
                     <div className="text-[10px] text-slate-400 font-mono">{prof.requiredGateCount}-Gate · {prof.adxRule.label}</div>
                   </div>
                   {rankInfo && (
@@ -796,13 +802,15 @@ export const AiDecisionIntelligencePanel: React.FC<AiDecisionIntelligencePanelPr
             </div>
           </div>
           <select
+            aria-label="Filter performance by strategy"
             value={perfFilter}
             onChange={(e) => setPerfFilter(e.target.value as any)}
             className="bg-[#0E1626] border border-[#23324B] rounded px-2.5 py-1 text-xs text-slate-200"
           >
             <option value="ALL">All Strategies</option>
             <option value="EMA_9_21_MOMENTUM_5M">$15 Micro (5m EMA)</option>
-            <option value="CAMARILLA_SNAPBACK_25">$25 Snapback (Camarilla)</option>
+            <option value="PA_SNIPER_25">$25 PA SNIPER (Pure PA)</option>
+            <option value="CAMARILLA_SNAPBACK_25">$25 Trend &amp; S/R Pivot</option>
             <option value="UNIFIED_MTF_PULLBACK">$50 Swing (15m MTF)</option>
             <option value="SMC_FVG_SWEEP">SMC FVG Sweep</option>
           </select>
@@ -933,13 +941,14 @@ export const AiDecisionIntelligencePanel: React.FC<AiDecisionIntelligencePanelPr
             </div>
             {scopedClosedTrades.length > 0 && (
               <select
+                aria-label="Select closed trade for AI review"
                 value={reviewTrade?.id || ''}
                 onChange={(e) => setSelectedTradeId(e.target.value)}
                 className="bg-[#0E1626] border border-[#23324B] rounded px-2 py-1 text-[11px] text-slate-200 max-w-[200px]"
               >
                 {scopedClosedTrades.slice(0, 30).map((t) => (
                   <option key={t.id} value={t.id}>
-                    {t.symbol} {t.side} · {fmtOptUsd(Number(t.realisedPnl || 0))}
+                    {t.symbol} {t.side} · {fmtOptUsd(getTradeNetPnlUsd(t))}
                   </option>
                 ))}
               </select>
@@ -952,21 +961,21 @@ export const AiDecisionIntelligencePanel: React.FC<AiDecisionIntelligencePanelPr
                 <div className="p-2 rounded bg-[#0E1626] border border-[#23324B]">
                   <div className="text-[10px] text-slate-400 font-sans">Entry / Exit</div>
                   <div className="text-slate-200 mt-0.5">
-                    {reviewTrade.entryPrice} → {reviewTrade.exitPrice}
+                    {fmtPrice(reviewTrade.entryPrice)} → {fmtPrice(reviewTrade.exitPrice)}
                   </div>
                 </div>
                 <div className="p-2 rounded bg-[#0E1626] border border-[#23324B]">
                   <div className="text-[10px] text-slate-400 font-sans">Initial SL (Fixed)</div>
-                  <div className="text-slate-200 mt-0.5">{reviewInitialSl !== null ? reviewInitialSl : 'Not logged'}</div>
+                  <div className="text-slate-200 mt-0.5">{reviewInitialSl !== null ? fmtPrice(reviewInitialSl) : 'Not logged'}</div>
                 </div>
                 <div className="p-2 rounded bg-[#0E1626] border border-[#23324B]">
                   <div className="text-[10px] text-slate-400 font-sans">Trailed SL</div>
-                  <div className="text-[#38BDF8] mt-0.5">{reviewTrailedSl !== null ? reviewTrailedSl : 'N/A'}</div>
+                  <div className="text-[#38BDF8] mt-0.5">{reviewTrailedSl !== null ? fmtPrice(reviewTrailedSl) : 'N/A'}</div>
                 </div>
                 <div className="p-2 rounded bg-[#0E1626] border border-[#23324B]">
-                  <div className="text-[10px] text-slate-400 font-sans">Result</div>
-                  <div className={Number(reviewTrade.realisedPnl || 0) >= 0 ? 'text-[#10B981] mt-0.5' : 'text-[#F87171] mt-0.5'}>
-                    {fmtOptUsd(Number(reviewTrade.realisedPnl || 0))}
+                  <div className="text-[10px] text-slate-400 font-sans">Net Result</div>
+                  <div className={getTradeNetPnlUsd(reviewTrade) >= 0 ? 'text-[#10B981] mt-0.5' : 'text-[#F87171] mt-0.5'}>
+                    {fmtOptUsd(getTradeNetPnlUsd(reviewTrade))}
                   </div>
                 </div>
               </div>

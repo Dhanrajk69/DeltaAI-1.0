@@ -2,17 +2,38 @@ import {
   DEFAULT_MAX_CONSECUTIVE_LOSSES,
   DEFAULT_MAX_DAILY_PERP_TRADES,
 } from './pairSpecs.ts';
+import {
+  aggregateTradeLifecycles,
+  computeDailyLossMetricsFromLifecycles,
+} from './dailyGuardLossClassifier.ts';
 
 export interface DailyRiskLockoutTradeInput {
   id?: string;
+  eventId?: string;
+  fillId?: string;
+  positionId?: string;
+  orderId?: string;
+  tradeGroupId?: string;
   closedAt?: number | string | null;
   openedAt?: number | string | null;
   created_at?: string | null;
   realisedPnl?: number | null;
+  netRealizedPnl?: number | null;
+  grossPnl?: number | null;
+  fees?: number | null;
+  commission?: number | null;
+  fundingCosts?: number | null;
+  fundingUsd?: number | null;
+  signedFunding?: number | null;
+  otherCosts?: number | null;
   pnl?: number | null;
   reason?: string | null;
+  status?: string | null;
   symbol?: string | null;
   mode?: string | null;
+  isPartial?: boolean;
+  isFinalClose?: boolean;
+  isLifecycleComplete?: boolean;
 }
 
 export interface DailyRiskLockoutInput {
@@ -20,6 +41,7 @@ export interface DailyRiskLockoutInput {
   maxDailyTrades?: number;
   maxConsecutiveLosses?: number;
   serverConsecutiveSlCount?: number;
+  serverDailyLosses?: number;
   serverThreeSlLocked?: boolean;
   nowMs?: number;
 }
@@ -29,6 +51,9 @@ export interface DailyRiskLockoutResult {
   tradesToday: number;
   maxDailyTrades: number;
   remainingTrades: number;
+  lossesToday: number;
+  dailyLosses: number;
+  maxDailyLosses: number;
   consecutiveLosses: number;
   maxConsecutiveLosses: number;
   isDailyCapReached: boolean;
@@ -78,7 +103,8 @@ function formatTimeUntilNextUtcMidnight(nowMs: number): string {
 }
 
 /**
- * Computes UTC-day trade count and trailing consecutive loss streak for the active mode.
+ * Computes UTC-day trade count, daily losses, and trailing consecutive loss streak
+ * strictly from completed trades' net realized P&L (Gross P&L - Fees - Funding - Other Costs).
  */
 export function evaluateDailyRiskLockout(
   input: DailyRiskLockoutInput
@@ -98,39 +124,53 @@ export function evaluateDailyRiskLockout(
     Math.floor(Number(input.maxConsecutiveLosses ?? DEFAULT_MAX_CONSECUTIVE_LOSSES))
   );
 
-  const normalized = (Array.isArray(input.trades) ? input.trades : [])
+  const todayLegs = (Array.isArray(input.trades) ? input.trades : [])
     .filter((t): t is DailyRiskLockoutTradeInput => Boolean(t && typeof t === 'object'))
-    .map((t) => {
+    .map((t, idx) => {
       const closedMs =
         toTimestampMs(t.closedAt) ||
         toTimestampMs(t.created_at) ||
         toTimestampMs(t.openedAt);
-      const pnl = Number(t.realisedPnl ?? t.pnl ?? 0);
+      if (closedMs <= 0 || getUtcDateKey(closedMs) !== utcDateKey) return null;
       return {
-        closedMs,
-        pnl: Number.isFinite(pnl) ? pnl : 0,
+        id: String(t.id || t.positionId || t.orderId || `row-${idx}`),
+        eventId: t.eventId,
+        fillId: t.fillId,
+        positionId: t.positionId,
+        orderId: t.orderId,
+        tradeGroupId: t.tradeGroupId,
+        symbol: t.symbol ? String(t.symbol) : undefined,
+        mode: t.mode ? String(t.mode) : undefined,
+        timestamp: closedMs,
+        netRealizedPnl: t.netRealizedPnl,
+        grossPnl: t.grossPnl,
+        realisedPnl: t.realisedPnl,
+        pnl: t.pnl,
+        fees: t.fees,
+        commission: t.commission,
+        fundingCosts: t.fundingCosts,
+        fundingUsd: t.fundingUsd,
+        signedFunding: t.signedFunding,
+        otherCosts: t.otherCosts,
+        reason: t.reason ? String(t.reason) : undefined,
+        status: t.status ? String(t.status) : undefined,
+        isPartial: t.isPartial,
+        isFinalClose: t.isFinalClose,
+        isLifecycleComplete: t.isLifecycleComplete,
       };
     })
-    .filter((t) => t.closedMs > 0)
-    .sort((a, b) => b.closedMs - a.closedMs);
+    .filter((x): x is NonNullable<typeof x> => x !== null);
 
-  const todayTrades = normalized.filter((t) => getUtcDateKey(t.closedMs) === utcDateKey);
-  const tradesToday = todayTrades.length;
-  const todayRealisedPnl = +todayTrades
-    .reduce((sum, t) => sum + t.pnl, 0)
-    .toFixed(2);
+  const lifecycles = aggregateTradeLifecycles(todayLegs);
+  const lossMetrics = computeDailyLossMetricsFromLifecycles(lifecycles);
 
-  let tradeStreak = 0;
-  for (const t of todayTrades) {
-    if (t.pnl < -0.0001) {
-      tradeStreak += 1;
-    } else if (t.pnl > 0.0001) {
-      break;
-    }
-  }
+  const tradesToday = lifecycles.length;
+  const todayRealisedPnl = lossMetrics.todayRealisedPnl;
 
   const serverStreak = Math.max(0, Math.floor(Number(input.serverConsecutiveSlCount || 0)));
-  const consecutiveLosses = Math.max(tradeStreak, serverStreak);
+  const serverLosses = Math.max(0, Math.floor(Number(input.serverDailyLosses || 0)));
+  const lossesToday = Math.max(lossMetrics.lossesToday, serverLosses);
+  const consecutiveLosses = Math.max(lossMetrics.consecutiveLosses, serverStreak);
 
   const isDailyCapReached = tradesToday >= maxDailyTrades;
   const isLossStreakLocked =
@@ -156,6 +196,9 @@ export function evaluateDailyRiskLockout(
     tradesToday,
     maxDailyTrades,
     remainingTrades: Math.max(0, maxDailyTrades - tradesToday),
+    lossesToday,
+    dailyLosses: lossesToday,
+    maxDailyLosses: maxConsecutiveLosses,
     consecutiveLosses,
     maxConsecutiveLosses,
     isDailyCapReached,

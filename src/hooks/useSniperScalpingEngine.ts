@@ -23,6 +23,27 @@ import {
 
 const EMPTY_POSITIONS: Position[] = [];
 import { getMarketTicker } from '../utils/marketUtils';
+import {
+  MODE_STORAGE_KEYS,
+  PAPER_DATA_RESET_EVENT,
+  PAPER_DAILY_GUARD_RESET_EVENT,
+  readModeJson,
+  writeModeJson,
+  readDailyGuardCounter,
+  writeDailyGuardCounter,
+  readCooldownPartition,
+  writeCooldownPartition,
+  getCurrent5mBarCloseTs,
+  recordManualCloseBarCooldown,
+  readClearedAtWatermark,
+  writeClearedAtWatermark,
+} from '../utils/modeStorage';
+import {
+  PAPER_DAILY_GUARD_SSE_EVENT,
+  shouldAcceptIncomingGuardVersion,
+  type PaperDailyGuardSnapshot,
+} from '../utils/paperDailyGuard';
+import { classifyCompletedTradeOutcome } from '../utils/dailyGuardLossClassifier';
 import { resolveContractValue, isValidLiveMarkPrice } from '../utils/optionPnlSanitizer';
 import {
   resolveAiDirectionalBias,
@@ -74,7 +95,7 @@ import { calculateSniperFriction, calculateNetRiskReward } from '../utils/fricti
 import { usePortfolio } from '../context/PortfolioContext';
 import { useCapitalAllocation } from '../context/CapitalAllocationContext';
 import { useControlState } from '../context/ControlStateContext';
-import { speakVoiceAlert, formatVoiceSymbol, formatVoicePrice } from '../utils/voiceAlert';
+import { speakVoiceAlert, buildVoiceAlertDedupeKey, formatVoiceSymbol, formatVoicePrice } from '../utils/voiceAlert';
 import { fetchDeltaLivePositions, getStoredDeltaCredentials } from '../services/deltaExchangeService';
 import {
   buildPerpetualRescueRecommendation,
@@ -128,11 +149,42 @@ import {
 } from '../utils/candleHistory';
 import {
   evaluateUnifiedGates,
+  formatPerSymbolLockConflictMessage,
+  hasOpenPerpetualForSymbol,
   hasOpenPositionForSymbol,
   isPerpPausedByRangeTheta,
   resolveUnifiedMicroGate01Direction,
   type UnifiedGatesResult,
 } from '../utils/unifiedConfluence';
+import {
+  buildGateEngineVerdict,
+  formatDispatchOutcomeTitle,
+  formatDispatchTraceId,
+  formatTraceTag,
+  selectRegimeForGateEngine,
+  evaluateIntelligentGateDecision,
+  isPaperPairArmedInMap,
+  type CandidateAnalysis,
+  type GateEngineVerdict,
+  type IntelligentGateDecision,
+  type AiCandidateSignal,
+} from '../utils/executionPipeline';
+import { computeVerifiedMarketIntelligence, type VerifiedMarketIntelligence } from '../utils/marketIntelligenceSnapshot';
+import {
+  computeWilderAdxSeries,
+  evaluateAutoRegimeStateMachine,
+  normalizeRegimeTimeframe,
+  type AutoRegimeState,
+} from '../utils/regimeGates';
+import { normalizeStrategyContextId } from '../utils/strategyContext';
+import {
+  evaluatePaSniper25,
+  type PaSniperEvaluation,
+} from '../utils/paSniperEngine';
+import {
+  classifyExecutionErrorForAutoPilot,
+  normalizeMicroAntiChopSymbol,
+} from '../utils/microAntiChop';
 
 export interface PendingSniperLimitOrder {
   id: string;
@@ -201,6 +253,7 @@ interface UseSniperScalpingEngineOptions {
   killSwitchActive?: boolean;
   threeSlLocked?: boolean;
   trailingStopOffsetPct?: number;
+  autoPilotBySymbol?: Record<'PAPER' | 'LIVE', Record<string, boolean>>;
 }
 
 function normalizePerpSymbol(sym?: string): string {
@@ -639,6 +692,7 @@ export function useSniperScalpingEngine({
   killSwitchActive = false,
   threeSlLocked = false,
   trailingStopOffsetPct: trailingStopOffsetPctProp = 0,
+  autoPilotBySymbol,
 }: UseSniperScalpingEngineOptions) {
   const onToggleExternalAutoRef = useRef(onToggleExternalAutoProp);
   onToggleExternalAutoRef.current = onToggleExternalAutoProp;
@@ -700,6 +754,9 @@ export function useSniperScalpingEngine({
     isControlStateHydrated,
     version: controlStateVersion,
     autoRegimeEnabled,
+    regimeTimeframe: controlRegimeTimeframe,
+    autoRegimeState: controlAutoRegimeState,
+    autoRegimeStateByPair: controlAutoRegimeStateByPair,
     setAutoRegimeEnabled,
     setSniperStrategyMode: setControlSniperStrategyMode,
   } = useControlState();
@@ -738,22 +795,26 @@ export function useSniperScalpingEngine({
   const [sniperStrategyMode, setSniperStrategyModeState] = useState<SniperStrategyMode>(() => {
     if (
       externalSniperStrategyMode === 'EMA_9_21_MOMENTUM_5M' ||
+      externalSniperStrategyMode === 'PA_SNIPER_25' ||
       externalSniperStrategyMode === 'CAMARILLA_SNAPBACK_25' ||
       externalSniperStrategyMode === 'UNIFIED_MTF_PULLBACK' ||
       externalSniperStrategyMode === 'SMC_FVG_SWEEP'
     ) {
-      return externalSniperStrategyMode;
+      return externalSniperStrategyMode === 'CAMARILLA_SNAPBACK_25' ? 'PA_SNIPER_25' : externalSniperStrategyMode;
     }
     try {
       if (typeof window !== 'undefined') {
         const saved = localStorage.getItem('deltaai_sniper_strategy_mode');
         if (
           saved === 'EMA_9_21_MOMENTUM_5M' ||
-          saved === 'CAMARILLA_SNAPBACK_25' ||
+          saved === 'PA_SNIPER_25' ||
           saved === 'UNIFIED_MTF_PULLBACK' ||
           saved === 'SMC_FVG_SWEEP'
         ) {
           return saved;
+        }
+        if (saved === 'CAMARILLA_SNAPBACK_25') {
+          return 'PA_SNIPER_25';
         }
       }
     } catch {}
@@ -770,7 +831,7 @@ export function useSniperScalpingEngine({
     if (mode === 'EMA_9_21_MOMENTUM_5M') {
       setScalpTierState('TIER_15');
       setExposureMode('MICRO_15');
-    } else if (mode === 'CAMARILLA_SNAPBACK_25') {
+    } else if (mode === 'PA_SNIPER_25' || mode === 'CAMARILLA_SNAPBACK_25') {
       setScalpTierState('TIER_25');
       setExposureMode('MICRO_25');
     } else {
@@ -782,6 +843,7 @@ export function useSniperScalpingEngine({
   useEffect(() => {
     if (
       externalSniperStrategyMode === 'EMA_9_21_MOMENTUM_5M' ||
+      externalSniperStrategyMode === 'PA_SNIPER_25' ||
       externalSniperStrategyMode === 'CAMARILLA_SNAPBACK_25' ||
       externalSniperStrategyMode === 'UNIFIED_MTF_PULLBACK' ||
       externalSniperStrategyMode === 'SMC_FVG_SWEEP'
@@ -797,6 +859,8 @@ export function useSniperScalpingEngine({
     const normalized: SniperStrategyMode =
       mode === 'EMA_9_21_MOMENTUM_5M'
         ? 'EMA_9_21_MOMENTUM_5M'
+        : mode === 'PA_SNIPER_25'
+        ? 'PA_SNIPER_25'
         : mode === 'CAMARILLA_SNAPBACK_25'
         ? 'CAMARILLA_SNAPBACK_25'
         : mode === 'SMC_FVG_SWEEP'
@@ -820,6 +884,33 @@ export function useSniperScalpingEngine({
     }
   }, [syncTierFromStrategyMode, setControlSniperStrategyMode]);
 
+  const [autoRegimeCprThresholdPct, setAutoRegimeCprThresholdPct] = useState<number>(0.4);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/settings', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (!active) return;
+        const val = Number(json?.settings?.autoRegimeCprThresholdPct);
+        if (Number.isFinite(val) && val > 0) {
+          setAutoRegimeCprThresholdPct(+Math.max(0.05, Math.min(1.5, val)).toFixed(2));
+        }
+      })
+      .catch(() => {});
+    const onUpdated = (e: Event) => {
+      const next = Number((e as CustomEvent)?.detail?.thresholdPct);
+      if (Number.isFinite(next) && next > 0) {
+        setAutoRegimeCprThresholdPct(+Math.max(0.05, Math.min(1.5, next)).toFixed(2));
+      }
+    };
+    window.addEventListener('delta:auto-regime-cpr-threshold-updated', onUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener('delta:auto-regime-cpr-threshold-updated', onUpdated);
+    };
+  }, []);
+
   const setScalpTier = useCallback((tier: SniperScalpTier) => {
     setScalpTierState(tier);
     if (tier === 'TIER_15') {
@@ -827,7 +918,7 @@ export function useSniperScalpingEngine({
       setSniperStrategyMode('EMA_9_21_MOMENTUM_5M');
     } else if (tier === 'TIER_25') {
       setExposureMode('MICRO_25');
-      setSniperStrategyMode('CAMARILLA_SNAPBACK_25');
+      setSniperStrategyMode('PA_SNIPER_25');
     } else {
       setExposureMode('MICRO_50');
       setSniperStrategyMode('UNIFIED_MTF_PULLBACK');
@@ -841,7 +932,7 @@ export function useSniperScalpingEngine({
       setSniperStrategyMode('EMA_9_21_MOMENTUM_5M');
     } else if (mode === 'MICRO_25') {
       setScalpTierState('TIER_25');
-      setSniperStrategyMode('CAMARILLA_SNAPBACK_25');
+      setSniperStrategyMode('PA_SNIPER_25');
     } else if (mode === 'MICRO_50') {
       setScalpTierState('TIER_50');
       setSniperStrategyMode('UNIFIED_MTF_PULLBACK');
@@ -862,8 +953,49 @@ export function useSniperScalpingEngine({
   // Strict Paper Demo vs Live India Mode state isolation
   const [paperActiveTrade, setPaperActiveTrade] = useState<SniperActiveTrade | null>(null);
   const [liveActiveTrade, setLiveActiveTrade] = useState<SniperActiveTrade | null>(null);
-  const [paperTradeLogs, setPaperTradeLogs] = useState<SniperLogEntry[]>([]);
-  const [liveTradeLogs, setLiveTradeLogs] = useState<SniperLogEntry[]>([]);
+  const [paperAuditClearedAt, setPaperAuditClearedAt] = useState<number>(() =>
+    readClearedAtWatermark('sniperAuditClearedAt', 'PAPER')
+  );
+  const [liveAuditClearedAt, setLiveAuditClearedAt] = useState<number>(() =>
+    readClearedAtWatermark('sniperAuditClearedAt', 'LIVE')
+  );
+  const [paperTradeLogs, setPaperTradeLogs] = useState<SniperLogEntry[]>(() => {
+    const clearedAt = readClearedAtWatermark('sniperAuditClearedAt', 'PAPER');
+    const saved = readModeJson<SniperLogEntry[]>(MODE_STORAGE_KEYS.sniperAuditLog('PAPER'), []);
+    return Array.isArray(saved)
+      ? saved
+          .filter(
+            (l) =>
+              l &&
+              (String((l as any).mode || '').toUpperCase() === 'PAPER' || String(l.id || '').startsWith('paper-')) &&
+              Number(l.timestamp || 0) > clearedAt
+          )
+          .slice(0, 100)
+      : [];
+  });
+  const [liveTradeLogs, setLiveTradeLogs] = useState<SniperLogEntry[]>(() => {
+    const clearedAt = readClearedAtWatermark('sniperAuditClearedAt', 'LIVE');
+    const saved = readModeJson<SniperLogEntry[]>(MODE_STORAGE_KEYS.sniperAuditLog('LIVE'), []);
+    return Array.isArray(saved)
+      ? saved
+          .filter(
+            (l) =>
+              l &&
+              String((l as any).mode || '').toUpperCase() !== 'PAPER' &&
+              !String(l.id || '').startsWith('paper-') &&
+              Number(l.timestamp || 0) > clearedAt
+          )
+          .slice(0, 100)
+      : [];
+  });
+
+  useEffect(() => {
+    writeModeJson(MODE_STORAGE_KEYS.sniperAuditLog('PAPER'), paperTradeLogs.slice(0, 100));
+  }, [paperTradeLogs]);
+
+  useEffect(() => {
+    writeModeJson(MODE_STORAGE_KEYS.sniperAuditLog('LIVE'), liveTradeLogs.slice(0, 100));
+  }, [liveTradeLogs]);
   const [paperSignalStandby, setPaperSignalStandby] = useState<boolean>(false);
   const [liveSignalStandby, setLiveSignalStandby] = useState<boolean>(false);
   const [exchangeSyncReady, setExchangeSyncReady] = useState<boolean>(false);
@@ -930,6 +1062,10 @@ export function useSniperScalpingEngine({
   const lastAutoExecutedSignalId = useRef<string | null>(null);
   const pendingAutoSignalIdRef = useRef<string | null>(null);
   const autoExecutionTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const paperAutoExecInFlightBySymbolRef = useRef<Record<string, boolean>>({});
+  const lastPaperAutoExecKeyBySymbolRef = useRef<Record<string, string>>({});
+  const paperBarOutcomeRef = useRef<Map<string, 'IN_FLIGHT' | 'EXECUTED' | 'SKIPPED'>>(new Map());
+  const lastBarExpectedBlockLogRef = useRef<Set<string>>(new Set());
 
   // Stable Signal Identity Refs (prevents live mark-price ticks from regenerating signalSetupId)
   const signalEpochRef = useRef<number>(1);
@@ -985,6 +1121,8 @@ export function useSniperScalpingEngine({
         // Clear previous auto-executed signal ID on trade exit so Auto-Pilot can evaluate the next setup
         lastAutoExecutedSignalId.current = null;
         pendingAutoSignalIdRef.current = null;
+        const symKey = normalizeMicroAntiChopSymbol(selectedSymbol);
+        delete lastPaperAutoExecKeyBySymbolRef.current[symKey];
         signalEpochRef.current += 1;
       }
       if (tradingMode === 'LIVE') {
@@ -1236,48 +1374,389 @@ export function useSniperScalpingEngine({
     }
   }, [selectedLiveTickPrice, selectedSymbol]);
 
-  // Max 3 trades per UTC day + post-SL cooldown held strictly in memory (derived from live session/fills)
+  // Max 3 trades per UTC day + post-SL/TP cooldowns strictly partitioned by mode (PAPER vs LIVE)
   const getTodayUtcStr = () => new Date().toISOString().slice(0, 10);
-  const [utcDayState, setUtcDayState] = useState<{ date: string; count: number }>(() => ({
-    date: getTodayUtcStr(),
-    count: 0,
-  }));
-  const [postSlCooldownUntilMs, setPostSlCooldownUntilMs] = useState<number>(0);
-  const [postTpCooldownUntilMs, setPostTpCooldownUntilMs] = useState<number>(0);
-  const [slTimestamps24h, setSlTimestamps24h] = useState<number[]>([]);
-
-  const utcDayTradesCount = utcDayState.date === getTodayUtcStr() ? utcDayState.count : 0;
-  const incrementUtcDayTradeCount = useCallback(() => {
+  const [utcDayState, setUtcDayState] = useState<{ date: string; count: number }>(() => {
     const today = getTodayUtcStr();
-    setUtcDayState((prev) => ({
+    return {
       date: today,
-      count: (prev.date === today ? prev.count : 0) + 1,
-    }));
-  }, []);
+      count: readDailyGuardCounter('dailyTrades', tradingMode, today),
+    };
+  });
+  const [paperDailyGuard, setPaperDailyGuard] = useState<PaperDailyGuardSnapshot | null>(null);
+  const paperDailyGuardReqIdRef = useRef<number>(0);
+  const paperGuardVersionRef = useRef<number>(0);
 
-  // Anti-Chop & Cooldown Protection:
-  // - 20-minute cooldown after Stop-Loss hit + rolling 24h 3-SL circuit breaker
-  // - 15-minute cooldown after Take-Profit / Runner / Exit
-  const [microTradeTimestamps, setMicroTradeTimestamps] = useState<number[]>([]);
-  const [microSlCooldownUntil, setMicroSlCooldownUntil] = useState<number>(0);
+  const applyAuthoritativePaperDailyGuard = useCallback(
+    (snapshot: PaperDailyGuardSnapshot | null | undefined, options?: { force?: boolean }) => {
+      if (!snapshot || snapshot.mode !== 'PAPER') return;
+      const incomingVersion = Number(snapshot.guardVersion || 0);
+      if (
+        !options?.force &&
+        !shouldAcceptIncomingGuardVersion(paperGuardVersionRef.current, incomingVersion)
+      ) {
+        return;
+      }
+      if (incomingVersion > paperGuardVersionRef.current) {
+        paperGuardVersionRef.current = incomingVersion;
+      }
+      setPaperDailyGuard(snapshot);
+      const today = getTodayUtcStr();
+      const authCount = snapshot.utcDate === today ? Math.max(0, Math.floor(Number(snapshot.tradesToday || 0))) : 0;
+      const authLosses = snapshot.utcDate === today ? Math.max(0, Math.floor(Number(snapshot.dailyLosses || 0))) : 0;
+      writeDailyGuardCounter('dailyTrades', 'PAPER', today, authCount);
+      writeDailyGuardCounter('dailyLosses', 'PAPER', today, authLosses);
+      writeModeJson(MODE_STORAGE_KEYS.consecutiveLosses('PAPER'), Math.max(0, Math.floor(Number(snapshot.consecutiveLosses || 0))));
+      if (tradingMode === 'PAPER') {
+        setUtcDayState({ date: today, count: authCount });
+        if (authCount === 0 && Number(snapshot.consecutiveLosses || 0) === 0) {
+          setConsecutiveStopsCount(0);
+          consecutiveStopsCountRef.current = 0;
+        }
+      }
+    },
+    [tradingMode]
+  );
 
-  const recordMicroTradeTimestamp = useCallback(() => {
+  const refreshPaperDailyGuard = useCallback(
+    async (overrideSnapshot?: PaperDailyGuardSnapshot | null) => {
+      if (overrideSnapshot && overrideSnapshot.mode === 'PAPER') {
+        applyAuthoritativePaperDailyGuard(overrideSnapshot);
+        return;
+      }
+      const reqId = ++paperDailyGuardReqIdRef.current;
+      try {
+        const res = await fetch('/api/paper/daily-guard', {
+          method: 'GET',
+          headers: { 'Cache-Control': 'no-store' },
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (reqId !== paperDailyGuardReqIdRef.current) return;
+        if (data?.success && data?.dailyGuard) {
+          applyAuthoritativePaperDailyGuard(data.dailyGuard as PaperDailyGuardSnapshot);
+        }
+      } catch {
+        // Non-fatal: keep last synced snapshot
+      }
+    },
+    [applyAuthoritativePaperDailyGuard]
+  );
+  const [postSlCooldownBySymbol, setPostSlCooldownBySymbol] = useState<Record<string, number>>(() => {
+    const cd = readCooldownPartition(tradingMode);
+    return cd.slBySymbol && typeof cd.slBySymbol === 'object' ? cd.slBySymbol : {};
+  });
+  const [postTpCooldownBySymbol, setPostTpCooldownBySymbol] = useState<Record<string, number>>(() => {
+    const cd = readCooldownPartition(tradingMode);
+    return cd.tpBySymbol && typeof cd.tpBySymbol === 'object' ? cd.tpBySymbol : {};
+  });
+  const [slTimestamps24h, setSlTimestamps24h] = useState<number[]>([]);
+  const [microTradeTimestampsBySymbol, setMicroTradeTimestampsBySymbol] = useState<Record<string, number[]>>(() => {
+    const saved = readModeJson<Record<string, number[]>>(MODE_STORAGE_KEYS.microAntiChop(tradingMode), {});
+    return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+  });
+  const [microSlCooldownUntilBySymbol, setMicroSlCooldownUntilBySymbol] = useState<Record<string, number>>(() => {
+    const cd = readCooldownPartition(tradingMode);
+    return cd.bySymbol && typeof cd.bySymbol === 'object' ? cd.bySymbol : {};
+  });
+
+  const selectedCooldownSymKey = normalizeMicroAntiChopSymbol(selectedSymbol);
+  const postSlCooldownUntilMs = Math.max(
+    Number(postSlCooldownBySymbol[selectedCooldownSymKey] || 0),
+    Number(microSlCooldownUntilBySymbol[selectedCooldownSymKey] || 0)
+  );
+  const postTpCooldownUntilMs = Number(postTpCooldownBySymbol[selectedCooldownSymKey] || 0);
+
+  // Immediately swap daily counters, cooldowns, and volatile trackers when switching Paper <-> Live
+  useEffect(() => {
+    const today = getTodayUtcStr();
+    const cd = readCooldownPartition(tradingMode);
+    setUtcDayState({
+      date: today,
+      count: readDailyGuardCounter('dailyTrades', tradingMode, today),
+    });
+    setPostSlCooldownBySymbol(cd.slBySymbol && typeof cd.slBySymbol === 'object' ? cd.slBySymbol : {});
+    setMicroSlCooldownUntilBySymbol(cd.bySymbol && typeof cd.bySymbol === 'object' ? cd.bySymbol : {});
+    setPostTpCooldownBySymbol(cd.tpBySymbol && typeof cd.tpBySymbol === 'object' ? cd.tpBySymbol : {});
+    setSlTimestamps24h([]);
+    const savedChop = readModeJson<Record<string, number[]>>(MODE_STORAGE_KEYS.microAntiChop(tradingMode), {});
+    setMicroTradeTimestampsBySymbol(
+      savedChop && typeof savedChop === 'object' && !Array.isArray(savedChop) ? savedChop : {}
+    );
+    lastBarExpectedBlockLogRef.current.clear();
+    paperAutoExecInFlightBySymbolRef.current = {};
+    lastPaperAutoExecKeyBySymbolRef.current = {};
+    if (tradingMode !== 'LIVE') {
+      isHydratingExchangeStateRef.current = false;
+      consecutiveZeroExchangePollsRef.current = 0;
+    }
+  }, [tradingMode]);
+
+  // Listen for clean Paper-only reset (never touches Live state or Live storage)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePaperReset = () => {
+      setPaperTradeLogs([]);
+      setPaperActiveTrade(null);
+      setPaperSignalStandby(false);
+      setPaperCumulativeRealizedUsd(0);
+      if (tradingMode === 'PAPER') {
+        const today = getTodayUtcStr();
+        setUtcDayState({ date: today, count: 0 });
+        setPostSlCooldownBySymbol({});
+        setMicroSlCooldownUntilBySymbol({});
+        setPostTpCooldownBySymbol({});
+        setSlTimestamps24h([]);
+        setMicroTradeTimestampsBySymbol({});
+        setConsecutiveStopsCount(0);
+        consecutiveStopsCountRef.current = 0;
+        setIsCircuitBreakerTripped(false);
+        setCircuitBreakerReason(null);
+        paperAutoExecInFlightBySymbolRef.current = {};
+        lastPaperAutoExecKeyBySymbolRef.current = {};
+        lastBarExpectedBlockLogRef.current.clear();
+      }
+    };
+    const handlePaperDailyGuardReset = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.dailyGuard && detail.dailyGuard.mode === 'PAPER') {
+        applyAuthoritativePaperDailyGuard(detail.dailyGuard as PaperDailyGuardSnapshot);
+      } else {
+        setPaperDailyGuard((prev) =>
+          prev
+            ? {
+                ...prev,
+                tradesToday: 0,
+                remainingTrades: prev.maxDailyTrades,
+                dailyLosses: 0,
+                consecutiveLosses: 0,
+                isDailyCapReached: false,
+                isLossStreakLocked: false,
+                isLocked: false,
+                lockType: 'NONE',
+                lockReason: null,
+                todayRealisedPnl: 0,
+                dailyGuardResetAt: Number(detail?.dailyGuardResetAt || Date.now()),
+                updatedAt: Date.now(),
+              }
+            : null
+        );
+      }
+      if (tradingMode !== 'PAPER') return;
+      const today = getTodayUtcStr();
+      setUtcDayState({ date: today, count: 0 });
+      setSlTimestamps24h([]);
+      setConsecutiveStopsCount(0);
+      consecutiveStopsCountRef.current = 0;
+      setIsCircuitBreakerTripped(false);
+      setCircuitBreakerReason(null);
+      lastBarExpectedBlockLogRef.current.clear();
+      lastAllPassedNoOrderLogBySymbolRef.current = {};
+      void refreshPaperDailyGuard();
+    };
+    window.addEventListener(PAPER_DATA_RESET_EVENT, handlePaperReset);
+    window.addEventListener(PAPER_DAILY_GUARD_RESET_EVENT, handlePaperDailyGuardReset);
+    return () => {
+      window.removeEventListener(PAPER_DATA_RESET_EVENT, handlePaperReset);
+      window.removeEventListener(PAPER_DAILY_GUARD_RESET_EVENT, handlePaperDailyGuardReset);
+    };
+  }, [tradingMode, applyAuthoritativePaperDailyGuard, refreshPaperDailyGuard]);
+
+  // Real-time Paper-mode Daily Guard synchronization via SSE + fallback polling (never touches LIVE mode)
+  useEffect(() => {
+    if (tradingMode !== 'PAPER') return;
+    void refreshPaperDailyGuard();
+
+    let es: EventSource | null = null;
+    if (typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
+      try {
+        es = new EventSource('/api/control-state/stream');
+        es.addEventListener(PAPER_DAILY_GUARD_SSE_EVENT, (ev: MessageEvent) => {
+          try {
+            const payload = JSON.parse(ev.data);
+            if (payload?.dailyGuard && payload.dailyGuard.mode === 'PAPER') {
+              applyAuthoritativePaperDailyGuard(payload.dailyGuard as PaperDailyGuardSnapshot);
+            }
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        });
+      } catch {
+        es = null;
+      }
+    }
+
+    const timer = window.setInterval(() => {
+      void refreshPaperDailyGuard();
+    }, 15_000);
+    return () => {
+      window.clearInterval(timer);
+      if (es) {
+        try {
+          es.close();
+        } catch {}
+      }
+    };
+  }, [tradingMode, refreshPaperDailyGuard, applyAuthoritativePaperDailyGuard]);
+
+  // Sync per-symbol Micro Anti-Chop status from backend store so page reloads and resets reflect server state immediately
+  useEffect(() => {
+    let cancelled = false;
+    const symKey = normalizeMicroAntiChopSymbol(selectedSymbol);
+    fetch(`/api/delta/micro-sniper/status?mode=${encodeURIComponent(tradingMode)}&symbol=${encodeURIComponent(symKey)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (cancelled || !data || !data.antiChop) return;
+        const count = Number(data.antiChop.microTradesLastHour || 0);
+        const remSec = Number(data.antiChop.slCooldownRemainingSec || 0);
+        const lastSl = Number(data.antiChop.lastSlHitAt || 0);
+        if (count === 0) {
+          setMicroTradeTimestampsBySymbol((prev) => {
+            if (!prev[symKey]?.length) return prev;
+            const next = { ...prev, [symKey]: [] };
+            writeModeJson(MODE_STORAGE_KEYS.microAntiChop(tradingMode), next);
+            return next;
+          });
+        } else {
+          setMicroTradeTimestampsBySymbol((prev) => {
+            const existing = Array.isArray(prev[symKey]) ? prev[symKey] : [];
+            if (existing.length >= count) return prev;
+            const nowTs = Date.now();
+            const padded = [...existing];
+            while (padded.length < count) {
+              padded.push(nowTs - (count - padded.length) * 1000);
+            }
+            const next = { ...prev, [symKey]: padded };
+            writeModeJson(MODE_STORAGE_KEYS.microAntiChop(tradingMode), next);
+            return next;
+          });
+        }
+        if (remSec > 0 && lastSl > 0) {
+          const serverUntil = lastSl + 10 * 60 * 1000;
+          setMicroSlCooldownUntilBySymbol((prev) => {
+            if ((prev[symKey] || 0) >= serverUntil) return prev;
+            const next = { ...prev, [symKey]: serverUntil };
+            const prevCd = readCooldownPartition(tradingMode);
+            writeCooldownPartition(tradingMode, { ...prevCd, bySymbol: next });
+            return next;
+          });
+        } else if (remSec === 0) {
+          setMicroSlCooldownUntilBySymbol((prev) => {
+            if (!prev[symKey]) return prev;
+            const next = { ...prev };
+            delete next[symKey];
+            const prevCd = readCooldownPartition(tradingMode);
+            writeCooldownPartition(tradingMode, { ...prevCd, bySymbol: next });
+            return next;
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [tradingMode, selectedSymbol]);
+
+  const todayUtcKeyNow = getTodayUtcStr();
+  const utcDayTradesCount =
+    tradingMode === 'PAPER' && paperDailyGuard
+      ? paperDailyGuard.utcDate === todayUtcKeyNow
+        ? Math.max(0, Math.floor(Number(paperDailyGuard.tradesToday || 0)))
+        : 0
+      : utcDayState.date === todayUtcKeyNow
+      ? utcDayState.count
+      : 0;
+  const incrementUtcDayTradeCount = useCallback((serverSnapshot?: PaperDailyGuardSnapshot | null) => {
+    if (tradingMode === 'PAPER' && serverSnapshot && serverSnapshot.mode === 'PAPER') {
+      applyAuthoritativePaperDailyGuard(serverSnapshot);
+      return;
+    }
+    const today = getTodayUtcStr();
+    setUtcDayState((prev) => {
+      const nextCount = (prev.date === today ? prev.count : 0) + 1;
+      writeDailyGuardCounter('dailyTrades', tradingMode, today, nextCount);
+      return {
+        date: today,
+        count: nextCount,
+      };
+    });
+    if (tradingMode === 'PAPER') {
+      void refreshPaperDailyGuard();
+    }
+  }, [tradingMode, applyAuthoritativePaperDailyGuard, refreshPaperDailyGuard]);
+
+  const recordMicroTradeTimestamp = useCallback((symbolOverride?: string) => {
     const now = Date.now();
     const oneHrAgo = now - 3600_000;
-    setMicroTradeTimestamps((prev) => [...prev.filter((t) => t >= oneHrAgo), now]);
-  }, []);
+    const symKey = normalizeMicroAntiChopSymbol(symbolOverride || selectedSymbol);
+    setMicroTradeTimestampsBySymbol((prev) => {
+      const existing = Array.isArray(prev[symKey]) ? prev[symKey] : [];
+      const next = {
+        ...prev,
+        [symKey]: [...existing.filter((t) => t >= oneHrAgo && t <= now + 1000), now],
+      };
+      writeModeJson(MODE_STORAGE_KEYS.microAntiChop(tradingMode), next);
+      return next;
+    });
+    const prevCd = readCooldownPartition(tradingMode);
+    writeCooldownPartition(tradingMode, { ...prevCd, lastTriggerTsMs: now });
+  }, [tradingMode, selectedSymbol]);
 
-  const triggerPostTpCooldown = useCallback(() => {
-    const until = Date.now() + 15 * 60 * 1000; // 15-minute post-TP/runner cooldown
-    setPostTpCooldownUntilMs(until);
-  }, []);
-
-  const triggerMicroSlCooldown = useCallback(() => {
+  const triggerPostTpCooldown = useCallback((symbolOverride?: string) => {
     const now = Date.now();
-    const until = now + 20 * 60 * 1000; // 20-minute cooldown after Stop-Loss hit
-    setMicroSlCooldownUntil(until);
-    setPostSlCooldownUntilMs(until);
-    setMicroTradeTimestamps((prev) => prev.filter((t) => t >= now - 3600_000));
+    const until = now + 15 * 60 * 1000; // 15-minute strict per-symbol post-TP/runner cooldown
+    const symKey = normalizeMicroAntiChopSymbol(symbolOverride || selectedSymbol);
+    setPostTpCooldownBySymbol((prev) => {
+      const nextTpBySym = { ...prev, [symKey]: until };
+      const prevCd = readCooldownPartition(tradingMode);
+      writeCooldownPartition(tradingMode, {
+        ...prevCd,
+        cooldownUntilMs: 0,
+        lastTriggerTsMs: now,
+        tpBySymbol: nextTpBySym,
+      });
+      return nextTpBySym;
+    });
+  }, [tradingMode, selectedSymbol]);
+
+  const triggerMicroSlCooldown = useCallback((
+    symbolOverride?: string,
+    opts?: { netRealizedPnl?: number; isLoss?: boolean }
+  ) => {
+    const now = Date.now();
+    const until = now + 10 * 60 * 1000; // 10-minute per-symbol cooldown after SL hit
+    const today = getTodayUtcStr();
+    const symKey = normalizeMicroAntiChopSymbol(symbolOverride || selectedSymbol);
+    const countsAsNetLoss =
+      opts?.isLoss !== undefined
+        ? Boolean(opts.isLoss)
+        : typeof opts?.netRealizedPnl === 'number'
+        ? opts.netRealizedPnl < -1e-6
+        : true;
+    if (!countsAsNetLoss) {
+      return;
+    }
+    setPostSlCooldownBySymbol((prev) => ({ ...prev, [symKey]: until }));
+    setMicroSlCooldownUntilBySymbol((prev) => {
+      const nextBySym = { ...prev, [symKey]: until };
+      const prevCd = readCooldownPartition(tradingMode);
+      writeCooldownPartition(tradingMode, {
+        ...prevCd,
+        cooldownUntilMs: 0,
+        lastTriggerTsMs: now,
+        bySymbol: nextBySym,
+        slBySymbol: { ...(prevCd.slBySymbol || {}), [symKey]: until },
+      });
+      return nextBySym;
+    });
+    const prevLosses = readDailyGuardCounter('dailyLosses', tradingMode, today);
+    writeDailyGuardCounter('dailyLosses', tradingMode, today, prevLosses + 1);
+    setMicroTradeTimestampsBySymbol((prev) => {
+      const existing = Array.isArray(prev[symKey]) ? prev[symKey] : [];
+      const next = { ...prev, [symKey]: existing.filter((t) => t >= now - 3600_000) };
+      writeModeJson(MODE_STORAGE_KEYS.microAntiChop(tradingMode), next);
+      return next;
+    });
     setSlTimestamps24h((prev) => {
       const next = [...prev.filter((ts) => now - ts < 24 * 3600_000), now];
       if (next.length >= 3) {
@@ -1289,9 +1768,14 @@ export function useSniperScalpingEngine({
     fetch('/api/delta/micro-sniper/sl-hit', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: tradingMode, cooldownUntil: until }),
+      body: JSON.stringify({
+        mode: tradingMode,
+        symbol: symKey,
+        cooldownUntil: until,
+        netRealizedPnl: typeof opts?.netRealizedPnl === 'number' ? opts.netRealizedPnl : undefined,
+      }),
     }).catch(() => {});
-  }, [tradingMode]);
+  }, [tradingMode, selectedSymbol]);
 
   const perpOnlyPositions = useMemo(
     () => positions.filter((p) => !isOptionPositionItem(p)),
@@ -1444,21 +1928,32 @@ export function useSniperScalpingEngine({
         lastAttemptTsRef.current = 0;
         lastAutoExecutedSignalId.current = null;
         pendingAutoSignalIdRef.current = null;
+        delete lastPaperAutoExecKeyBySymbolRef.current[normalizeMicroAntiChopSymbol(selectedSymbol)];
         if (consecutiveStopsCountRef.current >= 2) {
           consecutiveStopsCountRef.current = 0;
           setConsecutiveStopsCount(0);
         }
         setIsCircuitBreakerTripped(false);
         setCircuitBreakerReason(null);
-        setLiveSignalStandby(false);
-        setPaperSignalStandby(false);
+        if (tradingMode === 'LIVE') {
+          setLiveSignalStandby(false);
+        } else {
+          setPaperSignalStandby(false);
+        }
       }
-      setLiveAutoSniperEnabled(val);
-      setPaperAutoSniperEnabled(val);
+      if (tradingMode === 'LIVE') {
+        setLiveAutoSniperEnabled(val);
+      } else {
+        setPaperAutoSniperEnabled(val);
+      }
+      // Stage 1: Default to AUTO REGIME whenever Auto-Pilot is armed so user only toggles ON/OFF per pair
+      if (val) {
+        setAutoRegimeEnabled(true);
+      }
       // Strictly toggle ONLY the currently selected pair in GlobalTradingContext -> POST /api/autopilot/toggle
       onToggleExternalAutoRef.current?.(val);
     },
-    [killSwitchActive, threeSlLocked]
+    [killSwitchActive, threeSlLocked, tradingMode, setAutoRegimeEnabled]
   );
 
   const simulate5mCandleClose = useCallback((symbol: string, forcedClose?: number) => {
@@ -1474,7 +1969,12 @@ export function useSniperScalpingEngine({
   const hasLiveMarkets = Boolean(markets && Object.keys(markets).length > 0 && markPrice > 0);
 
   // Add Log Entry Helper (strictly isolated by tradingMode, archived permanently to Cloud Telemetry Warehouse)
-  const addLog = useCallback((type: SniperLogEntry['type'], title: string, description: string) => {
+  const addLog = useCallback((
+    type: SniperLogEntry['type'],
+    title: string,
+    description: string,
+    meta?: { traceId?: string; status?: string; blockCode?: string }
+  ) => {
     const cleanSym = String(selectedSymbol || 'BTCUSD').toUpperCase().trim();
     const symTag = `[${cleanSym}]`;
     const formattedTitle = title.startsWith('[') ? title : `${symTag} ${title}`;
@@ -1486,7 +1986,7 @@ export function useSniperScalpingEngine({
       title: formattedTitle,
       description: formattedDescription,
       symbol: cleanSym,
-      ...( { mode: tradingMode } as any ),
+      ...( { mode: tradingMode, ...(meta?.traceId ? { traceId: meta.traceId } : {}), ...(meta?.status ? { status: meta.status } : {}), ...(meta?.blockCode ? { blockCode: meta.blockCode } : {}) } as any ),
     };
     if (tradingMode === 'LIVE') {
       if (!isLiveApiAuthenticated) return;
@@ -1505,15 +2005,53 @@ export function useSniperScalpingEngine({
       description: entry.description,
       symbol: cleanSym,
       mode: tradingMode,
+      ...(meta?.traceId ? { traceId: meta.traceId } : {}),
+      ...(meta?.status ? { status: meta.status } : {}),
+      ...(meta?.blockCode ? { blockCode: meta.blockCode } : {}),
     });
   }, [tradingMode, isLiveApiAuthenticated, selectedSymbol]);
 
-  // Listen for exchange-confirmed / rejected SL audit entries from GlobalTradingContext
+  const logBarSkipOnce = useCallback((
+    symbolVal: string,
+    blockCode: string,
+    title: string,
+    detail: string,
+    dedupeBarBucket?: number,
+    traceId?: string
+  ) => {
+    const symNorm = normalizeMicroAntiChopSymbol(symbolVal);
+    const barBucket = dedupeBarBucket ?? Math.floor(Date.now() / 300_000);
+    const dedupeKey = `${tradingMode}:${symNorm}:${barBucket}:${blockCode}:${traceId || ''}`;
+    if (lastBarExpectedBlockLogRef.current.has(dedupeKey)) return false;
+    lastBarExpectedBlockLogRef.current.add(dedupeKey);
+    if (lastBarExpectedBlockLogRef.current.size > 240) {
+      const oldest = lastBarExpectedBlockLogRef.current.values().next().value;
+      if (oldest) lastBarExpectedBlockLogRef.current.delete(oldest);
+    }
+    const traceTag = formatTraceTag(traceId);
+    const finalTitle = traceId && !title.includes(traceId) ? `${title} ${traceTag}` : title;
+    const finalDetail = traceId && !detail.includes(traceId) ? `${detail} | ${traceTag}` : detail;
+    addLog('BLOCKED', finalTitle, finalDetail, {
+      traceId,
+      status: blockCode === 'DISPATCH_ERROR' ? 'REJECTED' : 'SKIPPED',
+      blockCode,
+    });
+    return true;
+  }, [tradingMode, addLog]);
+
+  // Listen for exchange-confirmed / rejected SL audit entries from GlobalTradingContext (strictly scoped by mode)
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handleAuditLogEvent = (e: Event) => {
       const detail = (e as CustomEvent)?.detail;
       if (!detail || !detail.message) return;
+      const eventModeRaw = String(detail.mode || '').toUpperCase();
+      // Never allow a LIVE exchange SL event to leak into PAPER audit logs (or vice versa)
+      if (eventModeRaw === 'LIVE' && tradingMode !== 'LIVE') return;
+      if (eventModeRaw === 'PAPER' && tradingMode !== 'PAPER') return;
+      if (!eventModeRaw && tradingMode === 'PAPER' && /EXCHANGE SL|DELTA EXCHANGE/i.test(String(detail.title || '') + String(detail.message || ''))) {
+        return;
+      }
       const logType: SniperLogEntry['type'] =
         detail.category === 'SL_REJECTED' ||
         detail.category === 'CLOSE_FAILED' ||
@@ -1542,62 +2080,72 @@ export function useSniperScalpingEngine({
     return () => {
       window.removeEventListener('delta:audit-log', handleAuditLogEvent as EventListener);
     };
-  }, [addLog, selectedSymbol]);
+  }, [addLog, selectedSymbol, tradingMode]);
 
-  // Hydrate persisted Sniper Audit & Rescue Logs on startup so refreshes/redeploys never clear history
+  // Hydrate strictly mode-partitioned Sniper Audit & Rescue Logs on startup and mode switch
   useEffect(() => {
-    const mergeLogs = (incoming: any[]) => {
+    const mergeLogs = (incoming: any[], ignoreWatermark = false) => {
       if (!Array.isArray(incoming) || incoming.length === 0) return;
-      const liveIncoming: SniperLogEntry[] = [];
-      const paperIncoming: SniperLogEntry[] = [];
+      const clearedAt = ignoreWatermark ? 0 : readClearedAtWatermark('sniperAuditClearedAt', tradingMode);
+      const targetIncoming: SniperLogEntry[] = [];
       for (const item of incoming) {
         if (!item || typeof item !== 'object') continue;
-        const normalized: SniperLogEntry = {
+        const rawMode = String(item.mode || '').toUpperCase();
+        const isPaperItem = rawMode === 'PAPER' || String(item.id || '').startsWith('paper-');
+        if (tradingMode === 'PAPER' && !isPaperItem) continue;
+        if (tradingMode === 'LIVE' && isPaperItem) continue;
+        const ts = Number(item.timestamp || item.timestampMs || Date.now());
+        if (clearedAt > 0 && ts <= clearedAt) continue;
+        targetIncoming.push({
           id: String(item.id || `log-${item.timestamp || Date.now()}-${String(item.title || '').slice(0, 8)}`),
-          timestamp: Number(item.timestamp || item.timestampMs || Date.now()),
+          timestamp: ts,
           type: (item.type || item.category || 'INFO') as SniperLogEntry['type'],
           title: String(item.title || 'Audit Event'),
           description: String(item.description || item.message || ''),
-        };
-        if (String(item.mode || 'LIVE').toUpperCase() === 'PAPER') {
-          paperIncoming.push(normalized);
-        } else {
-          liveIncoming.push(normalized);
+          ...(item.symbol ? { symbol: String(item.symbol) } : {}),
+          ...(item.traceId ? { traceId: String(item.traceId) } : {}),
+        } as SniperLogEntry);
+      }
+      if (targetIncoming.length === 0) return;
+      const updater = (prev: SniperLogEntry[]) => {
+        const map = new Map<string, SniperLogEntry>();
+        for (const l of [...prev, ...targetIncoming]) {
+          if (!map.has(l.id)) map.set(l.id, l);
         }
-      }
-      if (liveIncoming.length > 0) {
-        setLiveTradeLogs((prev) => {
-          const map = new Map<string, SniperLogEntry>();
-          for (const l of [...prev, ...liveIncoming]) {
-            if (!map.has(l.id)) map.set(l.id, l);
-          }
-          return Array.from(map.values())
-            .sort((a, b) => b.timestamp - a.timestamp)
-            .slice(0, 100);
-        });
-      }
-      if (paperIncoming.length > 0) {
-        setPaperTradeLogs((prev) => {
-          const map = new Map<string, SniperLogEntry>();
-          for (const l of [...prev, ...paperIncoming]) {
-            if (!map.has(l.id)) map.set(l.id, l);
-          }
-          return Array.from(map.values())
-            .sort((a, b) => b.timestamp - a.timestamp)
-            .slice(0, 100);
-        });
+        return Array.from(map.values())
+          .sort((a, b) => b.timestamp - a.timestamp)
+          .slice(0, 100);
+      };
+      if (tradingMode === 'PAPER') {
+        setPaperTradeLogs(updater);
+      } else {
+        setLiveTradeLogs(updater);
       }
     };
 
+    // Immediately replace in-memory view with ONLY the target mode's partitioned local slice on mode switch
+    const activeClearedAt = readClearedAtWatermark('sniperAuditClearedAt', tradingMode);
+    if (tradingMode === 'PAPER') {
+      const localPaper = readModeJson<SniperLogEntry[]>(MODE_STORAGE_KEYS.sniperAuditLog('PAPER'), []);
+      setPaperTradeLogs(Array.isArray(localPaper) ? localPaper.filter((l) => Number(l?.timestamp || 0) > activeClearedAt).slice(0, 100) : []);
+    } else {
+      const localLive = readModeJson<SniperLogEntry[]>(MODE_STORAGE_KEYS.sniperAuditLog('LIVE'), []);
+      setLiveTradeLogs(Array.isArray(localLive) ? localLive.filter((l) => Number(l?.timestamp || 0) > activeClearedAt).slice(0, 100) : []);
+    }
+
     let active = true;
-    fetch('/api/delta/audit-logs', { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((json) => {
-        if (active && json?.success && Array.isArray(json.logs)) {
-          mergeLogs(json.logs);
-        }
-      })
-      .catch(() => {});
+    const fetchServerAuditLogs = () => {
+      fetch(`/api/delta/audit-logs?mode=${tradingMode}`, { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((json) => {
+          if (active && json?.success && Array.isArray(json.logs)) {
+            mergeLogs(json.logs);
+          }
+        })
+        .catch(() => {});
+    };
+    fetchServerAuditLogs();
+    const auditPollTimer = window.setInterval(fetchServerAuditLogs, 5000);
 
     const onHydrateLogs = (evt: Event) => {
       const custom = evt as CustomEvent<{ logs?: any[] }>;
@@ -1608,9 +2156,10 @@ export function useSniperScalpingEngine({
     window.addEventListener('delta:hydrate-audit-logs', onHydrateLogs as EventListener);
     return () => {
       active = false;
+      window.clearInterval(auditPollTimer);
       window.removeEventListener('delta:hydrate-audit-logs', onHydrateLogs as EventListener);
     };
-  }, []);
+  }, [tradingMode]);
 
   // ═══════════════════════════════════════════════════════════
   // STARTUP HYDRATION GRACE GUARD (10s) & 5s LIVE PERPETUAL RECONCILIATION
@@ -2064,9 +2613,11 @@ export function useSniperScalpingEngine({
     }
   }, [tradingMode, isLiveApiAuthenticated, perpOnlyPositions, reconcileLivePerpPositionsNow]);
 
-  // Respond to global position mismatch & WS closure events by logging and resetting Cockpit state instantaneously
+  // Respond to global position mismatch & WS closure events strictly in LIVE mode only
   useEffect(() => {
+    if (tradingMode !== 'LIVE' || !isLiveApiAuthenticated) return;
     const handleMismatch = (e: any) => {
+      if (tradingMode !== 'LIVE' || !isLiveApiAuthenticated) return;
       const closed = e?.detail?.closedPositions || [];
       addLog(
         'POSITION_MISMATCH_DETECTED',
@@ -2095,7 +2646,7 @@ export function useSniperScalpingEngine({
 
     window.addEventListener('delta:position-mismatch-detected', handleMismatch as EventListener);
     return () => window.removeEventListener('delta:position-mismatch-detected', handleMismatch as EventListener);
-  }, [addLog, addReconciledClosedOrderId, reconcileLivePerpPositionsNow, liveAutoSniperEnabled]);
+  }, [tradingMode, isLiveApiAuthenticated, addLog, addReconciledClosedOrderId, reconcileLivePerpPositionsNow, liveAutoSniperEnabled]);
 
   // ─────────────────────────────────────────────────────────
   // 30-MINUTE CANDLE SYNCHRONIZED HARVESTING CADENCE (00-22/30-52 Rule + $15 Target Lock)
@@ -2105,7 +2656,25 @@ export function useSniperScalpingEngine({
   const cycleRealizedPnlRef = useRef<number>(0);
   const harvestTargetHitRef = useRef<boolean>(false);
   const [cycleWindowRemaining, setCycleWindowRemaining] = useState<string>('30m 00s');
-  const [isTransitionWindow, setIsTransitionWindow] = useState<boolean>(false);
+  const [harvestWindowPauseEnabled, setHarvestWindowPauseEnabledState] = useState<boolean>(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        return window.localStorage.getItem('deltaai_harvest_window_pause_enabled') === 'true';
+      }
+    } catch {}
+    return false;
+  });
+  const setHarvestWindowPauseEnabled = useCallback((enabled: boolean) => {
+    const next = Boolean(enabled);
+    setHarvestWindowPauseEnabledState(next);
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('deltaai_harvest_window_pause_enabled', String(next));
+      }
+    } catch {}
+  }, []);
+  const [isHarvestWindowClockActive, setIsHarvestWindowClockActive] = useState<boolean>(false);
+  const isTransitionWindow = harvestWindowPauseEnabled && isHarvestWindowClockActive;
 
   // 30M Candle Synchronized Cadence Logic:
   // Synchronize each harvest block to standard exchange 30-minute candle intervals:
@@ -2141,11 +2710,10 @@ export function useSniperScalpingEngine({
         addLog('HOURLY_GOAL', 'Lockout Cleared', 'Active 30m candle closed. Auto-Pilot re-armed.');
       }
 
-      // Execution Window: 00-22 (Block 1) and 30-52 (Block 2)
-      // Buffer/Transition Window: 23-29 and 53-59 (Standby)
+      // Optional Buffer/Transition Window: :23-:29 and :53-:59 (only enforced when harvestWindowPauseEnabled === true)
       const minsIntoBlock = utcMins % 30;
       const isTransition = minsIntoBlock >= 23;
-      setIsTransitionWindow(isTransition);
+      setIsHarvestWindowClockActive(isTransition);
 
       // Remaining time in the 30-minute block
       const totalSecsRemaining = (29 - minsIntoBlock) * 60 + (59 - utcSecs);
@@ -2166,7 +2734,11 @@ export function useSniperScalpingEngine({
     setCycleRealizedPnL(next);
 
     const isMicro15 = exposureMode === 'MICRO_15' || scalpTier === 'TIER_15' || sniperStrategyMode === 'EMA_9_21_MOMENTUM_5M';
-    const isCamarilla25 = exposureMode === 'MICRO_25' || scalpTier === 'TIER_25' || sniperStrategyMode === 'CAMARILLA_SNAPBACK_25';
+    const isCamarilla25 =
+      exposureMode === 'MICRO_25' ||
+      scalpTier === 'TIER_25' ||
+      sniperStrategyMode === 'PA_SNIPER_25' ||
+      sniperStrategyMode === 'CAMARILLA_SNAPBACK_25';
     const targetGoalUsd = isMicro15 ? 15.00 : isCamarilla25 ? 25.00 : 50.00;
 
     if (next >= targetGoalUsd && !harvestTargetHitRef.current) {
@@ -2257,7 +2829,18 @@ export function useSniperScalpingEngine({
     });
 
     const isEma921Mode = sniperStrategyMode === 'EMA_9_21_MOMENTUM_5M';
+    const isPaSniper25Mode = sniperStrategyMode === 'PA_SNIPER_25';
     const isCamarilla25Mode = sniperStrategyMode === 'CAMARILLA_SNAPBACK_25';
+    const paSniperEval: PaSniperEvaluation | null = isPaSniper25Mode
+      ? evaluatePaSniper25({
+          symbol: selectedSymbol,
+          candles4h: toOhlc(candles4h),
+          candles1h: toOhlc(candles1h),
+          candles15m: toOhlc(candles15m),
+          candles5m: toOhlc(candles5m),
+          liveMarkPrice: markPrice,
+        })
+      : null;
     const evalLotBtc = manualLotSize && manualLotSize > 0 ? manualLotSize : 0.09;
     const ema921Cross: Ema921MomentumCrossResult = evaluateEma921MomentumCross5m({
       symbol: selectedSymbol,
@@ -2352,6 +2935,16 @@ export function useSniperScalpingEngine({
       ? `Camarilla Snapback disabled in trending market (ADX ${effectiveAdxForRegime.toFixed(1)} >= 18)`
       : null;
 
+    const hasActive1hCrtForRouter = Boolean(
+      crt1hEval.activeEvent &&
+        crt1hEval.activeEvent.status === 'ACTIVE' &&
+        crt1hEval.activeEvent.barsRemaining > 0
+    );
+    const latest1hCrtRouterEvent = crt1hEval.sweepEvents?.[0] || null;
+    const is1hCrtRouterExpired =
+      !hasActive1hCrtForRouter && latest1hCrtRouterEvent?.status === 'EXPIRED';
+    const is1hCrtRouterInvalidated =
+      !hasActive1hCrtForRouter && latest1hCrtRouterEvent?.status === 'INVALIDATED';
     const autoRegimeEval = evaluateAutoRegimeRouter({
       markPrice,
       adx15m: Number(regimeRouter.adx14_15m || 0),
@@ -2362,6 +2955,14 @@ export function useSniperScalpingEngine({
       ema50_15m: Number(ema921Cross.ema50_15m || regimeRouter.ema20_15m || markPrice),
       sessionVwap: Number(ema921Cross.sessionVwap || regimeRouter.sessionVwap || vwap5m),
       currentMode: sniperStrategyMode,
+      autoRegimeEnabled,
+      cprThresholdPct: autoRegimeCprThresholdPct,
+      hasActive1hCrtSweep: hasActive1hCrtForRouter,
+      is1hCrtSweepExpired: is1hCrtRouterExpired,
+      is1hCrtSweepInvalidated: is1hCrtRouterInvalidated,
+      active1hCrtBias: crt1hEval.activeBias,
+      hasValidMarketData: effectiveAdxForRegime > 0 && candles5m.length >= 15,
+      hasValidSnapRegime: effectiveAdxForRegime > 0 && effectiveAdxForRegime < 18,
     });
 
     // ─────────────────────────────────────────────────────────
@@ -2490,12 +3091,12 @@ export function useSniperScalpingEngine({
     const isNarrowCprAutoMicro = isNarrow5mCpr && isEma921Mode;
     const effectiveExposureMode: SniperExposureMode = isEma921Mode
       ? 'MICRO_15'
-      : isCamarilla25Mode
+      : isPaSniper25Mode || isCamarilla25Mode
       ? 'MICRO_25'
       : 'MICRO_50';
 
     const isMicro15 = isEma921Mode || effectiveExposureMode === 'MICRO_15' || scalpTier === 'TIER_15';
-    const isMicro25 = isCamarilla25Mode || effectiveExposureMode === 'MICRO_25' || scalpTier === 'TIER_25';
+    const isMicro25 = isPaSniper25Mode || isCamarilla25Mode || effectiveExposureMode === 'MICRO_25' || scalpTier === 'TIER_25';
     const isMicro50 = !isMicro15 && !isMicro25 && (effectiveExposureMode === 'MICRO_50' || scalpTier === 'TIER_50');
     const isMicroScalp = isMicro15 || isMicro25 || isMicro50;
     const isImmediateTouch = executionTriggerMode === 'IMMEDIATE_TOUCH';
@@ -2739,6 +3340,18 @@ export function useSniperScalpingEngine({
         description: strictMicroCross.isValid ? strictMicroCross.summaryReason : ema921Cross.statusLabel,
         isInsideRange: true,
       };
+    } else if (isPaSniper25Mode && paSniperEval) {
+      if (directionMode === 'AUTO' && (paSniperEval.direction === 'LONG' || paSniperEval.direction === 'SHORT')) {
+        dir = paSniperEval.direction;
+      }
+      rangeSwingTrigger = {
+        tag: `[$25 PA SNIPER ${dir} · ${paSniperEval.pathway}]`,
+        type: dir === 'LONG' ? 'PDL_RECLAIM' : 'EQ_REJECTION',
+        direction: dir,
+        entryPrice: paSniperEval.entryPrice > 0 ? paSniperEval.entryPrice : markPrice,
+        description: paSniperEval.summaryText,
+        isInsideRange: true,
+      };
     } else if (isCamarilla25Mode) {
       if (directionMode === 'AUTO') {
         dir = camarillaSnapback.direction === 'SHORT' ? 'SHORT' : 'LONG';
@@ -2820,12 +3433,17 @@ export function useSniperScalpingEngine({
       : `${camarilla.cprRegime || 'AVERAGE'} CPR (BREAKOUT ARMED)`;
 
     // ─────────────────────────────────────────────────────────
-    // 3. Anti-Chop, Cooldowns (20m Post-SL / 15m Post-TP), Rolling 24h 3-SL Guard & Anti-Exhaustion Gates
+    // 3. Anti-Chop, Cooldowns (10m Per-Symbol Post-SL / 15m Post-TP), Rolling 24h 3-SL Guard & Anti-Exhaustion Gates
     // ─────────────────────────────────────────────────────────
     const nowTs = Date.now();
     const oneHourAgoTs = nowTs - 3600_000;
-    const microTradesLastHour = microTradeTimestamps.filter((ts) => ts >= oneHourAgoTs).length;
-    const activeSlCooldownUntil = Math.max(microSlCooldownUntil, postSlCooldownUntilMs);
+    const selectedAntiChopSymKey = normalizeMicroAntiChopSymbol(selectedSymbol);
+    const selectedMicroTimestamps = Array.isArray(microTradeTimestampsBySymbol[selectedAntiChopSymKey])
+      ? microTradeTimestampsBySymbol[selectedAntiChopSymKey]
+      : [];
+    const microTradesLastHour = selectedMicroTimestamps.filter((ts) => ts >= oneHourAgoTs && ts <= nowTs + 1000).length;
+    const selectedSymbolSlCooldownUntil = Number(microSlCooldownUntilBySymbol[selectedAntiChopSymKey] || 0);
+    const activeSlCooldownUntil = Math.max(selectedSymbolSlCooldownUntil, postSlCooldownUntilMs);
     const microSlCooldownRemainingSec =
       activeSlCooldownUntil > nowTs ? Math.ceil((activeSlCooldownUntil - nowTs) / 1000) : 0;
     const postTpCooldownRemainingSec =
@@ -3337,7 +3955,21 @@ export function useSniperScalpingEngine({
       atr14: effectiveAtr14,
     }).minSlDistance;
 
-    const atrDynamicRiskDist = isCamarilla25Mode
+    const paStructuralSlValid = Boolean(
+      isPaSniper25Mode &&
+        paSniperEval &&
+        paSniperEval.invalidationPrice > 0 &&
+        paSniperEval.invalidationPrice / Math.max(1e-9, entryPrice) >= 0.4 &&
+        paSniperEval.invalidationPrice / Math.max(1e-9, entryPrice) <= 2.5
+    );
+    const atrDynamicRiskDist = isPaSniper25Mode
+      ? Math.max(
+          paStructuralSlValid
+            ? Math.abs(entryPrice - Number(paSniperEval?.invalidationPrice || entryPrice))
+            : entryPrice * 0.0045,
+          antiWhipsawSlFloor
+        )
+      : isCamarilla25Mode
       ? Math.max(
           Math.abs(entryPrice - (camarillaSnapback.stopLoss > 0 && camarillaSnapback.stopLoss / Math.max(1e-9, entryPrice) >= 0.4 && camarillaSnapback.stopLoss / Math.max(1e-9, entryPrice) <= 2.5 ? camarillaSnapback.stopLoss : entryPrice)),
           antiWhipsawSlFloor
@@ -3380,6 +4012,10 @@ export function useSniperScalpingEngine({
 
     const initialStopLossRaw = isEma921Mode && microStructuralSl
       ? roundPriceToPairTick(microStructuralSl.stopLoss, selectedPairKey)
+      : isPaSniper25Mode
+      ? (paStructuralSlValid && paSniperEval
+        ? roundPriceToPairTick(paSniperEval.invalidationPrice, selectedPairKey)
+        : roundPriceToPairTick(Math.max(selectedPairSpec.tickSize, isLong ? entryPrice - atrDynamicRiskDist : entryPrice + atrDynamicRiskDist), selectedPairKey))
       : isCamarilla25Mode
       ? (camarillaSnapback.stopLoss > 0 && camarillaSnapback.stopLoss / Math.max(1e-9, entryPrice) >= 0.4 && camarillaSnapback.stopLoss / Math.max(1e-9, entryPrice) <= 2.5
         ? camarillaSnapback.stopLoss
@@ -3454,20 +4090,14 @@ export function useSniperScalpingEngine({
     });
 
     const contractUnitVal = computePerpContractValue(selectedSymbol);
-    const recoverySlContracts =
-      finalStopLossDist > 0 && contractUnitVal > 0
-        ? Math.max(1, Math.floor(effectiveRecoveryRiskBudgetUsd / (finalStopLossDist * contractUnitVal)))
-        : safeLotRes.contracts;
 
     const hasManualLot = manualLotSize !== null && manualLotSize > 0;
     const isFixedLotsMode =
       capitalAlloc.allocationMode === 'fixed_lots' || capitalAlloc.lotSizingMode === 'FIXED_LOT';
-    const autoScaledContracts = isFixedLotsMode
-      ? Math.max(1, safeLotRes.contracts)
-      : Math.max(1, Math.min(safeLotRes.contracts, dynamicRiskSizing.contracts, recoverySlContracts));
+    const autoScaledContracts = Math.max(1, safeLotRes.contracts);
     const autoScaledLot = isFixedLotsMode
       ? safeLotRes.lotSize
-      : +(autoScaledContracts * contractUnitVal).toFixed(4);
+      : +(autoScaledContracts * contractUnitVal).toFixed(6);
     const lotSize = hasManualLot ? manualLotSize! : (autoScaledLot > 0 ? autoScaledLot : safeLotRes.lotSize);
     const requestedLotSize = hasManualLot ? manualLotSize! : autoScaledLot;
     const contractsCount = hasManualLot ? capitalAlloc.getContractsCount(selectedSymbol, lotSize) : autoScaledContracts;
@@ -3486,6 +4116,8 @@ export function useSniperScalpingEngine({
       symbol: selectedPairKey,
       strategyType: isEma921Mode
         ? 'PERP_MICRO_15'
+        : isPaSniper25Mode
+        ? 'PERP_PA_SNIPER_25'
         : isCamarilla25Mode
         ? 'PERP_CAMARILLA_25'
         : 'PERP_STANDARD_50',
@@ -3567,9 +4199,13 @@ export function useSniperScalpingEngine({
       candles5m,
       candles15m,
       candles1h,
+      candles4h,
+      precomputedPaEval: paSniperEval,
+      autoPilotEnabled: isAutoSniperEnabled,
+      killSwitchActive,
       cpr5mWidthPct: dualCpr.cpr5mWidthPct > 0 ? dualCpr.cpr5mWidthPct : null,
-      adx14: adx15mVal > 0 ? adx15mVal : null,
-      atr5m: realAtr5m > 0 ? realAtr5m : null,
+      adx14: isPaSniper25Mode ? null : adx15mVal > 0 ? adx15mVal : null,
+      atr5m: isPaSniper25Mode ? null : realAtr5m > 0 ? realAtr5m : null,
       markPrice,
       side: dir,
       entryPrice,
@@ -3588,7 +4224,9 @@ export function useSniperScalpingEngine({
       ),
       isAuthReady: !isLiveUnverified,
       isFeedHealthy: true,
-      camarilla: camarilla
+      camarilla: isPaSniper25Mode
+        ? null
+        : camarilla
         ? {
             l3: Number(camarilla.l3 || 0),
             l4: Number(camarilla.l4 || 0),
@@ -3604,10 +4242,10 @@ export function useSniperScalpingEngine({
             ),
           }
         : null,
-      camSnapbackEval: camarillaSnapback,
-      htfBelow1hEma50,
-      hasBearish1hCrt,
-      crt1hBias: crt1hEval.activeBias,
+      camSnapbackEval: isPaSniper25Mode ? null : camarillaSnapback,
+      htfBelow1hEma50: isPaSniper25Mode ? null : htfBelow1hEma50,
+      hasBearish1hCrt: isPaSniper25Mode ? null : hasBearish1hCrt,
+      crt1hBias: isPaSniper25Mode ? null : crt1hEval.activeBias,
       cooldown: {
         pairCooldownUntilMs: 0,
         postSlCooldownRemainingSec: microSlCooldownRemainingSec,
@@ -3616,7 +4254,7 @@ export function useSniperScalpingEngine({
         sl24hCount: sl24hCountForUnified,
       },
       deadChopAdxThreshold: 15.0,
-      marketRegime: adx15mVal > 0 && adx15mVal < 15.0 ? 'RANGE_THETA' : 'TREND',
+      marketRegime: isPaSniper25Mode ? (paSniperEval?.regime || 'RANGING') : adx15mVal > 0 && adx15mVal < 15.0 ? 'RANGE_THETA' : 'TREND',
     });
     const allGatesPassed = unifiedGatesEval.allPassed;
 
@@ -3627,12 +4265,18 @@ export function useSniperScalpingEngine({
       isEma921Mode &&
       !isBypassActive &&
       (dailyRiskCap.isDailyLossBreakerTripped || !allGatesPassed);
+    const paSniper25Blocked =
+      isPaSniper25Mode &&
+      !isBypassActive &&
+      (dailyRiskCap.isDailyLossBreakerTripped || !allGatesPassed);
     const camarilla25Blocked =
       isCamarilla25Mode &&
       !isBypassActive &&
       (camarillaDisabledByTrend || (isLong && htfBearishLongBlocked) || !camarillaSnapback.filtersPassed || (directionMode !== 'AUTO' && camarillaSnapback.direction !== dir));
     const regimeNoTradeBlocked = isEma921Mode
       ? ema921ChopBlocked
+      : isPaSniper25Mode
+      ? paSniper25Blocked
       : isCamarilla25Mode
       ? camarilla25Blocked
       : (isLong && htfBearishLongBlocked && !isBypassActive) ||
@@ -3641,33 +4285,40 @@ export function useSniperScalpingEngine({
     // Gate 04 (Closed 9-EMA Trigger Candle) is bypassed in $15 Target Micro-Scalp mode
     const effectiveCandleConfirmed = isEma921Mode
       ? true
+      : isPaSniper25Mode
+      ? isBypassActive || Boolean(paSniperEval?.entry5mValid)
       : isCamarilla25Mode
       ? isBypassActive || (!camarillaDisabledByTrend && camarillaSnapback.hasRejectionPattern)
       : candleConfirmed;
-    const effectiveCprFilterPassed = isEma921Mode || isCamarilla25Mode ? true : cprFilterPassed;
+    const effectiveCprFilterPassed = isEma921Mode || isPaSniper25Mode || isCamarilla25Mode ? true : cprFilterPassed;
     const effectiveHtfTrendPass = isEma921Mode
       ? isBypassActive || micro5mEmaAligned
+      : isPaSniper25Mode
+      ? Boolean(paSniperEval?.htf4hValid && paSniperEval?.htf1hValid)
       : isCamarilla25Mode
       ? !(isLong && htfBearishLongBlocked)
       : higherTimeframeTrend && !(isLong && htfBearishLongBlocked);
-    const effectiveVwapPass = isEma921Mode
-      ? true
-      : isCamarilla25Mode
+    const effectiveVwapPass = isEma921Mode || isPaSniper25Mode || isCamarilla25Mode
       ? true
       : vwapAlignment;
     const effectiveConfidence = isEma921Mode
       ? (microFourCoreGatesPassed ? Math.max(confidence, 90) : confidence)
+      : isPaSniper25Mode
+      ? Number(paSniperEval?.score.total ?? 0)
       : isCamarilla25Mode
       ? (!camarillaDisabledByTrend && !(isLong && htfBearishLongBlocked) && camarillaSnapback.filtersPassed ? Math.max(confidence, 86) : Math.min(confidence, 70))
       : confidence;
     const effectiveConfidenceStatus: SniperConfidenceStatus = isEma921Mode
       ? (microFourCoreGatesPassed ? 'Ultra Strong' : 'Moderate')
+      : isPaSniper25Mode
+      ? (allGatesPassed ? (paSniperEval?.score.tier === 'HIGH_QUALITY' ? 'Ultra Strong' : 'Strong') : paSniperEval?.verdict === 'WAIT' ? 'Moderate' : 'No Trade')
       : isCamarilla25Mode
       ? (!camarillaDisabledByTrend && !(isLong && htfBearishLongBlocked) && camarillaSnapback.filtersPassed ? 'Strong' : 'No Trade')
       : confidenceStatus;
     const antiExhaustionConfluencePassed =
       isBypassActive ||
       isEma921Mode ||
+      isPaSniper25Mode ||
       isCamarilla25Mode ||
       (!vwapStretchBlocked && !barExhaustionBlocked && ema15mAligned && adxPassed && !cprWideChopBlocked);
 
@@ -3980,7 +4631,7 @@ export function useSniperScalpingEngine({
       antiChaseBlocked: isEma921Mode ? !allGatesPassed : isCamarilla25Mode ? false : !antiChaseGuard.passed,
       l3h3ChopBlocked: isEma921Mode || isCamarilla25Mode ? false : antiChaseGuard.chopZoneBlocked,
       l3h3ChopReason: !isEma921Mode && !isCamarilla25Mode && antiChaseGuard.chopZoneBlocked ? antiChaseGuard.rejectionReason : undefined,
-      virginCprMagnetBlocked: !isEma921Mode && !isCamarilla25Mode && virginConfluence.hasWarning,
+      virginCprMagnetBlocked: !isEma921Mode && !isPaSniper25Mode && !isCamarilla25Mode && virginConfluence.hasWarning,
       validation: {
         entryExecutionType,
         higherTimeframeTrend: effectiveHtfTrendPass,
@@ -3989,17 +4640,25 @@ export function useSniperScalpingEngine({
         vwapAlignmentStatus: effectiveVwapPass ? 'PASS' : vwapAlignmentStatus,
         emaStructure: isEma921Mode
           ? (ema921Cross.hasConfirmedCross && (isLong ? ema921Cross.ema21SlopeUp : ema921Cross.ema21SlopeDown))
+          : isPaSniper25Mode
+          ? Boolean(paSniperEval?.bosChochValid)
           : isCamarilla25Mode
           ? camarillaSnapback.zoneTested
           : emaStructure,
         volumeConfirmation,
         rsiMomentum: isEma921Mode
           ? (ema921Cross.adx14_5m >= 20)
+          : isPaSniper25Mode
+          ? Boolean(paSniperEval?.displacementValid)
           : isCamarilla25Mode
           ? camarillaSnapback.rsiExtremePassed
           : rsiMomentum,
         marketSentiment,
-        supportResistance: isCamarilla25Mode ? camarillaSnapback.zoneTested : supportResistance,
+        supportResistance: isPaSniper25Mode
+          ? Boolean(paSniperEval?.sweepValid)
+          : isCamarilla25Mode
+          ? camarillaSnapback.zoneTested
+          : supportResistance,
         riskRewardThreshold,
         camarillaLadderBonus,
         camarillaLadderBonusPts,
@@ -4008,7 +4667,7 @@ export function useSniperScalpingEngine({
         confidenceAboveMin: effectiveConfidenceAboveMin,
         candleConfirmed: effectiveCandleConfirmed,
         cprFilterPassed: effectiveCprFilterPassed,
-        htfDivergenceWarning: isEma921Mode || isCamarilla25Mode ? false : htfDivergenceWarning,
+        htfDivergenceWarning: isEma921Mode || isPaSniper25Mode || isCamarilla25Mode ? false : htfDivergenceWarning,
         bypassActive: isBypassActive,
         fibonacciConfluence: fibConfluence.hasConfluence,
         fibonacciConfluenceStatus: fibConfluence.status,
@@ -4026,11 +4685,17 @@ export function useSniperScalpingEngine({
         candleConfirmed: effectiveCandleConfirmed,
         cprFilterPassed: effectiveCprFilterPassed,
         cooldownPassed,
-        cprStatus: isEma921Mode ? ema921Cross.statusLabel : isCamarilla25Mode ? camarillaSnapback.statusLabel : cprStatus,
+        cprStatus: isEma921Mode
+          ? ema921Cross.statusLabel
+          : isPaSniper25Mode
+          ? (paSniperEval?.summaryText || unifiedGatesEval.statusBannerLabel)
+          : isCamarilla25Mode
+          ? camarillaSnapback.statusLabel
+          : cprStatus,
         tradeApproved,
         executionStatus: executionGateStatus,
         bypassActive: isBypassActive,
-        htfDivergenceWarning: isEma921Mode || isCamarilla25Mode ? false : htfDivergenceWarning,
+        htfDivergenceWarning: isEma921Mode || isPaSniper25Mode || isCamarilla25Mode ? false : htfDivergenceWarning,
         requiredMargin: marginReq,
         availableBalance: effectiveBalance,
         marginDeficit,
@@ -4083,7 +4748,13 @@ export function useSniperScalpingEngine({
         utcDayTradesCount,
         maxUtcDayTrades: MAX_TRADES_PER_UTC_DAY,
         postSlCooldownBarsRemaining,
-        regimeStatusLabel: isEma921Mode ? ema921Cross.statusLabel : isCamarilla25Mode ? camarillaSnapback.statusLabel : regimeRouter.statusLabel,
+        regimeStatusLabel: isEma921Mode
+          ? ema921Cross.statusLabel
+          : isPaSniper25Mode
+          ? (paSniperEval?.regime || 'RANGING')
+          : isCamarilla25Mode
+          ? camarillaSnapback.statusLabel
+          : regimeRouter.statusLabel,
         gate8Passed,
         gate8AiBias: resolvedAiBias,
         gate8SniperTier: resolvedGate8Tier,
@@ -4139,8 +4810,8 @@ export function useSniperScalpingEngine({
       },
       ema9: isEma921Mode ? ema921Cross.ema9_5m : ema9,
       ema20: regimeRouter.ema20_15m || ema20,
-      ema21: isEma921Mode ? ema921Cross.ema21_5m : isCamarilla25Mode ? camarillaSnapback.ema21_5m : ema21,
-      vwap5m: isEma921Mode ? ema921Cross.sessionVwap : isCamarilla25Mode ? camarillaSnapback.sessionVwap : (regimeRouter.sessionVwap || vwap5m),
+      ema21: isEma921Mode ? ema921Cross.ema21_5m : isPaSniper25Mode ? ema21 : isCamarilla25Mode ? camarillaSnapback.ema21_5m : ema21,
+      vwap5m: isEma921Mode ? ema921Cross.sessionVwap : isPaSniper25Mode ? (regimeRouter.sessionVwap || vwap5m) : isCamarilla25Mode ? camarillaSnapback.sessionVwap : (regimeRouter.sessionVwap || vwap5m),
       emaDistanceAtr: ema9DistanceAtr,
       maxAtrMultiplier: dynamicMaxAtrMult,
       pullbackTarget: livePullbackTarget,
@@ -4153,11 +4824,12 @@ export function useSniperScalpingEngine({
       microContractsCount: contractsCount,
       microNotionalUsd,
       microMarginUsd,
-      reason: isEma921Mode ? ema921Cross.statusLabel : isCamarilla25Mode ? camarillaSnapback.statusLabel : (rangeSwingTrigger?.description || aiVerdict),
+      reason: isEma921Mode ? ema921Cross.statusLabel : isPaSniper25Mode ? (paSniperEval?.summaryText || unifiedGatesEval.statusBannerLabel) : isCamarilla25Mode ? camarillaSnapback.statusLabel : (rangeSwingTrigger?.description || aiVerdict),
       regimeRouter,
-      regimeStatusLabel: isEma921Mode ? ema921Cross.statusLabel : isCamarilla25Mode ? camarillaSnapback.statusLabel : regimeRouter.statusLabel,
+      regimeStatusLabel: isEma921Mode ? ema921Cross.statusLabel : isPaSniper25Mode ? (paSniperEval?.regime || 'RANGING') : isCamarilla25Mode ? camarillaSnapback.statusLabel : regimeRouter.statusLabel,
       entryOrderType: isEma921Mode ? 'market' : 'post_only_limit',
       manualLotSizeOverride: manualLotSize,
+      paSniper: paSniperEval,
       utcDayTradesCount,
       postSlCooldownBarsRemaining,
       feeAdjustedBePrice,
@@ -4196,8 +4868,8 @@ export function useSniperScalpingEngine({
     candles15m,
     candles1h,
     candles4h,
-    microTradeTimestamps,
-    microSlCooldownUntil,
+    microTradeTimestampsBySymbol,
+    microSlCooldownUntilBySymbol,
     postSlCooldownUntilMs,
     postTpCooldownUntilMs,
     slTimestamps24h,
@@ -4353,18 +5025,29 @@ export function useSniperScalpingEngine({
   // ═══════════════════════════════════════════════════════════
   // AUTO ENTRY EXECUTION ENGINE
   // ═══════════════════════════════════════════════════════════
-  const executeSniperTrade = useCallback(async (manualSignal?: any) => {
+  const executeSniperTrade = useCallback(async (manualSignal?: any): Promise<{ status: 'EXECUTED' | 'SKIPPED' | 'REJECTED'; code?: string; reason?: string; traceId?: string }> => {
     const isManualClick = Boolean(
       manualSignal && typeof manualSignal === 'object' && 'nativeEvent' in manualSignal
     );
+    const isPaperAutoTrigger = false;
+    const dispatchTraceId: string =
+      (manualSignal && typeof manualSignal === 'object' && typeof manualSignal.__dispatchTraceId === 'string' && manualSignal.__dispatchTraceId) ||
+      formatDispatchTraceId(
+        (manualSignal && typeof manualSignal === 'object' && manualSignal.symbol) || selectedSymbol,
+        '5m',
+        Math.floor(Date.now() / 300_000) * 300_000
+      );
+    const dispatchTraceTag = formatTraceTag(dispatchTraceId);
+
+    try {
 
     if (isLiveMode || !isManualClick) {
+      const lockReason =
+        'Automated 24/7 Perpetual execution (PAPER & LIVE) runs exclusively on the backend cloud worker (serverAutoEngine). Browser order dispatch is disabled.';
       addLog(
         'BLOCKED',
-        'Server-Only Execution Lock Active',
-        isLiveMode
-          ? 'Live automated & sniper execution is handled 24/7 exclusively by the backend server worker. Browser order dispatch is disabled.'
-          : 'Browser automated execution is disabled. UI operates strictly in read-only preview mode.'
+        `[SKIPPED] SERVER_ONLY_EXECUTION_LOCK · ${normalizeMicroAntiChopSymbol(selectedSymbol)}`,
+        lockReason
       );
       if (isManualClick) {
         onSendNotification(
@@ -4373,34 +5056,54 @@ export function useSniperScalpingEngine({
           'INFO'
         );
       }
-      return;
+      return { status: 'SKIPPED', code: 'SERVER_ONLY_EXECUTION_LOCK', reason: lockReason };
     }
 
     if (isLiveUnverified) {
+      const keyMsg = 'Connect Delta Exchange API Keys in Settings to trade live';
+      logBarSkipOnce(
+        selectedSymbol,
+        'API_KEYS_MISSING',
+        `[SKIPPED] API_KEYS_MISSING · ${normalizeMicroAntiChopSymbol(selectedSymbol)}`,
+        keyMsg
+      );
       onSendNotification(
         'API Keys Required · Balances Inactive',
-        'Connect Delta Exchange API Keys in Settings to trade live',
+        keyMsg,
         'RISK'
       );
-      return;
+      return { status: 'SKIPPED', code: 'API_KEYS_MISSING', reason: keyMsg };
     }
 
     const isRealSignal = manualSignal && typeof manualSignal === 'object' && !('nativeEvent' in manualSignal) && ('symbol' in manualSignal) && ('signal' in manualSignal);
     const signalToUse: SniperSignal = isRealSignal ? (manualSignal as SniperSignal) : currentSignal;
 
     if (signalToUse.btcSniperResult?.circuitBreakerActive) {
+      const cbMsg = signalToUse.btcSniperResult.circuitBreakerReason || 'Circuit breaker active: Trading halted to preserve capital.';
+      logBarSkipOnce(
+        signalToUse.symbol || selectedSymbol,
+        'CIRCUIT_BREAKER',
+        `[SKIPPED] CIRCUIT_BREAKER · ${normalizeMicroAntiChopSymbol(signalToUse.symbol || selectedSymbol)}`,
+        cbMsg
+      );
       onSendNotification(
         'Execution Blocked',
-        signalToUse.btcSniperResult.circuitBreakerReason || 'Circuit breaker active: Trading halted to preserve capital.',
+        cbMsg,
         'RISK'
       );
-      return;
+      return { status: 'SKIPPED', code: 'CIRCUIT_BREAKER', reason: cbMsg };
     }
 
     if (signalToUse.isHardNoTradeBlocked && isLiveMode) {
       const blockReason = signalToUse.hardNoTradeReasons?.[0] || 'Institutional Hard Filter Blocked';
+      logBarSkipOnce(
+        signalToUse.symbol || selectedSymbol,
+        'HARD_NO_TRADE_BLOCK',
+        `[SKIPPED] HARD_NO_TRADE_BLOCK · ${normalizeMicroAntiChopSymbol(signalToUse.symbol || selectedSymbol)}`,
+        blockReason
+      );
       onSendNotification('Execution Blocked', blockReason, 'RISK');
-      return;
+      return { status: 'SKIPPED', code: 'HARD_NO_TRADE_BLOCK', reason: blockReason };
     }
 
     const curMarket = getMarketTicker(markets, signalToUse.symbol || selectedSymbol);
@@ -4460,6 +5163,8 @@ export function useSniperScalpingEngine({
       contracts: signalToUse.contractsCount || 1,
       strategyType: isEma921Trade
         ? 'PERP_MICRO_15'
+        : signalToUse.sniperStrategyMode === 'PA_SNIPER_25'
+        ? 'PERP_PA_SNIPER_25'
         : signalToUse.sniperStrategyMode === 'CAMARILLA_SNAPBACK_25'
         ? 'PERP_CAMARILLA_25'
         : 'PERP_STANDARD_50',
@@ -4483,54 +5188,125 @@ export function useSniperScalpingEngine({
     lastAttemptTsRef.current = now;
     setLastExecutedSignalTs(now);
 
+    const logExpectedBlockOncePerBar = (symbolVal: string, blockCode: string, title: string, detail: string) => {
+      const normalizedTitle = title.startsWith('BLOCKED') || title.includes('BLOCKED [SKIPPED]')
+        ? title
+        : formatDispatchOutcomeTitle({
+            outcome: 'SKIPPED',
+            mode: 'PAPER',
+            symbol: symbolVal,
+            code: blockCode,
+            traceId: dispatchTraceId,
+          });
+      if (isPaperAutoTrigger) {
+        logBarSkipOnce(symbolVal, blockCode, normalizedTitle, detail, undefined, dispatchTraceId);
+      } else {
+        addLog('BLOCKED', normalizedTitle, `${detail} | ${dispatchTraceTag}`, {
+          traceId: dispatchTraceId,
+          status: 'SKIPPED',
+          blockCode,
+        });
+      }
+    };
+
     const isMicro15Tier =
       (signalToUse.exposureMode || exposureMode) === 'MICRO_15' ||
       signalToUse.scalpTier === 'TIER_15' ||
       scalpTier === 'TIER_15' ||
       Boolean(signalToUse.isNarrow5mCpr);
 
-    // Anti-Chop & Margin Utilization Checks for Micro Tier
+    // Anti-Chop & Margin Utilization Checks for Micro Tier (enforced per symbol independently)
     if (isMicro15Tier && !isBypassActive) {
       if ((signalToUse.riskChecks?.microSlCooldownRemainingSec || 0) > 0) {
-        addLog('BLOCKED', 'Micro SL Cooldown Active', `10m post-SL anti-chop cooldown active (${signalToUse.riskChecks?.microSlCooldownRemainingSec}s remaining).`);
-        return;
+        const msg = `10m post-SL anti-chop cooldown active for ${normalizeMicroAntiChopSymbol(targetSym)} (${signalToUse.riskChecks?.microSlCooldownRemainingSec}s remaining).`;
+        logExpectedBlockOncePerBar(
+          targetSym,
+          'MICRO_SL_COOLDOWN_ACTIVE',
+          `[SKIPPED] MICRO_SL_COOLDOWN_ACTIVE · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+          msg
+        );
+        return { status: 'SKIPPED', code: 'MICRO_SL_COOLDOWN_ACTIVE', reason: msg };
       }
       if ((signalToUse.riskChecks?.microTradesLastHour || 0) >= 3) {
-        addLog('BLOCKED', 'Micro Hourly Cap Reached', 'Anti-Chop Guard: Max 3 Micro trades per rolling hour reached.');
-        return;
+        const msg = `Anti-Chop Guard: Max 3 Micro trades per rolling hour reached for ${normalizeMicroAntiChopSymbol(targetSym)}.`;
+        logExpectedBlockOncePerBar(
+          targetSym,
+          'MICRO_HOURLY_CAP_REACHED',
+          `[SKIPPED] MICRO_HOURLY_CAP_REACHED · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+          msg
+        );
+        return { status: 'SKIPPED', code: 'MICRO_HOURLY_CAP_REACHED', reason: msg };
       }
       if (signalToUse.riskChecks?.marginUtilizationSafe === false) {
-        addLog('BLOCKED', 'Account Margin Cap (>= 65%)', `Margin utilization ${signalToUse.riskChecks?.accountMarginUtilizationPct?.toFixed(1)}% >= 65% cap.`);
-        return;
+        const msg = `Margin utilization ${signalToUse.riskChecks?.accountMarginUtilizationPct?.toFixed(1)}% >= 65% cap.`;
+        logExpectedBlockOncePerBar(
+          targetSym,
+          'MARGIN_UTILIZATION_CAP_EXCEEDED',
+          `[SKIPPED] MARGIN_UTILIZATION_CAP_EXCEEDED · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+          msg
+        );
+        return { status: 'SKIPPED', code: 'MARGIN_UTILIZATION_CAP_EXCEEDED', reason: msg };
       }
     }
 
     if (isMicro15Tier && !isBypassActive) {
       if (harvestTargetHit) {
-        addLog('BLOCKED', 'Hourly Target Reached', 'HOURLY HARVEST COMPLETE (+$15.00 BANKED). New entries locked until next hour.');
-        onSendNotification('Hourly Target Reached', '+$15.00 target secured for this hour. Engine locked until next hour rollover.', 'INFO');
-        return;
+        const msg = '30m Harvest Target reached — new entries paused until candle close.';
+        logExpectedBlockOncePerBar(
+          targetSym,
+          'HARVEST_WINDOW_PAUSE',
+          `[SKIPPED] HARVEST_WINDOW_PAUSE · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+          msg
+        );
+        if (!isPaperAutoTrigger) {
+          onSendNotification('Hourly Target Reached', '+$15.00 target secured for this cycle. Engine paused until candle rollover.', 'INFO');
+        }
+        return { status: 'SKIPPED', code: 'HARVEST_WINDOW_PAUSE', reason: msg };
       }
       if (isTransitionWindow) {
-        addLog('BLOCKED', 'Hourly Transition Window', 'STANDBY: Hourly Transition Window (No New Entries). Entries blocked between :45 and :59.');
-        onSendNotification('Hourly Transition Window', 'STANDBY: Hourly Transition Window (No New Entries). Entries paused between :45 and :59.', 'INFO');
-        return;
+        const msg = 'Optional 30m Harvest Transition Window (:23–:29 / :53–:59) pause enabled.';
+        logExpectedBlockOncePerBar(
+          targetSym,
+          'HARVEST_WINDOW_PAUSE',
+          `[SKIPPED] HARVEST_WINDOW_PAUSE · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+          msg
+        );
+        if (!isPaperAutoTrigger) {
+          onSendNotification('Harvest Transition Window', msg, 'INFO');
+        }
+        return { status: 'SKIPPED', code: 'HARVEST_WINDOW_PAUSE', reason: msg };
       }
     }
 
     const isWideCpr = signalToUse.camarilla?.isWideCpr ?? false;
     const narrowCprOverride = Boolean(signalToUse.isNarrow5mCpr || signalToUse.riskChecks?.narrowCprOverrideActive || isMicro15Tier);
     if (!isEma921Trade && isWideCpr && !narrowCprOverride && !isBypassActive) {
-      addLog('BLOCKED', 'Trade Blocked by CPR Filter', 'WIDE CPR - CHOP RISK - BREAKOUT SUPPRESSED');
-      onSendNotification('Sniper Trade Blocked', 'WIDE CPR - CHOP RISK - BREAKOUT SUPPRESSED', 'RISK');
-      return;
+      const msg = 'WIDE CPR - CHOP RISK - BREAKOUT SUPPRESSED';
+      logExpectedBlockOncePerBar(
+        targetSym,
+        'WIDE_CPR_BLOCK',
+        `[SKIPPED] WIDE_CPR_BLOCK · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+        msg
+      );
+      if (!isPaperAutoTrigger) {
+        onSendNotification('Sniper Trade Blocked', msg, 'RISK');
+      }
+      return { status: 'SKIPPED', code: 'WIDE_CPR_BLOCK', reason: msg };
     }
 
     // Hard reject aging/stale signals (> 45 seconds old) to prevent executing historical signals
     if (signalToUse.timestamp && Date.now() - signalToUse.timestamp > 45_000) {
-      addLog('BLOCKED', 'Trade Blocked: Aging Signal (> 45s)', 'Signal exceeded 45-second freshness window. Waiting for next closed 5m candle.');
-      onSendNotification('Execution Paused · Aging Signal', 'Signal exceeded 45s freshness window and was rejected.', 'RISK');
-      return;
+      const msg = 'Signal exceeded 45-second freshness window. Waiting for next closed 5m candle.';
+      logExpectedBlockOncePerBar(
+        targetSym,
+        'AGING_SIGNAL',
+        `[SKIPPED] AGING_SIGNAL · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+        msg
+      );
+      if (!isPaperAutoTrigger) {
+        onSendNotification('Execution Paused · Aging Signal', 'Signal exceeded 45s freshness window and was rejected.', 'RISK');
+      }
+      return { status: 'SKIPPED', code: 'AGING_SIGNAL', reason: msg };
     }
 
     // Enforce Anti-Chase Breakout Zone, L3–H3 Chop-Zone 5m Bar Close & Current-Candle Momentum Guard before dispatching order (Camarilla/Pullback mode)
@@ -4542,7 +5318,12 @@ export function useSniperScalpingEngine({
       ? liveCandleState.lastClosedCandle.close
       : Number(prevApi5mForExec?.close || 0);
 
-    if (!isEma921Trade) {
+    const isPa25OrCamarillaExecSetup =
+      signalToUse.sniperStrategyMode === 'PA_SNIPER_25' ||
+      sniperStrategyMode === 'PA_SNIPER_25' ||
+      signalToUse.sniperStrategyMode === 'CAMARILLA_SNAPBACK_25' ||
+      sniperStrategyMode === 'CAMARILLA_SNAPBACK_25';
+    if (!isEma921Trade && !isPa25OrCamarillaExecSetup && !isPaperAutoTrigger) {
       const antiChaseCheck = evaluateAntiChaseAndCandleMomentum({
         side: signalToUse.signal || 'LONG',
         currentPrice: liveMark,
@@ -4560,62 +5341,86 @@ export function useSniperScalpingEngine({
 
       if (!antiChaseCheck.passed && !isBypassActive) {
         const rejectMsg = antiChaseCheck.rejectionReason || 'Anti-Chase, L3–H3 Chop Zone, or forming 5m candle momentum check failed.';
-        addLog('BLOCKED', antiChaseCheck.chopZoneBlocked ? 'Trade Blocked: L3–H3 Chop Zone' : 'Trade Blocked: Anti-Chase / Momentum Guard', rejectMsg);
+        const code = antiChaseCheck.chopZoneBlocked ? 'CHOP_ZONE_BLOCK' : 'ANTI_CHASE_BLOCK';
+        logExpectedBlockOncePerBar(targetSym, code, `[SKIPPED] ${code} · ${normalizeMicroAntiChopSymbol(targetSym)}`, rejectMsg);
         onSendNotification(antiChaseCheck.chopZoneBlocked ? 'L3–H3 Chop Zone Guard' : 'Anti-Chase & Candle Momentum Guard', rejectMsg, 'RISK');
-        return;
+        return { status: 'SKIPPED', code, reason: rejectMsg };
       }
 
       if (signalToUse.validation?.candleConfirmed === false && !isBypassActive) {
-        addLog('BLOCKED', 'Trade Blocked: Wick Protection', '5-minute candle close & momentum confirmation required. Intra-candle touch or L3–H3 chop rejected.');
+        const msg = '5-minute candle close & momentum confirmation required. Intra-candle touch or L3–H3 chop rejected.';
+        logExpectedBlockOncePerBar(targetSym, 'WICK_PROTECTION_BLOCK', `[SKIPPED] WICK_PROTECTION_BLOCK · ${normalizeMicroAntiChopSymbol(targetSym)}`, msg);
         onSendNotification('Candle & Anti-Chase Confirmation Required', 'Auto-entry blocked: wait for valid H4/L4 5m close and aligned 5m candle momentum.', 'RISK');
-        return;
+        return { status: 'SKIPPED', code: 'WICK_PROTECTION_BLOCK', reason: msg };
       }
     }
     // Note: For $15 Target (isEma921Trade), heavy swing chop/ADX/15m filters in ema921Cross.filtersPassed
     // are intentionally bypassed below in favor of the streamlined 4 Core Micro-Scalp Gates.
 
     // TIER-APPROPRIATE HIGHER-TIMEFRAME BEARISH FILTER:
-    // - $50 Target (15M/1H Swing) & $25 Target (Camarilla): Strictly block LONGs whenever 1H Close < 1H EMA50 or Bearish 1H CRT- is active.
+    // - $50 Target (15M/1H Swing) & legacy $25 Camarilla: Strictly block LONGs whenever 1H Close < 1H EMA50 or Bearish 1H CRT- is active.
+    // - $25 PA SNIPER: Uses pure price action 4H/1H structure in Gates 02/03 (zero 1H EMA50 indicator filter).
     // - $15 Target (5M Micro-Scalp): Unlocks LONG 5m EMA 9/21 crossovers whenever 5m structure (FVG+ / ENG+) confirms the cross.
+    const isPaSniper25Trade =
+      signalToUse.sniperStrategyMode === 'PA_SNIPER_25' ||
+      sniperStrategyMode === 'PA_SNIPER_25';
     const isMicro15HtfOverride = isEma921Trade && Boolean(signalToUse.riskChecks?.microHtfOverrideActive);
-    if (!isBypassActive && !isMicro15HtfOverride && (signalToUse.signal || 'LONG') === 'LONG' && signalToUse.riskChecks?.htfBearishLongBlocked) {
+    if (!isBypassActive && !isPaSniper25Trade && !isMicro15HtfOverride && (signalToUse.signal || 'LONG') === 'LONG' && signalToUse.riskChecks?.htfBearishLongBlocked) {
       const htfMsg =
         signalToUse.riskChecks?.htfBearishBlockReason ||
         'BLOCKED: Below 1H EMA50 / Bearish 1H CRT';
-      addLog(
-        'BLOCKED',
-        htfMsg,
+      logExpectedBlockOncePerBar(
+        targetSym,
+        'HTF_BEARISH_LONG_BLOCK',
+        `[SKIPPED] HTF_BEARISH_LONG_BLOCK · ${normalizeMicroAntiChopSymbol(targetSym)}`,
         isEma921Trade
           ? '$15 Micro LONG below 1H EMA50 requires 5M FVG+ or ENG+ confirmation on the 5M EMA 9/21 cross.'
           : 'Counter-trend LONG blocked while 1H Close < 1H EMA50 or Bearish 1H CRT is active. Only SHORT pullbacks into FVG- 50% CE allowed until 1H Close reclaims 1H EMA50.'
       );
-      onSendNotification(htfMsg, 'Counter-trend LONG blocked by 1H EMA50 / Bearish 1H CRT filter.', 'RISK');
-      return;
+      if (!isPaperAutoTrigger) {
+        onSendNotification(htfMsg, 'Counter-trend LONG blocked by 1H EMA50 / Bearish 1H CRT filter.', 'RISK');
+      }
+      return { status: 'SKIPPED', code: 'HTF_BEARISH_LONG_BLOCK', reason: htfMsg };
     }
 
-    // DISABLE CAMARILLA SNAPBACK IN TRENDING MARKETS (ADX >= 18):
+    // DISABLE LEGACY CAMARILLA SNAPBACK IN TRENDING MARKETS (ADX >= 18) — never applies to PA_SNIPER_25:
     const isCamarilla25Trade =
-      signalToUse.sniperStrategyMode === 'CAMARILLA_SNAPBACK_25' ||
-      sniperStrategyMode === 'CAMARILLA_SNAPBACK_25';
+      !isPaSniper25Trade &&
+      (signalToUse.sniperStrategyMode === 'CAMARILLA_SNAPBACK_25' ||
+        sniperStrategyMode === 'CAMARILLA_SNAPBACK_25');
     if (!isBypassActive && isCamarilla25Trade && signalToUse.riskChecks?.camarillaDisabledByTrend) {
       const camMsg =
         signalToUse.riskChecks?.camarillaDisabledReason ||
         'Camarilla Snapback disabled in trending market (ADX >= 18).';
-      addLog('BLOCKED', 'Camarilla Disabled (ADX >= 18)', camMsg);
-      onSendNotification('Camarilla Disabled in Trend', camMsg, 'RISK');
-      return;
+      logExpectedBlockOncePerBar(
+        targetSym,
+        'CAMARILLA_TREND_BLOCK',
+        `[SKIPPED] CAMARILLA_TREND_BLOCK · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+        camMsg
+      );
+      if (!isPaperAutoTrigger) {
+        onSendNotification('Camarilla Disabled in Trend', camMsg, 'RISK');
+      }
+      return { status: 'SKIPPED', code: 'CAMARILLA_TREND_BLOCK', reason: camMsg };
     }
 
-    // STRICT QUALITY FILTERS (APPLIED TO ALL PERPETUAL STRATEGIES: $50, $25, $15, SMC FVG):
-    // - 15m ADX(14) < 15.0 Dead-Chop Veto -> Options Lab Iron Condor 2-DTE only.
+    // STRICT QUALITY FILTERS:
+    // - 15m ADX(14) < 15.0 Dead-Chop Veto applies to indicator-based trend strategies, NEVER to $25 PA SNIPER (zero ADX).
     // - AI Command Signal Confluence: convictionScore >= 75 AND never enter when AI outputs No Trade.
     const isMicro4GateMode = isEma921Trade || isMicro15Tier;
     const execAdx15m = Number(signalToUse.riskChecks?.adx15m ?? 0);
-    if (execAdx15m > 0 && execAdx15m < 15.0 && !isBypassActive) {
+    if (!isPaSniper25Trade && execAdx15m > 0 && execAdx15m < 15.0 && !isBypassActive) {
       const deadChopBlockMsg = `Dead-Chop Veto: 15m ADX(14) ${execAdx15m.toFixed(1)} < 15.0 — perpetual entries blocked. Route to Options Lab (Iron Condor 2-DTE, max 1 strategy).`;
-      addLog('BLOCKED', 'Dead-Chop ADX < 15 Veto', deadChopBlockMsg);
-      onSendNotification('Dead-Chop Veto (ADX < 15)', deadChopBlockMsg, 'RISK');
-      return;
+      logExpectedBlockOncePerBar(
+        targetSym,
+        'DEAD_CHOP_ADX_BLOCK',
+        `[SKIPPED] DEAD_CHOP_ADX_BLOCK · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+        deadChopBlockMsg
+      );
+      if (!isPaperAutoTrigger) {
+        onSendNotification('Dead-Chop Veto (ADX < 15)', deadChopBlockMsg, 'RISK');
+      }
+      return { status: 'SKIPPED', code: 'DEAD_CHOP_ADX_BLOCK', reason: deadChopBlockMsg };
     }
 
     const execSignalDir = (signalToUse.signal || 'LONG') as 'LONG' | 'SHORT';
@@ -4641,9 +5446,16 @@ export function useSniperScalpingEngine({
       minConvictionScore: 75,
     });
     if (!execGate8.passed && !isBypassActive) {
-      addLog('BLOCKED', 'AI Command Confluence Block', execGate8.reason);
-      onSendNotification('AI Command Signal Block', execGate8.reason, 'RISK');
-      return;
+      logExpectedBlockOncePerBar(
+        targetSym,
+        'GATE8_BLOCK',
+        `[SKIPPED] GATE8_BLOCK · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+        execGate8.reason
+      );
+      if (!isPaperAutoTrigger) {
+        onSendNotification('AI Command Signal Block', execGate8.reason, 'RISK');
+      }
+      return { status: 'SKIPPED', code: 'GATE8_BLOCK', reason: execGate8.reason };
     }
 
     if (!isMicro4GateMode) {
@@ -4662,9 +5474,16 @@ export function useSniperScalpingEngine({
         const reasonText =
           signalToUse.unifiedGatesResult?.blockReason ||
           'Validation failed: one or more unified strategy risk gates were not satisfied.';
-        addLog('BLOCKED', 'Trade Blocked by Risk Layer', reasonText);
-        onSendNotification('Sniper Trade Blocked', reasonText, 'RISK');
-        return;
+        logExpectedBlockOncePerBar(
+          targetSym,
+          'UNIFIED_GATES_BLOCK',
+          `[SKIPPED] UNIFIED_GATES_BLOCK · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+          reasonText
+        );
+        if (!isPaperAutoTrigger) {
+          onSendNotification('Sniper Trade Blocked', reasonText, 'RISK');
+        }
+        return { status: 'SKIPPED', code: 'UNIFIED_GATES_BLOCK', reason: reasonText };
       }
     } else if (!isBypassActive) {
       const unifiedMicroPassedForExec = Boolean(
@@ -4676,33 +5495,73 @@ export function useSniperScalpingEngine({
         const reasonText =
           signalToUse.unifiedGatesResult?.blockReason ||
           'Unified $15 Micro 3-Gate validation not yet satisfied.';
-        addLog('BLOCKED', 'Gate Blocked ($15 Micro)', reasonText);
-        return;
+        logExpectedBlockOncePerBar(
+          targetSym,
+          'MICRO_GATES_BLOCK',
+          `[SKIPPED] MICRO_GATES_BLOCK · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+          reasonText
+        );
+        return { status: 'SKIPPED', code: 'MICRO_GATES_BLOCK', reason: reasonText };
       }
     }
 
     if (!isBypassActive && utcDayTradesCount >= MAX_TRADES_PER_UTC_DAY) {
-      addLog('BLOCKED', 'UTC Daily Trade Cap Reached', `Max ${MAX_TRADES_PER_UTC_DAY} trades per UTC day reached (${utcDayTradesCount}/${MAX_TRADES_PER_UTC_DAY}).`);
-      onSendNotification('UTC Daily Limit Reached', `Max ${MAX_TRADES_PER_UTC_DAY} trades per UTC day enforced to protect equity.`, 'INFO');
-      return;
+      const msg = `Max ${MAX_TRADES_PER_UTC_DAY} trades per UTC day reached (${utcDayTradesCount}/${MAX_TRADES_PER_UTC_DAY}).`;
+      logExpectedBlockOncePerBar(
+        targetSym,
+        'UTC_DAILY_CAP',
+        `[SKIPPED] DAILY_RISK_CAP · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+        msg
+      );
+      if (!isPaperAutoTrigger) {
+        onSendNotification('UTC Daily Limit Reached', `Max ${MAX_TRADES_PER_UTC_DAY} trades per UTC day enforced to protect equity.`, 'INFO');
+      }
+      return { status: 'SKIPPED', code: 'DAILY_RISK_CAP', reason: msg };
     }
 
     if (!isBypassActive && (signalToUse.riskChecks?.daily3SlHalted || slTimestamps24h.filter((ts) => Date.now() - ts < 24 * 3600_000).length >= 2)) {
-      addLog('BLOCKED', '2 Consecutive SL Halt Active', '2 Stop-Losses recorded — auto-entries halted for the rest of the UTC day.');
-      onSendNotification('2 Consecutive SL Halt', 'Hard halt active after 2 Stop-Losses — resets at 00:00 UTC.', 'RISK');
-      return;
+      const msg = '2 Stop-Losses recorded — auto-entries halted for the rest of the UTC day.';
+      logExpectedBlockOncePerBar(
+        targetSym,
+        'TWO_SL_HALT',
+        `[SKIPPED] THREE_SL_HALT · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+        msg
+      );
+      if (!isPaperAutoTrigger) {
+        onSendNotification('2 Consecutive SL Halt', 'Hard halt active after 2 Stop-Losses — resets at 00:00 UTC.', 'RISK');
+      }
+      return { status: 'SKIPPED', code: 'THREE_SL_HALT', reason: msg };
     }
 
-    if (!isBypassActive && postSlCooldownUntilMs > Date.now()) {
-      const remMins = Math.max(1, Math.ceil((postSlCooldownUntilMs - Date.now()) / 60000));
-      addLog('BLOCKED', '30m Post-SL Cooldown Active', `Waiting ${remMins}m after stop-loss before re-entering.`);
-      return;
+    const execTargetSymKey = normalizeMicroAntiChopSymbol(targetSym);
+    const targetPostSlUntil = Math.max(
+      Number(postSlCooldownBySymbol[execTargetSymKey] || 0),
+      Number(microSlCooldownUntilBySymbol[execTargetSymKey] || 0)
+    );
+    const targetPostTpUntil = Number(postTpCooldownBySymbol[execTargetSymKey] || 0);
+
+    if (!isBypassActive && targetPostSlUntil > Date.now()) {
+      const remMins = Math.max(1, Math.ceil((targetPostSlUntil - Date.now()) / 60000));
+      const msg = `Waiting ${remMins}m after stop-loss on ${execTargetSymKey} before re-entering.`;
+      logExpectedBlockOncePerBar(
+        targetSym,
+        'COOLDOWN_LOCK',
+        `[SKIPPED] COOLDOWN_LOCK · ${execTargetSymKey}`,
+        msg
+      );
+      return { status: 'SKIPPED', code: 'COOLDOWN_LOCK', reason: msg };
     }
 
-    if (!isBypassActive && postTpCooldownUntilMs > Date.now()) {
-      const remMins = Math.max(1, Math.ceil((postTpCooldownUntilMs - Date.now()) / 60000));
-      addLog('BLOCKED', '15m Post-TP Cooldown Active', `Waiting ${remMins}m after TP exit to prevent revenge re-entries.`);
-      return;
+    if (!isBypassActive && targetPostTpUntil > Date.now()) {
+      const remMins = Math.max(1, Math.ceil((targetPostTpUntil - Date.now()) / 60000));
+      const msg = `Waiting ${remMins}m after TP exit on ${execTargetSymKey} to prevent revenge re-entries.`;
+      logExpectedBlockOncePerBar(
+        targetSym,
+        'COOLDOWN_LOCK',
+        `[SKIPPED] COOLDOWN_LOCK · ${execTargetSymKey}`,
+        msg
+      );
+      return { status: 'SKIPPED', code: 'COOLDOWN_LOCK', reason: msg };
     }
 
     // STRATEGY-SPECIFIC SWING TREND GUARDS (Only enforced for $50 Target 15M MTF Swing):
@@ -4711,33 +5570,46 @@ export function useSniperScalpingEngine({
     const isMtf50TrendTrade = !isMicro4GateMode && !isCamarilla25Trade;
 
     if (isMtf50TrendTrade && !isBypassActive && signalToUse.riskChecks?.cprWideChopBlocked) {
-      addLog('BLOCKED', 'Wide CPR Chop Guard (> 0.75%)', 'CPR width > 0.75% indicates choppy range. $50 MTF Swing entry blocked.');
-      return;
+      const msg = 'CPR width > 0.75% indicates choppy range. $50 MTF Swing entry blocked.';
+      logExpectedBlockOncePerBar(targetSym, 'WIDE_CPR_CHOP', `[SKIPPED] WIDE_CPR_CHOP · ${normalizeMicroAntiChopSymbol(targetSym)}`, msg);
+      return { status: 'SKIPPED', code: 'WIDE_CPR_CHOP', reason: msg };
     }
 
     if (isMtf50TrendTrade && !isBypassActive && (signalToUse.riskChecks?.vwapStretchBlocked || signalToUse.riskChecks?.barExhaustionBlocked)) {
-      addLog('BLOCKED', 'Anti-Exhaustion Stretch Guard', 'Price stretched > 1.5x ATR from VWAP or >= 8 consecutive same-direction 5m bars.');
-      return;
+      const msg = 'Price stretched > 1.5x ATR from VWAP or >= 8 consecutive same-direction 5m bars.';
+      logExpectedBlockOncePerBar(targetSym, 'ANTI_EXHAUSTION_STRETCH', `[SKIPPED] ANTI_EXHAUSTION_STRETCH · ${normalizeMicroAntiChopSymbol(targetSym)}`, msg);
+      return { status: 'SKIPPED', code: 'ANTI_EXHAUSTION_STRETCH', reason: msg };
     }
 
     if (isMtf50TrendTrade && !isBypassActive && signalToUse.riskChecks?.ema15mAligned === false) {
-      addLog('BLOCKED', '15m EMA 9/21 Alignment Veto', `5m ${signalToUse.signal} conflicts with 15m EMA9/EMA21 (${signalToUse.riskChecks?.ema15mDirection}).`);
-      return;
+      const msg = `5m ${signalToUse.signal} conflicts with 15m EMA9/EMA21 (${signalToUse.riskChecks?.ema15mDirection}).`;
+      logExpectedBlockOncePerBar(targetSym, 'EMA15M_ALIGNMENT_VETO', `[SKIPPED] EMA15M_ALIGNMENT_VETO · ${normalizeMicroAntiChopSymbol(targetSym)}`, msg);
+      return { status: 'SKIPPED', code: 'EMA15M_ALIGNMENT_VETO', reason: msg };
     }
 
     if (isMtf50TrendTrade && !isBypassActive && signalToUse.riskChecks?.adxPassed === false) {
-      addLog('BLOCKED', 'ADX Momentum Filter (< 22)', `ADX ${signalToUse.riskChecks?.adx15m?.toFixed(1) || '0'} < 22 minimum trend strength for $50 MTF Swing.`);
-      return;
+      const msg = `ADX ${signalToUse.riskChecks?.adx15m?.toFixed(1) || '0'} < 22 minimum trend strength for $50 MTF Swing.`;
+      logExpectedBlockOncePerBar(targetSym, 'ADX_FILTER_BLOCK', `[SKIPPED] ADX_FILTER_BLOCK · ${normalizeMicroAntiChopSymbol(targetSym)}`, msg);
+      return { status: 'SKIPPED', code: 'ADX_FILTER_BLOCK', reason: msg };
     }
 
     if (isMtf50TrendTrade && !isBypassActive && signalToUse.regimeRouter?.isNoTrade) {
-      addLog('BLOCKED', signalToUse.regimeRouter.statusLabel || 'BLOCKED: HTF 4H CONFLICT', signalToUse.regimeRouter.noTradeReasons?.join(' · ') || 'Unified Regime Router suppressed $50 MTF entry.');
-      return;
+      const msg = signalToUse.regimeRouter.noTradeReasons?.join(' · ') || 'Unified Regime Router suppressed $50 MTF entry.';
+      logExpectedBlockOncePerBar(targetSym, 'HTF_4H_CONFLICT', `[SKIPPED] HTF_4H_CONFLICT · ${normalizeMicroAntiChopSymbol(targetSym)}`, msg);
+      return { status: 'SKIPPED', code: 'HTF_4H_CONFLICT', reason: msg };
     }
 
     if (harvestTargetHit || isTransitionWindow) {
-      addLog('BLOCKED', 'Execution Blocked: Harvest Target or Transition Window', 'Auto-pilot paused until next cycle.');
-      return; // Do NOT attempt execution
+      const msg = harvestTargetHit
+        ? '30m Harvest Target reached — auto-pilot paused until candle close.'
+        : 'Optional 30m Harvest Transition Window (:23–:29 / :53–:59) pause enabled.';
+      logExpectedBlockOncePerBar(
+        targetSym,
+        'HARVEST_WINDOW_PAUSE',
+        `[SKIPPED] HARVEST_WINDOW_PAUSE · ${normalizeMicroAntiChopSymbol(targetSym)}`,
+        msg
+      );
+      return { status: 'SKIPPED', code: 'HARVEST_WINDOW_PAUSE', reason: msg };
     }
 
     setIsExecuting(true);
@@ -4790,9 +5662,26 @@ export function useSniperScalpingEngine({
         ? execLotRes.contracts
         : capitalAlloc.getContractsCount(orderSymbol, orderSize);
 
-      if (String(tradingMode) === 'LIVE') {
-        addLog('AUTOPILOT', 'Client Execution Delegated', 'Live order execution is handled exclusively by 24/7 server auto-engine.');
-        return;
+      if (!(orderSize > 0) || !(resolvedContracts >= 1)) {
+        const lotErr = execLotRes?.clampReason || 'Resolved contract/lot size <= 0 under risk/margin limits.';
+        logExpectedBlockOncePerBar(
+          orderSymbol,
+          'INVALID_LOT_SIZE',
+          `[SKIPPED] INVALID_LOT_SIZE · ${normalizeMicroAntiChopSymbol(orderSymbol)}`,
+          lotErr
+        );
+        return { status: 'SKIPPED', code: 'INVALID_LOT_SIZE', reason: lotErr };
+      }
+
+      if (isLiveMode || String(tradingMode).toUpperCase() !== 'PAPER') {
+        const liveMsg = 'Live order execution is handled exclusively by 24/7 server auto-engine.';
+        logExpectedBlockOncePerBar(
+          orderSymbol,
+          'SERVER_ONLY_LIVE_MODE',
+          `[SKIPPED] SERVER_ONLY_LIVE_MODE · ${normalizeMicroAntiChopSymbol(orderSymbol)}`,
+          liveMsg
+        );
+        return { status: 'SKIPPED', code: 'SERVER_ONLY_LIVE_MODE', reason: liveMsg };
       }
 
       const execRes: any = await onExecuteOrder({
@@ -4818,11 +5707,15 @@ export function useSniperScalpingEngine({
         tp4: effectiveTp4 > 0 ? effectiveTp4 : orderTp,
         strategy: isEma921Trade
           ? '5m EMA 9/21 Micro-Scalp (1.5R–4.5R)'
+          : isPaSniper25Trade
+          ? '$25 PA SNIPER — Pure Price Action'
           : isCamarilla25Trade
           ? 'Camarilla Snapback Range <18 (VWAP/Pivot P)'
           : 'Marketable 7/7 Grade A 15M MTF Swing (1.5R–4.5R)',
         strategyTag: isEma921Trade
           ? 'EMA_9_21_MOMENTUM_5M'
+          : isPaSniper25Trade
+          ? 'PA_SNIPER_25'
           : isCamarilla25Trade
           ? 'CAMARILLA_SNAPBACK_25'
           : 'UNIFIED_MTF_PULLBACK_MARKET',
@@ -4840,6 +5733,14 @@ export function useSniperScalpingEngine({
         marginUsedUsd: marginUsed,
         mode: tradingMode,
       });
+
+      if (!execRes || execRes?.ok === false || execRes?.success === false || execRes?.blocked) {
+        const rejErr: any = new Error(
+          String(execRes?.error || execRes?.message || 'Paper order endpoint returned rejected/unfilled response')
+        );
+        rejErr.code = execRes?.code || execRes?.error_code || 'ORDER_REJECTED';
+        throw rejErr;
+      }
 
       const resolvedFriction = calculateSniperFriction({
         entryPrice: orderEntry,
@@ -4902,9 +5803,9 @@ export function useSniperScalpingEngine({
         execRes?.order?.product_symbol || execRes?.product_symbol || orderSymbol
       );
 
-      incrementUtcDayTradeCount();
+      incrementUtcDayTradeCount(execRes?.dailyGuard || null);
       if (isMicro15Tier) {
-        recordMicroTradeTimestamp();
+        recordMicroTradeTimestamp(resolvedProductSymbol || orderSymbol);
       }
 
       const tradeFriction = calculateSniperFriction({
@@ -4916,6 +5817,7 @@ export function useSniperScalpingEngine({
 
       const newTrade: SniperActiveTrade = {
         id: `sniper-${Date.now()}`,
+        positionId: execRes?.position?.id ? String(execRes.position.id) : undefined,
         symbol: resolvedProductSymbol,
         productSymbol: resolvedProductSymbol,
         signal: orderSide,
@@ -4967,11 +5869,13 @@ export function useSniperScalpingEngine({
         feeAdjustedBePrice: finalFeeAdjBe,
         sniperStrategyMode: isEma921Trade
           ? 'EMA_9_21_MOMENTUM_5M'
+          : isPaSniper25Trade
+          ? 'PA_SNIPER_25'
           : isCamarilla25Trade
           ? 'CAMARILLA_SNAPBACK_25'
           : 'UNIFIED_MTF_PULLBACK',
         partialTakeProfitPct: isEma921Trade ? 70 : 50,
-        trailBasis: isEma921Trade || isCamarilla25Trade ? '5M_EMA21' : '15M_EMA20',
+        trailBasis: isEma921Trade || isPaSniper25Trade || isCamarilla25Trade ? '5M_EMA21' : '15M_EMA20',
       };
 
       lastAutoExecutedSignalId.current = signalToUse.id || `${orderSymbol}-${orderSide}-${signalToUse.exposureMode || 'MACRO'}-${signalToUse.confidence || 75}-${Math.round(resolvedFillPrice)}`;
@@ -4982,12 +5886,17 @@ export function useSniperScalpingEngine({
 
       addLog(
         'ENTRY',
+        formatDispatchOutcomeTitle({
+          outcome: 'EXECUTED',
+          mode: 'PAPER',
+          symbol: resolvedProductSymbol,
+          detail: `${orderSide} ${orderSize} (${resolvedContracts} cts) @ $${resolvedFillPrice.toLocaleString()}`,
+          traceId: dispatchTraceId,
+        }),
         isEma921Trade
-          ? `Executed 5m EMA 9/21 ${orderSide} ${orderSize} ${resolvedProductSymbol}`
-          : `Executed post_only Limit ${orderSide} ${orderSize} ${resolvedProductSymbol}`,
-        isEma921Trade
-          ? `Entry: $${resolvedFillPrice.toLocaleString()} | 2.2x 5m ATR SL: $${finalSl.toLocaleString()} | Early BE +0.65R: $${finalFeeAdjBe.toLocaleString()} | TP1 (1.00R): $${(finalTp1 || resolvedFillPrice).toLocaleString()} | EMA Runner: $${finalTp4.toLocaleString()}`
-          : `Entry: $${resolvedFillPrice.toLocaleString()} (0.02% maker) | 2.2x ATR SL: $${finalSl.toLocaleString()} | Early BE (+0.65R) · TP1 (1.00R): $${(finalTp1 || resolvedFillPrice).toLocaleString()} | Runner: $${(finalTp2 || finalTp4).toLocaleString()}–$${finalTp4.toLocaleString()}${bracketWarningMsg ? ` | Bracket Note: ${bracketWarningMsg}` : ''}`
+          ? `5m EMA 9/21 Entry: $${resolvedFillPrice.toLocaleString()} | Lots: ${orderSize} (${resolvedContracts} cts) | 2.2x 5m ATR SL: $${finalSl.toLocaleString()} | Early BE +0.65R: $${finalFeeAdjBe.toLocaleString()} | TP1 (1.00R): $${(finalTp1 || resolvedFillPrice).toLocaleString()} | EMA Runner: $${finalTp4.toLocaleString()} | ${dispatchTraceTag}`
+          : `Entry: $${resolvedFillPrice.toLocaleString()} (Paper Simulation) | Lots: ${orderSize} (${resolvedContracts} cts) | SL: $${finalSl.toLocaleString()} | Early BE (+0.65R) · TP1 (1.00R): $${(finalTp1 || resolvedFillPrice).toLocaleString()} | Runner: $${(finalTp2 || finalTp4).toLocaleString()}–$${finalTp4.toLocaleString()}${bracketWarningMsg ? ` | Note: ${bracketWarningMsg}` : ''} | ${dispatchTraceTag}`,
+        { traceId: dispatchTraceId, status: 'EXECUTED' }
       );
 
       queueAnalyticsEvent({
@@ -5062,21 +5971,119 @@ export function useSniperScalpingEngine({
       const tpSpeechTarget = finalTp1 > 0 ? finalTp1 : finalTp4;
       speakVoiceAlert(
         `Maker ${dirWord} executed on ${shortSym} at ${formatVoicePrice(resolvedFillPrice)}. Stop loss ${formatVoicePrice(finalSl)}. Target ${formatVoicePrice(tpSpeechTarget)}.`,
-        `${newTrade.id}:ENTRY`
+        {
+          mode: tradingMode,
+          urgent: true,
+          eventKey: buildVoiceAlertDedupeKey({
+            mode: tradingMode,
+            symbol: resolvedProductSymbol,
+            alertType: 'EXECUTION_FILL',
+            direction: orderSide,
+            orderId: newTrade.id,
+          }),
+        }
       );
+      return { status: 'EXECUTED', traceId: dispatchTraceId };
     } catch (err: any) {
       lastAttemptTsRef.current = Date.now();
       setLastExecutedSignalTs(Date.now());
-      const errorMessage = err?.message || err?.toString() || 'Failed to route sniper order to Delta Exchange India';
-      
-      console.error('[SniperExecution] Critical Execution Error:', {
+      const classified = classifyExecutionErrorForAutoPilot(err);
+      const errorMessage =
+        classified.message || err?.message || err?.toString() || 'Failed to route sniper order to Delta Exchange India';
+      const errSymKey = normalizeMicroAntiChopSymbol(signalToUse?.symbol || selectedSymbol);
+
+      // Sync client per-symbol anti-chop trackers if backend returned an expected cap/cooldown block
+      if (classified.isHourlyCap) {
+        setMicroTradeTimestampsBySymbol((prev) => {
+          const existing = Array.isArray(prev[errSymKey]) ? prev[errSymKey] : [];
+          if (existing.length >= 3) return prev;
+          const nowTs = Date.now();
+          const padded = [...existing, nowTs - 2000, nowTs - 1000, nowTs].slice(-3);
+          const next = { ...prev, [errSymKey]: padded };
+          writeModeJson(MODE_STORAGE_KEYS.microAntiChop(tradingMode), next);
+          return next;
+        });
+      } else if (classified.isSlCooldown) {
+        const remSec = Math.max(60, Number(err?.slCooldownRemainingSec || 600));
+        const until = Date.now() + remSec * 1000;
+        setMicroSlCooldownUntilBySymbol((prev) => {
+          const next = { ...prev, [errSymKey]: Math.max(Number(prev[errSymKey] || 0), until) };
+          const prevCd = readCooldownPartition(tradingMode);
+          writeCooldownPartition(tradingMode, { ...prevCd, bySymbol: next });
+          return next;
+        });
+      }
+
+      if (isPaperAutoTrigger && classified.isExpectedSafetyBlock) {
+        logBarSkipOnce(
+          errSymKey,
+          classified.blockCode,
+          `BLOCKED [SKIPPED] ${classified.blockCode} · ${errSymKey}`,
+          errorMessage,
+          undefined,
+          dispatchTraceId
+        );
+        setIsSignalStandby(false);
+        return { status: 'SKIPPED', code: classified.blockCode, reason: errorMessage, traceId: dispatchTraceId };
+      }
+
+      if (classified.isExpectedSafetyBlock) {
+        addLog(
+          'BLOCKED',
+          formatDispatchOutcomeTitle({
+            outcome: 'SKIPPED',
+            mode: 'PAPER',
+            symbol: errSymKey,
+            code: classified.blockCode,
+            traceId: dispatchTraceId,
+          }),
+          `${errorMessage} | ${dispatchTraceTag}`,
+          { traceId: dispatchTraceId, status: 'SKIPPED', blockCode: classified.blockCode }
+        );
+        if (isManualClick) {
+          onSendNotification('Trade Blocked by Safety Guard', errorMessage, 'RISK');
+        }
+        setIsSignalStandby(false);
+        return { status: 'SKIPPED', code: classified.blockCode, reason: errorMessage, traceId: dispatchTraceId };
+      }
+
+      console.error(`[SniperExecution] BLOCKED [DISPATCH_ERROR] ${dispatchTraceTag}:`, {
         errorMessage,
         err,
         signalToUse,
         timestamp: new Date().toISOString()
       });
 
-      addLog('BLOCKED', 'Execution Error', errorMessage);
+      const errCode = String(classified.blockCode || err?.code || 'DISPATCH_ERROR').toUpperCase();
+      if (isPaperAutoTrigger) {
+        logBarSkipOnce(
+          errSymKey,
+          'DISPATCH_ERROR',
+          formatDispatchOutcomeTitle({
+            outcome: 'DISPATCH_ERROR',
+            mode: 'PAPER',
+            symbol: errSymKey,
+            detail: errorMessage,
+            traceId: dispatchTraceId,
+          }),
+          `${errCode}: ${errorMessage}`,
+          undefined,
+          dispatchTraceId
+        );
+      } else {
+        addLog(
+          'BLOCKED',
+          formatDispatchOutcomeTitle({
+            outcome: 'DISPATCH_ERROR',
+            mode: 'PAPER',
+            symbol: errSymKey,
+            detail: errorMessage,
+            traceId: dispatchTraceId,
+          }),
+          `${errCode}: ${errorMessage} | ${dispatchTraceTag}`,
+          { traceId: dispatchTraceId, status: 'REJECTED', blockCode: 'DISPATCH_ERROR' }
+        );
+      }
       onSendNotification('Sniper Execution Failed', errorMessage, 'RISK');
       setIsSignalStandby(false);
       if (isLiveMode && isLiveApiAuthenticated) {
@@ -5084,10 +6091,33 @@ export function useSniperScalpingEngine({
           void reconcileLivePerpPositionsNow();
         }, 750);
       }
+      return { status: 'REJECTED', code: errCode, reason: errorMessage, traceId: dispatchTraceId };
     } finally {
       setIsExecuting(false);
     }
-  }, [isLiveUnverified, isLiveApiAuthenticated, currentSignal, onExecuteOrder, tradingMode, exposureMode, scalpTier, aiAnalysis, allowCounterTrendScalps, setActiveTrade, setIsSignalStandby, onSendNotification, onPlaySound, addLog, markets, selectedSymbol, reconcileLivePerpPositionsNow, utcDayTradesCount, postSlCooldownUntilMs, postTpCooldownUntilMs, slTimestamps24h, manualLotSize, incrementUtcDayTradeCount]);
+    } catch (outerErr: any) {
+      const outerMsg = String(outerErr?.message || outerErr || 'Unexpected pre-dispatch execution error');
+      const outerSym = normalizeMicroAntiChopSymbol(
+        (manualSignal && typeof manualSignal === 'object' && manualSignal.symbol) || selectedSymbol
+      );
+      console.error(`[SniperExecution] BLOCKED [DISPATCH_ERROR] (outer guard) ${dispatchTraceTag}:`, outerErr);
+      addLog(
+        'BLOCKED',
+        formatDispatchOutcomeTitle({
+          outcome: 'DISPATCH_ERROR',
+          mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+          symbol: outerSym,
+          detail: outerMsg,
+          traceId: dispatchTraceId,
+        }),
+        `${outerMsg} | ${dispatchTraceTag}`,
+        { traceId: dispatchTraceId, status: 'REJECTED', blockCode: 'DISPATCH_ERROR' }
+      );
+      setIsExecuting(false);
+      setIsSignalStandby(false);
+      return { status: 'REJECTED', code: 'DISPATCH_ERROR', reason: outerMsg, traceId: dispatchTraceId };
+    }
+  }, [isLiveMode, isLiveUnverified, isLiveApiAuthenticated, currentSignal, onExecuteOrder, tradingMode, exposureMode, scalpTier, aiAnalysis, allowCounterTrendScalps, setActiveTrade, setIsSignalStandby, onSendNotification, onPlaySound, addLog, logBarSkipOnce, markets, selectedSymbol, reconcileLivePerpPositionsNow, utcDayTradesCount, postSlCooldownUntilMs, postTpCooldownUntilMs, slTimestamps24h, manualLotSize, incrementUtcDayTradeCount, perpOnlyPositions, sniperStrategyMode, activeTrade, paperActiveTrade, recordMicroTradeTimestamp, harvestTargetHit, isTransitionWindow, bypassHtfFilter, capitalAlloc, totalEquity, availableBalance, marginUsed, candles5m, simulatedCandleCloses]);
 
   const cancelPendingLimitOrder = useCallback(async (reason = 'User Cancelled Pending Limit Order') => {
     const pending = pendingLimitOrderRef.current;
@@ -5334,7 +6364,17 @@ export function useSniperScalpingEngine({
               isLong
                 ? 'Opposite EMA 9 21 cross below. Closing long position at market.'
                 : 'Opposite EMA 9 21 cross above. Closing short position at market.',
-              `${trade.id}:OPP_CROSS`
+              {
+                mode: tradingMode,
+                urgent: true,
+                eventKey: buildVoiceAlertDedupeKey({
+                  mode: tradingMode,
+                  symbol: trade.symbol,
+                  alertType: 'OPP_CROSS_EXIT',
+                  direction: trade.signal,
+                  orderId: trade.id,
+                }),
+              }
             );
             void onClosePosition(matchingLivePos.id, exitLabel).catch(() => {});
           }
@@ -5367,40 +6407,40 @@ export function useSniperScalpingEngine({
         ? 'Break-Even Stop Hit'
         : 'Invalidation / Initial Stop Loss Hit';
 
-      const totalRealisedPnl = +(updatedTrade.bookedProfitUsd + unrealisedProfitUsd).toFixed(2);
-      const isDefendedExit = updatedTrade.trailingStopActive || updatedTrade.profitLocked || updatedTrade.riskStatus === 'RISK-FREE';
+      const grossRealisedPnl = +(updatedTrade.bookedProfitUsd + unrealisedProfitUsd).toFixed(2);
+      const frictionUsd = Number(updatedTrade.friction?.totalFrictionUsd || 0);
+      const totalRealisedPnl = +(grossRealisedPnl - frictionUsd).toFixed(2);
+      const exitOutcome = classifyCompletedTradeOutcome({
+        isLifecycleComplete: true,
+        netRealizedPnl: totalRealisedPnl,
+        exitReason: exitTitle,
+      });
+      const isMicro15 = trade.exposureMode === 'MICRO_15' || trade.scalpTier === 'TIER_15';
 
-      if (totalRealisedPnl > 0 || isDefendedExit) {
+      // Strictly classify by net realized P&L after fees — never by stop/exit order type alone
+      if (exitOutcome.resetsConsecutiveStreak) {
         consecutiveStopsCountRef.current = 0;
         setConsecutiveStopsCount(0);
-        addLog('EXIT_DEFENDED', 'Position exited profitably/defended', `Realized: $${totalRealisedPnl.toFixed(2)}. Auto-pilot remains READY.`);
+        addLog('EXIT_DEFENDED', 'Position exited profitably/defended', `Net Realized: +$${totalRealisedPnl.toFixed(2)} (Gross $${grossRealisedPnl.toFixed(2)}, Fees -$${frictionUsd.toFixed(2)}). Auto-pilot remains READY.`);
+      } else if (exitOutcome.leavesStreakUnchanged) {
+        addLog('EXIT_DEFENDED', 'Position exited at break-even', `Net Realized: $0.00 (Gross $${grossRealisedPnl.toFixed(2)}, Fees -$${frictionUsd.toFixed(2)}). Daily losses unchanged.`);
       } else {
-        addLog('STOP_LOSS', 'Position exited', `Position exited with PnL: $${totalRealisedPnl.toFixed(2)}.`);
-      }
-
-      const isMicro15 = trade.exposureMode === 'MICRO_15' || trade.scalpTier === 'TIER_15';
-      const isMainStopLoss = totalRealisedPnl <= (isMicro15 ? -14.50 : -49.00);
-
-      if (!isDefendedExit) {
-        // Universal 3-bar (45m) post-SL cooldown across all Perpetual trades
-        triggerMicroSlCooldown();
-      }
-
-      if (isMainStopLoss) {
+        addLog('STOP_LOSS', 'Position exited', `Position exited with Net PnL: $${totalRealisedPnl.toFixed(2)} (Gross $${grossRealisedPnl.toFixed(2)}, Fees -$${frictionUsd.toFixed(2)}).`);
+        triggerMicroSlCooldown(trade.symbol, { netRealizedPnl: totalRealisedPnl, isLoss: true });
         consecutiveStopsCountRef.current += 1;
         setConsecutiveStopsCount(consecutiveStopsCountRef.current);
       }
 
-      addLog('STOP_LOSS', exitTitle, `Exited at $${currentPrice.toLocaleString()}. Booked PnL: $${totalRealisedPnl.toFixed(2)}`);
+      addLog('STOP_LOSS', exitTitle, `Exited at $${currentPrice.toLocaleString()}. Net PnL: $${totalRealisedPnl.toFixed(2)}`);
 
       const nextCumulative = +(cumulativeRealizedProfitUsd + totalRealisedPnl).toFixed(2);
       const effectiveEquity = (totalEquity && totalEquity > 0) ? totalEquity : (availableBalance || 1000);
       const dailyLossPercent = nextCumulative < 0 ? +(Math.abs(nextCumulative) / effectiveEquity * 100).toFixed(2) : 0;
       const consecutiveLosses = consecutiveStopsCountRef.current;
 
-      // Only auto-disarm Auto-Pilot on explicit 3-SL Lock (3 consecutive Stop-Loss hits).
-      // Non-3SL events keep Auto-Pilot persistently ARMED while awaiting next gate pass.
-      if (consecutiveLosses >= 3) {
+      // Only auto-disarm Auto-Pilot on explicit 3-SL Lock (3 consecutive true net losses).
+      // Profitable Ratchet SL / trailing stop / break-even exits preserve Auto-Pilot.
+      if (exitOutcome.countsAsDailyLoss && consecutiveLosses >= 3) {
         const tripReason = `CIRCUIT BREAKER: 3 Consecutive Losses (${consecutiveLosses}/3) Hit`;
 
         setIsCircuitBreakerTripped(true);
@@ -5422,12 +6462,11 @@ export function useSniperScalpingEngine({
           `${tripReason}. Auto-Pilot disarmed to protect capital. Manual reset required.`
         );
         onSendNotification('3-SL Lock Active', `${tripReason}. Auto-Pilot disarmed until manual reset.`, 'RISK');
-      } else {
-        // While keeping Auto-Pilot persistently ARMED, enforce 1-candle cooldown and require fresh Score >= 10/16 setup
+      } else if (exitOutcome.countsAsDailyLoss) {
         addLog(
           'AUTOPILOT',
           'Auto-Pilot 1-Candle Cooldown Active',
-          `Stop-Loss Hit (${consecutiveLosses}/3). Auto-Pilot remains persistently ARMED. Waiting for next 15M completed candle close & fresh Score ≥ 10/16 setup.`
+          `Net Loss Recorded (${consecutiveLosses}/3). Auto-Pilot remains persistently ARMED. Waiting for next 15M completed candle close & fresh Score ≥ 10/16 setup.`
         );
       }
 
@@ -5440,21 +6479,33 @@ export function useSniperScalpingEngine({
         registerRealizedPnL(totalRealisedPnl - trade.bookedProfitUsd);
       }
 
-      const slClosedReason = `${exitTitle} (Stop Loss Hit - Risk Protected)`;
+      const slClosedReason =
+        exitOutcome.outcome === 'WIN'
+          ? `${exitTitle} (Profit Protected)`
+          : exitOutcome.outcome === 'BREAKEVEN'
+          ? `${exitTitle} (Break-Even)`
+          : `${exitTitle} (Stop Loss Hit - Risk Protected)`;
       const remainingNotional = trade.entryPrice * trade.remainingSize;
       const remainingMargin = trade.leverage > 0 ? remainingNotional / trade.leverage : remainingNotional / 10;
-      const slPct = remainingMargin > 0 ? +((unrealisedProfitUsd / remainingMargin) * 100).toFixed(2) : 0;
+      const legNetPnl = +(unrealisedProfitUsd - frictionUsd).toFixed(2);
+      const slPct = remainingMargin > 0 ? +((legNetPnl / remainingMargin) * 100).toFixed(2) : 0;
 
       if (onRecordClosedTrade) {
         onRecordClosedTrade(
           {
             id: `th-sniper-sl-${Date.now()}`,
+            positionId: trade.positionId,
+            tradeGroupId: trade.positionId || trade.id,
             symbol: trade.symbol,
             side: trade.signal,
             size: trade.remainingSize,
             entryPrice: trade.entryPrice,
             exitPrice: currentPrice,
-            realisedPnl: +unrealisedProfitUsd.toFixed(2),
+            grossPnl: +unrealisedProfitUsd.toFixed(2),
+            fees: frictionUsd,
+            realisedPnl: legNetPnl,
+            netRealizedPnl: totalRealisedPnl,
+            isLifecycleComplete: true,
             pnlPercent: slPct,
             openedAt: trade.openedAt,
             closedAt: Date.now(),
@@ -5468,13 +6519,16 @@ export function useSniperScalpingEngine({
           }
         );
       }
+      if (tradingMode === 'PAPER') {
+        void refreshPaperDailyGuard();
+      }
 
       queueAnalyticsEvent(
         {
           kind: 'TRADE_LIFECYCLE',
           eventId: `sl-hit-${trade.id}`,
           tradeId: trade.id,
-          eventType: 'SL_HIT',
+          eventType: exitOutcome.countsAsDailyLoss ? 'SL_HIT' : 'POSITION_CLOSED',
           timestampMs: Date.now(),
           symbol: trade.symbol,
           side: trade.signal,
@@ -5482,7 +6536,7 @@ export function useSniperScalpingEngine({
           entryPrice: trade.entryPrice,
           exitPrice: currentPrice,
           triggerPrice: updatedTrade.currentStopLoss,
-          fees: trade.friction?.totalFrictionUsd || 0,
+          fees: frictionUsd,
           leverage: trade.leverage || 10,
           netRealizedPnlUsd: totalRealisedPnl,
           usdInrRate: usdInrRef.current,
@@ -5510,26 +6564,49 @@ export function useSniperScalpingEngine({
           tp4: trade.tp4,
           status: 'EXECUTED',
           outcomePnl: totalRealisedPnl,
-          hitTarget: isDefendedExit ? 'BE_TRAIL_STOP' : 'SL',
+          hitTarget:
+            exitOutcome.outcome === 'WIN'
+              ? 'BE_TRAIL_STOP'
+              : exitOutcome.outcome === 'BREAKEVEN'
+              ? 'BREAKEVEN'
+              : 'SL',
           mode: tradingMode,
         },
         true
       );
 
       speakVoiceAlert(
-        totalRealisedPnl > 0 || isDefendedExit
+        exitOutcome.outcome === 'WIN'
           ? 'Trailing stop triggered. Profit locked.'
+          : exitOutcome.outcome === 'BREAKEVEN'
+          ? 'Break-even stop triggered. Position closed.'
           : 'Stop loss triggered. Position closed.',
-        `${trade.id}:SL`
+        {
+          mode: tradingMode,
+          urgent: true,
+          eventKey: buildVoiceAlertDedupeKey({
+            mode: tradingMode,
+            symbol: trade.symbol,
+            alertType: exitOutcome.outcome === 'WIN' ? 'TRAILING_STOP_EXIT' : 'SL_HIT',
+            direction: trade.signal,
+            orderId: trade.id,
+          }),
+        }
       );
       onSendNotification(
         exitTitle,
-        `${trade.symbol} position stopped out @ $${currentPrice.toLocaleString()}. Total PnL: $${totalRealisedPnl.toFixed(2)}. ${isMicro15 && !isDefendedExit ? '10-minute post-SL anti-chop cooldown active.' : 'Cooldown active.'}`,
-        'RISK'
+        `${trade.symbol} position closed @ $${currentPrice.toLocaleString()}. Net PnL: $${totalRealisedPnl.toFixed(2)}. ${
+          exitOutcome.countsAsDailyLoss
+            ? isMicro15
+              ? '10-minute post-SL anti-chop cooldown active.'
+              : 'Cooldown active.'
+            : 'Daily loss counter unchanged.'
+        }`,
+        exitOutcome.countsAsDailyLoss ? 'RISK' : 'TRADE'
       );
       setActiveTrade(null);
       setIsSignalStandby(true);
-      onSignalExitLifecycle?.('SL', trade.symbol);
+      onSignalExitLifecycle?.(exitOutcome.countsAsDailyLoss ? 'SL' : 'TP4', trade.symbol);
       return;
     }
 
@@ -5560,25 +6637,46 @@ export function useSniperScalpingEngine({
         const exitLabel = isLong
           ? 'EXIT: Opposite EMA 9/21 Cross Below'
           : 'EXIT: Opposite EMA 9/21 Cross Above';
-        const finalPnl = +(trade.bookedProfitUsd + unrealisedProfitUsd).toFixed(2);
+        const oppExitFriction = Number(trade.friction?.totalFrictionUsd || 0);
+        const oppNetPnl = +(trade.bookedProfitUsd + unrealisedProfitUsd - oppExitFriction).toFixed(2);
+        const oppLegNetPnl = +(unrealisedProfitUsd - oppExitFriction).toFixed(2);
+        const oppOutcome = classifyCompletedTradeOutcome({
+          isLifecycleComplete: true,
+          netRealizedPnl: oppNetPnl,
+          exitReason: exitLabel,
+        });
+        if (oppOutcome.resetsConsecutiveStreak) {
+          consecutiveStopsCountRef.current = 0;
+          setConsecutiveStopsCount(0);
+        } else if (oppOutcome.countsAsDailyLoss) {
+          consecutiveStopsCountRef.current += 1;
+          setConsecutiveStopsCount(consecutiveStopsCountRef.current);
+          triggerMicroSlCooldown(trade.symbol, { netRealizedPnl: oppNetPnl, isLoss: true });
+        }
         const remainingNotional = trade.entryPrice * trade.remainingSize;
         const remainingMargin = trade.leverage > 0 ? remainingNotional / trade.leverage : remainingNotional / 10;
-        const exitPct = remainingMargin > 0 ? +((unrealisedProfitUsd / remainingMargin) * 100).toFixed(2) : 0;
+        const exitPct = remainingMargin > 0 ? +((oppLegNetPnl / remainingMargin) * 100).toFixed(2) : 0;
 
-        setPaperCumulativeRealizedUsd((prev) => +(prev + finalPnl).toFixed(2));
-        if (finalPnl !== trade.bookedProfitUsd) {
-          registerRealizedPnL(finalPnl - trade.bookedProfitUsd);
+        setPaperCumulativeRealizedUsd((prev) => +(prev + oppNetPnl).toFixed(2));
+        if (oppNetPnl !== trade.bookedProfitUsd) {
+          registerRealizedPnL(oppNetPnl - trade.bookedProfitUsd);
         }
         if (onRecordClosedTrade) {
           onRecordClosedTrade(
             {
               id: `th-sniper-oppcross-${Date.now()}`,
+              positionId: trade.positionId,
+              tradeGroupId: trade.positionId || trade.id,
               symbol: trade.symbol,
               side: trade.signal,
               size: trade.remainingSize,
               entryPrice: trade.entryPrice,
               exitPrice: currentPrice,
-              realisedPnl: +unrealisedProfitUsd.toFixed(2),
+              grossPnl: +unrealisedProfitUsd.toFixed(2),
+              fees: oppExitFriction,
+              realisedPnl: oppLegNetPnl,
+              netRealizedPnl: oppNetPnl,
+              isLifecycleComplete: true,
               pnlPercent: exitPct,
               openedAt: trade.openedAt,
               closedAt: Date.now(),
@@ -5592,6 +6690,9 @@ export function useSniperScalpingEngine({
             }
           );
         }
+        if (tradingMode === 'PAPER') {
+          void refreshPaperDailyGuard();
+        }
         queueAnalyticsEvent(
           {
             kind: 'TRADE_LIFECYCLE',
@@ -5604,9 +6705,9 @@ export function useSniperScalpingEngine({
             size: trade.remainingSize,
             entryPrice: trade.entryPrice,
             exitPrice: currentPrice,
-            fees: trade.friction?.totalFrictionUsd || 0,
+            fees: oppExitFriction,
             leverage: trade.leverage || 10,
-            netRealizedPnlUsd: finalPnl,
+            netRealizedPnlUsd: oppNetPnl,
             usdInrRate: usdInrRef.current,
             mode: tradingMode,
             reason: exitLabel,
@@ -5616,23 +6717,35 @@ export function useSniperScalpingEngine({
         addLog(
           'REVERSAL',
           exitLabel,
-          `Closed ${trade.symbol} ${trade.signal} immediately at $${currentPrice.toLocaleString()} (Closed 5m EMA9 $${strictPaperExitEval.closedEma9.toFixed(2)} ${isLong ? '<' : '>'} EMA21 $${strictPaperExitEval.closedEma21.toFixed(2)}). Net PnL: $${finalPnl.toFixed(2)}.`
+          `Closed ${trade.symbol} ${trade.signal} immediately at $${currentPrice.toLocaleString()} (Closed 5m EMA9 $${strictPaperExitEval.closedEma9.toFixed(2)} ${isLong ? '<' : '>'} EMA21 $${strictPaperExitEval.closedEma21.toFixed(2)}). Net PnL: $${oppNetPnl.toFixed(2)}.`
         );
         onSendNotification(
           exitLabel,
-          `${trade.symbol} ${trade.signal} closed @ $${currentPrice.toLocaleString()} on opposite 5m EMA 9/21 cross. Net PnL: $${finalPnl.toFixed(2)}.`,
+          `${trade.symbol} ${trade.signal} closed @ $${currentPrice.toLocaleString()} on opposite 5m EMA 9/21 cross. Net PnL: $${oppNetPnl.toFixed(2)}.`,
           'RISK'
         );
         speakVoiceAlert(
           isLong
             ? 'Opposite EMA 9 21 cross below. Long position closed at market.'
             : 'Opposite EMA 9 21 cross above. Short position closed at market.',
-          `${trade.id}:OPP_CROSS`
+          {
+            mode: tradingMode,
+            urgent: true,
+            eventKey: buildVoiceAlertDedupeKey({
+              mode: tradingMode,
+              symbol: trade.symbol,
+              alertType: 'OPP_CROSS_EXIT',
+              direction: trade.signal,
+              orderId: trade.id,
+            }),
+          }
         );
-        triggerPostTpCooldown();
+        if (!oppOutcome.countsAsDailyLoss) {
+          triggerPostTpCooldown(trade.symbol);
+        }
         setActiveTrade(null);
         setIsSignalStandby(true);
-        onSignalExitLifecycle?.('TP4', trade.symbol);
+        onSignalExitLifecycle?.(oppOutcome.countsAsDailyLoss ? 'SL' : 'TP4', trade.symbol);
         return;
       }
     }
@@ -5648,7 +6761,22 @@ export function useSniperScalpingEngine({
     // ─────────────────────────────────────────────────────────
     const oppositeSignal = isLong ? currentSignal.signal === 'SHORT' : currentSignal.signal === 'LONG';
     if (oppositeSignal && currentSignal.confidence >= 90) {
-      const finalPnl = +(trade.bookedProfitUsd + unrealisedProfitUsd).toFixed(2);
+      const revFriction = Number(trade.friction?.totalFrictionUsd || 0);
+      const finalPnl = +(trade.bookedProfitUsd + unrealisedProfitUsd - revFriction).toFixed(2);
+      const legNetPnl = +(unrealisedProfitUsd - revFriction).toFixed(2);
+      const revOutcome = classifyCompletedTradeOutcome({
+        isLifecycleComplete: true,
+        netRealizedPnl: finalPnl,
+        exitReason: `Signal Reversal Exit (${currentSignal.signal})`,
+      });
+      if (revOutcome.resetsConsecutiveStreak) {
+        consecutiveStopsCountRef.current = 0;
+        setConsecutiveStopsCount(0);
+      } else if (revOutcome.countsAsDailyLoss) {
+        consecutiveStopsCountRef.current += 1;
+        setConsecutiveStopsCount(consecutiveStopsCountRef.current);
+        triggerMicroSlCooldown(trade.symbol, { netRealizedPnl: finalPnl, isLoss: true });
+      }
       if (tradingMode === 'LIVE') {
         setLiveCumulativeRealizedUsd((prev) => +(prev + finalPnl).toFixed(2));
       } else {
@@ -5661,12 +6789,18 @@ export function useSniperScalpingEngine({
         onRecordClosedTrade(
           {
             id: `th-sniper-rev-${Date.now()}`,
+            positionId: trade.positionId,
+            tradeGroupId: trade.positionId || trade.id,
             symbol: trade.symbol,
             side: trade.signal,
             size: trade.remainingSize,
             entryPrice: trade.entryPrice,
             exitPrice: currentPrice,
-            realisedPnl: +unrealisedProfitUsd.toFixed(2),
+            grossPnl: +unrealisedProfitUsd.toFixed(2),
+            fees: revFriction,
+            realisedPnl: legNetPnl,
+            netRealizedPnl: finalPnl,
+            isLifecycleComplete: true,
             pnlPercent: 0,
             openedAt: trade.openedAt,
             closedAt: Date.now(),
@@ -5680,6 +6814,9 @@ export function useSniperScalpingEngine({
           }
         );
       }
+      if (tradingMode === 'PAPER') {
+        void refreshPaperDailyGuard();
+      }
       queueAnalyticsEvent(
         {
           kind: 'TRADE_LIFECYCLE',
@@ -5692,7 +6829,7 @@ export function useSniperScalpingEngine({
           size: trade.remainingSize,
           entryPrice: trade.entryPrice,
           exitPrice: currentPrice,
-          fees: trade.friction?.totalFrictionUsd || 0,
+          fees: revFriction,
           leverage: trade.leverage || 10,
           netRealizedPnlUsd: finalPnl,
           usdInrRate: usdInrRef.current,
@@ -5703,10 +6840,12 @@ export function useSniperScalpingEngine({
       );
       addLog('REVERSAL', 'Signal Reversal Exit', `Closed position immediately due to opposite ${currentSignal.signal} signal with ${currentSignal.confidence}% confidence.`);
       onSendNotification('Signal Reversal Exit', `Immediate exit on ${trade.symbol}: opposite sniper signal generated.`, 'RISK');
-      triggerPostTpCooldown();
+      if (!revOutcome.countsAsDailyLoss) {
+        triggerPostTpCooldown(trade.symbol);
+      }
       setActiveTrade(null);
       setIsSignalStandby(true);
-      onSignalExitLifecycle?.('TP4', trade.symbol);
+      onSignalExitLifecycle?.(revOutcome.countsAsDailyLoss ? 'SL' : 'TP4', trade.symbol);
       return;
     }
 
@@ -5715,7 +6854,22 @@ export function useSniperScalpingEngine({
     // ─────────────────────────────────────────────────────────
     const elapsedMinutes = (Date.now() - trade.openedAt) / 60000;
     if (elapsedMinutes >= 180) {
-      const finalPnl = +(trade.bookedProfitUsd + unrealisedProfitUsd).toFixed(2);
+      const timeFriction = Number(trade.friction?.totalFrictionUsd || 0);
+      const finalPnl = +(trade.bookedProfitUsd + unrealisedProfitUsd - timeFriction).toFixed(2);
+      const legNetPnl = +(unrealisedProfitUsd - timeFriction).toFixed(2);
+      const timeOutcome = classifyCompletedTradeOutcome({
+        isLifecycleComplete: true,
+        netRealizedPnl: finalPnl,
+        exitReason: 'Time-Based Exit (180m Intraday Limit)',
+      });
+      if (timeOutcome.resetsConsecutiveStreak) {
+        consecutiveStopsCountRef.current = 0;
+        setConsecutiveStopsCount(0);
+      } else if (timeOutcome.countsAsDailyLoss) {
+        consecutiveStopsCountRef.current += 1;
+        setConsecutiveStopsCount(consecutiveStopsCountRef.current);
+        triggerMicroSlCooldown(trade.symbol, { netRealizedPnl: finalPnl, isLoss: true });
+      }
       if (tradingMode === 'LIVE') {
         setLiveCumulativeRealizedUsd((prev) => +(prev + finalPnl).toFixed(2));
       } else {
@@ -5728,12 +6882,18 @@ export function useSniperScalpingEngine({
         onRecordClosedTrade(
           {
             id: `th-sniper-time-${Date.now()}`,
+            positionId: trade.positionId,
+            tradeGroupId: trade.positionId || trade.id,
             symbol: trade.symbol,
             side: trade.signal,
             size: trade.remainingSize,
             entryPrice: trade.entryPrice,
             exitPrice: currentPrice,
-            realisedPnl: +unrealisedProfitUsd.toFixed(2),
+            grossPnl: +unrealisedProfitUsd.toFixed(2),
+            fees: timeFriction,
+            realisedPnl: legNetPnl,
+            netRealizedPnl: finalPnl,
+            isLifecycleComplete: true,
             pnlPercent: 0,
             openedAt: trade.openedAt,
             closedAt: Date.now(),
@@ -5747,6 +6907,9 @@ export function useSniperScalpingEngine({
           }
         );
       }
+      if (tradingMode === 'PAPER') {
+        void refreshPaperDailyGuard();
+      }
       queueAnalyticsEvent(
         {
           kind: 'TRADE_LIFECYCLE',
@@ -5759,7 +6922,7 @@ export function useSniperScalpingEngine({
           size: trade.remainingSize,
           entryPrice: trade.entryPrice,
           exitPrice: currentPrice,
-          fees: trade.friction?.totalFrictionUsd || 0,
+          fees: timeFriction,
           leverage: trade.leverage || 10,
           netRealizedPnlUsd: finalPnl,
           usdInrRate: usdInrRef.current,
@@ -5772,7 +6935,7 @@ export function useSniperScalpingEngine({
       onSendNotification('Time-Based Exit', `${trade.symbol} position closed due to intraday session duration limit.`, 'INFO');
       setActiveTrade(null);
       setIsSignalStandby(true);
-      onSignalExitLifecycle?.('TP4', trade.symbol);
+      onSignalExitLifecycle?.(timeOutcome.countsAsDailyLoss ? 'SL' : 'TP4', trade.symbol);
       return;
     }
 
@@ -5815,10 +6978,13 @@ export function useSniperScalpingEngine({
         trade.exposureMode === 'MICRO_15' ||
         trade.scalpTier === 'TIER_15'
           ? 'PERP_MICRO_15'
-          : (trade as any).sniperStrategyMode === 'CAMARILLA_SNAPBACK_25' ||
-            (trade.exposureMode as any) === 'MICRO_25' ||
-            (trade.scalpTier as any) === 'TIER_25'
+          : (trade as any).sniperStrategyMode === 'PA_SNIPER_25'
+          ? 'PERP_PA_SNIPER_25'
+          : (trade as any).sniperStrategyMode === 'CAMARILLA_SNAPBACK_25'
           ? 'PERP_CAMARILLA_25'
+          : (trade.exposureMode as any) === 'MICRO_25' ||
+            (trade.scalpTier as any) === 'TIER_25'
+          ? 'PERP_PA_SNIPER_25'
           : 'PERP_STANDARD_50',
       symbol: trade.symbol,
       isTradeActive: true,
@@ -6016,7 +7182,7 @@ export function useSniperScalpingEngine({
       );
       setActiveTrade(null);
       setIsSignalStandby(true);
-      triggerPostTpCooldown();
+      triggerPostTpCooldown(trade.symbol);
       onSignalExitLifecycle?.('TP4', trade.symbol);
       return;
     }
@@ -6275,7 +7441,7 @@ export function useSniperScalpingEngine({
   }, [isAutoSniperEnabled, isServerConnected, tradingMode, currentSignal?.id]);
 
   // Manual Reset / Emergency Close — Immediately clears activeTrade and wipes target ladder to "---"
-  const closeActiveSniperTrade = useCallback((reason?: any) => {
+  const closeActiveSniperTrade = useCallback((reason?: any, opts?: { skipRemoteClose?: boolean }) => {
     if (!activeTrade) {
       setActiveTrade(null);
       setIsSignalStandby(true);
@@ -6285,6 +7451,16 @@ export function useSniperScalpingEngine({
     const cleanReason = (typeof reason === 'string' && reason.trim()) ? reason : 'Manual Sniper Emergency Close';
     const finalPnl = +(activeTrade.bookedProfitUsd + activeTrade.unrealisedProfitUsd).toFixed(2);
     const newCumulative = +(cumulativeRealizedProfitUsd + finalPnl).toFixed(2);
+    const closedBarTs = getCurrent5mBarCloseTs();
+    const closedSymKey = normalizeMicroAntiChopSymbol(activeTrade.symbol);
+
+    // Prevent Auto-Pilot from immediately re-entering the same setup on this 5m bar after a manual close
+    recordManualCloseBarCooldown(tradingMode === 'LIVE' ? 'LIVE' : 'PAPER', activeTrade.symbol, closedBarTs);
+    if (tradingMode === 'PAPER' && closedSymKey) {
+      const execKey = `PAPER:${activeTrade.symbol}:${closedBarTs}:${activeTrade.signal}:${sniperStrategyMode}`;
+      lastPaperAutoExecKeyBySymbolRef.current[closedSymKey] = execKey;
+      paperBarOutcomeRef.current.set(execKey, 'SKIPPED');
+    }
 
     if (tradingMode === 'LIVE') {
       setLiveCumulativeRealizedUsd((prev) => +(prev + finalPnl).toFixed(2));
@@ -6295,13 +7471,13 @@ export function useSniperScalpingEngine({
       registerRealizedPnL(finalPnl - activeTrade.bookedProfitUsd);
     }
 
-    if (!['STOPPED_OUT', 'COMPLETED', 'REVERSED', 'TIME_EXIT'].includes(activeTrade.tradeStatus)) {
+    if (!opts?.skipRemoteClose && !['STOPPED_OUT', 'COMPLETED', 'REVERSED', 'TIME_EXIT'].includes(activeTrade.tradeStatus)) {
       addLog('STOP_LOSS', 'Position Manually Closed', `${activeTrade.symbol} closed (${cleanReason}). Final Realised PnL: $${finalPnl.toFixed(2)}`);
       onSendNotification('Sniper Position Closed', `${activeTrade.symbol} manually closed @ $${markPrice.toLocaleString()}. PnL: $${finalPnl.toFixed(2)}`, 'INFO');
     }
 
-    // Close corresponding open position on backend if present (canonical BTCUSD <-> BTCUSDT matching)
-    if (onClosePosition && positions) {
+    // Close corresponding open position on backend only when NOT already being closed by App.tsx closePositionById
+    if (!opts?.skipRemoteClose && onClosePosition && positions) {
       const activeNorm = normalizePerpSymbol(activeTrade.symbol);
       const matchingPos = positions.find(
         (p) =>
@@ -6339,6 +7515,7 @@ export function useSniperScalpingEngine({
     onClosePosition,
     positions,
     registerRealizedPnL,
+    sniperStrategyMode,
   ]);
 
   const resetCircuitBreaker = useCallback(() => {
@@ -6346,9 +7523,11 @@ export function useSniperScalpingEngine({
     setConsecutiveStopsCount(0);
     setIsCircuitBreakerTripped(false);
     setCircuitBreakerReason(null);
-    setPostSlCooldownUntilMs(0);
-    setPostTpCooldownUntilMs(0);
-    setMicroSlCooldownUntil(0);
+    setPostSlCooldownBySymbol({});
+    setPostTpCooldownBySymbol({});
+    setMicroSlCooldownUntilBySymbol({});
+    const prevCd = readCooldownPartition(tradingMode);
+    writeCooldownPartition(tradingMode, { ...prevCd, cooldownUntilMs: 0, bySymbol: {}, slBySymbol: {}, tpBySymbol: {} });
     setSlTimestamps24h([]);
 
     setIsSignalStandby(false);
@@ -6363,35 +7542,48 @@ export function useSniperScalpingEngine({
     }
 
     try {
-      localStorage.setItem('deltaai_sniper_autopilot_armed', 'true');
-      localStorage.setItem('deltaai_auto_command_enabled', 'true');
-      localStorage.setItem('deltaai_kill_switch_active', 'false');
-      localStorage.setItem('deltaai_circuit_breaker_tripped', 'false');
-      localStorage.removeItem('deltaai_circuit_breaker_reason');
-      localStorage.setItem('deltaai_consecutive_losses', '0');
-      localStorage.setItem('deltaai_manual_hard_lock', 'false');
+      localStorage.setItem(MODE_STORAGE_KEYS.killSwitch(tradingMode), 'false');
+      localStorage.setItem(MODE_STORAGE_KEYS.circuitBreaker(tradingMode), 'false');
+      localStorage.removeItem(MODE_STORAGE_KEYS.circuitBreakerReason(tradingMode));
+      localStorage.setItem(MODE_STORAGE_KEYS.consecutiveLosses(tradingMode), '0');
+      localStorage.setItem(MODE_STORAGE_KEYS.manualHardLock(tradingMode), 'false');
     } catch {}
 
     fetch('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ resetKillSwitch: true, clientLabel: 'sniper-engine-reset' }),
+      body: JSON.stringify({
+        resetKillSwitch: true,
+        mode: tradingMode,
+        tradingMode,
+        clientLabel: 'sniper-engine-reset',
+      }),
     }).catch(() => {});
 
     fetch('/api/control-state/reset-kill-switch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ clientLabel: 'sniper-engine-reset' }),
+      body: JSON.stringify({
+        mode: tradingMode,
+        tradingMode,
+        clientLabel: 'sniper-engine-reset',
+      }),
     }).catch(() => {});
 
-    fetch('/api/control-state/reset-3sl', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ acknowledge: true, clientLabel: 'sniper-engine-reset' }),
-    }).catch(() => {});
+    if (tradingMode === 'LIVE') {
+      fetch('/api/control-state/reset-3sl', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ acknowledge: true, clientLabel: 'sniper-engine-reset' }),
+      }).catch(() => {});
+    }
 
     if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('delta:kill-switch-reset'));
+      window.dispatchEvent(
+        new CustomEvent('delta:kill-switch-reset', {
+          detail: { mode: tradingMode, timestamp: Date.now() },
+        })
+      );
     }
 
     addLog('AUTOPILOT', 'Kill Switch & Circuit Breaker Reset', 'Circuit breaker reset manually. Loss count cleared and cooldowns removed.');
@@ -6399,12 +7591,35 @@ export function useSniperScalpingEngine({
   }, [tradingMode, isLiveApiAuthenticated, addLog, onSendNotification, setIsSignalStandby]);
 
   const clearTradeLogs = useCallback(() => {
+    const nowMs = Date.now();
+    writeClearedAtWatermark('sniperAuditClearedAt', tradingMode, nowMs);
     if (tradingMode === 'LIVE') {
+      setLiveAuditClearedAt(nowMs);
       setLiveTradeLogs([]);
     } else {
+      setPaperAuditClearedAt(nowMs);
       setPaperTradeLogs([]);
     }
   }, [tradingMode]);
+
+  const restoreTradeLogs = useCallback(() => {
+    writeClearedAtWatermark('sniperAuditClearedAt', tradingMode, null);
+    if (tradingMode === 'LIVE') {
+      setLiveAuditClearedAt(0);
+    } else {
+      setPaperAuditClearedAt(0);
+    }
+    fetch(`/api/delta/audit-logs?mode=${tradingMode}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (json?.success && Array.isArray(json.logs)) {
+          window.dispatchEvent(new CustomEvent('delta:hydrate-audit-logs', { detail: { logs: json.logs } }));
+        }
+      })
+      .catch(() => {});
+  }, [tradingMode]);
+
+  const auditClearedAt = tradingMode === 'LIVE' ? liveAuditClearedAt : paperAuditClearedAt;
 
   // ═══════════════════════════════════════════════════════════
   // PERPETUAL DRAWDOWN ADJUSTMENT & RESCUE ENGINE
@@ -7268,85 +8483,174 @@ export function useSniperScalpingEngine({
   // Headless 24/7 Server Authority: Automatic drawdown rescue & Auto-Hedge Shield
   // execute exclusively in serverAutoEngine.ts. Manual rescue buttons remain user-triggered.
 
-  const lastAutoRegimeRouteKeyRef = useRef<string>('');
+  const lastAutoRegimeRouteKeyBySymbolRef = useRef<Record<string, string>>({});
+  const clientAutoRegimeStateBySymbolRef = useRef<Record<string, AutoRegimeState>>({});
 
-  // Auto-Regime Router: When Auto-Regime is ON and NO position is open:
-  // - Restrict Camarilla Snapback ($25 Target) strictly to low-volatility range regimes (ADX(14) < 18).
-  // - Whenever ADX(14) >= 18, automatically disable Camarilla Snapback and route to trend-following pullbacks
-  //   ($15 Target when 5M CPR is Narrow, or $50 Target when 15M MTF trend is aligned).
+  // Stage 3A — Auto-Regime State Machine (Paper + Live Parity):
+  // - Only active when autoRegimeEnabled === true (manual mode & SMC_FVG_SWEEP are never overridden)
+  // - Uses closed candles on configured regimeTimeframe, ±1.0 ADX hysteresis, 2 consecutive bars, and 15m hold
   useEffect(() => {
-    // SMC_FVG_SWEEP remains independently selectable and is NEVER forced into the ADX Auto-Regime router.
-    if (!autoRegimeEnabled || sniperStrategyMode === 'SMC_FVG_SWEEP') {
-      lastAutoRegimeRouteKeyRef.current = '';
+    const symKey = normalizePairSpecKey(selectedSymbol);
+    if (!autoRegimeEnabled) {
+      delete lastAutoRegimeRouteKeyBySymbolRef.current[symKey];
       return;
     }
-    if (
-      activeTrade ||
-      hasOpenPositionForSymbol(
-        perpOnlyPositions.filter((pos) => (pos.mode || 'PAPER') === tradingMode),
-        selectedSymbol
-      )
-    ) {
+    const hasSelectedPerpOpen =
+      Boolean(activeTrade) ||
+      hasOpenPerpetualForSymbol(perpOnlyPositions, selectedSymbol, tradingMode);
+    if (hasSelectedPerpOpen) {
       return;
     }
 
-    const rawCpr5mWidthPct =
-      currentSignal?.cpr5mWidthPct ??
-      ((currentSignal?.camarilla?.cprWidthRatio || 0) * 100);
-    const liveAdx14 = Number(
-      currentSignal?.riskChecks?.adx15m ??
-        currentSignal?.regimeRouter?.adx14_15m ??
-        currentSignal?.ema921Cross?.adx14_5m ??
-        0
+    const tf = normalizeRegimeTimeframe(controlRegimeTimeframe);
+    const rawTfCandles =
+      tf === '5m' ? candles5m : tf === '1h' ? candles1h : candles15m;
+    const normalizedCandles = (Array.isArray(rawTfCandles) ? rawTfCandles : [])
+      .map((c: any) => ({
+        time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
+        open: Number(c?.open ?? c?.o ?? c?.close ?? c?.c ?? 0),
+        high: Number(c?.high ?? c?.h ?? c?.close ?? c?.c ?? 0),
+        low: Number(c?.low ?? c?.l ?? c?.close ?? c?.c ?? 0),
+        close: Number(c?.close ?? c?.c ?? 0),
+      }))
+      .filter((c) => c.time > 0 && c.close > 0)
+      .sort((a, b) => a.time - b.time);
+
+    if (normalizedCandles.length < 2) {
+      return;
+    }
+
+    const closedCandles = normalizedCandles.slice(0, -1);
+    const lastClosedBar = closedCandles[closedCandles.length - 1];
+    const adxSeries = computeWilderAdxSeries(closedCandles, 14);
+    const computedClosedAdx = Number(adxSeries[adxSeries.length - 1] || 0);
+    const fallbackAdx = Number(
+      tf === '5m'
+        ? currentSignal?.ema921Cross?.adx14_5m ?? 0
+        : currentSignal?.riskChecks?.adx15m ??
+          currentSignal?.regimeRouter?.adx14_15m ??
+          currentSignal?.ema921Cross?.adx14_5m ??
+          0
     );
-    const is15mMtfAligned = Boolean(
-      currentSignal?.riskChecks?.mtf15mUptrend ||
-        currentSignal?.riskChecks?.mtf15mDowntrend ||
-        currentSignal?.riskChecks?.ema15mAligned ||
-        (currentSignal?.regimeRouter?.mtfBias?.bias15m &&
-          currentSignal.regimeRouter.mtfBias.bias15m !== 'NEUTRAL')
+    const closedCandleAdx = computedClosedAdx > 0 ? computedClosedAdx : fallbackAdx;
+    if (!(closedCandleAdx > 0)) {
+      return;
+    }
+
+    const serverPairState =
+      controlAutoRegimeStateByPair?.[symKey] ??
+      controlAutoRegimeStateByPair?.[selectedSymbol] ??
+      (controlAutoRegimeState &&
+      normalizePairSpecKey(String((controlAutoRegimeState as any)?.symbol || '')) === symKey
+        ? controlAutoRegimeState
+        : null);
+    const prevSymbolState =
+      clientAutoRegimeStateBySymbolRef.current[symKey] ??
+      clientAutoRegimeStateBySymbolRef.current[selectedSymbol] ??
+      (serverPairState &&
+      normalizeRegimeTimeframe(serverPairState.regimeTimeframe) === tf
+        ? serverPairState
+        : null);
+
+    const normalized1hForRegime = (Array.isArray(candles1h) ? candles1h : [])
+      .map((c: any) => ({
+        time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
+        open: Number(c?.open ?? c?.o ?? c?.close ?? c?.c ?? 0),
+        high: Number(c?.high ?? c?.h ?? c?.close ?? c?.c ?? 0),
+        low: Number(c?.low ?? c?.l ?? c?.close ?? c?.c ?? 0),
+        close: Number(c?.close ?? c?.c ?? 0),
+        volume: Number(c?.volume ?? c?.v ?? 0),
+      }))
+      .filter((c) => c.time > 0 && c.close > 0)
+      .sort((a, b) => a.time - b.time);
+    const closed1hForRegime =
+      normalized1hForRegime.length >= 2
+        ? normalized1hForRegime.slice(0, -1)
+        : normalized1hForRegime;
+    const crt1hForRegime = detectCandleRangeTheorySweeps(closed1hForRegime);
+    const hasActive1hCrtSweep = Boolean(
+      crt1hForRegime.activeEvent &&
+        crt1hForRegime.activeEvent.status === 'ACTIVE' &&
+        crt1hForRegime.activeEvent.barsRemaining > 0
     );
-    const routeTier = resolveCprRouteTier(rawCpr5mWidthPct, {
-      adx14: liveAdx14 > 0 ? liveAdx14 : undefined,
-      is15mMtfAligned,
+    const latest1hCrtForRegime = crt1hForRegime.sweepEvents?.[0] || null;
+    const is1hCrtSweepExpired =
+      !hasActive1hCrtSweep && latest1hCrtForRegime?.status === 'EXPIRED';
+    const is1hCrtSweepInvalidated =
+      !hasActive1hCrtSweep && latest1hCrtForRegime?.status === 'INVALIDATED';
+    const hasValidRegimeData =
+      Number.isFinite(closedCandleAdx) && closedCandleAdx > 0 && closedCandles.length >= 15;
+    const clientSnapV2 = (currentSignal?.camarilla as any)?.snapbackV2;
+    const hasValidSnapRegimeClient =
+      hasValidRegimeData &&
+      !Boolean(clientSnapV2?.volatilityBlocked) &&
+      (clientSnapV2?.operatingRegime === 'RANGE_REVERSAL' ||
+        (!clientSnapV2 && closedCandleAdx < 18));
+
+    const client5mCprWidthPct = Number(
+      currentSignal?.camarilla?.cpr5mWidthPct ??
+        (currentSignal?.camarilla?.cprWidthRatio ? currentSignal.camarilla.cprWidthRatio * 100 : 0)
+    );
+    const decision = evaluateAutoRegimeStateMachine({
+      autoRegimeEnabled: true,
+      manualSelectedStrategy: normalizeStrategyContextId(sniperStrategyMode),
+      closedCandleAdx,
+      closedCandleTs: lastClosedBar.time,
+      isCandleClosed: true,
+      hasValidMarketData: hasValidRegimeData,
+      regimeTimeframe: tf,
+      nowMs: Date.now(),
+      prevState: prevSymbolState,
+      structureCandles: closedCandles,
+      cpr5mWidthPct: client5mCprWidthPct > 0 ? client5mCprWidthPct : null,
+      cprThresholdPct: autoRegimeCprThresholdPct,
+      hasActive1hCrtSweep,
+      is1hCrtSweepExpired,
+      is1hCrtSweepInvalidated,
+      active1hCrtBias: crt1hForRegime.activeBias,
+      hasValidSnapRegime: hasValidSnapRegimeClient,
     });
-    const targetMode = routeTier.recommendedStrategyMode;
 
-    if (targetMode !== sniperStrategyMode) {
-      const logKey = `${selectedSymbol}:${targetMode}:${routeTier.cprRegime}:${liveAdx14 >= 18 ? 'TREND' : 'RANGE'}`;
-      const reason =
-        liveAdx14 >= 18
-          ? `AUTO-REGIME: ADX ${liveAdx14.toFixed(1)} (>=18 · Cam Off) · 5M ${routeTier.cprRegime.toUpperCase()} CPR (${routeTier.cpr5mWidthPct.toFixed(2)}%) → ${routeTier.cprTargetRoute}`
-          : liveAdx14 > 0
-          ? `AUTO-REGIME: RANGE ADX ${liveAdx14.toFixed(1)} (<18) → ${routeTier.cprTargetRoute}`
-          : `AUTO-REGIME: 5M ${routeTier.cprRegime.toUpperCase()} CPR (${routeTier.cpr5mWidthPct.toFixed(2)}%) → ${routeTier.cprTargetRoute}`;
-      setSniperStrategyMode(targetMode, {
+    clientAutoRegimeStateBySymbolRef.current[symKey] = decision.nextState;
+    clientAutoRegimeStateBySymbolRef.current[selectedSymbol] = decision.nextState;
+
+    const isStaleAutoSmcWithoutSweep =
+      sniperStrategyMode === 'SMC_FVG_SWEEP' && !hasActive1hCrtSweep;
+    const shouldApplySwitch =
+      (decision.switched || !prevSymbolState || isStaleAutoSmcWithoutSweep) &&
+      decision.selectedStrategy !== sniperStrategyMode;
+    if (shouldApplySwitch) {
+      const logKey = `${selectedSymbol}:${decision.selectedStrategy}:${decision.nextState.lastClosedCandleTs}:${decision.regimePhase}`;
+      setSniperStrategyMode(decision.selectedStrategy, {
         isAutoRouted: true,
-        autoRegimeReason: reason,
+        autoRegimeReason: decision.reason,
       });
-      if (lastAutoRegimeRouteKeyRef.current !== logKey) {
-        lastAutoRegimeRouteKeyRef.current = logKey;
+      if (lastAutoRegimeRouteKeyBySymbolRef.current[symKey] !== logKey) {
+        lastAutoRegimeRouteKeyBySymbolRef.current[symKey] = logKey;
         addLog(
           'AUTOPILOT',
-          reason,
-          `${selectedSymbol} · Synced Active Mode to ${routeTier.cprTargetRoute} (${routeTier.cprRoutePillLabel})`
+          `AUTO-REGIME: ${decision.reason}`,
+          `${selectedSymbol} · Closed ${tf} ADX ${decision.confirmedAdx.toFixed(1)} (${decision.regimePhase})`
         );
       }
     }
   }, [
     autoRegimeEnabled,
+    autoRegimeCprThresholdPct,
+    controlRegimeTimeframe,
+    controlAutoRegimeState,
+    controlAutoRegimeStateByPair,
     activeTrade,
     perpOnlyPositions,
     tradingMode,
     selectedSymbol,
-    currentSignal?.cpr5mWidthPct,
+    candles5m,
+    candles15m,
+    candles1h,
+    currentSignal?.camarilla?.cpr5mWidthPct,
     currentSignal?.camarilla?.cprWidthRatio,
     currentSignal?.riskChecks?.adx15m,
-    currentSignal?.riskChecks?.mtf15mUptrend,
-    currentSignal?.riskChecks?.mtf15mDowntrend,
-    currentSignal?.riskChecks?.ema15mAligned,
     currentSignal?.regimeRouter?.adx14_15m,
-    currentSignal?.regimeRouter?.mtfBias?.bias15m,
     currentSignal?.ema921Cross?.adx14_5m,
     sniperStrategyMode,
     setSniperStrategyMode,
@@ -7363,8 +8667,8 @@ export function useSniperScalpingEngine({
   );
 
   // Audit Log Safety Net: whenever evaluateUnifiedGates.allPassed === true (or RANGE_THETA blocks it) and no order is placed,
-  // log the exact canonical blocker code + reason into Sniper Audit Log (deduped per 5m bar & reason).
-  const lastAllPassedNoOrderLogRef = useRef<string>('');
+  // log the exact canonical blocker code + reason into Sniper Audit Log (deduped strictly per symbol + 5m bar & reason).
+  const lastAllPassedNoOrderLogBySymbolRef = useRef<Record<string, string>>({});
   useEffect(() => {
     const unified = currentSignal?.unifiedGatesResult;
     const isRangeThetaPaused = Boolean(unified?.sharedMetrics?.isRangeThetaAdxPause);
@@ -7373,10 +8677,7 @@ export function useSniperScalpingEngine({
 
     const hasOpenForSelected =
       Boolean(activeTrade) ||
-      hasOpenPositionForSymbol(
-        perpOnlyPositions.filter((pos) => (pos.mode || 'PAPER') === tradingMode),
-        selectedSymbol
-      );
+      hasOpenPerpetualForSymbol(perpOnlyPositions, selectedSymbol, tradingMode);
 
     const candleBucket = Math.floor(Date.now() / 300_000);
     const adxVal = Number(unified?.sharedMetrics?.adx14 ?? currentSignal?.riskChecks?.adx15m ?? 0);
@@ -7384,22 +8685,32 @@ export function useSniperScalpingEngine({
       markPrice > 0 && currentSignal.entryPrice > 0
         ? (Math.abs(markPrice - currentSignal.entryPrice) / markPrice) * 100
         : 0;
+    const isMicro15ForSafety =
+      sniperStrategyMode === 'EMA_9_21_MOMENTUM_5M' ||
+      (currentSignal?.exposureMode || exposureMode) === 'MICRO_15' ||
+      (currentSignal?.scalpTier || scalpTier) === 'TIER_15';
+    const mapArmed = isPaperPairArmedInMap(autoPilotBySymbol, selectedSymbol);
+    const isEffectivePairArmed = tradingMode === 'PAPER' && mapArmed !== null ? mapArmed : isAutoSniperEnabled;
 
     let blockerCode: string | null = null;
     let blockingReason: string | null = null;
     if (hasOpenForSelected) {
       blockerCode = 'SYMBOL_OPEN';
-      blockingReason = `Open position already exists on ${selectedSymbol}`;
+      blockingReason = formatPerSymbolLockConflictMessage({
+        symbol: selectedSymbol,
+        assetType: 'perpetual',
+        mode: tradingMode,
+      });
     } else if (killSwitchActive) {
       blockerCode = 'KILL_SWITCH';
       blockingReason = 'Kill Switch is active';
-    } else if (threeSlLocked || consecutiveStopsCount >= 3) {
+    } else if (threeSlLocked || consecutiveStopsCount >= 3 || isCircuitBreakerActive) {
       blockerCode = 'THREE_SL_HALT';
-      blockingReason = 'Daily 3-SL circuit breaker halt active';
+      blockingReason = effectiveCircuitBreakerReason || 'Daily 3-SL / circuit breaker halt active';
     } else if (isLiveUnverified) {
       blockerCode = 'API_KEYS_MISSING';
       blockingReason = 'Live Delta Exchange API credentials not verified';
-    } else if (!isAutoSniperEnabled) {
+    } else if (!isEffectivePairArmed) {
       blockerCode = 'PAIR_DISARMED';
       blockingReason = `Auto-Pilot is disarmed for ${selectedSymbol}`;
     } else if (
@@ -7425,26 +8736,49 @@ export function useSniperScalpingEngine({
       const remMins = Math.max(1, Math.ceil((postTpCooldownUntilMs - Date.now()) / 60000));
       blockerCode = 'COOLDOWN_LOCK';
       blockingReason = `Post-TP cooldown active (${remMins}m remaining)`;
+    } else if (isMicro15ForSafety && (currentSignal.riskChecks?.microSlCooldownRemainingSec || 0) > 0) {
+      blockerCode = 'MICRO_SL_COOLDOWN_ACTIVE';
+      blockingReason = `10m post-SL cooldown active for ${selectedSymbol} (${currentSignal.riskChecks?.microSlCooldownRemainingSec}s remaining)`;
+    } else if (isMicro15ForSafety && (currentSignal.riskChecks?.microTradesLastHour || 0) >= 3) {
+      blockerCode = 'MICRO_HOURLY_CAP_REACHED';
+      blockingReason = `Anti-Chop: Max 3 Micro trades per rolling hour reached for ${selectedSymbol} (${currentSignal.riskChecks?.microTradesLastHour}/3)`;
+    } else if (isMicro15ForSafety && currentSignal.riskChecks?.marginUtilizationSafe === false) {
+      blockerCode = 'MARGIN_UTILIZATION_CAP_EXCEEDED';
+      blockingReason = `Account margin utilization >= 65% cap`;
     } else if (harvestTargetHit || isTransitionWindow) {
       blockerCode = 'HARVEST_WINDOW_PAUSE';
       blockingReason = harvestTargetHit
         ? '30m Harvest Target reached — paused until candle close'
-        : '30m Harvest Transition Window (:23–:29 / :53–:59)';
-    } else if (tradingMode === 'PAPER') {
-      blockerCode = 'PAPER_MODE';
-      blockingReason = 'Paper mode preview — manual execution or Live Auto-Pilot required';
+        : 'Optional 30m Harvest Transition Window (:23–:29 / :53–:59) pause enabled';
+    } else if (String(currentSignal.signal || '').toUpperCase() !== 'LONG' && String(currentSignal.signal || '').toUpperCase() !== 'SHORT') {
+      blockerCode = 'NEUTRAL_SIGNAL';
+      blockingReason = 'Signal direction is neutral — no directional entry triggered';
+    } else if (!(markPrice > 0) || !(Number(currentSignal.entryPrice || 0) > 0)) {
+      blockerCode = 'INVALID_PRICE';
+      blockingReason = 'Live mark price or entry price unavailable';
     }
 
     if (!blockingReason || !blockerCode) return;
+    const auditSymKey = normalizeMicroAntiChopSymbol(selectedSymbol);
     const dedupeKey = `${selectedSymbol}:${currentSignal.signal}:${sniperStrategyMode}:${candleBucket}:${blockerCode}`;
-    if (lastAllPassedNoOrderLogRef.current === dedupeKey) return;
-    lastAllPassedNoOrderLogRef.current = dedupeKey;
+    if (lastAllPassedNoOrderLogBySymbolRef.current[auditSymKey] === dedupeKey) return;
+    lastAllPassedNoOrderLogBySymbolRef.current[auditSymKey] = dedupeKey;
 
+    const safetyTraceId = formatDispatchTraceId(selectedSymbol, '5m', candleBucket * 300_000);
     const gate01Readout = unified?.gates?.[0]?.readout || 'Gates Evaluated';
-    addLog(
-      'BLOCKED',
-      `[SKIPPED] ${blockerCode} · ${selectedSymbol} ${currentSignal.signal}`,
-      `${unified?.passedCount ?? 3}/${unified?.totalCount ?? 3} Gates (${gate01Readout}), no order placed: ${blockingReason}`
+    logBarSkipOnce(
+      selectedSymbol,
+      blockerCode,
+      formatDispatchOutcomeTitle({
+        outcome: 'SKIPPED',
+        mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+        symbol: selectedSymbol,
+        code: blockerCode,
+        traceId: safetyTraceId,
+      }),
+      `${unified?.passedCount ?? 3}/${unified?.totalCount ?? 3} Gates (${gate01Readout}), no order placed: ${blockingReason}`,
+      candleBucket,
+      safetyTraceId
     );
   }, [
     currentSignal?.allGatesPassed,
@@ -7454,59 +8788,213 @@ export function useSniperScalpingEngine({
     currentSignal?.riskChecks?.adx15m,
     currentSignal?.riskChecks?.gate8Passed,
     currentSignal?.riskChecks?.gate8Reason,
+    currentSignal?.riskChecks?.microSlCooldownRemainingSec,
+    currentSignal?.riskChecks?.microTradesLastHour,
+    currentSignal?.riskChecks?.marginUtilizationSafe,
+    currentSignal?.exposureMode,
+    currentSignal?.scalpTier,
     markPrice,
     activeTrade,
     perpOnlyPositions,
     killSwitchActive,
     threeSlLocked,
     consecutiveStopsCount,
+    isCircuitBreakerActive,
+    effectiveCircuitBreakerReason,
+    autoPilotBySymbol,
     isLiveUnverified,
     isAutoSniperEnabled,
     selectedSymbol,
     sniperStrategyMode,
+    exposureMode,
+    scalpTier,
     utcDayTradesCount,
     postSlCooldownUntilMs,
     postTpCooldownUntilMs,
     harvestTargetHit,
     isTransitionWindow,
     tradingMode,
-    addLog,
+    logBarSkipOnce,
   ]);
 
+  // Stage 2 — Read-only AI Candidate Analysis snapshot (NEVER places, modifies, or closes orders)
+  const candidateAnalysis: CandidateAnalysis = useMemo(() => {
+    const rawDir = String(currentSignal?.signal || '').toUpperCase();
+    const direction: CandidateAnalysis['direction'] =
+      rawDir === 'LONG' || rawDir === 'SHORT' ? rawDir : 'NEUTRAL';
+    const adx14 = Number(
+      currentSignal?.riskChecks?.adx15m ??
+        currentSignal?.regimeRouter?.adx14_15m ??
+        currentSignal?.ema921Cross?.adx14_5m ??
+        0
+    );
+    const nowMs = Date.now();
+    const explanation = String(
+      currentSignal?.reason ||
+        currentSignal?.unifiedGatesResult?.statusBannerLabel ||
+        'Read-only candidate snapshot awaiting Gate Engine verdict'
+    );
+    const isPaMode = sniperStrategyMode === 'PA_SNIPER_25';
+    const atr5m = isPaMode ? 0 : Number(currentSignal?.camarilla?.atr5m ?? 0);
+    return {
+      signalId: `SIG_${selectedSymbol}_${Math.floor(nowMs / 300000)}`,
+      symbol: selectedSymbol,
+      direction,
+      suggestedStrategy: sniperStrategyMode,
+      aiMarketCondition: isPaMode ? String(currentSignal?.paSniper?.regime || 'RANGING') : 'RANGE',
+      timeframe,
+      indicatorObservations: isPaMode
+        ? {}
+        : {
+            adx14,
+            rsi14: Number((currentSignal as any)?.rsi14 ?? currentSignal?.camarillaSnapback?.rsi5m ?? 0),
+            atr5m,
+          },
+      entryZone: { low: markPrice * 0.995, high: markPrice * 1.005, target: markPrice * 1.01 },
+      invalidationLevel: isPaMode
+        ? Number(currentSignal?.paSniper?.invalidationPrice || currentSignal?.initialStopLoss || markPrice * 0.99)
+        : (atr5m > 0 ? markPrice - atr5m * 1.5 : markPrice * 0.99),
+      supportingStructure: explanation,
+      timestamp: nowMs,
+      expiresAt: nowMs + 300_000,
+      confidence: Number(currentSignal?.confidence ?? 0),
+      explanation,
+    };
+  }, [selectedSymbol, currentSignal, sniperStrategyMode, timeframe, markPrice]);
+
+  // Market Intelligence verified snapshot
+  const verifiedIntel: VerifiedMarketIntelligence = useMemo(() => {
+    return computeVerifiedMarketIntelligence({
+      symbol: selectedSymbol,
+      candles5m,
+      candles15m,
+      candles1h,
+      candles4h,
+      markPrice,
+      timeframe,
+      strategyId: sniperStrategyMode,
+      paSniperEval: currentSignal?.paSniper ?? null,
+      isVolatilityUnsafe: isCircuitBreakerActive,
+    });
+  }, [selectedSymbol, candles5m, candles15m, candles1h, candles4h, markPrice, timeframe, sniperStrategyMode, currentSignal?.paSniper, isCircuitBreakerActive]);
+
+  // Stage 3 & 4 — Single Authoritative Intelligent Gate Decision (Part 2 & Part 4)
+  const intelligentGateDecision: IntelligentGateDecision | null = useMemo(() => {
+    const unified = currentSignal?.unifiedGatesResult;
+    if (!unified || !Array.isArray(unified.gates)) return null;
+    const openModePositions = perpOnlyPositions.filter(
+      (pos) =>
+        (pos.mode || 'PAPER') === tradingMode &&
+        (Math.abs(Number(pos.size ?? 0)) > 0 || Math.abs(Number(pos.contracts ?? 0)) > 0)
+    );
+    const hasSelectedPerpOpen =
+      Boolean(activeTrade) || hasOpenPerpetualForSymbol(openModePositions, selectedSymbol, tradingMode);
+    const openPosSymbol = hasSelectedPerpOpen ? selectedSymbol : null;
+    const anyPositionOpenInMode = hasSelectedPerpOpen;
+    const aiSignal: AiCandidateSignal = candidateAnalysis;
+    return evaluateIntelligentGateDecision({
+      control: {
+        mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+        symbol: selectedSymbol,
+        assetType: 'perpetual',
+        autoPilotEnabled: isAutoSniperEnabled,
+        anyPositionOpenInMode,
+        openPositionSymbol: openPosSymbol,
+        isModeKillSwitchActive: Boolean(killSwitchActive),
+        isThreeSlLocked: Boolean(threeSlLocked || consecutiveStopsCount >= 3),
+      },
+      aiSignal,
+      intel: verifiedIntel,
+      gatesResult: unified,
+      openPositionsInMode: openModePositions,
+    });
+  }, [
+    currentSignal?.unifiedGatesResult,
+    perpOnlyPositions,
+    tradingMode,
+    activeTrade,
+    selectedSymbol,
+    isAutoSniperEnabled,
+    killSwitchActive,
+    threeSlLocked,
+    consecutiveStopsCount,
+    candidateAnalysis,
+    verifiedIntel,
+    timeframe,
+    markPrice,
+    sniperStrategyMode,
+  ]);
+
+  const gateEngineVerdict = intelligentGateDecision;
+
+  // Paper-mode 5m closed-candle summary logger (Live mode emits authoritatively from serverAutoEngine.ts)
+  const lastPaperBarSummaryKeyRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (tradingMode !== 'PAPER' || !isAutoSniperEnabled || !gateEngineVerdict) return;
+
+    const closedBarTs = Math.floor(Date.now() / 300_000) * 300_000;
+    const summaryTraceId = formatDispatchTraceId(selectedSymbol, '5m', closedBarTs);
+    const summaryTraceTag = formatTraceTag(summaryTraceId);
+    const dedupeKey = `PAPER:${selectedSymbol}:${closedBarTs}:BAR_SUMMARY`;
+    if (lastPaperBarSummaryKeyRef.current.has(dedupeKey)) return;
+    lastPaperBarSummaryKeyRef.current.add(dedupeKey);
+    if (lastPaperBarSummaryKeyRef.current.size > 120) {
+      const oldest = lastPaperBarSummaryKeyRef.current.values().next().value;
+      if (oldest) lastPaperBarSummaryKeyRef.current.delete(oldest);
+    }
+
+    addLog(
+      gateEngineVerdict.allGatesPassed ? 'AUTOPILOT' : 'BLOCKED',
+      `${gateEngineVerdict.auditSummaryLine} ${summaryTraceTag}`,
+      `${gateEngineVerdict.auditSummaryLine} · ${gateEngineVerdict.engineReason} · ${summaryTraceTag}`,
+      {
+        traceId: summaryTraceId,
+        status: gateEngineVerdict.allGatesPassed ? 'PASSED' : 'SKIPPED',
+      }
+    );
+
+    const v2Logs = currentSignal?.camarillaSnapback?.snapbackV2?.logs;
+    if (sniperStrategyMode === 'CAMARILLA_SNAPBACK_25' && Array.isArray(v2Logs)) {
+      for (const ev of v2Logs) {
+        const evKey = `PAPER:${selectedSymbol}:${closedBarTs}:V2:${ev.type}`;
+        if (lastPaperBarSummaryKeyRef.current.has(evKey)) continue;
+        lastPaperBarSummaryKeyRef.current.add(evKey);
+        const isPos = ev.type === 'ENTRY_APPROVED' || ev.type.endsWith('_SIGNAL');
+        addLog(
+          isPos ? 'AUTOPILOT' : 'BLOCKED',
+          `[${ev.symbol}] [PAPER] ${ev.type} (${ev.regime})`,
+          `${ev.symbol} · ${ev.timeframe} · ${ev.regime} · ${ev.reason}`
+        );
+      }
+    }
+  }, [tradingMode, isAutoSniperEnabled, selectedSymbol, gateEngineVerdict, currentSignal, sniperStrategyMode, addLog]);
+
+  // Browser Paper Auto-Pilot dispatch removed: both PAPER and LIVE 24/7 multi-pair evaluation,
+  // gate authorization, order execution, and position management run independently on the
+  // backend cloud worker (`src/server/serverAutoEngine.ts`), even with zero browsers connected.
+
   const autoPilotSubStatus: string | null = useMemo(() => {
+    if (gateEngineVerdict) {
+      if (
+        !isAutoSniperEnabled &&
+        !gateEngineVerdict.allGatesPassed &&
+        !killSwitchActive &&
+        !(threeSlLocked || consecutiveStopsCount >= 3)
+      ) {
+        return null;
+      }
+      return gateEngineVerdict.toolbarLabel;
+    }
     if (killSwitchActive) return 'HALTED · KILL SWITCH';
     if (threeSlLocked || consecutiveStopsCount >= 3) return 'HALTED · 3-SL LOCK';
     if (!isAutoSniperEnabled) return null;
-
-    const openModePositions = perpOnlyPositions.filter((pos) => (pos.mode || 'PAPER') === tradingMode);
-    const hasPositionOnSelected =
-      Boolean(activeTrade) ||
-      hasOpenPositionForSymbol(openModePositions, selectedSymbol);
-
-    if (hasPositionOnSelected) {
-      return 'ACTIVE · MANAGING OPEN LEG';
-    }
-
-    const unified = currentSignal?.unifiedGatesResult;
-    if (unified?.sharedMetrics?.isRangeThetaAdxPause) {
-      return 'BLOCKED · RANGE_THETA';
-    }
-    if (unified?.overallStatus === 'BLOCKED') {
-      return `BLOCKED · ${unified.blockCode || 'GATE'}`;
-    }
-    const unifiedAllPassed = Boolean(
-      currentSignal?.allGatesPassed ??
-        unified?.allPassed ??
-        currentSignal?.riskChecks?.tradeApproved
-    );
-    if (!unifiedAllPassed) {
-      return 'WATCHING · SCANNING 5m';
-    }
-    return 'READY · 3/3 READY';
-  }, [killSwitchActive, threeSlLocked, consecutiveStopsCount, isAutoSniperEnabled, activeTrade, perpOnlyPositions, tradingMode, selectedSymbol, currentSignal]);
+    return 'WATCHING · SCANNING 5m';
+  }, [gateEngineVerdict, isAutoSniperEnabled, killSwitchActive, threeSlLocked, consecutiveStopsCount]);
 
   return useMemo(() => ({
     currentSignal,
+    candidateAnalysis,
+    gateEngineVerdict,
     activeTrade,
     setActiveTrade,
     isSignalStandby,
@@ -7541,6 +9029,8 @@ export function useSniperScalpingEngine({
     isAiLoading,
     onRefreshAiAnalysis,
     clearTradeLogs,
+    restoreTradeLogs,
+    auditClearedAt,
     addLog,
     lastAutoExecutedSignalId,
 
@@ -7565,6 +9055,9 @@ export function useSniperScalpingEngine({
     harvestTargetHit,
     cycleWindowRemaining,
     isTransitionWindow,
+    harvestWindowPauseEnabled,
+    setHarvestWindowPauseEnabled,
+    isHarvestWindowClockActive,
     isEmaAlignmentPending,
     exchangeSyncReady,
     reconcileLivePerpPositionsNow,
@@ -7579,14 +9072,23 @@ export function useSniperScalpingEngine({
     pendingLimitOrder,
     cancelPendingLimitOrder,
     utcDayTradesCount,
+    paperDailyGuard,
+    refreshPaperDailyGuard,
     postSlCooldownBarsRemaining: currentSignal.postSlCooldownBarsRemaining ?? 0,
     regimeRouter: currentSignal.regimeRouter,
     regimeStatusLabel: currentSignal.regimeStatusLabel,
     candles5m,
     candles15m,
     candles1h,
+    candles4h,
+    verifiedIntel,
+    intelligentGateDecision,
   }), [
     currentSignal,
+    candidateAnalysis,
+    gateEngineVerdict,
+    verifiedIntel,
+    intelligentGateDecision,
     activeTrade,
     setActiveTrade,
     isSignalStandby,
@@ -7616,7 +9118,10 @@ export function useSniperScalpingEngine({
     isAiLoading,
     onRefreshAiAnalysis,
     clearTradeLogs,
+    restoreTradeLogs,
+    auditClearedAt,
     addLog,
+    logBarSkipOnce,
     consecutiveStopsCount,
     resetCircuitBreaker,
     simulate5mCandleClose,
@@ -7633,6 +9138,9 @@ export function useSniperScalpingEngine({
     harvestTargetHit,
     cycleWindowRemaining,
     isTransitionWindow,
+    harvestWindowPauseEnabled,
+    setHarvestWindowPauseEnabled,
+    isHarvestWindowClockActive,
     isEmaAlignmentPending,
     exchangeSyncReady,
     reconcileLivePerpPositionsNow,
@@ -7647,9 +9155,12 @@ export function useSniperScalpingEngine({
     pendingLimitOrder,
     cancelPendingLimitOrder,
     utcDayTradesCount,
+    paperDailyGuard,
+    refreshPaperDailyGuard,
     candles5m,
     candles15m,
     candles1h,
+    candles4h,
   ]);
 }
 

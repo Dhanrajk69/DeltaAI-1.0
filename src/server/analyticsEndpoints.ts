@@ -12,28 +12,51 @@ export function initAnalyticsEndpoints(
   resolveDeltaApiCredentials: (req: Request) => { apiKey: string; apiSecret: string; environment: string; hasCredentials: boolean },
   fetchSignedDeltaGetEndpoint: (key: string, secret: string, endpoint: string, ttlMs?: number) => Promise<any>
 ) {
-  // 1. Signal Ledger API Endpoint
+  // 1. Signal Ledger API Endpoint (Read-Only Observability)
   app.get('/api/analytics/signals', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    const records = loadSignalLedger(DATA_DIR);
+    const allRecords = loadSignalLedger(DATA_DIR);
     const limit = Math.max(1, Math.min(2000, Number(req.query.limit || 200)));
     const statusFilter = String(req.query.status || 'ALL').trim().toUpperCase();
+    const modeFilter = String(req.query.mode || 'ALL').trim().toUpperCase();
 
-    const filtered = records.filter((r) => {
-      if (statusFilter === 'EXECUTED' && r.status !== 'EXECUTED') return false;
-      if (statusFilter === 'BLOCKED_GATE' && r.status !== 'BLOCKED_GATE') return false;
-      return true;
-    }).slice(-limit).reverse();
+    const modeScoped =
+      modeFilter === 'LIVE' || modeFilter === 'PAPER'
+        ? allRecords.filter((r) => String(r.mode || '').toUpperCase() === modeFilter)
+        : allRecords;
 
-    const totalSignals = records.length;
-    const executedCount = records.filter((r) => r.status === 'EXECUTED').length;
-    const blockedCount = records.filter((r) => r.status === 'BLOCKED_GATE').length;
+    const filtered = modeScoped
+      .filter((r) => {
+        if (statusFilter === 'EXECUTED' && r.status !== 'EXECUTED') return false;
+        if (statusFilter === 'BLOCKED_GATE' && r.status !== 'BLOCKED_GATE') return false;
+        return true;
+      })
+      .slice(-limit)
+      .reverse();
+
+    const totalSignals = modeScoped.length;
+    const executedCount = modeScoped.filter((r) => r.status === 'EXECUTED').length;
+    const blockedCount = modeScoped.filter((r) => r.status === 'BLOCKED_GATE').length;
+
+    const reasonCounts = new Map<string, number>();
+    for (const r of modeScoped) {
+      if (r.status === 'BLOCKED_GATE' && r.blockedReason) {
+        const key = String(r.blockedReason).trim();
+        reasonCounts.set(key, (reasonCounts.get(key) || 0) + 1);
+      }
+    }
+    const blockedReasonSummary = Array.from(reasonCounts.entries())
+      .map(([reason, count]) => ({ reason, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10);
 
     res.json({
       success: true,
+      mode: modeFilter,
       totalSignals,
       executedCount,
       blockedCount,
+      blockedReasonSummary,
       signals: filtered,
     });
   });
@@ -41,7 +64,12 @@ export function initAnalyticsEndpoints(
   // 2. Signal Ledger CSV Export
   app.get('/api/analytics/signals.csv', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    const records = loadSignalLedger(DATA_DIR);
+    const allRecords = loadSignalLedger(DATA_DIR);
+    const modeFilter = String(req.query.mode || '').trim().toUpperCase();
+    const records =
+      modeFilter === 'LIVE' || modeFilter === 'PAPER'
+        ? allRecords.filter((r) => String(r.mode || '').toUpperCase() === modeFilter)
+        : allRecords;
     const columns = [
       'id',
       'isoTime',
@@ -154,15 +182,17 @@ export function initAnalyticsEndpoints(
           if (clientOrderId.startsWith('DAI|')) {
             const parts = clientOrderId.split('|');
             if (parts.length >= 4) {
-              decodedTier = parts[1] === 'MICRO' ? 'MICRO_15' : parts[1] === 'CAM25' ? 'TIER_25' : 'STANDARD_50';
+              decodedTier = parts[1] === 'MICRO' ? 'MICRO_15' : (parts[1] === 'CAM25' || parts[1] === 'PA25') ? 'TIER_25' : 'STANDARD_50';
               decodedStrat = parts[2];
               decodedBias = parts[3];
             }
           }
           if (combinedOrdTag.includes('MTF50') || combinedOrdTag.includes('STANDARD_50') || combinedOrdTag.includes('TIER_50') || decodedTier === 'STANDARD_50') {
             strategyMode = '$50 Target · 15m MTF';
+          } else if (combinedOrdTag.includes('PA25') || combinedOrdTag.includes('PA_SNIPER') || combinedOrdTag.includes('|P25|')) {
+            strategyMode = '$25 PA SNIPER';
           } else if (combinedOrdTag.includes('CAM25') || combinedOrdTag.includes('CAMARILLA') || combinedOrdTag.includes('TIER_25') || decodedTier === 'TIER_25') {
-            strategyMode = '$25 Target · Camarilla';
+            strategyMode = '$25 PA SNIPER';
           } else if (combinedOrdTag.includes('EMA15') || combinedOrdTag.includes('MICRO_15') || combinedOrdTag.includes('TIER_15') || decodedTier === 'MICRO_15') {
             strategyMode = '$15 Target · 5m EMA';
           }

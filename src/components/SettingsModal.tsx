@@ -33,7 +33,8 @@ import { maskApiKey } from '../utils/securityClient';
 import { useAuth, isValidGoogleClientId } from '../context/AuthContext';
 import { testTelegramConnection, TelegramTestVerificationResult } from '../services/telegramNotificationService';
 import { useVoiceAlerts, SOFT_FEMALE_VOICE_CADENCE } from '../hooks/useVoiceAlerts';
-import { announceVoiceActivated } from '../utils/voiceAlert';
+import { announceVoiceActivated, announceTestVoice } from '../utils/voiceAlert';
+import { useSoundEffects, unlockSharedAudioContext } from '../hooks/useSoundEffects';
 import { GradeAAlertMenu } from './GradeAAlertMenu';
 import { copyToClipboard } from '../utils/clipboardUtils';
 import {
@@ -92,6 +93,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     hasValidClientId,
   } = useAuth();
   const { voiceEnabled, setVoiceEnabled, selectedVoice } = useVoiceAlerts();
+  const { previewGradeASignalAlert } = useSoundEffects();
   const { logoSrc, isCustomLogo, uploadLogoFile, resetLogo } = useBrandLogo();
   const [logoUploadMsg, setLogoUploadMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [isUploadingLogo, setIsUploadingLogo] = useState<boolean>(false);
@@ -2025,11 +2027,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 6. Audio &amp; Signal Alerts
               </h3>
               <div className="flex flex-wrap items-center gap-2">
-                <GradeAAlertMenu compact align="right" />
+                <GradeAAlertMenu
+                  compact
+                  align="right"
+                  onTestAlert={(activePrefs) => {
+                    if (activePrefs.soundEnabled) {
+                      previewGradeASignalAlert();
+                    }
+                    if (activePrefs.toastEnabled) {
+                      const testGrade = activePrefs.minGrade === 'A_PLUS' ? 'A+' : 'A';
+                      onSendTestNotification(
+                        `Grade ${testGrade} Setup Ready (Test)`,
+                        `Audio chime & Grade ${testGrade} signal alert verified.`
+                      );
+                    }
+                  }}
+                />
                 <button
                   type="button"
                   onClick={() => {
                     const next = !voiceEnabled;
+                    unlockSharedAudioContext();
                     setVoiceEnabled(next);
                     if (next) {
                       announceVoiceActivated();
@@ -2043,6 +2061,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 >
                   {voiceEnabled ? <Volume2 className="w-3 h-3" /> : <VolumeX className="w-3 h-3" />}
                   <span>{voiceEnabled ? 'Voice: ON' : 'Voice: OFF'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    unlockSharedAudioContext();
+                    announceTestVoice();
+                  }}
+                  className="btn-delta-sm btn-secondary text-[#38BDF8] font-mono-numbers"
+                  title="Play English test voice alert"
+                >
+                  <span>Test Voice</span>
                 </button>
               </div>
             </div>

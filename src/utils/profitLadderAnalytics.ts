@@ -41,7 +41,7 @@ export interface ProfitLadderAnalyticsReport {
 
 const STRATEGY_DEFS: Array<{ key: LadderStrategyKey; label: string; targetUsd: number }> = [
   { key: 'MICRO_15', label: '$15 Micro (EMA 9/21)', targetUsd: 15 },
-  { key: 'SNAPBACK_25', label: '$25 Snapback (Camarilla)', targetUsd: 25 },
+  { key: 'SNAPBACK_25', label: '$25 PA SNIPER (Pure PA)', targetUsd: 25 },
   { key: 'SWING_50', label: '$50 Swing (15m/1H MTF)', targetUsd: 50 },
   { key: 'SMC_FVG', label: 'SMC FVG Sweep', targetUsd: 25 },
 ];
@@ -68,11 +68,11 @@ export function resolveLadderStrategyAndTarget(trade: ClosedTrade): {
 
   const canonical = classifyCanonicalTradeStrategy(trade);
   if (canonical.code === 'EMA_15') return { key: 'MICRO_15', targetUsd: 15 };
-  if (canonical.code === 'CAMARILLA_25') return { key: 'SNAPBACK_25', targetUsd: 25 };
+  if (canonical.code === 'PA_SNIPER_25' || canonical.code === 'CAMARILLA_25') return { key: 'SNAPBACK_25', targetUsd: 25 };
   if (canonical.code === 'MTF_50') return { key: 'SWING_50', targetUsd: 50 };
 
   if (text.includes('$15') || text.includes('MICRO')) return { key: 'MICRO_15', targetUsd: 15 };
-  if (text.includes('$25') || text.includes('SNAPBACK') || text.includes('CAMARILLA')) {
+  if (text.includes('$25') || text.includes('PA SNIPER') || text.includes('PA_SNIPER') || text.includes('SNAPBACK') || text.includes('CAMARILLA')) {
     return { key: 'SNAPBACK_25', targetUsd: 25 };
   }
   if (text.includes('$50') || text.includes('SWING') || text.includes('MTF')) {

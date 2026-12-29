@@ -234,6 +234,57 @@ export const RiskManager: React.FC<RiskManagerProps> = ({
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [cloudSyncedAt, setCloudSyncedAt] = useState<number | null>(null);
   const cloudSyncDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [autoRegimeCprThresholdPct, setAutoRegimeCprThresholdPct] = useState<number>(0.4);
+  const [cprThresholdDraft, setCprThresholdDraft] = useState<string>('0.40');
+  const [isSavingCprThreshold, setIsSavingCprThreshold] = useState<boolean>(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/settings', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (!active) return;
+        const val = Number(json?.settings?.autoRegimeCprThresholdPct);
+        if (Number.isFinite(val) && val > 0) {
+          const clamped = +Math.max(0.05, Math.min(1.5, val)).toFixed(2);
+          setAutoRegimeCprThresholdPct(clamped);
+          setCprThresholdDraft(clamped.toFixed(2));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const saveAutoRegimeCprThreshold = async (rawValue: number) => {
+    const clamped = +Math.max(0.05, Math.min(1.5, Number.isFinite(rawValue) ? rawValue : 0.4)).toFixed(2);
+    setIsSavingCprThreshold(true);
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        body: JSON.stringify({ autoRegimeCprThresholdPct: clamped, clientLabel: 'risk-manager-cpr' }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setAutoRegimeCprThresholdPct(clamped);
+      setCprThresholdDraft(clamped.toFixed(2));
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('delta:auto-regime-cpr-threshold-updated', {
+            detail: { thresholdPct: clamped },
+          })
+        );
+      }
+      showFeedback(
+        `AUTO REGIME 5M CPR threshold saved: ${clamped.toFixed(2)}% (< ${clamped.toFixed(2)}% → $15 MICRO, ≥ ${clamped.toFixed(2)}% → $50 SWING).`
+      );
+    } catch (err: any) {
+      showFeedback(`Failed to save CPR threshold: ${err?.message || 'network error'}`);
+    } finally {
+      setIsSavingCprThreshold(false);
+    }
+  };
 
   // Portfolio Rebalancer State
   const [rebalanceMode, setRebalanceMode] = useState<RebalanceStrategyMode>('RISK_PARITY');
@@ -882,31 +933,19 @@ export const RiskManager: React.FC<RiskManagerProps> = ({
 
   return (
     <div className="w-full max-w-[1440px] mx-auto space-y-5 min-w-0">
-      {/* Unboxed Editorial Page Header */}
-      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl sm:text-[26px] font-semibold tracking-tight text-[#F8FAFC] leading-tight font-display">
-            Risk Settings
-          </h1>
-          <p className="text-sm text-[#94A3B8] mt-1">
-            Institutional hard stops, volatility-adjusted portfolio rebalancer, leverage boundaries, and emergency switches.
-          </p>
-        </div>
-
-        {/* Status Badge */}
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {!dailyLossExceeded && !maxTradesExceeded && !leverageExceeded ? (
-            <span className="badge-delta badge-delta-live font-mono-numbers px-3 py-1.5 text-xs">
-              <ShieldCheck className="w-3.5 h-3.5" />
-              <span>Rules Compliant</span>
-            </span>
-          ) : (
-            <span className="badge-delta badge-delta-danger font-mono-numbers px-3 py-1.5 text-xs">
-              <AlertOctagon className="w-3.5 h-3.5" />
-              <span>Risk Breach Detected</span>
-            </span>
-          )}
-        </div>
+      {/* Status Badge */}
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {!dailyLossExceeded && !maxTradesExceeded && !leverageExceeded ? (
+          <span className="badge-delta badge-delta-live font-mono-numbers px-3 py-1.5 text-xs">
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>Rules Compliant</span>
+          </span>
+        ) : (
+          <span className="badge-delta badge-delta-danger font-mono-numbers px-3 py-1.5 text-xs">
+            <AlertOctagon className="w-3.5 h-3.5" />
+            <span>Risk Breach Detected</span>
+          </span>
+        )}
       </div>
 
       {feedbackMsg && (
@@ -2240,7 +2279,7 @@ export const RiskManager: React.FC<RiskManagerProps> = ({
                 </span>
               </div>
               <p className="text-[11px] text-[#94A3B8] leading-relaxed">
-                Automated detection checks alignment between Prior-Day Fibonacci swing retracements (0.382, 0.500 EQ, 0.618/0.650 GP) and Camarilla breakout levels (H3/H4/L3/L4).
+                Automated detection checks alignment between Prior-Day Fibonacci swing retracements (0.382, 0.500 EQ, 0.618/0.650 GP) and key S/R or Weekly Pivot zones.
               </p>
               {onNavigateToStrategies && (
                 <button
@@ -2479,6 +2518,70 @@ export const RiskManager: React.FC<RiskManagerProps> = ({
                   Recovery Sizing Active: Max Risk capped at 0.5% until daily Net P&amp;L &ge; $0.00
                 </div>
               )}
+            </div>
+
+            {/* AUTO REGIME 5M CPR Threshold Setting */}
+            <div
+              className="p-3 bg-[#060B14] border border-[#38BDF8]/35 rounded-md space-y-2"
+              data-testid="auto-regime-cpr-threshold-card"
+            >
+              <div className="text-xs font-bold text-[#E2E8F0] flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5">
+                  <Sliders className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                  <span>AUTO REGIME 5M CPR Threshold</span>
+                </span>
+                <span className="px-2 py-0.5 rounded text-[10px] font-extrabold font-mono-numbers bg-[#1B283E] border border-[#38BDF8]/40 text-[#38BDF8]">
+                  {autoRegimeCprThresholdPct.toFixed(2)}%
+                </span>
+              </div>
+              <p className="text-[11px] text-[#94A3B8] leading-relaxed">
+                When a pair has no active 1H 24-bar volume CRT sweep under <strong className="text-[#E2E8F0]">AUTO REGIME</strong>, it routes to{' '}
+                <strong className="text-[#F59E0B] font-mono-numbers">$15 MICRO</strong> if 5M CPR &lt;{' '}
+                <strong className="text-[#38BDF8] font-mono-numbers">{autoRegimeCprThresholdPct.toFixed(2)}%</strong>, or{' '}
+                <strong className="text-[#10B981] font-mono-numbers">$50 SWING</strong> if 5M CPR &ge;{' '}
+                <strong className="text-[#38BDF8] font-mono-numbers">{autoRegimeCprThresholdPct.toFixed(2)}%</strong>.
+              </p>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[0.25, 0.4, 0.6, 0.75].map((preset) => {
+                  const active = Math.abs(autoRegimeCprThresholdPct - preset) < 0.005;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      disabled={isSavingCprThreshold}
+                      onClick={() => void saveAutoRegimeCprThreshold(preset)}
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold font-mono-numbers border transition cursor-pointer disabled:opacity-50 ${
+                        active
+                          ? 'bg-[#38BDF8]/20 border-[#38BDF8] text-[#38BDF8]'
+                          : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0]'
+                      }`}
+                    >
+                      {preset.toFixed(2)}%{preset === 0.4 ? ' (Default)' : ''}
+                    </button>
+                  );
+                })}
+                <div className="flex items-center gap-1 ml-auto">
+                  <input
+                    type="number"
+                    min={0.05}
+                    max={1.5}
+                    step={0.05}
+                    aria-label="AUTO REGIME 5M CPR threshold percent"
+                    value={cprThresholdDraft}
+                    onChange={(e) => setCprThresholdDraft(e.target.value)}
+                    className="w-16 px-1.5 py-0.5 rounded bg-[#0E1626] border border-[#23324B] text-[10.5px] font-mono-numbers text-right text-[#E2E8F0] focus:outline-none focus:border-[#38BDF8]"
+                  />
+                  <span className="text-[10px] text-[#64748B]">%</span>
+                  <button
+                    type="button"
+                    disabled={isSavingCprThreshold}
+                    onClick={() => void saveAutoRegimeCprThreshold(Number(cprThresholdDraft))}
+                    className="px-2 py-0.5 rounded text-[10px] font-bold bg-[#38BDF8] text-[#06121E] hover:bg-[#7DD3FC] transition cursor-pointer disabled:opacity-50"
+                  >
+                    {isSavingCprThreshold ? 'Saving…' : 'Apply'}
+                  </button>
+                </div>
+              </div>
             </div>
 
             {/* News / Macro Blackout Guard Gate */}

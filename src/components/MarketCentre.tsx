@@ -4,6 +4,7 @@ import { Search, Flame, ArrowUpRight, ArrowDownRight, BarChart3, Clock, ShieldAl
 import { TelemetryProcessorPanel } from './TelemetryProcessorPanel';
 import { SentimentVolatilityGatePanel } from './SentimentVolatilityGatePanel';
 import { MarketCatalystTracker } from './MarketCatalystTracker';
+import { WeeklyOutlookScreener } from './WeeklyOutlookScreener';
 
 interface MarketCentreProps {
   markets: Record<string, MarketTicker>;
@@ -15,6 +16,11 @@ interface MarketCentreProps {
   wsLatency?: number;
   openWsModal?: () => void;
   livePulseNode?: React.ReactNode;
+  onSendNotification?: (
+    title: string,
+    message: string,
+    type: 'INFO' | 'TRADE' | 'RISK' | 'AI'
+  ) => void;
 }
 
 export const MarketCentre: React.FC<MarketCentreProps> = ({
@@ -27,10 +33,11 @@ export const MarketCentre: React.FC<MarketCentreProps> = ({
   wsLatency,
   openWsModal,
   livePulseNode,
+  onSendNotification,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [filterType, setFilterType] = useState<'ALL' | 'HOT' | 'HIGH_OI' | 'FUNDING'>('ALL');
-  const [activeSubView, setActiveSubView] = useState<'MARKETS' | 'CATALYSTS' | 'TELEMETRY_PROCESSOR' | 'SENTIMENT_GATE'>('MARKETS');
+  const [activeSubView, setActiveSubView] = useState<'MARKETS' | 'WEEKLY_OUTLOOK' | 'CATALYSTS' | 'TELEMETRY_PROCESSOR' | 'SENTIMENT_GATE'>('MARKETS');
 
   const marketList = Object.values(markets).filter((m) => {
     const matchesSearch = m.symbol.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -53,17 +60,8 @@ export const MarketCentre: React.FC<MarketCentreProps> = ({
 
   return (
     <div className="w-full max-w-[1440px] mx-auto space-y-5 min-w-0">
-      {/* Unboxed Editorial Page Header */}
-      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 min-w-0">
-        <div className="space-y-1 min-w-0">
-          <h1 className="text-2xl sm:text-[26px] font-semibold tracking-tight text-[#F8FAFC] leading-tight font-display">
-            Markets &amp; Risk
-          </h1>
-          <p className="text-sm text-[#94A3B8]">
-            Live Delta Exchange India perpetual tickers, open interest, funding, and catalyst telemetry.
-          </p>
-        </div>
-
+      {/* Subview Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3 min-w-0">
         <div className="segmented-track max-w-full flex-wrap shrink-0">
           <button
             type="button"
@@ -73,6 +71,15 @@ export const MarketCentre: React.FC<MarketCentreProps> = ({
             }`}
           >
             Markets &amp; Tickers
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSubView('WEEKLY_OUTLOOK')}
+            className={`min-h-[44px] md:min-h-0 whitespace-nowrap ${
+              activeSubView === 'WEEKLY_OUTLOOK' ? 'segmented-tab-active' : 'segmented-tab'
+            }`}
+          >
+            Weekly Outlook
           </button>
           <button
             type="button"
@@ -208,7 +215,14 @@ export const MarketCentre: React.FC<MarketCentreProps> = ({
         </div>
       )}
 
-      {activeSubView === 'CATALYSTS' ? (
+      {activeSubView === 'WEEKLY_OUTLOOK' ? (
+        <WeeklyOutlookScreener
+          markets={markets}
+          selectedSymbol={selectedSymbol}
+          onOpenPairChart={onSelectSymbol}
+          onSendNotification={onSendNotification}
+        />
+      ) : activeSubView === 'CATALYSTS' ? (
         <MarketCatalystTracker onSelectSymbol={onSelectSymbol} />
       ) : activeSubView === 'TELEMETRY_PROCESSOR' ? (
         <TelemetryProcessorPanel markets={markets} selectedSymbol={selectedSymbol} />

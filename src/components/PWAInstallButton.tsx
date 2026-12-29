@@ -31,7 +31,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = () => {
       <button
         type="button"
         onClick={handleInstallClick}
-        className="flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-0 md:h-8 px-2.5 text-xs font-semibold text-[#10B981] bg-[#0E1626] border border-[#23324B] rounded-md hover:bg-[#1B283E] hover:border-[#23324B] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        className="inline-flex items-center justify-center gap-1.5 h-7 px-2 text-[11px] md:text-xs font-semibold text-[#10B981] bg-[#0E1626] border border-[#23324B] rounded hover:bg-[#1B283E] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         title="Install DeltaAI Web App to Home Screen"
       >
         <Smartphone className="w-3.5 h-3.5 text-[#10B981] shrink-0" />

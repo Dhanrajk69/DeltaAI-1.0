@@ -27,6 +27,10 @@ import { SniperSignal, SniperActiveTrade, SniperLogEntry, SniperScalpTier, Snipe
 import { useCapitalAllocation } from '../context/CapitalAllocationContext';
 import { calculateSniperFriction } from '../utils/frictionUtils';
 import { normalizeContractSymbol } from '../utils/positionMatcher';
+import {
+  markGlobalPositionSuppressed,
+  dispatchPositionClosedEvent,
+} from '../utils/modeStorage';
 import { ProfitLadder } from './ProfitLadder';
 import {
   computeStrategyTargetLadderLevels,
@@ -51,6 +55,7 @@ import {
   isEligibleSl70RescuePerp,
 } from '../hooks/useSl70OptionRescueStatus';
 import { SniperModeBar } from './SniperInstitutionalPanels';
+import type { FinalExecutionDiagnostic, FinalExecutionCheckStatus } from '../utils/finalExecutionAuthorization';
 
 export interface ExecutionCockpitProps {
   currentSignal: SniperSignal;
@@ -88,6 +93,9 @@ export interface ExecutionCockpitProps {
   harvestTargetHit?: boolean;
   cycleWindowRemaining?: string;
   isTransitionWindow?: boolean;
+  harvestWindowPauseEnabled?: boolean;
+  setHarvestWindowPauseEnabled?: (val: boolean) => void;
+  isHarvestWindowClockActive?: boolean;
   onResetCycleTarget?: () => void;
   isEmaAlignmentPending?: boolean;
   className?: string;
@@ -138,6 +146,9 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
   harvestTargetHit = false,
   cycleWindowRemaining = '30m 00s',
   isTransitionWindow = false,
+  harvestWindowPauseEnabled = false,
+  setHarvestWindowPauseEnabled,
+  isHarvestWindowClockActive = false,
   onResetCycleTarget,
   isEmaAlignmentPending = false,
   className = '',
@@ -215,6 +226,38 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
   const [closeErrorMsg, setCloseErrorMsg] = React.useState<string | null>(null);
   const [manualSubmittingSide, setManualSubmittingSide] = React.useState<'LONG' | 'SHORT' | null>(null);
   const [manualFeedback, setManualFeedback] = React.useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [backendFinalAuth, setBackendFinalAuth] = React.useState<FinalExecutionDiagnostic | null>(null);
+  const [backendFinalAuthFetchedAt, setBackendFinalAuthFetchedAt] = React.useState<number>(0);
+
+  React.useEffect(() => {
+    let active = true;
+    // Clear stale verdict immediately on mode or symbol switch (strict PAPER/LIVE isolation)
+    setBackendFinalAuth(null);
+    const loadFinalAuth = async () => {
+      try {
+        const res = await fetch(`/api/server-auto-engine/status?mode=${encodeURIComponent(tradingMode)}`, {
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const json = await res.json();
+        const byPair = json?.status?.finalExecutionAuthorizationByPair;
+        const diag: FinalExecutionDiagnostic | null =
+          byPair && typeof byPair === 'object' ? byPair[cleanPair] || null : null;
+        if (active) {
+          setBackendFinalAuth(diag && diag.mode === tradingMode ? diag : null);
+          setBackendFinalAuthFetchedAt(Date.now());
+        }
+      } catch {}
+    };
+    void loadFinalAuth();
+    const timer = window.setInterval(() => {
+      void loadFinalAuth();
+    }, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [tradingMode, cleanPair]);
 
   const handleEmergencyCloseClick = async () => {
     setIsClosingPosition(true);
@@ -224,11 +267,19 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
       const res = await fetch('/api/delta/emergency-close', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ activateKillSwitch: false, symbol: selectedSymbol || 'BTCUSD' }),
+        body: JSON.stringify({
+          activateKillSwitch: false,
+          symbol: selectedSymbol || 'BTCUSD',
+          mode: tradingMode,
+          tradingMode,
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.ok) {
-        setCloseSuccessMsg('Position closed successfully & orders cancelled.');
+        const closedSym = selectedSymbol || 'BTCUSD';
+        markGlobalPositionSuppressed(tradingMode, [closedSym]);
+        dispatchPositionClosedEvent(tradingMode, [closedSym]);
+        setCloseSuccessMsg(data.message || `[${tradingMode}] Position closed successfully.`);
         if (onCloseSniperTrade) onCloseSniperTrade('Emergency Close API Success');
         try {
           window.dispatchEvent(new CustomEvent('delta_portfolio_refresh'));
@@ -280,7 +331,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
   const activeScalpTier: SniperScalpTier =
     activeStrategyMode === 'EMA_9_21_MOMENTUM_5M'
       ? 'TIER_15'
-      : activeStrategyMode === 'CAMARILLA_SNAPBACK_25'
+      : activeStrategyMode === 'PA_SNIPER_25' || activeStrategyMode === 'CAMARILLA_SNAPBACK_25'
       ? 'TIER_25'
       : scalpTier ||
         activeTrade?.scalpTier ||
@@ -292,7 +343,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
           : 'TIER_50');
 
   const isMicro15 = activeScalpTier === 'TIER_15' || activeStrategyMode === 'EMA_9_21_MOMENTUM_5M';
-  const isMicro25 = !isMicro15 && (activeScalpTier === 'TIER_25' || activeStrategyMode === 'CAMARILLA_SNAPBACK_25');
+  const isMicro25 = !isMicro15 && (activeScalpTier === 'TIER_25' || activeStrategyMode === 'PA_SNIPER_25' || activeStrategyMode === 'CAMARILLA_SNAPBACK_25');
   const isMicro50 = !isMicro15 && !isMicro25;
   const isMicroScalp = isMicro15 || isMicro25 || isMicro50;
   const isMicro = isMicro15 || isMicro25;
@@ -436,7 +487,13 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
       stopLoss: resolvedStopLoss,
       slDistance: slDist,
       atr5m: atr5mVal,
-      strategyType: isMicro15 ? 'PERP_MICRO_15' : isMicro25 ? 'PERP_CAMARILLA_25' : activeStrategyMode === 'SMC_FVG_SWEEP' ? 'PERP_SMC_FVG_SWEEP' : 'PERP_STANDARD_50',
+      strategyType: isMicro15
+        ? 'PERP_MICRO_15'
+        : isMicro25
+        ? (activeStrategyMode === 'CAMARILLA_SNAPBACK_25' ? 'PERP_CAMARILLA_25' : 'PERP_PA_SNIPER_25')
+        : activeStrategyMode === 'SMC_FVG_SWEEP'
+        ? 'PERP_SMC_FVG_SWEEP'
+        : 'PERP_STANDARD_50',
       usdInrRate: liveFxRate,
     });
 
@@ -842,21 +899,55 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
   const pairFixedContracts = getPairFixedContracts(cleanPair);
   const displayedContractsInput = isFixedLotsMode ? pairFixedContracts : activeContracts;
 
+  const hasBackendBlock = Boolean(
+    backendFinalAuth &&
+      (backendFinalAuth.finalAuthorization === 'BLOCKED' ||
+        backendFinalAuth.finalAuthorization === 'EXECUTION_FAILED')
+  );
+  const backendAuthorizedReady = Boolean(
+    backendFinalAuth && backendFinalAuth.finalAuthorization === 'READY_TO_EXECUTE'
+  );
+
   const cockpitHeaderStatus: {
     label: string;
     tone: string;
     dot: string;
-  } = !isAutoSniperEnabled
+  } = backendFinalAuth?.finalAuthorization === 'EXECUTION_FAILED'
+    ? {
+        label: `EXECUTION FAILED · ${backendFinalAuth.blockingStage}`,
+        tone: 'bg-[#2A0E12] border-[#EF4444]/60 text-[#F87171]',
+        dot: 'bg-[#EF4444]',
+      }
+    : hasBackendBlock && backendFinalAuth
+    ? {
+        label:
+          backendFinalAuth.blockingStage === 'AUTO_MODE' && !isAutoSniperEnabled
+            ? 'STANDBY · AUTO OFF'
+            : `BLOCKED · ${backendFinalAuth.blockingStage}${
+                backendFinalAuth.counterOrLimit
+                  ? ` (${backendFinalAuth.counterOrLimit.current}/${backendFinalAuth.counterOrLimit.limit})`
+                  : ''
+              }`,
+        tone: 'bg-[#261A0A] border-[#F59E0B]/60 text-[#FBBF24]',
+        dot: 'bg-[#F59E0B]',
+      }
+    : !isAutoSniperEnabled
     ? {
         label: 'STANDBY',
         tone: 'bg-[#0E1626] border-[#23324B] text-[#94A3B8]',
         dot: 'bg-[#64748B]',
       }
+    : backendAuthorizedReady && (unifiedAllPassed || (isTradeApproved && !isStaleSetup && !isOptionalNoTradeBlocked))
+    ? {
+        label: `READY TO EXECUTE · ${unifiedPassedCount}/${unifiedTotalCount}`,
+        tone: 'bg-[#0E1626] border-[#10B981]/60 text-[#10B981]',
+        dot: 'bg-[#10B981]',
+      }
     : unifiedAllPassed || (isTradeApproved && !isStaleSetup && !isOptionalNoTradeBlocked)
     ? {
-        label: `ARMED · ${unifiedPassedCount}/${unifiedTotalCount} READY`,
-        tone: 'bg-[#0E1626] border-[#23324B] text-[#10B981]',
-        dot: 'bg-[#10B981]',
+        label: backendFinalAuthFetchedAt > 0 ? 'SYNCING BACKEND AUTH' : 'VERIFYING BACKEND',
+        tone: 'bg-[#0E1626] border-[#23324B] text-[#38BDF8]',
+        dot: 'bg-[#38BDF8]',
       }
     : {
         label: 'WAITING FOR GATE',
@@ -993,7 +1084,13 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
                 Sniper Auto-Pilot Engine
               </div>
               <div className="text-[9.5px] font-mono text-[#94A3B8] truncate">
-                {killSwitchActive ? 'Kill Switch Tripped' : isAutoSniperEnabled ? 'Persistently Armed · Live Execution' : 'Standby · Manual Override'}
+                {killSwitchActive
+                  ? `${tradingMode === 'PAPER' ? 'Paper' : 'Live'} Kill Switch Tripped`
+                  : isAutoSniperEnabled
+                  ? tradingMode === 'PAPER'
+                    ? 'Persistently Armed · Paper Simulation'
+                    : 'Persistently Armed · Live Execution'
+                  : 'Standby · Manual Override'}
               </div>
             </div>
           </div>
@@ -1024,7 +1121,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
                 title={killSwitchActive ? 'Kill Switch Active — Click to Reset' : 'Auto-Pilot stays persistently ARMED until manually clicked OFF'}
               >
                 <span className={`w-2 h-2 rounded-full ${killSwitchActive ? 'bg-[#060B14]' : isAutoSniperEnabled ? 'bg-[#060B14]' : 'bg-[#38BDF8]'}`} />
-                <span>{killSwitchActive ? 'RESET KILL SWITCH' : isAutoSniperEnabled ? 'AUTO-PILOT: ARMED' : 'ARM AUTO-PILOT'}</span>
+                <span>{killSwitchActive ? 'RESET KILL SWITCH' : isAutoSniperEnabled ? 'AUTO-PILOT: ON' : 'AUTO-PILOT: OFF'}</span>
               </button>
             )}
           </div>
@@ -1083,7 +1180,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
                       : isMicro15
                       ? '$15 Micro · 5m EMA 9/21'
                       : isMicro25
-                      ? '$25 Snapback · Camarilla'
+                      ? (activeStrategyMode === 'CAMARILLA_SNAPBACK_25' ? '$25 S/R Pivot' : '$25 PA SNIPER · Pure PA')
                       : '$50 Swing · 15m MTF'}
                   </span>
                 </div>
@@ -1099,7 +1196,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
             </span>
           </div>
 
-          {/* Unified Mode Bar: AUTO REGIME | $15 MICRO | $25 SNAPBACK | $50 SWING | SMC FVG SWEEP */}
+          {/* Unified Mode Bar: AUTO REGIME | $15 MICRO | $25 PA SNIPER | $50 SWING | SMC FVG SWEEP */}
           <div className="pt-0.5 flex flex-col gap-1.5 bg-[#0E1626] p-2 rounded-lg border border-[#23324B] trading-subcard">
             <SniperModeBar
               compact
@@ -1114,7 +1211,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
                 if (mode === 'EMA_9_21_MOMENTUM_5M') {
                   if (setScalpTier) setScalpTier('TIER_15');
                   if (setExposureMode) setExposureMode('MICRO_15');
-                } else if (mode === 'CAMARILLA_SNAPBACK_25') {
+                } else if (mode === 'PA_SNIPER_25' || mode === 'CAMARILLA_SNAPBACK_25') {
                   if (setScalpTier) setScalpTier('TIER_25');
                   if (setExposureMode) setExposureMode('MICRO_25');
                 } else {
@@ -1142,7 +1239,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
                   {autoRegimeEnabled
                     ? (currentSignal.autoRoutedBadge ||
                         (isMicro25
-                          ? 'AUTO-ROUTED: $25 SNAPBACK · ADX < 18'
+                          ? 'AUTO-ROUTED: $25 PA SNIPER · PURE PA'
                           : isMicro15
                           ? 'AUTO-ROUTED: $15 MICRO · ADX 18–25'
                           : 'AUTO-ROUTED: $50 SWING · ADX > 25'))
@@ -1150,7 +1247,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
                         activeStrategyMode === 'SMC_FVG_SWEEP'
                           ? 'SMC FVG SWEEP (INDEPENDENT)'
                           : isMicro25
-                          ? '$25 SNAPBACK · CAMARILLA'
+                          ? '$25 PA SNIPER · PURE PRICE ACTION'
                           : isMicro15
                           ? '$15 MICRO · 5M EMA 9/21'
                           : '$50 SWING · 15M MTF'
@@ -1339,7 +1436,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
             )}
           </div>
 
-          {/* CPR Regime Conduit Status (Bypassed for $15 Micro & $25 Camarilla Range Swings) */}
+          {/* CPR Regime Conduit Status (Bypassed for $15 Micro & $25 Trend & S/R Pivot Tier) */}
           <div className="pt-0.5 flex items-center justify-between bg-[#0E1626] px-2.5 py-1.5 rounded-lg border border-[#23324B] text-[10px]">
             <span className="text-[#94A3B8] font-semibold flex items-center gap-1.5">
               <span className={`w-1.5 h-1.5 rounded-full ${isMicro15 ? 'bg-[#10B981]' : isMicro25 ? 'bg-[#F59E0B]' : 'bg-[#38BDF8]'}`} />
@@ -1355,10 +1452,91 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
               {isMicro15
                 ? 'CPR REGIME: NARROW CPR BREAKOUT ($15 TARGET)'
                 : isMicro25
-                ? (currentSignal.camarillaSnapback?.statusLabel || 'CAMARILLA SNAPBACK: RANGE / WIDE CPR ($25 TARGET)')
+                ? (activeStrategyMode === 'CAMARILLA_SNAPBACK_25'
+                    ? (currentSignal.camarillaSnapback?.statusLabel || '$25 S/R PIVOT · ARCHIVED')
+                    : (currentSignal.paSniper?.summaryText || `$25 PA SNIPER: ${currentSignal.paSniper?.regime || 'PURE PRICE ACTION'}`))
                 : (currentSignal.riskChecks?.cprStatus || 'AVERAGE CPR (BREAKOUT ARMED)')}
             </span>
           </div>
+
+          {/* Authoritative Backend Final Execution Authorization Diagnostics */}
+          {backendFinalAuth && (
+            <div
+              data-testid="final-execution-auth-panel"
+              className={`px-2.5 py-2 rounded-lg border font-mono text-[9.5px] space-y-1.5 ${
+                backendFinalAuth.finalAuthorization === 'READY_TO_EXECUTE'
+                  ? 'bg-[#0A1D17] border-[#10B981]/50'
+                  : backendFinalAuth.finalAuthorization === 'EXECUTION_FAILED'
+                  ? 'bg-[#251014] border-[#EF4444]/50'
+                  : 'bg-[#141E30] border-[#F59E0B]/40'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#94A3B8] font-bold uppercase tracking-wider">
+                  Final Execution Check ({backendFinalAuth.mode})
+                </span>
+                <span
+                  data-testid="final-execution-verdict"
+                  className={`font-extrabold ${
+                    backendFinalAuth.finalAuthorization === 'READY_TO_EXECUTE'
+                      ? 'text-[#10B981]'
+                      : backendFinalAuth.finalAuthorization === 'EXECUTION_FAILED'
+                      ? 'text-[#F87171]'
+                      : 'text-[#FBBF24]'
+                  }`}
+                >
+                  FINAL STATUS: {backendFinalAuth.finalAuthorization.replace(/_/g, ' ')}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[9px]">
+                {(
+                  [
+                    ['Strategy Confirmation', backendFinalAuth.checks.strategyConfirmation],
+                    ['Trading Intelligence', backendFinalAuth.checks.tradingIntelligence],
+                    ['Risk Validation', backendFinalAuth.checks.riskValidation],
+                    ['Daily Guard', backendFinalAuth.checks.dailyGuard],
+                    ['Auto Mode', backendFinalAuth.checks.autoMode === 'PASSED' ? 'ENABLED' : backendFinalAuth.checks.autoMode],
+                    ['Position Check', backendFinalAuth.checks.positionCheck],
+                    ['Execution Readiness', backendFinalAuth.checks.executionReadiness],
+                  ] as Array<[string, FinalExecutionCheckStatus | 'ENABLED']>
+                ).map(([label, status]) => (
+                  <div key={label} className="flex items-center justify-between gap-1">
+                    <span className="text-[#94A3B8] truncate">{label}:</span>
+                    <span
+                      className={`font-bold shrink-0 ${
+                        status === 'PASSED' || status === 'ENABLED'
+                          ? 'text-[#10B981]'
+                          : status === 'FAILED'
+                          ? 'text-[#F87171]'
+                          : status === 'WAITING'
+                          ? 'text-[#38BDF8]'
+                          : 'text-[#FBBF24]'
+                      }`}
+                    >
+                      {status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {backendFinalAuth.finalAuthorization !== 'READY_TO_EXECUTE' && (
+                <div className="pt-1 border-t border-[#23324B] text-[9px] text-[#E2E8F0] space-y-0.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <span className="text-[#FBBF24] font-bold">
+                      {backendFinalAuth.blockingStage} · {backendFinalAuth.reasonCode}
+                    </span>
+                    {backendFinalAuth.counterOrLimit && (
+                      <span className="text-[#94A3B8] tabular-nums">
+                        {backendFinalAuth.counterOrLimit.label}: {backendFinalAuth.counterOrLimit.current}/{backendFinalAuth.counterOrLimit.limit}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[#CBD5E1] leading-snug">{backendFinalAuth.reason}</div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Gate #8 Directional Confluence Badge & Counter-Trend Override Control */}
           <div className="pt-0.5 flex flex-col gap-1.5 bg-[#0E1626] px-2.5 py-2 rounded-lg border border-[#23324B] text-[10px]">
@@ -1477,39 +1655,11 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
             <div className="flex flex-col gap-1.5 bg-[#0E1626] p-2 rounded-lg border border-[#23324B]">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[10px] text-[#94A3B8] font-medium flex items-center gap-1">
-                  <Zap className="w-3 h-3 text-[#10B981]" />
-                  <span>Auto-Pilot:</span>
+                  <Shield className="w-3 h-3 text-[#38BDF8]" />
+                  <span>Protections:</span>
                 </span>
 
                 <div className="flex items-center gap-1.5 flex-wrap justify-end">
-                  {!isHydrated ? (
-                    <div className="px-2 py-0.5 rounded text-[9.5px] font-bold border border-[#23324B] bg-[#141E30] text-[#94A3B8] flex items-center gap-1.5 select-none">
-                      <Loader2 className="w-2.5 h-2.5 animate-spin text-[#38BDF8]" />
-                      <span>SYNCING...</span>
-                    </div>
-                  ) : setIsAutoSniperEnabled && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (killSwitchActive && resetKillSwitch) {
-                          resetKillSwitch();
-                        } else if (setIsAutoSniperEnabled) {
-                          setIsAutoSniperEnabled(!isAutoSniperEnabled);
-                        }
-                      }}
-                      className={`px-2 py-0.5 rounded text-[9.5px] font-bold border transition flex items-center gap-1 cursor-pointer select-none active:scale-95 ${
-                        killSwitchActive
-                          ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
-                          : isAutoSniperEnabled
-                          ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
-                          : 'bg-[#141E30] border-[#23324B] text-[#94A3B8]'
-                      }`}
-                      title={killSwitchActive ? 'Kill Switch Active — Click to Reset' : 'Auto-Pilot stays persistently ARMED until manually clicked OFF or Kill Switch / 3-SL Lock triggers'}
-                    >
-                      <span className={`w-1.5 h-1.5 rounded-full ${killSwitchActive ? 'bg-[#F59E0B]' : isAutoSniperEnabled ? 'bg-[#10B981]' : 'bg-[#64748B]'}`} />
-                      <span>{killSwitchActive ? 'RESET KILL SWITCH' : isAutoSniperEnabled ? 'ARMED' : 'ARM AUTO-PILOT'}</span>
-                    </button>
-                  )}
 
                   <button
                     type="button"
@@ -1642,7 +1792,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
               {isMicro15
                 ? '[$15 Target · 5m EMA 9/21 Cross] · +$15.00/30M'
                 : isMicro25
-                ? '[$25 Target · Camarilla Snapback] · +$25.00/30M'
+                ? '[$25 Target · $25 PA SNIPER] · +$25.00/30M'
                 : '[$50 Target · 15m MTF Pullback] · +$50.00/30M'}
             </span>
             <span className="text-[10px] text-[#38BDF8] font-semibold flex items-center gap-1 bg-[#141E30] px-2 py-0.5 rounded border border-[#23324B]">
@@ -1705,17 +1855,40 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
               <span>PRE-OPENING ANALYSIS</span>
             </div>
           ) : isTransitionWindow ? (
-            <div className="px-2.5 py-1 rounded bg-[#1B283E] border border-[#23324B] text-[#F59E0B] text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#F59E0B]" />
-              <span>ROLLING TO NEXT CANDLE</span>
+            <div className="px-2.5 py-1 rounded bg-[#1B283E] border border-[#23324B] text-[#F59E0B] text-[10px] font-bold uppercase tracking-wider flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#F59E0B]" />
+                <span>ROLLING TO NEXT CANDLE</span>
+              </span>
+              {setHarvestWindowPauseEnabled && (
+                <button
+                  type="button"
+                  onClick={() => setHarvestWindowPauseEnabled(false)}
+                  className="text-[9px] px-1.5 py-0.5 rounded bg-[#0E1626] border border-[#F59E0B]/40 text-[#F59E0B] hover:text-white cursor-pointer"
+                >
+                  30M PAUSE: ON
+                </button>
+              )}
             </div>
           ) : (
             <div 
-              className="px-2.5 py-1 rounded bg-[#1B283E] border border-[#23324B] text-[#38BDF8] text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 cursor-help"
-              title={`Cycle resets in ${cycleWindowRemaining || '0m 00s'}`}
+              className="px-2.5 py-1 rounded bg-[#1B283E] border border-[#23324B] text-[#38BDF8] text-[10px] font-bold uppercase tracking-wider flex items-center justify-between gap-2 cursor-help"
+              title={`Cycle resets in ${cycleWindowRemaining || '0m 00s'}${isHarvestWindowClockActive ? ' · :23/:53 transition clock active' : ''}`}
             >
-              <span className="w-1.5 h-1.5 rounded-full bg-[#38BDF8]" />
-              <span>ACTIVE 30M CANDLE</span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#38BDF8]" />
+                <span>ACTIVE 30M CANDLE</span>
+              </span>
+              {setHarvestWindowPauseEnabled && (
+                <button
+                  type="button"
+                  onClick={() => setHarvestWindowPauseEnabled(!harvestWindowPauseEnabled)}
+                  title="Optional 30m Harvest Transition Pause (:23–:29 / :53–:59 UTC). Default OFF."
+                  className="text-[9px] px-1.5 py-0.5 rounded bg-[#0E1626] border border-[#23324B] text-[#94A3B8] hover:text-white cursor-pointer"
+                >
+                  30M PAUSE: {harvestWindowPauseEnabled ? 'ON' : 'OFF'}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -2340,7 +2513,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
             isMicro15
               ? 'PERP_MICRO_15'
               : isMicro25
-              ? 'PERP_CAMARILLA_25'
+              ? (activeStrategyMode === 'CAMARILLA_SNAPBACK_25' ? 'PERP_CAMARILLA_25' : 'PERP_PA_SNIPER_25')
               : activeStrategyMode === 'SMC_FVG_SWEEP'
               ? 'PERP_SMC_FVG_SWEEP'
               : 'PERP_STANDARD_50'
@@ -2372,7 +2545,7 @@ export const ExecutionCockpit: React.FC<ExecutionCockpitProps> = ({
         {/* Real-time Trajectory Guidance */}
         <div className="p-3.5 bg-[#141E30] rounded-lg border border-[#23324B] shadow-none relative overflow-hidden space-y-1.5 font-mono trading-card w-full">
           <div className="flex items-center justify-between text-xs">
-            <span className="text-[#E2E8F0] font-bold">Camarilla Trajectory Execution:</span>
+            <span className="text-[#E2E8F0] font-bold">Structure &amp; Execution Trajectory:</span>
             <span className="text-[11px] text-[#38BDF8] font-bold">
               Base {isMicroScalp ? '1 : 1.0 (1:1)' : (currentSignal.riskRewardRatio || '1 : 1.0')} R:R
             </span>

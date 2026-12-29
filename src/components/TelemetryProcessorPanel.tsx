@@ -63,7 +63,7 @@ export const TelemetryProcessorPanel: React.FC<TelemetryProcessorPanelProps> = (
             time: new Date().toISOString(),
             action: 'buy',
             strategy: {
-              name: 'Camarilla EMA Confluence v3',
+              name: 'Pure PA + MTF Confluence v3',
               order_action: 'buy',
               order_contracts: 5,
             },

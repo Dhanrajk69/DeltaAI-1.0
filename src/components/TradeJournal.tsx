@@ -119,7 +119,7 @@ const AVAILABLE_SENTIMENT_TAGS: {
 ];
 
 const COMMON_TAGS = [
-  '#camarilla_h4',
+  '#trend_sr_breakout',
   '#cpr_narrow',
   '#vwap_bounce',
   '#ema_crossover',

@@ -21,6 +21,7 @@ import {
 import { authFetch } from './firebaseClient';
 import { parseOptionSymbolExpiryUtcMs } from '../utils/optionsExpiryUtils';
 import { resolveOptionContractValue } from '../utils/optionPnlSanitizer';
+import { getPairSpec, toAppCanonicalSymbol, toDeltaExchangeSymbol } from '../utils/pairSpecs';
 
 export function isExpiredOptionPosition(p: any): boolean {
   if (!p) return false;
@@ -1280,16 +1281,16 @@ export const DELTA_PERPETUAL_CONTRACT_MAP: Record<
   BTCUSD: { symbol: 'BTCUSD', canonicalSymbol: 'BTCUSDT', product_id: 27, contractValue: 0.001 },
   ETHUSDT: { symbol: 'ETHUSD', canonicalSymbol: 'ETHUSDT', product_id: 3136, contractValue: 0.01 },
   ETHUSD: { symbol: 'ETHUSD', canonicalSymbol: 'ETHUSDT', product_id: 3136, contractValue: 0.01 },
-  SOLUSDT: { symbol: 'SOLUSD', canonicalSymbol: 'SOLUSDT', product_id: 13965, contractValue: 1 },
-  SOLUSD: { symbol: 'SOLUSD', canonicalSymbol: 'SOLUSDT', product_id: 13965, contractValue: 1 },
+  SOLUSDT: { symbol: 'SOLUSD', canonicalSymbol: 'SOLUSDT', product_id: 13965, contractValue: 0.1 },
+  SOLUSD: { symbol: 'SOLUSD', canonicalSymbol: 'SOLUSDT', product_id: 13965, contractValue: 0.1 },
   XRPUSDT: { symbol: 'XRPUSD', canonicalSymbol: 'XRPUSDT', product_id: 13966, contractValue: 1 },
   XRPUSD: { symbol: 'XRPUSD', canonicalSymbol: 'XRPUSDT', product_id: 13966, contractValue: 1 },
-  DOGEUSDT: { symbol: 'DOGEUSD', canonicalSymbol: 'DOGEUSDT', product_id: 13967, contractValue: 100 },
-  DOGEUSD: { symbol: 'DOGEUSD', canonicalSymbol: 'DOGEUSDT', product_id: 13967, contractValue: 100 },
-  AVAXUSDT: { symbol: 'AVAXUSD', canonicalSymbol: 'AVAXUSDT', product_id: 13968, contractValue: 1 },
-  AVAXUSD: { symbol: 'AVAXUSD', canonicalSymbol: 'AVAXUSDT', product_id: 13968, contractValue: 1 },
-  PAXGUSDT: { symbol: 'PAXGUSD', canonicalSymbol: 'PAXGUSDT', product_id: 13969, contractValue: 0.01 },
-  PAXGUSD: { symbol: 'PAXGUSD', canonicalSymbol: 'PAXGUSDT', product_id: 13969, contractValue: 0.01 },
+  DOGEUSDT: { symbol: 'DOGEUSD', canonicalSymbol: 'DOGEUSDT', product_id: 13967, contractValue: 10 },
+  DOGEUSD: { symbol: 'DOGEUSD', canonicalSymbol: 'DOGEUSDT', product_id: 13967, contractValue: 10 },
+  AVAXUSDT: { symbol: 'AVAXUSD', canonicalSymbol: 'AVAXUSDT', product_id: 13968, contractValue: 0.1 },
+  AVAXUSD: { symbol: 'AVAXUSD', canonicalSymbol: 'AVAXUSDT', product_id: 13968, contractValue: 0.1 },
+  PAXGUSDT: { symbol: 'PAXGUSD', canonicalSymbol: 'PAXGUSDT', product_id: 13969, contractValue: 0.001 },
+  PAXGUSD: { symbol: 'PAXGUSD', canonicalSymbol: 'PAXGUSDT', product_id: 13969, contractValue: 0.001 },
 };
 
 export function mapToDeltaPerpetualContract(rawSymbol: string): {
@@ -1299,15 +1300,22 @@ export function mapToDeltaPerpetualContract(rawSymbol: string): {
   contractValue: number;
 } {
   const upper = String(rawSymbol || 'BTCUSDT').trim().toUpperCase();
-  if (DELTA_PERPETUAL_CONTRACT_MAP[upper]) {
-    return DELTA_PERPETUAL_CONTRACT_MAP[upper];
+  const spec = getPairSpec(upper);
+  const mapped = DELTA_PERPETUAL_CONTRACT_MAP[upper] || DELTA_PERPETUAL_CONTRACT_MAP[spec.symbol];
+  if (mapped) {
+    return {
+      symbol: spec.symbol,
+      canonicalSymbol: spec.canonicalSymbol,
+      product_id: spec.productId ?? mapped.product_id,
+      contractValue: spec.contractSize,
+    };
   }
-  const deltaSym = upper.endsWith('USDT') ? upper.replace(/USDT$/, 'USD') : upper;
+  const deltaSym = toDeltaExchangeSymbol(upper);
   return {
     symbol: deltaSym,
-    canonicalSymbol: upper.endsWith('USDT') ? upper : `${deltaSym.replace(/USD$/, '')}USDT`,
-    product_id: deltaSym === 'BTCUSD' ? 27 : 3136,
-    contractValue: deltaSym.includes('BTC') ? 0.001 : deltaSym.includes('ETH') ? 0.01 : 1,
+    canonicalSymbol: toAppCanonicalSymbol(deltaSym),
+    product_id: spec.productId ?? 0,
+    contractValue: spec.contractSize,
   };
 }
 
@@ -1383,7 +1391,7 @@ export async function resolveDeltaOptionProduct(params: {
     optionType: params.optionType,
     strike: Math.round(params.strike),
     expiryCode: fallbackExpiryCode,
-    contractValue: coin === 'BTC' ? 0.001 : coin === 'ETH' ? 0.01 : 1,
+    contractValue: getPairSpec(`${coin}USD`).contractSize,
   };
 }
 
@@ -1602,6 +1610,7 @@ export interface ExecuteDeltaOptionsStrategyResponse {
   leverage?: number;
   marginMode?: 'ISOLATED' | 'CROSS';
   availableBalanceUsd?: number;
+  lock?: any;
   message?: string;
   error?: string;
   code?: string;
@@ -1622,9 +1631,12 @@ export async function executeDeltaOptionsStrategy(
     strategyGroupId?: string;
     underlying: string;
     mode?: 'LIVE' | 'PAPER';
+    spotPrice?: number;
     leverage?: number;
     marginMode?: 'ISOLATED' | 'CROSS';
     availableBalanceUsd?: number;
+    riskPercent?: number;
+    isCoveredPerpRescue?: boolean;
     autoPilot?: boolean;
     source?: 'MANUAL' | 'AUTO_PILOT';
     allowLimitOnWideSpread?: boolean;
@@ -1639,6 +1651,7 @@ export async function executeDeltaOptionsStrategy(
       strike: number;
       expiry: string;
       contracts: number;
+      contractValue?: number;
       entryPremium?: number;
       symbol?: string;
     }>;
@@ -1688,6 +1701,7 @@ export async function executeDeltaOptionsStrategy(
       leverage: data?.leverage,
       marginMode: data?.marginMode,
       availableBalanceUsd: data?.availableBalanceUsd,
+      lock: data?.lock,
       message: data?.message,
       error: verifiedOk
         ? undefined
@@ -1906,16 +1920,23 @@ export interface PersistedOptionsLockSnapshot {
   targetPct: number;
   targetUsd: number | null;
   maxPossibleNetProfitUsd: number | null;
+  configSnapshot?: Record<string, unknown> | null;
   recoveryAttempts: number;
   lastError: string | null;
   acquiredAt: number | null;
   releasedAt: number | null;
   legs: Array<{
+    legId?: string;
     symbol: string;
     productId?: number;
     side: 'buy' | 'sell';
     orderedQty: number;
     filledQty: number;
+    entryPrice?: number;
+    contractValue?: number;
+    optionType?: 'CALL' | 'PUT';
+    strike?: number;
+    expiry?: string;
     status: string;
     orderId?: string | number | null;
     avgFillPrice?: number;
@@ -1927,6 +1948,7 @@ export interface FetchOptionsLabStateResponse {
   success: boolean;
   timestamp?: number;
   lock?: PersistedOptionsLockSnapshot;
+  locksByKey?: Record<string, PersistedOptionsLockSnapshot>;
   isLocked?: boolean;
   recoveryRequired?: boolean;
   resolvedExpiry?: {
@@ -1952,6 +1974,8 @@ export async function fetchOptionsLabState(): Promise<FetchOptionsLabStateRespon
       success: Boolean(res.ok && data?.success),
       timestamp: data?.timestamp,
       lock: data?.lock,
+      locksByKey:
+        data?.locksByKey && typeof data.locksByKey === 'object' ? data.locksByKey : undefined,
       isLocked: Boolean(data?.isLocked),
       recoveryRequired: Boolean(data?.recoveryRequired),
       resolvedExpiry: data?.resolvedExpiry,
@@ -1966,7 +1990,13 @@ export async function fetchOptionsLabState(): Promise<FetchOptionsLabStateRespon
 }
 
 export async function recoverOptionsBasketExit(
-  payload: { mode?: 'LIVE' | 'PAPER'; strategyName?: string; reason?: string } = {},
+  payload: {
+    mode?: 'LIVE' | 'PAPER';
+    strategyName?: string;
+    reason?: string;
+    underlying?: string;
+    strategyGroupId?: string | null;
+  } = {},
   creds?: DeltaCredentialsInput | null
 ): Promise<CloseDeltaOptionsBasketResponse> {
   try {
@@ -2254,6 +2284,7 @@ export async function purgeDeltaStalePositionsOnServer(
 export async function closeDeltaPosition(
   positionId: string,
   opts?: {
+    mode?: 'PAPER' | 'LIVE';
     reason?: string;
     exitPrice?: number;
     realisedPnl?: number;
@@ -2270,6 +2301,7 @@ export async function closeDeltaPosition(
       },
       body: JSON.stringify({
         positionId,
+        mode: opts?.mode,
         reason: opts?.reason || 'User Manual Close',
         exitPrice: opts?.exitPrice,
         realisedPnl: opts?.realisedPnl,

@@ -201,7 +201,7 @@ export const LadderManagementTab: React.FC<LadderManagementTabProps> = ({
               Ladder Management — Single Source of Truth
             </h2>
             <p className="text-xs text-[#94A3B8] mt-0.5">
-              Centralized milestone profiles, live fee-adjusted Lot-to-Price simulator, STEP 04 → RUNNER rule, and exchange SL sync policy for $15 Micro, $25 Snapback, and $50 Swing.
+              Centralized milestone profiles, live fee-adjusted Lot-to-Price simulator, STEP 04 → RUNNER rule, and exchange SL sync policy for $15 Micro, $25 PA SNIPER, and $50 Swing.
             </p>
           </div>
         </div>

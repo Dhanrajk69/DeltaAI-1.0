@@ -46,8 +46,8 @@ test('SHORT exact reference snapshot & ladder levels (tickSize = 0.25)', () => {
   assert.equal(snap.step1LockPrice, 45013.75); // 45108.50 - 0.75*126.50 = 45013.625 -> tick 0.25 -> 45013.75
   assert.equal(snap.oneRPrice, 44982.00);
   assert.equal(snap.tp1, 44918.75);
-  assert.equal(snap.tp2, 44792.25);
-  assert.equal(snap.tp3, 44665.75);
+  assert.equal(snap.tp2, 44855.50); // 45108.50 - 2.0*126.50
+  assert.equal(snap.tp3, 44729.00); // 45108.50 - 3.0*126.50
 
   const ladder = calculateProfitLadder({
     side: 'SHORT',
@@ -105,8 +105,8 @@ test('SHORT & LONG exchange tick-size rounding across Delta pairs', () => {
   assert.equal(btcShort.initialRiskDistance, 126.5);
   assert.equal(btcShort.oneRPrice, 44982.0);
   assert.equal(btcShort.tp1, 44919.0);
-  assert.equal(btcShort.tp2, 44792.5);
-  assert.equal(btcShort.tp3, 44666.0);
+  assert.equal(btcShort.tp2, 44855.5);
+  assert.equal(btcShort.tp3, 44729.0);
   assert.ok(
     btcShort.initialStopLoss > btcShort.entryPrice &&
       btcShort.entryPrice > btcShort.step1LockPrice &&
@@ -303,18 +303,18 @@ test('LONG Full-Position Ratchet progresses cleanly through STEP 00 -> 01 -> 02 
   assert.equal(s01.emaTrailActive, false);
   assert.equal(s01.autoCloseContracts, 0);
 
-  // STEP 02 (+2.5R = 71000): lock +1.5R (70600) + activate 5m EMA9+ATR trailing
+  // STEP 02 (+2.0R = 70800): lock +1.5R (70600) + activate 5m EMA9+ATR trailing
   const s02 = evaluateFullPositionRatchet({
     side: 'LONG',
     symbol: 'BTCUSD',
     entryPrice: entry,
     initialStopLoss: initSl,
     currentActiveStopLoss: s01.intendedStopLoss,
-    markPrice: 71020,
+    markPrice: 70850,
     contracts: 5,
     prevCompletedStages: s01.completedStages,
     closed5mEma9: 70750,
-    closed5mAtr: 100, // 70750 - 0.15*100 = 70735 (> 70600 floor, < 71020 mark)
+    closed5mAtr: 100, // 70750 - 0.15*100 = 70735 (> 70600 floor, < 70850 mark)
     isNewClosed5mBar: true,
   });
   assert.equal(s02.completedStages.step02Tp2, true);
@@ -324,24 +324,24 @@ test('LONG Full-Position Ratchet progresses cleanly through STEP 00 -> 01 -> 02 
   assert.equal(s02.intendedStopLoss, 70735);
   assert.equal(s02.autoCloseContracts, 0);
 
-  // STEP 03 (+3.5R = 71400): lock +2.5R (71000) + trail full position
+  // STEP 03 (+3.0R = 71200): lock +2.0R (70800) + trail full position
   const s03 = evaluateFullPositionRatchet({
     side: 'LONG',
     symbol: 'BTCUSD',
     entryPrice: entry,
     initialStopLoss: initSl,
     currentActiveStopLoss: s02.intendedStopLoss,
-    markPrice: 71400,
+    markPrice: 71200,
     contracts: 5,
     prevCompletedStages: s02.completedStages,
-    closed5mEma9: 70900, // 70900 - 15 = 70885 -> below +2.5R floor (71000), must NOT violate floor!
+    closed5mEma9: 70700, // 70700 - 15 = 70685 -> below +2.0R floor (70800), must NOT violate floor!
     closed5mAtr: 100,
     isNewClosed5mBar: true,
   });
   assert.equal(s03.completedStages.step03Tp3, true);
-  assert.equal(s03.profitFloorPrice, 71000);
-  assert.equal(s03.intendedStopLoss, 71000, 'EMA9 trail must NEVER violate STEP 03 +2.5R profit floor');
-  assert.equal(s03.step4ReferenceFloorPrice, 71400); // actual TP3
+  assert.equal(s03.profitFloorPrice, 70800);
+  assert.equal(s03.intendedStopLoss, 70800, 'EMA9 trail must NEVER violate STEP 03 +2.0R profit floor');
+  assert.equal(s03.step4ReferenceFloorPrice, 71200); // actual TP3 (+3.0R)
 
   // STEP 04 (Extended Runner beyond TP3): continue dynamic trailing, NO mandatory exit
   const s04 = evaluateFullPositionRatchet({
@@ -360,7 +360,7 @@ test('LONG Full-Position Ratchet progresses cleanly through STEP 00 -> 01 -> 02 
   assert.equal(s04.completedStages.step04Runner, true);
   assert.equal(s04.highestStepReached, 4);
   assert.equal(s04.intendedStopLoss, 71782);
-  assert.equal(s04.step4ReferenceFloorPrice, 71400);
+  assert.equal(s04.step4ReferenceFloorPrice, 71200);
   assert.equal(s04.autoCloseContracts, 0);
 
   // Verify HybridRunner evaluator has NO mandatory TP or forced opposite-cross exit
@@ -423,18 +423,18 @@ test('SHORT Full-Position Ratchet progresses cleanly through STEP 00 -> 01 -> 02
   assert.equal(s01.completedStages.step01Tp1, true);
   assert.equal(s01.intendedStopLoss, 69700);
 
-  // STEP 02 (+2.5R = 69000): lock +1.5R (69400) + activate 5m EMA9+ATR trail
+  // STEP 02 (+2.0R = 69200): lock +1.5R (69400) + activate 5m EMA9+ATR trail
   const s02 = evaluateFullPositionRatchet({
     side: 'SHORT',
     symbol: 'BTCUSD',
     entryPrice: entry,
     initialStopLoss: initSl,
     currentActiveStopLoss: s01.intendedStopLoss,
-    markPrice: 68980,
+    markPrice: 69150,
     contracts: 3,
     prevCompletedStages: s01.completedStages,
     closed5mEma9: 69250,
-    closed5mAtr: 100, // 69250 + 15 = 69265 (< 69400 floor, > 68980 mark)
+    closed5mAtr: 100, // 69250 + 15 = 69265 (< 69400 floor, > 69150 mark)
     isNewClosed5mBar: true,
   });
   assert.equal(s02.completedStages.step02Tp2, true);
@@ -442,23 +442,23 @@ test('SHORT Full-Position Ratchet progresses cleanly through STEP 00 -> 01 -> 02
   assert.equal(s02.emaTrailCandidate, 69265);
   assert.equal(s02.intendedStopLoss, 69265);
 
-  // STEP 03 (+3.5R = 68600): lock +2.5R (69000)
+  // STEP 03 (+3.0R = 68800): lock +2.0R (69200)
   const s03 = evaluateFullPositionRatchet({
     side: 'SHORT',
     symbol: 'BTCUSD',
     entryPrice: entry,
     initialStopLoss: initSl,
     currentActiveStopLoss: s02.intendedStopLoss,
-    markPrice: 68600,
+    markPrice: 68800,
     contracts: 3,
     prevCompletedStages: s02.completedStages,
-    closed5mEma9: 69100, // 69100 + 15 = 69115 -> looser than +2.5R floor (69000), must stay at 69000!
+    closed5mEma9: 69300, // 69300 + 15 = 69315 -> looser than +2.0R floor (69200), must stay at 69200!
     closed5mAtr: 100,
     isNewClosed5mBar: true,
   });
   assert.equal(s03.completedStages.step03Tp3, true);
-  assert.equal(s03.intendedStopLoss, 69000);
-  assert.equal(s03.step4ReferenceFloorPrice, 68600);
+  assert.equal(s03.intendedStopLoss, 69200);
+  assert.equal(s03.step4ReferenceFloorPrice, 68800);
 
   // STEP 04 (Extended Runner beyond TP3): SHORT stop moves downward only
   const s04 = evaluateFullPositionRatchet({
@@ -617,7 +617,7 @@ test('Catch-up logic marks all crossed milestones in one pass and computes ONE c
   assert.equal(longJump.completedStages.step02Tp2, true);
   assert.equal(longJump.completedStages.step03Tp3, true);
   assert.equal(longJump.completedStages.step04Runner, true);
-  assert.equal(longJump.profitFloorPrice, 71000);
+  assert.equal(longJump.profitFloorPrice, 70800);
   assert.equal(longJump.intendedStopLoss, 71185);
   assert.equal(longJump.shouldUpdateExchangeStop, true);
   assert.equal(longJump.autoCloseContracts, 0);
@@ -868,14 +868,14 @@ test('Strategy ladder levels & calculateProfitLadder stay 100% consistent across
   }
 });
 
-test('Dynamic recalculation of ladder step trigger prices on lot size changes (fixed net target)', () => {
+test('1R-multiple ladder keeps identical trigger prices across lot sizes while scaling USD P&L by contract multiplier', () => {
   const levels10 = computeStrategyTargetLadderLevels({
     side: 'LONG',
     entryPrice: 90000.00,
     stopLoss: 89000.00,
     contracts: 10,
     symbol: 'BTCUSD',
-    strategyType: 'PERP_STANDARD_50', // $50 net target
+    strategyType: 'PERP_STANDARD_50',
   });
 
   const levels50 = computeStrategyTargetLadderLevels({
@@ -884,15 +884,21 @@ test('Dynamic recalculation of ladder step trigger prices on lot size changes (f
     stopLoss: 89000.00,
     contracts: 50,
     symbol: 'BTCUSD',
-    strategyType: 'PERP_STANDARD_50', // $50 net target
+    strategyType: 'PERP_STANDARD_50',
   });
 
-  // With 50 contracts (5x size), price distance to achieve the same $50 net target must be closer (smaller delta) than with 10 contracts
-  assert.ok(levels50.tp3 < levels10.tp3, 'Higher lot size should require smaller price distance for same net dollar target');
-  assert.ok(
-    Math.abs(levels10.targetProfitUsds[2] - levels50.targetProfitUsds[2]) < 0.05,
-    'Net dollar target milestones must remain identical'
-  );
+  // R-multiple trigger prices depend strictly on entryPrice and 1R stop distance (NOT dividing $50 by lots)
+  assert.equal(levels10.oneRPrice, 91000);
+  assert.equal(levels50.oneRPrice, 91000);
+  assert.equal(levels10.tp1, 91500);
+  assert.equal(levels50.tp1, 91500);
+  assert.equal(levels10.tp2, 92000);
+  assert.equal(levels50.tp2, 92000);
+  assert.equal(levels10.tp3, 93000);
+  assert.equal(levels50.tp3, 93000);
+  // Estimated USD P&L scales proportionally with contracts × getPairSpec('BTCUSD').contractSize (5x)
+  assert.equal(levels10.targetProfitUsds[2], 30);
+  assert.equal(levels50.targetProfitUsds[2], 150);
 });
 
 console.log(`\nAll ${passed} Profit Ladder & Full-Position Ratchet tests PASSED!`);

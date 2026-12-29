@@ -13,6 +13,7 @@ import {
   getTickDecimals,
   computeRoundTripFeePerUnit,
   computeAntiWhipsawMinSlDistance,
+  computeInstrumentAwareOrderSize,
   DELTA_MAKER_FEE_RATE,
   DELTA_TAKER_FEE_RATE,
   DELTA_GST_RATE,
@@ -87,6 +88,7 @@ export type ProfitLadderSide = 'LONG' | 'SHORT';
 
 export type ProfitLadderStrategyType =
   | 'PERP_MICRO_15'
+  | 'PERP_PA_SNIPER_25'
   | 'PERP_CAMARILLA_25'
   | 'PERP_STANDARD_50'
   | 'PERP_SMC_FVG_SWEEP'
@@ -248,11 +250,11 @@ export interface InitialRiskSnapshot {
   initialStopLoss: number;
   initialRiskDistance: number; // Immutable 1R = |entryPrice - initialStopLoss|
   step1LockPrice: number;      // +0.75R protective stop lock upon reaching TP1 (+1.5R)
-  oneRPrice: number;           // +1.0R milestone price (STEP 00: dynamic BE+Fees)
-  tp1: number;                 // 1.5R milestone (STEP 01: lock +0.75R)
-  tp2: number;                 // 2.5R milestone (STEP 02: lock +1.5R + activate 5m EMA9 trail)
-  tp3: number;                 // 3.5R milestone (STEP 03: lock +2.5R + full-position trail; STEP 04 reference floor)
-  tp4: number;                 // 4.5R extended projection
+  oneRPrice: number;           // +1.0R milestone price (Step 01: dynamic BE+Fees trigger)
+  tp1: number;                 // 1.5R milestone (Step 02: lock +0.75R)
+  tp2: number;                 // 2.0R milestone (Step 03: lock +1.5R + activate 5m EMA9 trail)
+  tp3: number;                 // 3.0R milestone (Step 04: lock +2.0R + full-position trail / Runner floor)
+  tp4: number;                 // 3.0R Runner target reference
 }
 
 export interface ProfitLadderInput {
@@ -517,15 +519,63 @@ const PALETTE_LOCKED: ProfitLadderPalette = {
 
 
 /**
- * Computes and freezes the immutable initial risk snapshot at entry:
- * - Entry price (tick-rounded)
- * - Immutable Initial Stop Loss (tick-rounded, strictly on the risk side of entry)
- * - Initial Risk Distance (1R = |entryPrice - initialStopLoss|)
- * - +1R price = Entry ± 1.0R
- * - TP1 = Entry ± 1.5R
- * - TP2 = Entry ± 2.5R
- * - TP3 = Entry ± 3.5R
- * - TP4 = Entry ± 4.5R (reference projection)
+ * Canonical Profit Ladder R-multiples anchored strictly to 1R = |entryPrice - initialStopLoss|:
+ * - Step 01 (+1.0R BE Trigger): priceAtR(1.0)
+ * - Step 02 (+1.5R Profit Lock): priceAtR(1.5)
+ * - Step 03 (+2.0R Partial/Lock): priceAtR(2.0)
+ * - Step 04 (+3.0R / Runner): priceAtR(3.0)
+ */
+export const PROFIT_LADDER_R_MULTIPLES: readonly [number, number, number, number] = [
+  1.0,
+  1.5,
+  2.0,
+  3.0,
+];
+
+/**
+ * Single authoritative R-multiple trigger price calculator for both UI Profit Ladder
+ * and backend trailing/auto-stage evaluation (serverAutoEngine.ts).
+ * - riskDistance = |entryPrice - initialStopLoss|
+ * - LONG:  entryPrice + (riskDistance * rMultiple)
+ * - SHORT: entryPrice - (riskDistance * rMultiple)
+ */
+export function computePriceAtR(params: {
+  entryPrice: number;
+  initialStopLoss: number;
+  side: ProfitLadderSide;
+  rMultiple: number;
+  tickSize?: number;
+  symbol?: string;
+  riskDistance?: number;
+}): number {
+  const isShort = params.side === 'SHORT';
+  const rawEntry = Number.isFinite(params.entryPrice) && params.entryPrice > 0 ? params.entryPrice : 1;
+  const tickSize = resolveEffectiveTickSize(params.symbol, params.tickSize, rawEntry);
+  const entryPrice = roundPriceToTickSize(rawEntry, tickSize);
+  const explicitDist =
+    typeof params.riskDistance === 'number' &&
+    Number.isFinite(params.riskDistance) &&
+    params.riskDistance >= tickSize
+      ? roundPriceToTickSize(params.riskDistance, tickSize)
+      : Math.max(
+          tickSize,
+          roundPriceToTickSize(Math.abs(entryPrice - params.initialStopLoss), tickSize)
+        );
+  const raw = isShort
+    ? entryPrice - explicitDist * params.rMultiple
+    : entryPrice + explicitDist * params.rMultiple;
+  return roundPriceToTickSize(Math.max(tickSize, raw), tickSize);
+}
+
+/**
+ * Authoritative Immutable Initial Risk Snapshot:
+ * Anchors 1R = |entryPrice - initialStopLoss| across both LONG and SHORT.
+ * - step1LockPrice = priceAtR(0.75) (protective lock when +1.5R triggers)
+ * - oneRPrice      = priceAtR(1.0)  (Step 01 +1.0R BE+Fees Trigger)
+ * - tp1            = priceAtR(1.5)  (Step 02 +1.5R Profit Lock)
+ * - tp2            = priceAtR(2.0)  (Step 03 +2.0R Partial/Lock)
+ * - tp3            = priceAtR(3.0)  (Step 04 +3.0R / Runner)
+ * - tp4            = priceAtR(3.0)  (Runner target reference)
  * All levels use exchange tick-size rounding and strictly enforce LONG/SHORT monotonicity.
  */
 export function computeInitialRiskSnapshot(params: {
@@ -567,28 +617,29 @@ export function computeInitialRiskSnapshot(params: {
     );
   }
 
-  const computeLevel = (mult: number): number => {
-    const raw = isShort
-      ? entryPrice - mult * initialRiskDistance
-      : entryPrice + mult * initialRiskDistance;
-    return roundPriceToTickSize(Math.max(tickSize, raw), tickSize);
-  };
+  const levelAt = (rMultiple: number): number =>
+    computePriceAtR({
+      entryPrice,
+      initialStopLoss,
+      side: params.side,
+      rMultiple,
+      tickSize,
+      symbol: params.symbol,
+      riskDistance: initialRiskDistance,
+    });
 
-  const step1LockPrice = computeLevel(0.75);
-  const oneRPrice = computeLevel(1.0);
-  const tp1 = computeLevel(1.5);
-  let tp2 = computeLevel(2.5);
+  const step1LockPrice = levelAt(0.75);
+  const oneRPrice = levelAt(PROFIT_LADDER_R_MULTIPLES[0]); // 1.0R
+  const tp1 = levelAt(PROFIT_LADDER_R_MULTIPLES[1]);       // 1.5R
+  let tp2 = levelAt(PROFIT_LADDER_R_MULTIPLES[2]);         // 2.0R
   if (isShort ? tp2 >= tp1 : tp2 <= tp1) {
     tp2 = roundPriceToTickSize(Math.max(tickSize, isShort ? tp1 - tickSize : tp1 + tickSize), tickSize);
   }
-  let tp3 = computeLevel(3.5);
+  let tp3 = levelAt(PROFIT_LADDER_R_MULTIPLES[3]);         // 3.0R
   if (isShort ? tp3 >= tp2 : tp3 <= tp2) {
     tp3 = roundPriceToTickSize(Math.max(tickSize, isShort ? tp2 - tickSize : tp2 + tickSize), tickSize);
   }
-  let tp4 = computeLevel(4.5);
-  if (isShort ? tp4 >= tp3 : tp4 <= tp3) {
-    tp4 = roundPriceToTickSize(Math.max(tickSize, isShort ? tp3 - tickSize : tp3 + tickSize), tickSize);
-  }
+  const tp4 = tp3;
 
   return {
     side: params.side,
@@ -899,8 +950,8 @@ export function computeMonotonicLockedStopLoss(params: {
 
   let stepTargetSl = initialSl;
   if (highestStepReached >= 3) {
-    // STEP 03 / STEP 04 (Extended Runner): Lock STEP 03 net profit target floor (tp3) when enabled;
-    // otherwise preserve legacy +2.5R (tp2) floor. Trail strictly tighten-only with 5m EMA9+ATR.
+    // STEP 04 (+3.0R / Runner): Lock STEP 04 floor (tp3 = +3.0R) when enabled;
+    // otherwise preserve +2.0R (tp2) floor. Trail strictly tighten-only with 5m EMA9+ATR.
     const hasTp3Floor =
       lockStep3AtTp3 && typeof tp3 === 'number' && Number.isFinite(tp3) && tp3 > 0;
     let candidate = hasTp3Floor
@@ -916,7 +967,7 @@ export function computeMonotonicLockedStopLoss(params: {
     }
     stepTargetSl = snapToDeltaTickSize(candidate, safeRef, symbol, tickSize);
   } else if (highestStepReached === 2) {
-    // STEP 02 (+2.5R): Lock +1.5R (TP1) floor & activate 5m EMA9+ATR trailing
+    // STEP 03 (+2.0R): Lock +1.5R (TP1) floor & activate 5m EMA9+ATR trailing
     let candidate = isShort ? Math.min(tp1, step1Floor) : Math.max(tp1, step1Floor);
     const validEmaStop = computeProtectiveEmaStop();
     if (validEmaStop !== null) {
@@ -924,10 +975,10 @@ export function computeMonotonicLockedStopLoss(params: {
     }
     stepTargetSl = snapToDeltaTickSize(candidate, safeRef, symbol, tickSize);
   } else if (highestStepReached === 1) {
-    // STEP 01 (+1.5R): Lock +0.75R (at least as protective as dynamic BE+Fees)
+    // STEP 02 (+1.5R): Lock +0.75R (at least as protective as dynamic BE+Fees)
     stepTargetSl = snapToDeltaTickSize(step1Floor, safeRef, symbol, tickSize);
   } else if (step00BeReached) {
-    // STEP 00 (+1.0R): Move stop to dynamically calculated fee-buffered breakeven
+    // STEP 01 (+1.0R): Move stop to dynamically calculated fee-buffered breakeven
     stepTargetSl = beWithFees;
   } else {
     // Before +1.0R: preserve immutable initial SL
@@ -1043,10 +1094,10 @@ export interface FullPositionRatchetResult {
 /**
  * Authoritative Full-Position Ratchet Evaluator with multi-stage catch-up & confirmed 5m EMA9+ATR trailing.
  * - ZERO automatic partial exits (100% of remaining contracts stay open through TP1, TP2, TP3, and Extended Runner).
- * - STEP 00 (+1.0R): Dynamic fee-buffered breakeven.
- * - STEP 01 (+1.5R): Lock +0.75R.
- * - STEP 02 (+2.5R): Lock +1.5R (TP1) + activate 5m EMA9+ATR trailing.
- * - STEP 03 (+3.5R): Lock +2.5R (TP2) + trail full position.
+ * - STEP 00 (+1.0R BE Trigger): Dynamic fee-buffered breakeven.
+ * - STEP 01 (+1.5R Profit Lock): Lock +0.75R.
+ * - STEP 02 (+2.0R Partial/Lock): Lock +1.5R (TP1) + activate 5m EMA9+ATR trailing.
+ * - STEP 03 (+3.0R / Runner): Lock +2.0R (TP2) + trail full position (floor = +3.0R when runner enabled).
  * - STEP 04 (Extended Runner): Continue dynamic trailing (no mandatory TP exit; reference floor display = TP3).
  * - Catch-up: detects ALL crossed milestones in one pass and computes ONE consolidated tightest valid stop.
  */
@@ -1294,6 +1345,9 @@ export function computeDynamicAtrSlAndContracts(params: {
   walletBalanceUsd?: number;
   leverage?: number;
   maxContracts?: number;
+  strategyMode?: string;
+  defaultFixedContracts?: number;
+  enforceRiskCap?: boolean;
 }): {
   slDistance: number;
   stopLoss: number;
@@ -1301,7 +1355,19 @@ export function computeDynamicAtrSlAndContracts(params: {
   coinSize: number;
   contractValue: number;
 } {
-  const { entryPrice, side, atr5m = 0, symbol = 'BTCUSD', riskBudgetUsd = 15, walletBalanceUsd = 1000, leverage = 10, maxContracts } = params;
+  const {
+    entryPrice,
+    side,
+    atr5m = 0,
+    symbol = 'BTCUSD',
+    riskBudgetUsd = 15,
+    walletBalanceUsd = 1000,
+    leverage = 10,
+    maxContracts,
+    strategyMode,
+    defaultFixedContracts,
+    enforceRiskCap,
+  } = params;
   const spec = getPairSpec(symbol);
   const refEntry = Number.isFinite(entryPrice) && entryPrice > 0 ? entryPrice : 80000;
   const safeAtr5m = Number.isFinite(atr5m) && atr5m > 0 ? atr5m : refEntry * 0.003;
@@ -1321,26 +1387,38 @@ export function computeDynamicAtrSlAndContracts(params: {
   );
 
   const contractValue = spec.contractSize;
-  const roundTripFeePerUnit = computeRoundTripFeePerUnit(refEntry, {
-    isMakerEntry: true,
-    isTakerStopExit: true,
-  });
   const maxRiskCapUsd = Math.max(0.5, walletBalanceUsd * 0.01); // Hard 1.0% wallet equity 1R cap
   const effectiveRiskUSD = Math.max(0.5, Math.min(riskBudgetUsd, maxRiskCapUsd));
+  const effectiveRiskPct =
+    walletBalanceUsd > 0 ? Math.min(1.0, Math.max(0.05, (effectiveRiskUSD / walletBalanceUsd) * 100)) : 0.5;
 
-  // Scale contracts inversely with slDistance so 1R loss NEVER exceeds 1.0% of wallet equity even when SL widens
-  const perContractRiskUsd = Math.max(1e-6, (slDistance + roundTripFeePerUnit) * contractValue);
-  let contracts = Math.max(1, Math.floor(effectiveRiskUSD / perContractRiskUsd));
+  const hasExplicitDefault =
+    (typeof defaultFixedContracts === 'number' &&
+      Number.isFinite(defaultFixedContracts) &&
+      defaultFixedContracts > 0) ||
+    (typeof strategyMode === 'string' && strategyMode.trim().length > 0);
 
-  // Margin cap: initial margin cannot exceed 50% of available wallet balance
-  const maxAllowedNotionalUsd = walletBalanceUsd * 0.5 * Math.max(1, leverage);
-  const maxMarginContracts = Math.floor(maxAllowedNotionalUsd / Math.max(1e-6, refEntry * contractValue));
-  contracts = Math.max(1, Math.min(contracts, Math.max(1, maxMarginContracts)));
+  const sized = computeInstrumentAwareOrderSize({
+    pair: spec.pair,
+    strategyMode,
+    defaultFixedContracts,
+    availableMarginUsd: walletBalanceUsd,
+    availableEquityUsd: walletBalanceUsd,
+    markPrice: refEntry,
+    slDistanceUsd: slDistance,
+    atr14: safeAtr5m,
+    leverage: Math.max(1, leverage),
+    maxRiskPerTradePct: effectiveRiskPct,
+    maxMarginUtilPct: 50,
+    maxContracts:
+      typeof maxContracts === 'number' && Number.isFinite(maxContracts) && maxContracts >= 1
+        ? Math.floor(maxContracts)
+        : undefined,
+    enforceRiskCap: typeof enforceRiskCap === 'boolean' ? enforceRiskCap : !hasExplicitDefault,
+  });
 
-  if (typeof maxContracts === 'number' && Number.isFinite(maxContracts) && maxContracts >= 1) {
-    contracts = Math.min(contracts, Math.floor(maxContracts));
-  }
-  const coinSize = +(contracts * contractValue).toFixed(6);
+  const contracts = Math.max(spec.minContracts, sized.effectiveContracts || spec.minContracts);
+  const coinSize = +(contracts * contractValue).toFixed(8);
   return { slDistance, stopLoss, contracts, coinSize, contractValue };
 }
 
@@ -1508,11 +1586,11 @@ export interface StageSizingPlan {
  * - ZERO automatic partial exits (closePct = 0, closeContracts = 0 across all stages).
  * - Works identically for 1, 2, 3, 5, 10, or any supported contract quantity.
  * - TP1, TP2, and TP3 are milestone/reference prices that ratchet the protective stop on 100% of remaining contracts.
- *   STEP 00 (+1.0R): Stop -> Dynamic Fee-Buffered Breakeven
- *   STEP 01 (+1.5R): Lock +0.75R Stop · Hold 100%
- *   STEP 02 (+2.5R): Lock +1.5R (TP1) + Activate 5m EMA9 Trailing · Hold 100%
- *   STEP 03 (+3.5R): Lock +2.5R (TP2) + Trail Full Position
- *   STEP 04 (Extended Runner): Continue 5m EMA9+ATR Trailing · No Mandatory TP Exit
+ *   STEP 01 (+1.0R BE Trigger): Stop -> Dynamic Fee-Buffered Breakeven
+ *   STEP 02 (+1.5R Profit Lock): Lock +0.75R Stop · Hold 100%
+ *   STEP 03 (+2.0R Partial/Lock): Lock +1.5R (TP1) + Activate 5m EMA9 Trailing · Hold 100%
+ *   STEP 04 (+3.0R / Runner): Lock +2.0R (TP2) + Trail Full Position
+ *   RUNNER (Extended Runner): Continue 5m EMA9+ATR Trailing · No Mandatory TP Exit
  */
 export function buildStageSizingPlans(
   lots: number
@@ -1532,15 +1610,15 @@ export function buildStageSizingPlans(
       closePct: 0,
       closeContracts: 0,
       trailInstruction: 'Lock +1.5R (TP1) + 5m EMA9 Trail',
-      actionLabel: `TP2 2.5R · Lock +1.5R (TP1) + 5m EMA9 Trail (${qtyLabel})`,
+      actionLabel: `TP2 2.0R · Lock +1.5R (TP1) + 5m EMA9 Trail (${qtyLabel})`,
       lotBadge: `100% OPEN (${qtyLabel}) · 5m EMA9 Active`,
     },
     {
       closePct: 0,
       closeContracts: 0,
-      trailInstruction: 'Lock +2.5R (TP2) + Trail Full Position',
-      actionLabel: `TP3 3.5R · Lock +2.5R (TP2) + Trail Full Position (${qtyLabel})`,
-      lotBadge: `100% OPEN (${qtyLabel}) · Lock +2.5R`,
+      trailInstruction: 'Lock +2.0R (TP2) + Trail Full Position',
+      actionLabel: `TP3 3.0R · Lock +2.0R (TP2) + Trail Full Position (${qtyLabel})`,
+      lotBadge: `100% OPEN (${qtyLabel}) · Lock +2.0R`,
     },
     {
       closePct: 0,
@@ -1569,8 +1647,10 @@ function getStrategyDisplayLabel(
   switch (strategyType) {
     case 'PERP_MICRO_15':
       return '$15 Target · 5m EMA 9/21 Cross';
+    case 'PERP_PA_SNIPER_25':
+      return '$25 PA SNIPER · Pure Price Action';
     case 'PERP_CAMARILLA_25':
-      return '$25 Target · Camarilla Snapback';
+      return '$25 S/R Pivot (Archived)';
     case 'PERP_STANDARD_50':
       return '$50 Target · 15m MTF Pullback';
     case 'PERP_SMC_FVG_SWEEP':
@@ -1618,6 +1698,8 @@ export function resolveStrategyTargetUsd(
   }
   if (
     mode.includes('25') ||
+    mode === 'PERP_PA_SNIPER_25' ||
+    mode === 'PA_SNIPER_25' ||
     mode === 'PERP_CAMARILLA_25' ||
     mode === 'CAMARILLA_SNAPBACK_25' ||
     mode === 'TIER_25' ||
@@ -1772,6 +1854,9 @@ export function computeNetProfitEngineEvaluation(params: {
   isTradeActive?: boolean;
   realizedPnlUsd?: number;
   breakevenOptions?: Omit<DynamicBreakevenInput, 'entryPrice' | 'side'>;
+  /** Optional 1R-multiple ladder overrides so Profit Ladder displays actual 3.0R target & instrument-scaled USD instead of fixed $50/$25/$15 */
+  targetExitPriceOverride?: number;
+  selectedTargetUsdOverride?: number;
 }): {
   selectedTargetUsd: number;
   targetExitPrice: number;
@@ -1790,11 +1875,17 @@ export function computeNetProfitEngineEvaluation(params: {
       ? params.coinQty
       : computePairCoinQty(contracts, spec.pair);
 
-  const selectedTargetUsd = resolveStrategyTargetUsd(
-    params.strategyType,
-    params.desiredNetProfitUsd,
-    params.strategyTargetsConfig
-  );
+  const hasTargetUsdOverride =
+    typeof params.selectedTargetUsdOverride === 'number' &&
+    Number.isFinite(params.selectedTargetUsdOverride) &&
+    params.selectedTargetUsdOverride > 0;
+  const selectedTargetUsd = hasTargetUsdOverride
+    ? +params.selectedTargetUsdOverride!.toFixed(2)
+    : resolveStrategyTargetUsd(
+        params.strategyType,
+        params.desiredNetProfitUsd,
+        params.strategyTargetsConfig
+      );
   const extendedRunnerEnabled = Boolean(
     params.extendedRunnerEnabled ?? params.strategyTargetsConfig?.extendedRunnerEnabled ?? true
   );
@@ -1929,9 +2020,17 @@ export function computeNetProfitEngineEvaluation(params: {
     isTradeActive && !extendedRunnerEnabled && estimatedNetPnlUsd >= selectedTargetUsd
   );
 
+  const hasTargetExitOverride =
+    typeof params.targetExitPriceOverride === 'number' &&
+    Number.isFinite(params.targetExitPriceOverride) &&
+    params.targetExitPriceOverride > 0;
+  const effectiveTargetExitPrice = hasTargetExitOverride
+    ? params.targetExitPriceOverride!
+    : targetCalc.targetExitPrice;
+
   return {
     selectedTargetUsd,
-    targetExitPrice: targetCalc.targetExitPrice,
+    targetExitPrice: effectiveTargetExitPrice,
     netProfitBreakdown: {
       selectedTargetUsd,
       grossPnlUsd,
@@ -1943,7 +2042,7 @@ export function computeNetProfitEngineEvaluation(params: {
       totalCostsUsd,
       estimatedNetPnlUsd,
       realizedNetPnlUsd,
-      targetExitPrice: targetCalc.targetExitPrice,
+      targetExitPrice: effectiveTargetExitPrice,
       targetProgressPct,
     },
     targetMilestones: milestones,
@@ -1953,13 +2052,15 @@ export function computeNetProfitEngineEvaluation(params: {
 }
 
 /**
- * Authoritative R-Multiple Profit Ladder Levels (1.5R / 2.5R / 3.5R):
- * Anchored strictly to immutable Initial Stop Loss (`1R = |Entry - Initial SL|`) with exchange tick-size rounding:
- * - +1.0R: Entry ± 1.0 * 1R (Breakeven Lock trigger)
- * - TP1:   Entry ± 1.5 * 1R
- * - TP2:   Entry ± 2.5 * 1R
- * - TP3:   Entry ± 3.5 * 1R
- * - TP4:   Entry ± 4.5 * 1R (Uncapped Runner reference)
+ * Authoritative R-Multiple Profit Ladder Levels (1.0R / 1.5R / 2.0R / 3.0R):
+ * Anchored strictly to immutable Initial Stop Loss (`riskDistance = |entryPrice - initialStopLoss|`)
+ * with exchange tick-size rounding via `computePriceAtR(n)`:
+ * - Step 01 (+1.0R BE Trigger):    priceAtR(1.0)
+ * - Step 02 (+1.5R Profit Lock):   priceAtR(1.5)
+ * - Step 03 (+2.0R Partial/Lock):  priceAtR(2.0)
+ * - Step 04 (+3.0R / Runner):      priceAtR(3.0)
+ * Estimated USD P&L at each step uses the actual instrument contract multiplier (`getPairSpec`)
+ * rather than dividing a hardcoded fixed dollar target (e.g., $50) by contract quantity.
  */
 export function computeStrategyTargetLadderLevels(params: {
   side: ProfitLadderSide;
@@ -1982,10 +2083,6 @@ export function computeStrategyTargetLadderLevels(params: {
   const tickSize = resolveEffectiveTickSize(params.symbol, params.tickSize, rawEntry);
   const safeEntry = roundPriceToTickSize(rawEntry, tickSize);
   const safeContracts = Math.max(1, Math.round(Number(params.contracts) || 1));
-  const strategyTargetUsd = resolveStrategyTargetUsd(
-    params.strategyType,
-    params.strategyTargetUsd
-  );
   const coinQty = computePairCoinQty(safeContracts, spec.pair);
 
   const candidateInitialSl =
@@ -2005,10 +2102,10 @@ export function computeStrategyTargetLadderLevels(params: {
 
   const explicitSlDist =
     Number.isFinite(params.slDistance) && (params.slDistance || 0) >= tickSize
-      ? Number(params.slDistance)
+      ? roundPriceToTickSize(Number(params.slDistance), tickSize)
       : slIsOnRiskSide
-      ? Math.abs(safeEntry - candidateInitialSl)
-      : atrFloorDist;
+      ? Math.max(tickSize, roundPriceToTickSize(Math.abs(safeEntry - candidateInitialSl), tickSize))
+      : roundPriceToTickSize(atrFloorDist, tickSize);
 
   const initialStopLoss = slIsOnRiskSide
     ? roundPriceToTickSize(candidateInitialSl, tickSize)
@@ -2017,69 +2114,16 @@ export function computeStrategyTargetLadderLevels(params: {
         tickSize
       );
 
-  const net0 = 0.25 * strategyTargetUsd;
-  const net1 = 0.50 * strategyTargetUsd;
-  const net2 = 0.75 * strategyTargetUsd;
-  const net3 = 1.00 * strategyTargetUsd;
-  const net4 = 1.25 * strategyTargetUsd;
-
-  const t0 = computeTargetPriceForNetProfit({
+  const snap = computeInitialRiskSnapshot({
     side: params.side,
     entryPrice: safeEntry,
-    contracts: safeContracts,
-    coinQty,
+    initialStopLoss,
     symbol: spec.pair,
     tickSize,
-    desiredNetProfitUsd: net0,
-    ...params.breakevenOptions,
-  });
-  const t1 = computeTargetPriceForNetProfit({
-    side: params.side,
-    entryPrice: safeEntry,
-    contracts: safeContracts,
-    coinQty,
-    symbol: spec.pair,
-    tickSize,
-    desiredNetProfitUsd: net1,
-    ...params.breakevenOptions,
-  });
-  const t2 = computeTargetPriceForNetProfit({
-    side: params.side,
-    entryPrice: safeEntry,
-    contracts: safeContracts,
-    coinQty,
-    symbol: spec.pair,
-    tickSize,
-    desiredNetProfitUsd: net2,
-    ...params.breakevenOptions,
-  });
-  const t3 = computeTargetPriceForNetProfit({
-    side: params.side,
-    entryPrice: safeEntry,
-    contracts: safeContracts,
-    coinQty,
-    symbol: spec.pair,
-    tickSize,
-    desiredNetProfitUsd: net3,
-    ...params.breakevenOptions,
-  });
-  const t4 = computeTargetPriceForNetProfit({
-    side: params.side,
-    entryPrice: safeEntry,
-    contracts: safeContracts,
-    coinQty,
-    symbol: spec.pair,
-    tickSize,
-    desiredNetProfitUsd: net4,
-    ...params.breakevenOptions,
+    initialRiskDistance: explicitSlDist,
   });
 
-  const oneRPrice = t0.targetExitPrice;
-  const step1LockPrice = t0.targetExitPrice;
-  const tp1 = t1.targetExitPrice;
-  const tp2 = t2.targetExitPrice;
-  const tp3 = t3.targetExitPrice;
-  const tp4 = t4.targetExitPrice;
+  const { oneRPrice, step1LockPrice, tp1, tp2, tp3, tp4 } = snap;
 
   const tp1Move = roundPriceToTickSize(Math.abs(tp1 - safeEntry), tickSize);
   const tp2Move = roundPriceToTickSize(Math.abs(tp2 - safeEntry), tickSize);
@@ -2090,22 +2134,29 @@ export function computeStrategyTargetLadderLevels(params: {
     Number.isFinite(params.usdInrRate) && (params.usdInrRate || 0) > 0
       ? Number(params.usdInrRate)
       : 85.0;
-  const tp1Usd = +t1.expectedNetAtTargetUsd.toFixed(2);
-  const tp2Usd = +t2.expectedNetAtTargetUsd.toFixed(2);
-  const tp3Usd = +t3.expectedNetAtTargetUsd.toFixed(2);
-  const tp4Usd = +t4.expectedNetAtTargetUsd.toFixed(2);
+
+  // Instrument-aware estimated USD P&L at each R-multiple step using actual contract multiplier (getPairSpec)
+  const estimateUsdAtPrice = (targetPx: number): number =>
+    +(Math.abs(targetPx - safeEntry) * coinQty).toFixed(2);
+
+  const oneRUsd = estimateUsdAtPrice(oneRPrice);
+  const tp1Usd = estimateUsdAtPrice(tp1);
+  const tp2Usd = estimateUsdAtPrice(tp2);
+  const tp3Usd = estimateUsdAtPrice(tp3);
+  const tp4Usd = estimateUsdAtPrice(tp4);
 
   return {
-    strategyTargetUsd,
+    strategyTargetUsd: tp3Usd,
     contracts: safeContracts,
     contractSize: spec.contractSize,
     tickSize,
     coinQty,
     btcQty: coinQty,
-    initialStopLoss,
-    slDistance: explicitSlDist,
+    initialStopLoss: snap.initialStopLoss,
+    slDistance: snap.initialRiskDistance,
     step1LockPrice,
     oneRPrice,
+    oneRUsd,
     fullTargetMove: tp3Move,
     tp1Move,
     tp2Move,
@@ -2445,7 +2496,7 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
       : undefined;
 
   // Authoritative Immutable Initial Risk Snapshot:
-  // 1R = |Entry - Initial SL|, +1R = Entry ± 1.0R, TP1 = 1.5R, TP2 = 2.5R, TP3 = 3.5R
+  // 1R = |Entry - Initial SL|, Step 01 (+1.0R) = oneRPrice, Step 02 (+1.5R) = tp1, Step 03 (+2.0R) = tp2, Step 04 (+3.0R) = tp3
   const strategyLevels = computeStrategyTargetLadderLevels({
     side,
     entryPrice: safeEntry,
@@ -2466,12 +2517,12 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
   const oneRPrice = strategyLevels.oneRPrice;
   const { tp1, tp2, tp3, tp4, targetProfitUsds, coinQty } = strategyLevels;
 
-  const targetPrices: [number, number, number, number] = [tp1, tp2, tp3, tp3];
+  const targetPrices: [number, number, number, number] = [tp1, tp2, tp3, tp4];
   const priceDistances: [number, number, number, number] = [
     Math.abs(tp1 - safeEntry),
     Math.abs(tp2 - safeEntry),
     Math.abs(tp3 - safeEntry),
-    Math.abs(tp3 - safeEntry),
+    Math.abs(tp4 - safeEntry),
   ];
 
   // Exact coin-denominated position size for USD PnL calculations
@@ -2864,7 +2915,7 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
       ? clamp(Math.round((Math.max(0, favorableMove) / fullTargetDist) * 100), 0, 100)
       : 0;
 
-  const stepRMultiples: [number, number, number, number] = [1.5, 2.5, 3.5, 4.5];
+  const stepRMultiples: [number, number, number, number] = [1.5, 2.0, 3.0, 3.0];
 
   const steps = buildSequentialSteps({
     isTradeActive,
@@ -2881,11 +2932,11 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
     isShort,
     sizingPlans,
     rMultiples: stepRMultiples,
-    milestonePcts: [150, 250, 350, 450],
+    milestonePcts: [150, 200, 300, 300],
     shortTitles: [
       'PROFIT LOCK (+1.5R → Lock +0.75R · 100% Open)',
-      'PROFIT EXPANSION (+2.5R → Lock +1.5R + 5m EMA9 Trail)',
-      'RUNNER PROTECTION (+3.5R → Lock +2.5R · Full Trail)',
+      'PARTIAL / LOCK (+2.0R → Lock +1.5R + 5m EMA9 Trail)',
+      'RUNNER TARGET (+3.0R → Lock +2.0R · Full Trail)',
       'EXTENDED RUNNER (5m EMA9+ATR Trail · No Mandatory Exit)',
     ],
     hitFlags,
@@ -2953,15 +3004,15 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
 
   const currentStageLabel =
     currentStage === 'RUNNER_9EMA'
-      ? 'Step 04 · Extended Runner (5m EMA9+ATR)'
+      ? 'Runner · Extended Runner (5m EMA9+ATR)'
       : currentStage === 'TP3_LOCK'
-      ? 'Step 03 · TP3 (+3.5R · +2.5R Lock)'
+      ? 'Step 04 · TP3 (+3.0R · +2.0R Lock)'
       : currentStage === 'TP2_LOCK'
-      ? 'Step 02 · TP2 (+2.5R · +1.5R + EMA9)'
+      ? 'Step 03 · TP2 (+2.0R · +1.5R + EMA9)'
       : currentStage === 'TP1_LOCK_075R'
-      ? 'Step 01 · TP1 (+1.5R · +0.75R Lock)'
+      ? 'Step 02 · TP1 (+1.5R · +0.75R Lock)'
       : currentStage === 'BE_1R'
-      ? 'Step 00 · +1.0R Breakeven+Fees'
+      ? 'Step 01 · +1.0R Breakeven+Fees'
       : 'Initial Risk (0R)';
 
   const protectedSlLabel = (() => {
@@ -2984,7 +3035,7 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
         ? `${normalizedTrailingOffsetPct.toFixed(2)}% TRAIL · `
         : '';
     if (isBePlusFeesProtected && highestStageReached >= 2) {
-      const floorLabel = highestStageReached >= 3 ? (extendedRunnerOn ? 'STEP 04' : '+2.5R') : '+1.5R';
+      const floorLabel = highestStageReached >= 3 ? (extendedRunnerOn ? 'STEP 04 (+3.0R)' : '+2.0R') : '+1.5R';
       return `ACTIVE ${pctTag}5m EMA9+ATR STOP (FLOOR ${floorLabel}): ${formattedSl}`;
     }
     if (isBePlusFeesProtected && highestStageReached === 1) {
@@ -3040,6 +3091,8 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
     isTradeActive,
     realizedPnlUsd: input.realizedPnlUsd,
     breakevenOptions: input.breakevenOptions,
+    targetExitPriceOverride: tp3,
+    selectedTargetUsdOverride: targetProfitUsds[2],
   });
 
   return {
@@ -3110,13 +3163,11 @@ export function calculateProfitLadder(input: ProfitLadderInput): ProfitLadderRes
     hedgeStatus,
     hedgeSymbol,
     selectedTargetUsd: netProfitEval.selectedTargetUsd,
-    targetExitPrice: netProfitEval.targetExitPrice,
+    targetExitPrice: tp3,
     netProfitBreakdown: netProfitEval.netProfitBreakdown,
     targetMilestones: netProfitEval.targetMilestones,
     extendedRunnerEnabled: extendedRunnerOn,
-    shouldTriggerFullTargetExit: Boolean(
-      isTradeActive && !extendedRunnerOn && (priceCrossedTp3 || netProfitEval.shouldTriggerFullTargetExit)
-    ),
+    shouldTriggerFullTargetExit: Boolean(isTradeActive && !extendedRunnerOn && priceCrossedTp3),
   };
 }
 

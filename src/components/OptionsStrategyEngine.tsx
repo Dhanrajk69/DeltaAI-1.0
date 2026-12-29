@@ -12,11 +12,17 @@ import {
   SniperSignal,
   CorrelatedSignal,
 } from '../types';
-import { computeOptionsPayoffMetrics } from '../utils/optionsStrategyPayoffEngine';
+import {
+  computeOptionsPayoffMetrics,
+  resolveAuthoritativeBasketMarginUsd,
+} from '../utils/optionsStrategyPayoffEngine';
 import { useOptionsStrategyEngine } from '../hooks/useOptionsStrategyEngine';
 import { OptionsPayoffChart } from './OptionsPayoffChart';
 import { OptionsLivePriceTracker } from './OptionsLivePriceTracker';
+import { resolveAuthoritativeOptionBasketNetPnlUsd } from '../utils/optionsProfitLadder';
 import { OptionsLabRiskGatesCompact } from './OptionsLabRiskGatesCompact';
+import { OptionsLabUpgradePanel } from './OptionsLabUpgradePanel';
+import { TradeAuditTimelinePanel } from './TradeAuditTimelinePanel';
 import { getMarketTicker, resolveLiveUsdInrRate, formatInrFirstPnl } from '../utils/marketUtils';
 import { usePortfolio } from '../context/PortfolioContext';
 import { useCapitalAllocation } from '../context/CapitalAllocationContext';
@@ -29,9 +35,12 @@ import {
   RangeThetaOptionsRecommendation,
   LiveIronCondorSetup,
   LiveDebitSpreadSetup,
+  LiveSingleLegOptionSetup,
   selectLiveIronCondorFromChain,
   selectLiveDebitSpreadFromChain,
-  mapPairToOptionsUnderlying,
+  selectLiveSingleLegOptionFromChain,
+  extractPairBaseSymbol,
+  resolveSupportedOptionsUnderlying,
   MIN_SAFE_OPTION_DTE_DAYS,
   calculateExactDteDays,
   getNextSafeMinDteExpiry,
@@ -40,10 +49,19 @@ import {
   isOptionsLabExpiryAllowed,
   OPTIONS_NO_SL_LABEL,
   OPTIONS_SINGLE_STRATEGY_LOCK_MSG,
+  formatOptionPerSymbolLockMsg,
 } from '../utils/optionsExpiryUtils';
+import {
+  SINGLE_LEG_MIN_RISK_PCT,
+  SINGLE_LEG_MAX_RISK_PCT,
+  isSingleLegOptionStrategy,
+  calculateSingleLegRiskSizing,
+} from '../utils/optionsSingleLeg';
+import { hasOpenOptionForSymbol } from '../utils/unifiedConfluence';
 import { OPTIONS_LAB_CONTEXT } from '../utils/strategyContext';
 import { cancelLegacyDeltaOptionStopLosses, getStoredDeltaCredentials } from '../services/deltaExchangeService';
 import { useVoiceAlerts } from '../hooks/useVoiceAlerts';
+import { getOptionPositionUnderlying } from '../utils/modeStorage';
 import { BtcStrategyReportModal } from './BtcStrategyReportModal';
 import { PortalPopover } from './PortalPopover';
 import {
@@ -108,6 +126,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
   aiAnalysis,
   onRefreshAiAnalysis,
   isLiveApiAuthenticated = false,
+  onOpenSettings,
   sniperSignal,
   correlatedSignal,
   onPlaySound,
@@ -119,6 +138,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
   // Isolated LIVE-ready Options Lab mode (no forced PAPER lock; follows global tradingMode when API is connected)
   const optionsLabMode: 'PAPER' | 'LIVE' =
     tradingMode === 'LIVE' && isLiveApiAuthenticated ? 'LIVE' : 'PAPER';
+  const isPaperLabMode = optionsLabMode === 'PAPER';
   const isLiveUnverified = tradingMode === 'LIVE' && !isLiveApiAuthenticated;
 
   const [isStrategyDropdownOpen, setIsStrategyDropdownOpen] = useState(false);
@@ -168,8 +188,11 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     onToggleExternalAutoPilot: (val) => {
       void controlState.toggleAuto('optionsAutoPilotArmed', val);
     },
-    killSwitchActive: controlState.killSwitchActive,
-    threeSlLocked: controlState.threeSlLocked,
+    killSwitchActive:
+      tradingMode === 'PAPER'
+        ? Boolean(controlState.killSwitchActive_paper)
+        : Boolean(controlState.killSwitchActive_live ?? controlState.killSwitchActive),
+    threeSlLocked: tradingMode === 'LIVE' ? controlState.threeSlLocked : false,
   });
 
   const {
@@ -188,6 +211,8 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     decorateLegsWithTpSl,
     isAutoPilotEnabled,
     setIsAutoPilotEnabled,
+    isAutoCprEnabled,
+    setIsAutoCprEnabled,
     isAutoPilotPaused,
     autoPilotPauseReason,
     autoPilotSubStatus,
@@ -202,6 +227,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     liveOptionPositions,
     closeSingleOptionLeg,
     autoPilotGates,
+    singleStrategyLockMessage,
     hasTimeframeConflict,
     conflictMessage,
     forceSpotDirection,
@@ -250,6 +276,15 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     runOptionsAiAnalysis,
     accountTotalMarginUsedUsd,
     accountTotalWalletEquityUsd,
+    isSingleLegSelected,
+    singleLegRiskPercent,
+    setSingleLegRiskPercent,
+    singleLegSizingPreview,
+    singleLegDirectionalSetupApproved,
+    setPreviewSingleLegSymbol,
+    effectiveAutoPilotArmed,
+    autoPilotEvaluation,
+    updateLiveChainTelemetry,
   } = optionsEngine;
 
   const [isReportModalOpen, setIsReportModalOpen] = useState<boolean>(false);
@@ -258,8 +293,6 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
   const {
     optionsAutoRollArmed,
     setOptionsAutoRollArmed,
-    autoThetaOptionsEnabled,
-    setAutoThetaOptionsEnabled,
     optionsDeltaRollThreshold,
     optionsProfitTargetPct,
     setOptionsProfitTargetPct,
@@ -271,6 +304,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
   const [activeRoutedSetup, setActiveRoutedSetup] = useState<RangeThetaOptionsRecommendation | null>(null);
   const [liveIronCondorSetup, setLiveIronCondorSetup] = useState<LiveIronCondorSetup | null>(null);
   const [liveDebitSpreadSetup, setLiveDebitSpreadSetup] = useState<LiveDebitSpreadSetup | null>(null);
+  const [liveSingleLegSetup, setLiveSingleLegSetup] = useState<LiveSingleLegOptionSetup | null>(null);
   const [isLoadingLiveChain, setIsLoadingLiveChain] = useState<boolean>(false);
   const [liveChainError, setLiveChainError] = useState<string | null>(null);
   const [manualCircuitBreakerOverride, setManualCircuitBreakerOverride] = useState<boolean>(false);
@@ -291,45 +325,49 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     >
   >({});
 
-  // Synced Options Auto-Pilot & 24/7 Auto-CPR Live state (backend checks optionsAutoPilotArmed || autoThetaOptionsEnabled)
-  const isOptionsAutoArmed = Boolean(
-    !isLiveUnverified && (isAutoPilotEnabled || autoThetaOptionsEnabled)
-  );
+  // Strictly Per-Symbol Options Auto-Pilot & 24/7 Auto-CPR state (partitioned by _paper / _live)
+  const isOptionsAutoArmed = Boolean(effectiveAutoPilotArmed);
+
+  const activeModeKillSwitchBlocked =
+    tradingMode === 'PAPER'
+      ? Boolean(controlState.killSwitchActive_paper)
+      : Boolean(controlState.killSwitchActive_live ?? controlState.killSwitchActive);
+  const activeModeThreeSlBlocked = tradingMode === 'LIVE' && Boolean(controlState.threeSlLocked);
 
   const handleToggleOptionsAutoPilot = useCallback(() => {
     if (isLiveUnverified) return;
     const nextArmed = !isOptionsAutoArmed;
-    if (nextArmed && (controlState.killSwitchActive || controlState.threeSlLocked)) {
+    if (nextArmed && (activeModeKillSwitchBlocked || activeModeThreeSlBlocked)) {
       setIsAutoPilotEnabled(true);
       return;
     }
     setIsAutoPilotEnabled(nextArmed);
-    void setAutoThetaOptionsEnabled(nextArmed);
+    setIsAutoCprEnabled(nextArmed);
   }, [
     isLiveUnverified,
     isOptionsAutoArmed,
-    controlState.killSwitchActive,
-    controlState.threeSlLocked,
+    activeModeKillSwitchBlocked,
+    activeModeThreeSlBlocked,
     setIsAutoPilotEnabled,
-    setAutoThetaOptionsEnabled,
+    setIsAutoCprEnabled,
   ]);
 
   const handleToggleAutoCprLive = useCallback(() => {
-    const nextVal = !autoThetaOptionsEnabled;
-    if (nextVal && (controlState.killSwitchActive || controlState.threeSlLocked)) {
+    const nextVal = !isAutoCprEnabled;
+    if (nextVal && (activeModeKillSwitchBlocked || activeModeThreeSlBlocked)) {
       setIsAutoPilotEnabled(true);
       return;
     }
-    void setAutoThetaOptionsEnabled(nextVal);
+    setIsAutoCprEnabled(nextVal);
     if (!isLiveUnverified) {
       setIsAutoPilotEnabled(nextVal);
     }
   }, [
-    autoThetaOptionsEnabled,
+    isAutoCprEnabled,
     isLiveUnverified,
-    controlState.killSwitchActive,
-    controlState.threeSlLocked,
-    setAutoThetaOptionsEnabled,
+    activeModeKillSwitchBlocked,
+    activeModeThreeSlBlocked,
+    setIsAutoCprEnabled,
     setIsAutoPilotEnabled,
   ]);
 
@@ -351,7 +389,12 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
       spotOverride?: number,
       strategyOverride?: OptionStrategyName
     ) => {
-      const targetUnderlying = underlyingInput || mapPairToOptionsUnderlying(selectedSymbol);
+      const targetUnderlying = underlyingInput || resolveSupportedOptionsUnderlying(selectedSymbol);
+      if (!targetUnderlying) {
+        setLiveChainError(null);
+        setIsLoadingLiveChain(false);
+        return null;
+      }
       const targetStrat = strategyOverride || selectedStrategyName;
       setIsLoadingLiveChain(true);
       setLiveChainError(null);
@@ -372,6 +415,31 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           Number(json?.spotPrice || 0) > 0
             ? Number(json.spotPrice)
             : Number(spotOverride || optionsEngine.curMarket?.markPrice || 0);
+
+        if (targetStrat === 'Long Call' || targetStrat === 'Long Put') {
+          const singleSetup = selectLiveSingleLegOptionFromChain({
+            tickers: json.tickers,
+            underlying: targetUnderlying,
+            strategyName: targetStrat,
+            preferredExpiryDdMmYy,
+            accountBalanceUsd: equityUsd,
+            riskPercent: singleLegRiskPercent,
+            fallbackSpotPrice: spotRef,
+            maxBidAskSpreadPct: OPTIONS_LAB_CPR_THRESHOLDS.maxBidAskSpreadPct,
+          });
+          if (!singleSetup) {
+            setLiveSingleLegSetup(null);
+            throw new Error(
+              `No liquid ${targetUnderlying} ${targetStrat} contract passing <= ${OPTIONS_LAB_CPR_THRESHOLDS.maxBidAskSpreadPct}% Bid-Ask Spread & >=2 DTE`
+            );
+          }
+          setLiveSingleLegSetup(singleSetup);
+          setPreviewSingleLegSymbol(singleSetup.leg.symbol);
+          if (singleSetup.lots >= 1) {
+            setBasketLots(singleSetup.lots);
+          }
+          return singleSetup;
+        }
 
         if (targetStrat === 'Bull Call Spread' || targetStrat === 'Bear Put Spread') {
           const debitSetup = selectLiveDebitSpreadFromChain({
@@ -427,6 +495,8 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
       optionsEngine.curMarket?.markPrice,
       optionsLabCprRouting.r1,
       optionsLabCprRouting.s1,
+      singleLegRiskPercent,
+      setPreviewSingleLegSymbol,
       setBasketLots,
     ]
   );
@@ -497,6 +567,45 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     [selectedExpiryCycle?.dte]
   );
 
+  const buildOptionLegFromLiveSingleLeg = useCallback(
+    (setup: LiveSingleLegOptionSetup, lotsOverride?: number): OptionLeg[] => {
+      const leg = setup.leg;
+      const entryPrem = leg.midPrice > 0 ? leg.midPrice : leg.limitPrice > 0 ? leg.limitPrice : leg.markPrice;
+      const markPrem = leg.midPrice > 0 ? leg.midPrice : leg.markPrice > 0 ? leg.markPrice : leg.limitPrice;
+      const lots =
+        typeof lotsOverride === 'number' && Number.isFinite(lotsOverride)
+          ? Math.max(0, Math.floor(lotsOverride))
+          : setup.lots;
+      return [
+        {
+          id: `sl-live-1-${leg.symbol}`,
+          symbol: leg.symbol,
+          productId: leg.productId,
+          type: leg.optionType,
+          action: 'BUY',
+          strike: leg.strike,
+          expiry: setup.expiryDisplay,
+          dte: Math.max(MIN_SAFE_OPTION_DTE_DAYS, selectedExpiryCycle?.dte ?? MIN_SAFE_OPTION_DTE_DAYS),
+          contracts: lots,
+          contractValue: setup.contractMultiplier,
+          premiumEntry: entryPrem,
+          premiumCurrent: markPrem,
+          entryPremium: entryPrem,
+          markPremium: markPrem,
+          bestBid: leg.bestBid,
+          bestAsk: leg.bestAsk,
+          iv: 50,
+          delta: leg.delta,
+          gamma: 0,
+          theta: 0,
+          vega: 0,
+          pnlUsd: 0,
+        },
+      ];
+    },
+    [selectedExpiryCycle?.dte]
+  );
+
   // Hydrate pre-filled 4-Leg Iron Condor & immediately fetch live Delta Exchange India option chain
   useEffect(() => {
     if (!pendingOptionsLabRoute) return;
@@ -534,15 +643,21 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     optionsEngine.curMarket?.markPrice,
   ]);
 
-  // Auto-populate liquidity-filtered live Delta India option strikes for Iron Condor, Bull Call Spread, & Bear Put Spread
+  // Auto-populate liquidity-filtered live Delta India option strikes for Iron Condor, Spreads, & Single-Leg Long Call / Long Put
   useEffect(() => {
     if (activePosition?.status === 'ACTIVE') return;
     const isLiveChainSupported =
       selectedStrategyName === 'Iron Condor' ||
       selectedStrategyName === 'Bull Call Spread' ||
-      selectedStrategyName === 'Bear Put Spread';
+      selectedStrategyName === 'Bear Put Spread' ||
+      selectedStrategyName === 'Long Call' ||
+      selectedStrategyName === 'Long Put';
     if (!isLiveChainSupported) return;
-    const expectedUnderlying = mapPairToOptionsUnderlying(selectedSymbol);
+    const expectedUnderlying = resolveSupportedOptionsUnderlying(selectedSymbol);
+    if (!expectedUnderlying) {
+      setLiveChainError(null);
+      return;
+    }
 
     if (
       selectedStrategyName === 'Iron Condor' &&
@@ -561,6 +676,15 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     ) {
       return;
     }
+    if (
+      (selectedStrategyName === 'Long Call' || selectedStrategyName === 'Long Put') &&
+      liveSingleLegSetup &&
+      liveSingleLegSetup.underlying === expectedUnderlying &&
+      liveSingleLegSetup.strategyName === selectedStrategyName &&
+      Date.now() - liveSingleLegSetup.fetchedAt < 60_000
+    ) {
+      return;
+    }
 
     void fetchLiveIronCondorChain(
       expectedUnderlying,
@@ -576,8 +700,54 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     activeRoutedSetup?.expiryDdMmYy,
     liveIronCondorSetup,
     liveDebitSpreadSetup,
+    liveSingleLegSetup,
     fetchLiveIronCondorChain,
   ]);
+
+  // Keep live chain fresh while Auto-Pilot is armed and flat so quotes/spreads never go stale silently
+  useEffect(() => {
+    if (!isOptionsAutoArmed || activePosition?.status === 'ACTIVE') return;
+    const interval = setInterval(() => {
+      const targetUnderlying = resolveSupportedOptionsUnderlying(selectedSymbol);
+      if (!targetUnderlying) return;
+      const targetStrat = autoPilotEvaluation?.riskGates?.[0]?.passed
+        ? (optionsLabCprRouting?.recommendedStrategy || selectedStrategyName)
+        : selectedStrategyName;
+      void fetchLiveIronCondorChain(
+        targetUnderlying,
+        activeRoutedSetup?.expiryDdMmYy,
+        undefined,
+        undefined,
+        targetStrat
+      );
+    }, 45_000);
+    return () => clearInterval(interval);
+  }, [
+    isOptionsAutoArmed,
+    activePosition?.status,
+    selectedSymbol,
+    selectedStrategyName,
+    optionsLabCprRouting?.recommendedStrategy,
+    activeRoutedSetup?.expiryDdMmYy,
+    fetchLiveIronCondorChain,
+    autoPilotEvaluation?.riskGates,
+  ]);
+
+  useEffect(() => {
+    const onRefreshChain = () => {
+      const targetUnderlying = resolveSupportedOptionsUnderlying(selectedSymbol);
+      if (!targetUnderlying) return;
+      void fetchLiveIronCondorChain(
+        targetUnderlying,
+        activeRoutedSetup?.expiryDdMmYy,
+        undefined,
+        undefined,
+        selectedStrategyName
+      );
+    };
+    window.addEventListener('delta-refresh-options-chain', onRefreshChain);
+    return () => window.removeEventListener('delta-refresh-options-chain', onRefreshChain);
+  }, [selectedSymbol, selectedStrategyName, activeRoutedSetup?.expiryDdMmYy, fetchLiveIronCondorChain]);
 
   // Poll live option Greeks (GET /api/delta/options/greeks) for every active option leg
   const trackedOptionSymbolsKey = useMemo(() => {
@@ -641,6 +811,9 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           intradayCalibration?.strikes?.shortPutStrike,
         strikeType: strat.toLowerCase().includes('put') ? 'Put' : 'Call',
         signalSide: signalOptionsCorrelation?.signalSide,
+        symbol: selectedSymbol,
+        mode: optionsLabMode,
+        barCloseTime: signalOptionsCorrelation?.signalTimestamp,
       });
     },
     [
@@ -650,6 +823,8 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
       selectedStrategyName,
       intradayCalibration,
       signalOptionsCorrelation,
+      selectedSymbol,
+      optionsLabMode,
     ]
   );
 
@@ -667,26 +842,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     onSendNotification('STRATEGY CLOSED', logMessage, 'TRADE');
   };
 
-  // GLOBAL PNL SYNCHRONIZATION WITH PORTFOLIOCONTEXT
-  useEffect(() => {
-    if (isLiveUnverified) {
-      setOptionsPnl(0, 0);
-      return;
-    }
-    if (activePosition && activePosition.status === 'ACTIVE') {
-      const uPnl = activePosition.unrealisedPnlUsd || 0;
-      const rPnl = sessionRealisedPnlUsd || 0;
-      setOptionsPnl(uPnl, rPnl);
-    } else {
-      setOptionsPnl(0, sessionRealisedPnlUsd || 0);
-    }
-  }, [
-    activePosition?.unrealisedPnlUsd,
-    activePosition?.status,
-    sessionRealisedPnlUsd,
-    isLiveUnverified,
-    setOptionsPnl,
-  ]);
+  // GLOBAL PNL SYNCHRONIZATION WITH PORTFOLIOCONTEXT is performed below (using fee-inclusive activeUnrealisedUsd)
 
   const { reportActivePositionSource } = useLayoutPriority();
   const isLiveOptionsActive = Boolean(
@@ -707,6 +863,170 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
   const [activeDiagnosticTab, setActiveDiagnosticTab] = useState<
     'GREEKS' | 'LIQUIDITY' | 'DNA' | 'AI_ANALYST' | 'PREFLIGHT' | 'PRESETS' | 'AUDIT' | null
   >(null);
+  const [auditViewMode, setAuditViewMode] = useState<'OPTIONS_LOG' | 'UNIFIED'>('OPTIONS_LOG');
+  const [isReconcilingOptions, setIsReconcilingOptions] = useState<boolean>(false);
+  const [optionsReconcileFeedback, setOptionsReconcileFeedback] = useState<string | null>(null);
+
+  const handleRunOptionsReconcile = useCallback(async () => {
+    if (isReconcilingOptions) return;
+    setIsReconcilingOptions(true);
+    setOptionsReconcileFeedback(null);
+    try {
+      const res = await fetch('/api/reliability/reconcile-now', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: optionsLabMode }),
+      });
+      const data = await res.json().catch(() => ({}));
+      portfolioTelemetry.syncNow();
+      const optHealth = data?.optionsSyncHealth;
+      if (optHealth?.recoveryRequired) {
+        setOptionsReconcileFeedback(
+          `Recovery required on ${optHealth.activeUnderlying || 'Options'} — retry coordinated exit.`
+        );
+      } else if (data?.discrepancies?.length > 0) {
+        setOptionsReconcileFeedback(`${data.discrepancies.length} exchange discrepancy item(s) flagged.`);
+      } else {
+        setOptionsReconcileFeedback(`Futures + Options (${optionsLabMode}) parity verified.`);
+      }
+    } catch (err: any) {
+      setOptionsReconcileFeedback(err?.message || 'Reconcile request failed.');
+    } finally {
+      setIsReconcilingOptions(false);
+    }
+  }, [isReconcilingOptions, optionsLabMode, portfolioTelemetry]);
+
+  const renderBlockerActionButton = useCallback(
+    (compactSize = false) => {
+      const btnCls = compactSize
+        ? 'px-2 py-0.5 rounded text-[10px] font-bold bg-[#0E1626] hover:bg-[#1B283E] border border-[#38BDF8]/50 text-[#38BDF8] inline-flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-50'
+        : 'px-2.5 py-1 rounded-md text-[10.5px] font-bold bg-[#0E1626] hover:bg-[#1B283E] border border-[#38BDF8]/50 text-[#38BDF8] inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50';
+
+      if (isLiveUnverified && onOpenSettings) {
+        return (
+          <button type="button" onClick={() => onOpenSettings()} className={btnCls}>
+            <span>Open Settings</span>
+          </button>
+        );
+      }
+      if (!isOptionsAutoArmed || !autoPilotEvaluation.blockReason) return null;
+
+      const stage = autoPilotEvaluation.blockStage || '';
+      if (stage === 'RECOVERY_REQUIRED') {
+        return (
+          <button
+            type="button"
+            disabled={isRecoveringExit}
+            onClick={() => void retryRecoveryExit()}
+            className={btnCls}
+          >
+            <RefreshCw className={`w-3 h-3 ${isRecoveringExit ? 'animate-spin' : ''}`} />
+            <span>{isRecoveringExit ? 'Retrying...' : 'Retry Exit'}</span>
+          </button>
+        );
+      }
+      if (stage === 'SPREAD_GUARD' || stage === 'STALE_QUOTE' || stage === 'ANALYZING') {
+        const refreshUnderlying = resolveSupportedOptionsUnderlying(selectedSymbol);
+        if (!refreshUnderlying) return null;
+        return (
+          <button
+            type="button"
+            disabled={isLoadingLiveChain}
+            onClick={() =>
+              void fetchLiveIronCondorChain(
+                refreshUnderlying,
+                activeRoutedSetup?.expiryDdMmYy,
+                undefined,
+                undefined,
+                effectiveResolvedStrategy || selectedStrategyName
+              )
+            }
+            className={btnCls}
+          >
+            <RefreshCw className={`w-3 h-3 ${isLoadingLiveChain ? 'animate-spin' : ''}`} />
+            <span>{isLoadingLiveChain ? 'Refreshing...' : 'Refresh Chain'}</span>
+          </button>
+        );
+      }
+      if (stage === 'DUPLICATE_LOCK') {
+        const lockUnderlying = optionsLockSnapshot?.underlying;
+        const activeOptUnderlying = resolveSupportedOptionsUnderlying(selectedSymbol);
+        if (lockUnderlying && lockUnderlying !== activeOptUnderlying && onSelectSymbol) {
+          return (
+            <button
+              type="button"
+              onClick={() => onSelectSymbol(`${lockUnderlying}USDT`)}
+              className={btnCls}
+            >
+              <span>View {lockUnderlying}</span>
+            </button>
+          );
+        }
+        return (
+          <button
+            type="button"
+            onClick={() => window.dispatchEvent(new CustomEvent('delta-open-unified-audit'))}
+            className={btnCls}
+          >
+            <span>Unified Audit</span>
+          </button>
+        );
+      }
+      if (stage === 'DAILY_GUARD' || stage === 'COOLDOWN' || stage === 'HOURLY_CAP') {
+        return (
+          <button
+            type="button"
+            onClick={() => {
+              setActiveDiagnosticTab('PREFLIGHT');
+              setTimeout(() => {
+                document.getElementById('options-diagnostics-drawer')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+              }, 50);
+            }}
+            className={btnCls}
+          >
+            <span>Inspect Gates</span>
+          </button>
+        );
+      }
+      if (stage === 'API_KEYS_REQUIRED' && onOpenSettings) {
+        return (
+          <button type="button" onClick={() => onOpenSettings()} className={btnCls}>
+            <span>Open Settings</span>
+          </button>
+        );
+      }
+      return (
+        <button
+          type="button"
+          disabled={isReconcilingOptions}
+          onClick={() => void handleRunOptionsReconcile()}
+          className={btnCls}
+        >
+          <RefreshCw className={`w-3 h-3 ${isReconcilingOptions ? 'animate-spin' : ''}`} />
+          <span>Reconcile</span>
+        </button>
+      );
+    },
+    [
+      isLiveUnverified,
+      onOpenSettings,
+      isOptionsAutoArmed,
+      autoPilotEvaluation.blockReason,
+      autoPilotEvaluation.blockStage,
+      effectiveResolvedStrategy,
+      isRecoveringExit,
+      retryRecoveryExit,
+      isLoadingLiveChain,
+      fetchLiveIronCondorChain,
+      selectedSymbol,
+      activeRoutedSetup?.expiryDdMmYy,
+      selectedStrategyName,
+      optionsLockSnapshot?.underlying,
+      onSelectSymbol,
+      isReconcilingOptions,
+      handleRunOptionsReconcile,
+    ]
+  );
 
   // Live market ticker with automatic pair resolution
   const curMarket = getMarketTicker(markets, selectedSymbol);
@@ -728,15 +1048,185 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
 
   const selectedTemplate = allStrategies.find((s) => s.name === selectedStrategyName) || allStrategies[10];
 
-  const pos = !isLiveUnverified && activePosition && activePosition.status === 'ACTIVE' ? activePosition : null;
+  const selectedBaseSymbol = extractPairBaseSymbol(selectedSymbol);
+  const supportedUnderlying = resolveSupportedOptionsUnderlying(selectedSymbol);
+  const isOptionsSupportedForSymbol = supportedUnderlying !== null;
+  const selectedUnderlyingCode = supportedUnderlying || selectedBaseSymbol;
+  const btcSwitchSymbol = useMemo(() => {
+    const keys = Object.keys(markets);
+    return keys.find((s) => extractPairBaseSymbol(s) === 'BTC') || 'BTCUSDT';
+  }, [markets]);
+  const ethSwitchSymbol = useMemo(() => {
+    const keys = Object.keys(markets);
+    return keys.find((s) => extractPairBaseSymbol(s) === 'ETH') || 'ETHUSDT';
+  }, [markets]);
+
+  const rawActivePos =
+    !isLiveUnverified && activePosition && activePosition.status === 'ACTIVE' ? activePosition : null;
+  const rawActivePosUnderlying = rawActivePos ? getOptionPositionUnderlying(rawActivePos) : '';
+  const pos =
+    supportedUnderlying &&
+    rawActivePos &&
+    (!rawActivePosUnderlying || rawActivePosUnderlying === supportedUnderlying)
+      ? rawActivePos
+      : null;
+  const otherPairActivePos =
+    rawActivePos && rawActivePosUnderlying && rawActivePosUnderlying !== supportedUnderlying
+      ? rawActivePos
+      : null;
+  const otherPairSwitchSymbol = useMemo(() => {
+    if (!rawActivePosUnderlying) return null;
+    const match = Object.keys(markets).find(
+      (sym) => extractPairBaseSymbol(sym) === rawActivePosUnderlying
+    );
+    return match || `${rawActivePosUnderlying}USDT`;
+  }, [rawActivePosUnderlying, markets]);
+
+  const isSingleLegStrategyActive =
+    isSingleLegSelected || isSingleLegOptionStrategy(selectedStrategyName);
+
+  const activeSingleLegSizing = useMemo(() => {
+    if (!isSingleLegStrategyActive) return null;
+    if (
+      supportedUnderlying &&
+      liveSingleLegSetup &&
+      liveSingleLegSetup.underlying === supportedUnderlying &&
+      liveSingleLegSetup.strategyName === selectedStrategyName
+    ) {
+      return calculateSingleLegRiskSizing({
+        accountBalanceUsd: liveAvailableEquityUsd,
+        riskPercent: singleLegRiskPercent,
+        entryPremium: liveSingleLegSetup.entryPremium,
+        contractMultiplier: liveSingleLegSetup.contractMultiplier,
+      });
+    }
+    return singleLegSizingPreview;
+  }, [
+    isSingleLegStrategyActive,
+    supportedUnderlying,
+    liveSingleLegSetup,
+    selectedStrategyName,
+    liveAvailableEquityUsd,
+    singleLegRiskPercent,
+    singleLegSizingPreview,
+  ]);
+
+  // Push live chain snapshots & Spread Guard telemetry directly into the hook's authoritative 7/7 evaluator & auto-dispatcher
+  useEffect(() => {
+    const parseDdMmYyToUtcMs = (ddMmYy?: string): number | undefined => {
+      const clean = String(ddMmYy || '').trim();
+      if (!/^\d{6}$/.test(clean)) return undefined;
+      const dd = Number(clean.slice(0, 2));
+      const mm = Number(clean.slice(2, 4));
+      const yy = 2000 + Number(clean.slice(4, 6));
+      if (!dd || !mm) return undefined;
+      return Date.UTC(yy, mm - 1, dd, 12, 0, 0, 0);
+    };
+
+    const telemetryUnderlying = resolveSupportedOptionsUnderlying(selectedSymbol);
+    const matchingIc =
+      telemetryUnderlying && liveIronCondorSetup && liveIronCondorSetup.underlying === telemetryUnderlying
+        ? liveIronCondorSetup
+        : null;
+    const matchingDebit =
+      telemetryUnderlying && liveDebitSpreadSetup && liveDebitSpreadSetup.underlying === telemetryUnderlying
+        ? liveDebitSpreadSetup
+        : null;
+    const matchingSingle =
+      telemetryUnderlying && liveSingleLegSetup && liveSingleLegSetup.underlying === telemetryUnderlying
+        ? liveSingleLegSetup
+        : null;
+
+    updateLiveChainTelemetry({
+      underlying: telemetryUnderlying || 'BTC',
+      strategyName: selectedStrategyName,
+      ironCondor: matchingIc
+        ? {
+            underlying: matchingIc.underlying,
+            expiryDisplay: matchingIc.expiryDisplay,
+            expiryDdMmYy: matchingIc.expiryDdMmYy,
+            expiryTimestampMs: parseDdMmYyToUtcMs(matchingIc.expiryDdMmYy),
+            lots: matchingIc.lots,
+            maxDefinedLossUsd: matchingIc.maxDefinedLossUsd,
+            netCreditUsd: matchingIc.netCreditUsd,
+            maxLegSpreadPct: matchingIc.maxLegSpreadPct,
+            liquidityGuardPassed: matchingIc.liquidityGuardPassed,
+            spotPrice: matchingIc.spotPrice,
+            fetchedAt: matchingIc.fetchedAt,
+            legs: buildOptionLegsFromLiveIronCondor(matchingIc),
+          }
+        : null,
+      debitSpread: matchingDebit
+        ? {
+            strategyName: matchingDebit.strategyName,
+            underlying: matchingDebit.underlying,
+            expiryDisplay: matchingDebit.expiryDisplay,
+            expiryDdMmYy: matchingDebit.expiryDdMmYy,
+            expiryTimestampMs: parseDdMmYyToUtcMs(matchingDebit.expiryDdMmYy),
+            lots: matchingDebit.lots,
+            maxDefinedLossUsd: matchingDebit.maxDefinedLossUsd,
+            maxLegSpreadPct: matchingDebit.maxLegSpreadPct,
+            liquidityGuardPassed: matchingDebit.liquidityGuardPassed,
+            spotPrice: matchingDebit.spotPrice,
+            fetchedAt: matchingDebit.fetchedAt,
+            legs: buildOptionLegsFromLiveDebitSpread(matchingDebit),
+          }
+        : null,
+      singleLeg: matchingSingle
+        ? {
+            strategyName: matchingSingle.strategyName,
+            underlying: matchingSingle.underlying,
+            expiryDisplay: matchingSingle.expiryDisplay,
+            expiryDdMmYy: matchingSingle.expiryDdMmYy,
+            expiryTimestampMs: parseDdMmYyToUtcMs(matchingSingle.expiryDdMmYy),
+            lots: activeSingleLegSizing?.lots ?? matchingSingle.lots,
+            maxDefinedLossUsd:
+              activeSingleLegSizing?.maxDefinedLossUsd ?? matchingSingle.maxDefinedLossUsd,
+            canExecute: Boolean(activeSingleLegSizing?.canExecute ?? matchingSingle.canExecute),
+            blockReason: activeSingleLegSizing?.blockReason ?? matchingSingle.blockReason ?? null,
+            maxLegSpreadPct: matchingSingle.maxLegSpreadPct,
+            liquidityGuardPassed: matchingSingle.liquidityGuardPassed,
+            spotPrice: matchingSingle.spotPrice,
+            fetchedAt: matchingSingle.fetchedAt,
+            legs: buildOptionLegFromLiveSingleLeg(
+              matchingSingle,
+              activeSingleLegSizing?.lots ?? matchingSingle.lots
+            ),
+          }
+        : null,
+      chainError: telemetryUnderlying ? liveChainError : `Options unavailable for ${extractPairBaseSymbol(selectedSymbol)} — switch to BTC/ETH`,
+      isLoading: telemetryUnderlying ? isLoadingLiveChain : false,
+    });
+  }, [
+    selectedSymbol,
+    selectedStrategyName,
+    liveIronCondorSetup,
+    liveDebitSpreadSetup,
+    liveSingleLegSetup,
+    activeSingleLegSizing,
+    liveChainError,
+    isLoadingLiveChain,
+    updateLiveChainTelemetry,
+    buildOptionLegsFromLiveIronCondor,
+    buildOptionLegsFromLiveDebitSpread,
+    buildOptionLegFromLiveSingleLeg,
+  ]);
 
   // Synthesize position for selected strategy preview when in PREVIEW mode
   // Zero Pre-Execution Projection Rule: Do not populate theoretical returns on staged/unfilled option spreads
   const previewPosition = useMemo((): OptionStrategyPosition => {
     const tmpl = selectedTemplate;
-    const maxPreviewLegs = tmpl.name === 'Iron Condor' || tmpl.name === 'Iron Butterfly' ? 4 : 2;
+    const isSingleLegTmpl = isSingleLegOptionStrategy(tmpl.name);
+    const maxPreviewLegs =
+      tmpl.name === 'Iron Condor' || tmpl.name === 'Iron Butterfly'
+        ? 4
+        : isSingleLegTmpl
+        ? 1
+        : 2;
     const isRatio = /Ratio/i.test(tmpl.name);
-    const unifiedLots = Math.max(1, Math.round(basketLots));
+    const unifiedLots = isSingleLegTmpl
+      ? Math.max(0, Number(activeSingleLegSizing?.lots ?? 0))
+      : Math.max(1, Math.round(basketLots));
     const useRoutedOverride =
       Boolean(activeRoutedSetup) &&
       activeRoutedSetup!.strategyName === tmpl.name;
@@ -744,25 +1234,39 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
       ? activeRoutedSetup!.expiryInfo
       : selectedExpiryCycle;
     const useLiveChainIronCondor =
+      Boolean(supportedUnderlying) &&
       tmpl.name === 'Iron Condor' &&
       Boolean(liveIronCondorSetup) &&
-      liveIronCondorSetup!.underlying === mapPairToOptionsUnderlying(selectedSymbol);
+      liveIronCondorSetup!.underlying === supportedUnderlying;
     const useLiveChainDebitSpread =
+      Boolean(supportedUnderlying) &&
       (tmpl.name === 'Bull Call Spread' || tmpl.name === 'Bear Put Spread') &&
       Boolean(liveDebitSpreadSetup) &&
-      liveDebitSpreadSetup!.underlying === mapPairToOptionsUnderlying(selectedSymbol) &&
+      liveDebitSpreadSetup!.underlying === supportedUnderlying &&
       liveDebitSpreadSetup!.strategyName === tmpl.name;
+    const useLiveChainSingleLeg =
+      Boolean(supportedUnderlying) &&
+      isSingleLegTmpl &&
+      Boolean(liveSingleLegSetup) &&
+      liveSingleLegSetup!.underlying === supportedUnderlying &&
+      liveSingleLegSetup!.strategyName === tmpl.name;
 
     const rawLegs = useLiveChainIronCondor && liveIronCondorSetup
       ? buildOptionLegsFromLiveIronCondor(liveIronCondorSetup)
       : useLiveChainDebitSpread && liveDebitSpreadSetup
       ? buildOptionLegsFromLiveDebitSpread(liveDebitSpreadSetup)
+      : useLiveChainSingleLeg && liveSingleLegSetup
+      ? buildOptionLegFromLiveSingleLeg(liveSingleLegSetup, activeSingleLegSizing?.lots)
       : generateLegsForStrategy
       ? generateLegsForStrategy(tmpl.name, curMarket.markPrice, effectiveExpiryForPreview)
           .slice(0, maxPreviewLegs)
           .map((l) => {
             let nextStrike = l.strike;
-            let nextLots = isRatio ? Math.max(1, Math.round(l.contracts || 1)) : unifiedLots;
+            let nextLots = isRatio
+              ? Math.max(1, Math.round(l.contracts || 1))
+              : isSingleLegTmpl
+              ? Math.max(0, Number(activeSingleLegSizing?.lots ?? 0))
+              : unifiedLots;
             let nextSym = l.symbol;
             if (useRoutedOverride && activeRoutedSetup) {
               nextLots = activeRoutedSetup.recommendedLots;
@@ -802,12 +1306,16 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           ? liveIronCondorSetup.spotPrice
           : useLiveChainDebitSpread && liveDebitSpreadSetup
           ? liveDebitSpreadSetup.spotPrice
+          : useLiveChainSingleLeg && liveSingleLegSetup
+          ? liveSingleLegSetup.spotPrice
           : curMarket.markPrice,
       entryUnderlyingPrice:
         useLiveChainIronCondor && liveIronCondorSetup
           ? liveIronCondorSetup.spotPrice
           : useLiveChainDebitSpread && liveDebitSpreadSetup
           ? liveDebitSpreadSetup.spotPrice
+          : useLiveChainSingleLeg && liveSingleLegSetup
+          ? liveSingleLegSetup.spotPrice
           : curMarket.markPrice,
       marketOutlook: tmpl.marketOutlook,
       volatilityOutlook: tmpl.volatilityOutlook,
@@ -818,6 +1326,8 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           ? liveIronCondorSetup.lots
           : useLiveChainDebitSpread && liveDebitSpreadSetup
           ? liveDebitSpreadSetup.lots
+          : useLiveChainSingleLeg && activeSingleLegSizing
+          ? activeSingleLegSizing.lots
           : unifiedLots,
       leverage: effectiveGlobalLeverage,
       marginMode,
@@ -828,6 +1338,8 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           ? liveIronCondorSetup.netCreditUsd
           : useLiveChainDebitSpread && liveDebitSpreadSetup
           ? -liveDebitSpreadSetup.netDebitUsd
+          : isSingleLegTmpl && activeSingleLegSizing
+          ? -activeSingleLegSizing.maxDefinedLossUsd
           : 0,
       unrealisedPnlUsd: 0,
       realisedPnlUsd: 0,
@@ -836,12 +1348,16 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           ? liveIronCondorSetup.maxDefinedLossUsd
           : useLiveChainDebitSpread && liveDebitSpreadSetup
           ? liveDebitSpreadSetup.maxDefinedLossUsd
+          : isSingleLegTmpl && activeSingleLegSizing
+          ? activeSingleLegSizing.maxDefinedLossUsd
           : 0,
       maxProfitUsd:
         useLiveChainIronCondor && liveIronCondorSetup
           ? liveIronCondorSetup.netCreditUsd
           : useLiveChainDebitSpread && liveDebitSpreadSetup
           ? liveDebitSpreadSetup.maxProfitUsd
+          : isSingleLegTmpl && activeSingleLegSizing
+          ? activeSingleLegSizing.fullDefinedTwoRProfitUsd
           : 0,
       legs,
       greeks: pos?.greeks || {
@@ -865,20 +1381,107 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
         ? `LIVE CHAIN 4-LEG IRON CONDOR (${liveIronCondorSetup.underlying} ${liveIronCondorSetup.expiryDdMmYy} · ${liveIronCondorSetup.lots} LOTS · Max Spread ${liveIronCondorSetup.maxLegSpreadPct}% · Net Credit $${liveIronCondorSetup.netCreditUsd.toFixed(2)}) — Ready for 2-Wave Maker Atomic deployment.`
         : useLiveChainDebitSpread && liveDebitSpreadSetup
         ? `LIVE CHAIN ${liveDebitSpreadSetup.strategyName.toUpperCase()} (${liveDebitSpreadSetup.underlying} ${liveDebitSpreadSetup.expiryDdMmYy} · ${liveDebitSpreadSetup.lots} LOTS · Max Spread ${liveDebitSpreadSetup.maxLegSpreadPct}% · Net Debit $${liveDebitSpreadSetup.netDebitUsd.toFixed(2)}) — Ready for 2-Wave Maker Atomic deployment.`
+        : useLiveChainSingleLeg && liveSingleLegSetup && activeSingleLegSizing
+        ? `LIVE CHAIN 1-LEG ${liveSingleLegSetup.strategyName.toUpperCase()} (${liveSingleLegSetup.leg.symbol} · ${activeSingleLegSizing.lots} LOTS @ ${activeSingleLegSizing.riskPercent}% CAP · Max Loss -$${activeSingleLegSizing.maxDefinedLossUsd.toFixed(2)} · 2R Target $${activeSingleLegSizing.suggestedTwoRTargetPremium.toFixed(2)})`
         : `STAGED STRUCTURE (${tmpl.name.toUpperCase()} · 1:1 BALANCED ${unifiedLots} CTS/LEG) — Awaiting Execution.`,
     };
-  }, [selectedTemplate, generateLegsForStrategy, decorateLegsWithTpSl, viewMode === 'PREVIEW' ? curMarket.markPrice : 0, selectedSymbol, pos, selectedExpiryCycle, basketLots, effectiveGlobalLeverage, marginMode, optionsProfitTargetPct, activeRoutedSetup, liveIronCondorSetup, liveDebitSpreadSetup, buildOptionLegsFromLiveIronCondor, buildOptionLegsFromLiveDebitSpread]);
+  }, [selectedTemplate, generateLegsForStrategy, decorateLegsWithTpSl, viewMode === 'PREVIEW' ? curMarket.markPrice : 0, selectedSymbol, pos, selectedExpiryCycle, basketLots, effectiveGlobalLeverage, marginMode, optionsProfitTargetPct, activeRoutedSetup, liveIronCondorSetup, liveDebitSpreadSetup, liveSingleLegSetup, activeSingleLegSizing, buildOptionLegsFromLiveIronCondor, buildOptionLegsFromLiveDebitSpread, buildOptionLegFromLiveSingleLeg]);
+
+  useEffect(() => {
+    const nextSym = isSingleLegStrategyActive
+      ? liveSingleLegSetup?.leg?.symbol || previewPosition?.legs?.[0]?.symbol || null
+      : null;
+    setPreviewSingleLegSymbol(nextSym);
+  }, [isSingleLegStrategyActive, liveSingleLegSetup?.leg?.symbol, previewPosition?.legs, setPreviewSingleLegSymbol]);
 
   const displayPosition = useMemo(() => {
     const base = pos && viewMode === 'ACTIVE' ? pos : previewPosition;
+    const legs = base.legs || [];
+    const groupText = String(
+      base.strategyGroupName || legs.find((l) => l.strategyGroupName)?.strategyGroupName || ''
+    ).toLowerCase();
+    let resolvedStrategyName: OptionStrategyName = base.strategyName;
+    if (groupText.includes('iron butterfly')) {
+      resolvedStrategyName = 'Iron Butterfly';
+    } else if (groupText.includes('iron condor')) {
+      resolvedStrategyName = 'Iron Condor';
+    } else if (legs.length >= 3 && base.strategyName !== 'Iron Butterfly') {
+      const shortCalls = legs.filter((l) => l.type === 'CALL' && l.action === 'SELL');
+      const shortPuts = legs.filter((l) => l.type === 'PUT' && l.action === 'SELL');
+      resolvedStrategyName =
+        shortCalls.length === 1 && shortPuts.length === 1 && shortCalls[0].strike === shortPuts[0].strike
+          ? 'Iron Butterfly'
+          : 'Iron Condor';
+    }
     return {
       ...base,
+      strategyName: resolvedStrategyName,
       maxProfitTargetPercent: optionsProfitTargetPct,
       targetBasis,
       targetBasisValue: alternativeTargetValue,
       usedMarginUsd: base.usedMarginUsd ?? estimatedNetDebitUsd,
     };
   }, [pos, viewMode, previewPosition, optionsProfitTargetPct, targetBasis, alternativeTargetValue, estimatedNetDebitUsd]);
+
+  const isLiveIronCondorPreview =
+    Boolean(supportedUnderlying) &&
+    !(pos && viewMode === 'ACTIVE') &&
+    selectedStrategyName === 'Iron Condor' &&
+    Boolean(liveIronCondorSetup) &&
+    liveIronCondorSetup!.underlying === supportedUnderlying;
+  const isLiveDebitSpreadPreview =
+    Boolean(supportedUnderlying) &&
+    !(pos && viewMode === 'ACTIVE') &&
+    (selectedStrategyName === 'Bull Call Spread' || selectedStrategyName === 'Bear Put Spread') &&
+    Boolean(liveDebitSpreadSetup) &&
+    liveDebitSpreadSetup!.underlying === supportedUnderlying &&
+    liveDebitSpreadSetup!.strategyName === selectedStrategyName;
+  const isLiveSingleLegPreview =
+    Boolean(supportedUnderlying) &&
+    !(pos && viewMode === 'ACTIVE') &&
+    isSingleLegStrategyActive &&
+    Boolean(liveSingleLegSetup) &&
+    liveSingleLegSetup!.underlying === supportedUnderlying &&
+    liveSingleLegSetup!.strategyName === selectedStrategyName;
+
+  const authoritativeBasketMarginUsd = useMemo<number>(() => {
+    if (isLiveIronCondorPreview && liveIronCondorSetup) {
+      return resolveAuthoritativeBasketMarginUsd({
+        legs: liveIronCondorSetup.legs,
+        netSpreadMarginPerLotUsd,
+        explicitBasketMarginUsd: pos?.usedMarginUsd ?? estimatedNetDebitUsd,
+      });
+    }
+    if (isLiveDebitSpreadPreview && liveDebitSpreadSetup) {
+      return resolveAuthoritativeBasketMarginUsd({
+        legs: liveDebitSpreadSetup.legs,
+        netSpreadMarginPerLotUsd,
+        explicitBasketMarginUsd: pos?.usedMarginUsd ?? estimatedNetDebitUsd,
+      });
+    }
+    if (isLiveSingleLegPreview && liveSingleLegSetup) {
+      return activeSingleLegSizing && activeSingleLegSizing.lots >= 1
+        ? +activeSingleLegSizing.maxDefinedLossUsd.toFixed(2)
+        : +liveSingleLegSetup.oneLotMaxLossUsd.toFixed(2);
+    }
+    return resolveAuthoritativeBasketMarginUsd({
+      legs: (displayPosition?.legs || []).map((l) => ({ contracts: l.contracts })),
+      netSpreadMarginPerLotUsd,
+      explicitBasketMarginUsd: pos?.usedMarginUsd ?? estimatedNetDebitUsd,
+    });
+  }, [
+    isLiveIronCondorPreview,
+    liveIronCondorSetup,
+    isLiveDebitSpreadPreview,
+    liveDebitSpreadSetup,
+    isLiveSingleLegPreview,
+    liveSingleLegSetup,
+    activeSingleLegSizing,
+    displayPosition?.legs,
+    netSpreadMarginPerLotUsd,
+    pos?.usedMarginUsd,
+    estimatedNetDebitUsd,
+  ]);
 
   const unifiedPayoffMetrics = useMemo<OptionsPayoffMetrics>(() => {
     const legs = (displayPosition?.legs || []).map((l) => ({
@@ -907,7 +1510,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
       targetPct: optionsProfitTargetPct,
       targetBasis,
       alternativeTargetValue,
-      marginRequiredUsd: pos?.usedMarginUsd ?? estimatedNetDebitUsd,
+      marginRequiredUsd: authoritativeBasketMarginUsd,
       availableMarginUsd: liveAvailableEquityUsd,
     });
   }, [
@@ -919,7 +1522,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     optionsProfitTargetPct,
     targetBasis,
     alternativeTargetValue,
-    estimatedNetDebitUsd,
+    authoritativeBasketMarginUsd,
     liveAvailableEquityUsd,
   ]);
 
@@ -954,13 +1557,44 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
   }, [isCancellingOptionSl, pos, optionsLabMode, onSendNotification]);
 
   // Real-time INR-first PnL telemetry calculations (Zero Pre-Execution Projection when pos === null)
+  // Uses the single authoritative fee-inclusive helper shared with LIVE PRICE & TAKE PROFIT TRACKER.
   const isStrategyActive = pos !== null && pos.legs && pos.legs.length > 0;
 
-  const rawActiveUnrealisedUsd = !isLiveUnverified && pos ? pos.unrealisedPnlUsd : 0;
   const rawActiveRealisedUsd = isLiveUnverified ? 0 : pos ? pos.realisedPnlUsd : sessionRealisedPnlUsd;
 
-  const activeUnrealisedUsd = isStrategyActive ? rawActiveUnrealisedUsd : 0;
+  const activeUnrealisedUsd = !isLiveUnverified && isStrategyActive
+    ? resolveAuthoritativeOptionBasketNetPnlUsd(pos, unifiedPayoffMetrics, true)
+    : 0;
   const activeRealisedUsd = isStrategyActive ? rawActiveRealisedUsd : (sessionRealisedPnlUsd || 0);
+
+  // GLOBAL PNL SYNCHRONIZATION WITH PORTFOLIOCONTEXT (exact fee-inclusive net MTM parity with Header Net P&L)
+  useEffect(() => {
+    if (isLiveUnverified) {
+      setOptionsPnl(0, 0);
+      return;
+    }
+    if (pos && pos.status === 'ACTIVE') {
+      setOptionsPnl(activeUnrealisedUsd, sessionRealisedPnlUsd || 0);
+      return;
+    }
+    if (activePosition && activePosition.status === 'ACTIVE') {
+      const otherPairMtm = resolveAuthoritativeOptionBasketNetPnlUsd(
+        activePosition,
+        activePosition.payoffMetrics,
+        true
+      );
+      setOptionsPnl(otherPairMtm, sessionRealisedPnlUsd || 0);
+      return;
+    }
+    setOptionsPnl(0, sessionRealisedPnlUsd || 0);
+  }, [
+    isLiveUnverified,
+    pos,
+    activePosition,
+    activeUnrealisedUsd,
+    sessionRealisedPnlUsd,
+    setOptionsPnl,
+  ]);
 
   const totalNetPnlUsd = +(activeUnrealisedUsd + activeRealisedUsd).toFixed(4);
   const maxRiskUsdVal = !isLiveUnverified && pos ? pos.maxRiskUsd : 0;
@@ -979,29 +1613,63 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     { showPlusSign: true, showApproxSymbol: false }
   );
 
-  const underlyingCode = mapPairToOptionsUnderlying(selectedSymbol);
-  const isLiveIronCondorPreview =
-    !(pos && viewMode === 'ACTIVE') &&
-    selectedStrategyName === 'Iron Condor' &&
-    Boolean(liveIronCondorSetup) &&
-    liveIronCondorSetup!.underlying === underlyingCode;
-  const isLiveDebitSpreadPreview =
-    !(pos && viewMode === 'ACTIVE') &&
-    (selectedStrategyName === 'Bull Call Spread' || selectedStrategyName === 'Bear Put Spread') &&
-    Boolean(liveDebitSpreadSetup) &&
-    liveDebitSpreadSetup!.underlying === underlyingCode &&
-    liveDebitSpreadSetup!.strategyName === selectedStrategyName;
+  const underlyingCode = supportedUnderlying || selectedBaseSymbol;
 
   const resolvedExpiryPolicy = useMemo(
     () => optionsEngine.resolvedExpiryPolicy || resolveOptionsLabTargetExpiry(Date.now()),
     [optionsEngine.resolvedExpiryPolicy, standardExpiries]
   );
 
+  const activeSingleLegContractSym = isSingleLegStrategyActive
+    ? String(liveSingleLegSetup?.leg?.symbol || previewPosition?.legs?.[0]?.symbol || '').trim().toUpperCase()
+    : '';
+
+  const activePosMatchesSelected = Boolean(
+    rawActivePos &&
+      rawActivePos.status === 'ACTIVE' &&
+      (activeSingleLegContractSym
+        ? hasOpenOptionForSymbol(
+            [
+              {
+                symbol: rawActivePos.symbol,
+                contract_type: 'call_options',
+                legs: rawActivePos.legs,
+                mode: rawActivePos.mode || optionsLabMode,
+              },
+            ],
+            activeSingleLegContractSym,
+            optionsLabMode,
+            optionsLabMode,
+            [activeSingleLegContractSym]
+          )
+        : !rawActivePos.symbol ||
+          getOptionPositionUnderlying({ symbol: rawActivePos.symbol }) === underlyingCode ||
+          (rawActivePos.legs || []).some(
+            (l) => getOptionPositionUnderlying({ symbol: l.symbol }) === underlyingCode
+          ))
+  );
+  const liveOptMatchesSelected = Boolean(
+    liveOptionPositions &&
+      (activeSingleLegContractSym
+        ? hasOpenOptionForSymbol(
+            liveOptionPositions,
+            activeSingleLegContractSym,
+            'LIVE',
+            'LIVE',
+            [activeSingleLegContractSym]
+          )
+        : liveOptionPositions.some((p) => getOptionPositionUnderlying(p) === underlyingCode))
+  );
   const isSingleStrategyLocked = Boolean(
     optionsEngine.isSinglePositionLocked ||
-      (pos && pos.status === 'ACTIVE') ||
-      (liveOptionPositions && liveOptionPositions.length > 0)
+      activePosMatchesSelected ||
+      liveOptMatchesSelected
   );
+  const activePerSymbolLockMsg =
+    isSingleLegStrategyActive && activeSingleLegContractSym
+      ? formatOptionPerSymbolLockMsg(activeSingleLegContractSym, optionsLabMode)
+      : singleStrategyLockMessage ||
+        formatOptionPerSymbolLockMsg(selectedSymbol, optionsLabMode);
 
   // Default 0-DTE when >= 12h remain before today's 12:00 UTC settlement; automatically roll to 2-DTE when < 12h remain
   const expiryOptions = useMemo(() => {
@@ -1022,16 +1690,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
     [selectedExpiryCycle.timestamp]
   );
 
-  const preFlightPassedCount = useMemo(() => {
-    if (!autoPilotGates) return 0;
-    return [
-      Boolean(autoPilotGates.freshSignal),
-      Boolean(autoPilotGates.convictionSynergy),
-      Boolean(autoPilotGates.trendAligned),
-      Boolean(autoPilotGates.zeroPositions),
-      Boolean(autoPilotGates.cooldownClear && autoPilotGates.equityMarginSafe),
-    ].filter(Boolean).length;
-  }, [autoPilotGates]);
+  const preFlightPassedCount = autoPilotEvaluation.preFlightPassedCount;
 
   const totalRollCount = useMemo(
     () => Object.values(optionsRollCountByGroup || {}).reduce((acc, v) => acc + Number(v || 0), 0),
@@ -1046,14 +1705,40 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
 
   const handleDeployPrimaryStrategy = () => {
     if (isSingleStrategyLocked) {
-      onSendNotification('Single Strategy Lock Active', OPTIONS_SINGLE_STRATEGY_LOCK_MSG, 'RISK');
+      onSendNotification('Per-Symbol Options Lock', activePerSymbolLockMsg, 'RISK');
       return;
     }
     const targetExpiry = isSelectedExpiryTooClose ? resolvedExpiryPolicy.expiry : selectedExpiryCycle;
     if (isSelectedExpiryTooClose) {
       setSelectedExpiryCycle(targetExpiry);
     }
-    if (selectedStrategyName === 'Iron Condor' && liveIronCondorSetup && liveIronCondorSetup.underlying === underlyingCode) {
+    if (selectedStrategyName === 'Long Call' || selectedStrategyName === 'Long Put') {
+      if (!activeSingleLegSizing || !activeSingleLegSizing.canExecute || activeSingleLegSizing.lots < 1) {
+        onSendNotification(
+          'Single-Leg Risk Cap Blocked',
+          activeSingleLegSizing?.blockReason || 'Risk exceeds 2% cap for 1 lot',
+          'RISK'
+        );
+        return;
+      }
+      const singleLegs =
+        liveSingleLegSetup &&
+        liveSingleLegSetup.underlying === underlyingCode &&
+        liveSingleLegSetup.strategyName === selectedStrategyName
+          ? buildOptionLegFromLiveSingleLeg(liveSingleLegSetup, activeSingleLegSizing.lots)
+          : previewPosition.legs.slice(0, 1).map((l) => ({
+              ...l,
+              action: 'BUY' as const,
+              contracts: activeSingleLegSizing.lots,
+            }));
+      void executeStrategy(selectedStrategyName, 'MANUAL', {
+        legs: singleLegs,
+        lots: activeSingleLegSizing.lots,
+        riskPercent: singleLegRiskPercent,
+        expiryInfo: targetExpiry,
+        maxRiskUsd: activeSingleLegSizing.maxDefinedLossUsd,
+      });
+    } else if (selectedStrategyName === 'Iron Condor' && liveIronCondorSetup && liveIronCondorSetup.underlying === underlyingCode) {
       const customLegs = buildOptionLegsFromLiveIronCondor(liveIronCondorSetup);
       void executeStrategy('Iron Condor', 'MANUAL', {
         legs: customLegs,
@@ -1106,6 +1791,45 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
   };
 
   if (sidebarCompact) {
+    if (!isOptionsSupportedForSymbol) {
+      return (
+        <div
+          id="options-sidebar-compact"
+          className="w-full min-w-0 max-w-full rounded-xl bg-[#0E1626] border border-[#23324B] p-4 space-y-3"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
+            <div className="space-y-1 min-w-0">
+              <div className="text-xs font-bold text-[#F8FAFC]">
+                Options unavailable for {selectedBaseSymbol} — switch to BTC/ETH
+              </div>
+              <p className="text-[11px] text-[#94A3B8] leading-snug">
+                Delta Exchange India options chains and active leg panels are only available for BTC and ETH.
+              </p>
+            </div>
+          </div>
+          {onSelectSymbol && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onSelectSymbol(btcSwitchSymbol)}
+                className="px-2.5 py-1.5 rounded-md bg-[#1B283E] hover:bg-[#23324B] border border-[#38BDF8]/40 text-[11px] font-mono font-bold text-[#38BDF8] cursor-pointer transition-colors"
+              >
+                Switch to BTC
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelectSymbol(ethSwitchSymbol)}
+                className="px-2.5 py-1.5 rounded-md bg-[#1B283E] hover:bg-[#23324B] border border-[#38BDF8]/40 text-[11px] font-mono font-bold text-[#38BDF8] cursor-pointer transition-colors"
+              >
+                Switch to ETH
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
     const activeSpot =
       pos && viewMode === 'ACTIVE'
         ? pos.underlyingPrice || curMarket.markPrice
@@ -1117,6 +1841,24 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
         id="options-sidebar-compact"
         className="w-full min-w-0 max-w-full space-y-3 overflow-x-hidden"
       >
+        {otherPairActivePos && !pos && (
+          <div className="px-2.5 py-2 rounded-lg bg-[#0E1626] border border-[#38BDF8]/40 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
+            <span className="text-[#94A3B8]">No Active {underlyingCode} Position ($0.00)</span>
+            {onSelectSymbol && otherPairSwitchSymbol ? (
+              <button
+                type="button"
+                onClick={() => onSelectSymbol(otherPairSwitchSymbol)}
+                className="px-2 py-0.5 rounded bg-[#1B283E] hover:bg-[#23324B] border border-[#38BDF8]/40 text-[#38BDF8] font-mono font-semibold whitespace-nowrap cursor-pointer transition-colors"
+              >
+                Active position on {rawActivePosUnderlying}USD (Switch to {rawActivePosUnderlying})
+              </button>
+            ) : (
+              <span className="px-2 py-0.5 rounded bg-[#1B283E] border border-[#38BDF8]/30 text-[#38BDF8] font-mono whitespace-nowrap">
+                Active position on {rawActivePosUnderlying}USD
+              </span>
+            )}
+          </div>
+        )}
         {/* 1. Live Price & Take Profit Tracker */}
         <OptionsLivePriceTracker
           position={displayPosition}
@@ -1138,7 +1880,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           hardNoTradeReasons={hardNoTradeReasons}
           tradingMode={optionsLabMode}
           legsCount={displayPosition?.legs?.length ?? 0}
-          basketLots={basketLots}
+          basketLots={isSingleLegStrategyActive && activeSingleLegSizing ? activeSingleLegSizing.lots : basketLots}
           expiryLabel={resolvedExpiryPolicy.dteLabel}
           rolledTo2Dte={Boolean(resolvedExpiryPolicy.rolledTo2Dte)}
           marginRequiredUsd={unifiedPayoffMetrics.marginRequiredUsd}
@@ -1149,6 +1891,82 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           emergencyTriggered={Boolean(emergencyRiskEvaluation.triggered)}
           emergencyReasons={emergencyRiskEvaluation.reasons}
           lockLifecycleState={optionsLockSnapshot?.lifecycleState || 'IDLE'}
+          isSingleLeg={isSingleLegStrategyActive}
+          singleLegDirectionalApproved={singleLegDirectionalSetupApproved}
+          riskCapPct={isSingleLegStrategyActive ? singleLegRiskPercent : 1}
+          spreadGuardBlocked={autoPilotEvaluation.riskGates[1]?.blockStage === 'SPREAD_GUARD'}
+          maxLegSpreadPct={
+            selectedStrategyName === 'Iron Condor' && liveIronCondorSetup?.underlying === underlyingCode
+              ? liveIronCondorSetup.maxLegSpreadPct
+              : (selectedStrategyName === 'Bull Call Spread' || selectedStrategyName === 'Bear Put Spread') &&
+                liveDebitSpreadSetup?.underlying === underlyingCode
+              ? liveDebitSpreadSetup.maxLegSpreadPct
+              : isSingleLegStrategyActive && liveSingleLegSetup?.underlying === underlyingCode
+              ? liveSingleLegSetup.maxLegSpreadPct
+              : null
+          }
+          gate1PassedOverride={Boolean(autoPilotEvaluation.riskGates[0]?.passed)}
+          gate2PassedOverride={Boolean(autoPilotEvaluation.riskGates[1]?.passed)}
+          gate1DetailOverride={autoPilotEvaluation.riskGates[0]?.detail}
+          gate2DetailOverride={autoPilotEvaluation.riskGates[1]?.detail}
+        />
+
+        {/* 2b. Options Lab P0/P1/P2 Reliability, Sizing, Staged TP & Scenario Simulator */}
+        <OptionsLabUpgradePanel
+          mode={optionsLabMode}
+          strategyName={displayPosition.strategyName}
+          legs={(displayPosition?.legs || []).map((l) => ({
+            id: l.id,
+            symbol: l.symbol || `${l.type === 'CALL' ? 'C' : 'P'}-${rawActivePosUnderlying || 'BTC'}-${l.strike}`,
+            type: l.type,
+            action: l.action,
+            strike: l.strike,
+            contracts: l.contracts,
+            contractValue:
+              Number(l.contractValue) > 0
+                ? Number(l.contractValue)
+                : /ETH/i.test(String(l.symbol || selectedSymbol))
+                ? 0.01
+                : 0.001,
+            entryPremium: Number(l.entryPremium ?? l.premiumEntry ?? l.markPremium ?? l.premiumCurrent ?? 0),
+            markPremium: Number(l.markPremium ?? l.premiumCurrent ?? l.entryPremium ?? l.premiumEntry ?? 0),
+            bestBid: l.bestBid,
+            bestAsk: l.bestAsk,
+            bidSize: l.bidSize,
+            askSize: l.askSize,
+            volume24h: l.volume24h,
+            openInterest: l.openInterest,
+            quoteTimestampMs: l.quoteTimestampMs,
+            dte: l.dte,
+            delta: l.delta,
+            gamma: l.gamma,
+            theta: l.theta,
+            vega: l.vega,
+            iv: l.iv,
+            feePaidUsd: l.feesUsd,
+          }))}
+          currentSpot={activeSpot}
+          maxProfitUsd={Number(unifiedPayoffMetrics.maxPossibleNetProfitUsd ?? 0)}
+          maxLossUsd={unifiedPayoffMetrics.maxDefinedLossUsd}
+          marginRequiredUsd={Number(unifiedPayoffMetrics.marginRequiredUsd ?? 0)}
+          availableCollateralUsd={Number(unifiedPayoffMetrics.availableMarginUsd ?? liveAvailableEquityUsd ?? 0)}
+          approvedRiskBudgetUsd={
+            Math.max(
+              0,
+              Number(liveAvailableEquityUsd || 0) *
+                ((isSingleLegStrategyActive ? singleLegRiskPercent : 1) / 100)
+            )
+          }
+          isPositionActive={Boolean(isPosActive)}
+          trendBias={
+            sniperSignal?.signal === 'LONG'
+              ? 'BULLISH'
+              : sniperSignal?.signal === 'SHORT'
+              ? 'BEARISH'
+              : 'NEUTRAL'
+          }
+          adx14={Number(sniperSignal?.regimeRouter?.adx14_15m ?? 0) || null}
+          dteDays={displayPosition?.legs?.[0]?.dte ?? null}
         />
 
         {/* 3. Payoff Curve */}
@@ -1157,7 +1975,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           legs={displayPosition.legs}
           currentSpot={activeSpot}
           entrySpot={displayPosition.entryUnderlyingPrice}
-          unrealisedPnl={displayPosition.unrealisedPnlUsd}
+          unrealisedPnl={isPosActive ? activeUnrealisedUsd : 0}
           currentProfitPercent={displayPosition.currentProfitPercent}
           currencyPrefix={currencyPrefix}
           usdInrRate={liveUsdInrRate}
@@ -1165,8 +1983,65 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           configuredTargetUsd={unifiedPayoffMetrics.configuredTargetUsd}
           targetBasisLabel={unifiedPayoffMetrics.targetBasis}
           payoffMetrics={unifiedPayoffMetrics}
+          tradingMode={optionsLabMode}
           compact
         />
+      </div>
+    );
+  }
+
+  if (!isOptionsSupportedForSymbol) {
+    return (
+      <div className="w-full max-w-[1440px] mx-auto space-y-5 min-w-0">
+        {showPageHeader && (
+          <div className="space-y-1">
+            <h1 className="text-2xl sm:text-[26px] font-semibold tracking-tight text-[#F8FAFC] leading-tight font-display">
+              Options Strategy Lab
+            </h1>
+            <p className="text-sm text-[#94A3B8]">
+              Active pair: <span className="font-mono text-[#E2E8F0]">{selectedSymbol}</span> (Spot ${livePrice.toLocaleString(undefined, { maximumFractionDigits: livePrice >= 100 ? 2 : 4 })})
+            </p>
+          </div>
+        )}
+        <div
+          id="options-unsupported-pair-state"
+          className="panel-delta p-8 flex flex-col items-center justify-center text-center gap-4 border border-[#F59E0B]/35 bg-[#0E1626]"
+        >
+          <div className="w-12 h-12 rounded-xl bg-[#1B283E] border border-[#F59E0B]/40 flex items-center justify-center text-[#F59E0B]">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <div className="space-y-1.5 max-w-lg">
+            <h2 className="text-lg font-bold text-[#F8FAFC]">
+              Options unavailable for {selectedBaseSymbol} — switch to BTC/ETH
+            </h2>
+            <p className="text-xs text-[#94A3B8] leading-relaxed">
+              Delta Exchange India options chains, Iron Condor builder, and active option leg panels are supported strictly for <strong className="text-[#E2E8F0]">BTC</strong> and <strong className="text-[#E2E8F0]">ETH</strong>. No BTC data is shown while <span className="font-mono text-[#E2E8F0]">{selectedSymbol}</span> is selected.
+            </p>
+          </div>
+          {otherPairActivePos && (
+            <div className="px-3 py-1.5 rounded-md bg-[#1B283E] border border-[#38BDF8]/35 text-[11px] font-mono text-[#38BDF8]">
+              You have an open {rawActivePosUnderlying} options basket ({otherPairActivePos.strategyName}) — Open (not in Trade History until closed).
+            </div>
+          )}
+          {onSelectSymbol && (
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => onSelectSymbol(btcSwitchSymbol)}
+                className="px-4 py-2 rounded-lg bg-[#1B283E] hover:bg-[#23324B] border border-[#38BDF8]/50 text-xs font-mono font-bold text-[#38BDF8] cursor-pointer transition-colors"
+              >
+                Switch to BTC ({btcSwitchSymbol})
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelectSymbol(ethSwitchSymbol)}
+                className="px-4 py-2 rounded-lg bg-[#1B283E] hover:bg-[#23324B] border border-[#38BDF8]/50 text-xs font-mono font-bold text-[#38BDF8] cursor-pointer transition-colors"
+              >
+                Switch to ETH ({ethSwitchSymbol})
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     );
   }
@@ -1183,8 +2058,17 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
             <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#10B981] leading-tight">
               Options Lab Auto-Pilot &amp; 24/7 Auto-CPR
             </div>
-            <div className="text-[10px] text-[#94A3B8] truncate">
-              {isLiveUnverified ? 'Connect Exchange Keys in Settings' : isOptionsAutoArmed ? 'Live Autonomous Execution ARMED' : 'Standby · Click to Arm'}
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <div className="text-[10px] text-[#94A3B8] truncate" title={autoPilotEvaluation.blockReason || autoPilotEvaluation.nearMissReason}>
+                {isLiveUnverified
+                  ? 'Connect Exchange Keys in Settings'
+                  : isOptionsAutoArmed
+                  ? autoPilotEvaluation.blockReason
+                    ? `[${autoPilotEvaluation.blockStage || 'GUARD'}] ${autoPilotEvaluation.blockReason}`
+                    : `${isPaperLabMode ? 'Paper Simulation' : 'Live Execution'} · ${underlyingCode} · ${autoPilotEvaluation.totalPassedCount}/7 Gates · ${autoPilotEvaluation.bannerText}`
+                  : `Standby (${underlyingCode}) · ${autoPilotEvaluation.totalPassedCount}/7 Gates Ready · Click to Arm`}
+              </div>
+              {renderBlockerActionButton(true)}
             </div>
           </div>
         </div>
@@ -1197,12 +2081,15 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
             title={
               isLiveUnverified
                 ? 'Connect Delta Exchange API Keys in Settings to arm Live Options Auto-Pilot'
-                : autoPilotPauseReason ||
+                : autoPilotEvaluation.blockReason ||
+                  autoPilotPauseReason ||
                   'Toggle Options Lab Auto-Pilot & 24/7 Auto-CPR simultaneous multi-leg execution'
             }
             className={`px-3 py-2 rounded-lg text-xs font-extrabold font-mono uppercase tracking-wide inline-flex items-center gap-2 border transition cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed shadow-sm ${
               isOptionsAutoArmed
-                ? isAutoPilotPaused
+                ? autoPilotEvaluation.phase === 'BLOCKED' || autoPilotEvaluation.phase === 'HALTED'
+                  ? 'bg-[#2A0E14] border-[#F87171] text-[#F87171]'
+                  : isAutoPilotPaused
                   ? 'bg-[#2A1708] border-[#F59E0B] text-[#F59E0B]'
                   : 'bg-[#0E2E20] border-[#10B981] text-[#10B981]'
                 : 'bg-[#1B283E] border-[#38BDF8]/50 text-[#38BDF8] hover:border-[#38BDF8]'
@@ -1213,14 +2100,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
             )}
             <Zap className="w-4 h-4 shrink-0" />
             <span>
-              AUTO-PILOT:{' '}
-              {isLiveUnverified
-                ? 'KEYS'
-                : !isOptionsAutoArmed
-                ? 'OFF'
-                : isAutoPilotPaused && autoPilotSubStatus
-                ? autoPilotSubStatus
-                : 'ARMED'}
+              AUTO-PILOT: {autoPilotEvaluation.bannerText}
             </span>
           </button>
 
@@ -1231,22 +2111,24 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
             <button
               type="button"
               role="switch"
-              aria-checked={autoThetaOptionsEnabled}
-              aria-label="Toggle 24/7 Auto-CPR Live"
+              aria-checked={isAutoCprEnabled}
+              aria-label={isPaperLabMode ? 'Toggle 24/7 Auto-CPR (Paper)' : 'Toggle 24/7 Auto-CPR Live'}
               onClick={handleToggleAutoCprLive}
               className={`relative inline-flex h-4 w-8 shrink-0 rounded-full border-2 border-transparent transition-colors cursor-pointer ${
-                autoThetaOptionsEnabled
+                isAutoCprEnabled
                   ? 'bg-[#10B981]'
                   : 'bg-[#23324B]'
               }`}
             >
               <span
                 className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-[#E2E8F0] transition ${
-                  autoThetaOptionsEnabled ? 'translate-x-4' : 'translate-x-0'
+                  isAutoCprEnabled ? 'translate-x-4' : 'translate-x-0'
                 }`}
               />
             </button>
-            <span className="text-[11px] font-bold text-[#E2E8F0]">24/7 Auto-CPR Live</span>
+            <span className="text-[11px] font-bold text-[#E2E8F0]">
+              {isPaperLabMode ? '24/7 Auto-CPR (Paper)' : '24/7 Auto-CPR Live'}
+            </span>
           </label>
         </div>
       </div>
@@ -1261,12 +2143,14 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
               0-DTE (auto 2-DTE &lt;12h) defined-risk options · SL: NONE · Simultaneous all-leg Profit Target ({optionsProfitTargetPct >= 100 ? '100% / Expiry' : `+${optionsProfitTargetPct}%`}).
             </p>
           </div>
-          <div className="segmented-track self-start lg:self-auto shrink-0">
+          <div className="segmented-track self-start lg:self-auto shrink-0 flex-wrap">
             {(
               [
                 { name: 'Iron Condor' as OptionStrategyName, label: 'Iron Condor' },
                 { name: 'Short Strangle' as OptionStrategyName, label: 'Strangle' },
                 { name: 'Bull Put Spread' as OptionStrategyName, label: 'Bull Put Spread' },
+                { name: 'Long Call' as OptionStrategyName, label: 'Long Call (1-Leg)' },
+                { name: 'Long Put' as OptionStrategyName, label: 'Long Put (1-Leg)' },
               ] as const
             ).map((item) => {
               const isSelected = selectedStrategyName === item.name;
@@ -1289,7 +2173,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
       )}
 
       {/* CRITICAL RECOVERY_REQUIRED BANNER (Holds 1/1 Single-Strategy Lock Until Coordinated Exit Reconciles Flat) */}
-      {recoveryRequired && (
+      {recoveryRequired && (!optionsLockSnapshot?.mode || optionsLockSnapshot.mode === optionsLabMode) && (
         <div
           role="alert"
           className="rounded-xl bg-[#2A0E14] border border-[#F87171] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 font-mono-numbers"
@@ -1309,15 +2193,24 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
               </div>
             )}
           </div>
-          <button
-            type="button"
-            disabled={isRecoveringExit}
-            onClick={() => void retryRecoveryExit()}
-            className="px-3.5 py-2 rounded-lg bg-[#F87171] hover:bg-[#FCA5A5] disabled:opacity-50 text-[#1C1C1C] font-extrabold text-xs uppercase tracking-wide inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isRecoveringExit ? 'animate-spin' : ''}`} />
-            <span>{isRecoveringExit ? 'Reconciling...' : 'Retry Coordinated Exit'}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={isRecoveringExit}
+              onClick={() => void retryRecoveryExit()}
+              className="px-3.5 py-2 rounded-lg bg-[#F87171] hover:bg-[#FCA5A5] disabled:opacity-50 text-[#1C1C1C] font-extrabold text-xs uppercase tracking-wide inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRecoveringExit ? 'animate-spin' : ''}`} />
+              <span>{isRecoveringExit ? 'Reconciling...' : 'Retry Coordinated Exit'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('delta-open-unified-audit'))}
+              className="px-3 py-2 rounded-lg bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-[#38BDF8] font-bold text-xs uppercase tracking-wide inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <span>Unified Audit</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -1351,35 +2244,77 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
         <div className="panel-delta p-5 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between text-xs text-[#94A3B8] font-medium font-sans">
             <span>
-              {isLiveIronCondorPreview
+              {otherPairActivePos && !pos
+                ? `No Active ${underlyingCode} Position`
+                : isLiveIronCondorPreview
                 ? 'Net Credit (Preview)'
                 : isLiveDebitSpreadPreview
                 ? 'Net Debit (Preview)'
+                : isSingleLegStrategyActive && !(pos && viewMode === 'ACTIVE')
+                ? 'Defined Premium Risk (1-Leg)'
                 : pos && viewMode === 'ACTIVE'
-                ? 'Active Live MTM'
+                ? isPaperLabMode
+                  ? 'Active Paper MTM'
+                  : 'Active Live MTM'
                 : 'Estimated Margin'}
             </span>
             <span className="text-[11px] font-mono text-[#38BDF8]">{optionsLabMode} · {underlyingCode}</span>
           </div>
-          <div
-            className={`text-3xl font-semibold tabular-nums ${
-              isLiveIronCondorPreview
-                ? 'text-[#10B981]'
+          <div className="flex flex-col gap-1">
+            <div
+              className={`text-3xl font-semibold tabular-nums ${
+                otherPairActivePos && !pos
+                  ? 'text-[#94A3B8]'
+                  : isLiveIronCondorPreview
+                  ? 'text-[#10B981]'
+                  : isSingleLegStrategyActive && activeSingleLegSizing && !activeSingleLegSizing.canExecute && !(pos && viewMode === 'ACTIVE')
+                  ? 'text-[#F59E0B]'
+                  : pos && viewMode === 'ACTIVE'
+                  ? liveMtmFormatted.sentimentClass
+                  : 'text-[#38BDF8]'
+              }`}
+            >
+              {otherPairActivePos && !pos
+                ? '$0.00'
+                : isLiveIronCondorPreview && liveIronCondorSetup
+                ? `+$${liveIronCondorSetup.netCreditUsd.toFixed(2)}`
+                : isLiveDebitSpreadPreview && liveDebitSpreadSetup
+                ? `$${liveDebitSpreadSetup.netDebitUsd.toFixed(2)}`
+                : isSingleLegStrategyActive && activeSingleLegSizing && !(pos && viewMode === 'ACTIVE')
+                ? `$${activeSingleLegSizing.maxDefinedLossUsd.toFixed(2)}`
                 : pos && viewMode === 'ACTIVE'
-                ? liveMtmFormatted.sentimentClass
-                : 'text-[#38BDF8]'
-            }`}
-          >
-            {isLiveIronCondorPreview && liveIronCondorSetup
-              ? `+$${liveIronCondorSetup.netCreditUsd.toFixed(2)}`
-              : isLiveDebitSpreadPreview && liveDebitSpreadSetup
-              ? `$${liveDebitSpreadSetup.netDebitUsd.toFixed(2)}`
-              : pos && viewMode === 'ACTIVE'
-              ? liveMtmFormatted.usdText
-              : `$${estimatedNetDebitUsd.toFixed(2)}`}
+                ? liveMtmFormatted.usdText
+                : `$${estimatedNetDebitUsd.toFixed(2)}`}
+            </div>
+            {pos && viewMode === 'ACTIVE' && (
+              <div className="text-[10.5px] font-sans font-medium text-[#F59E0B]">
+                Open (not in Trade History until closed) · incl. est. fees
+              </div>
+            )}
           </div>
+          {otherPairActivePos && !pos && (
+            <div className="flex items-center gap-2 text-[10.5px]">
+              {onSelectSymbol && otherPairSwitchSymbol ? (
+                <button
+                  type="button"
+                  onClick={() => onSelectSymbol(otherPairSwitchSymbol)}
+                  className="px-2 py-0.5 rounded bg-[#1B283E] hover:bg-[#23324B] border border-[#38BDF8]/40 text-[#38BDF8] font-mono font-semibold whitespace-nowrap cursor-pointer transition-colors"
+                >
+                  Active position on {rawActivePosUnderlying}USD (Switch to {rawActivePosUnderlying})
+                </button>
+              ) : (
+                <span className="px-2 py-0.5 rounded bg-[#1B283E] border border-[#38BDF8]/30 text-[#38BDF8] font-mono whitespace-nowrap">
+                  Active position on {rawActivePosUnderlying}USD
+                </span>
+              )}
+            </div>
+          )}
           <div className="flex items-center justify-between text-[11px] text-[#64748B] pt-2 border-t border-[#23324B]/80">
-            <span className="truncate">{selectedStrategyName}</span>
+            <span className="truncate">
+              {otherPairActivePos && !pos
+                ? `1/1 lock held on ${rawActivePosUnderlying}USD`
+                : displayPosition.strategyName}
+            </span>
             <span>Spot ${curMarket.markPrice.toLocaleString()}</span>
           </div>
         </div>
@@ -1433,11 +2368,16 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
       {/* ROW 2: 4 Equal-Width Secondary Metric Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 font-mono-numbers">
         <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 space-y-2 flex flex-col justify-between">
-          <div className="text-xs font-medium text-[#94A3B8] font-sans">Max Risk (1% Cap)</div>
+          <div className="text-xs font-medium text-[#94A3B8] font-sans">
+            {isSingleLegStrategyActive
+              ? `Max Risk (${singleLegRiskPercent.toFixed(1)}% Cap)`
+              : 'Max Risk (1% Cap)'}
+          </div>
           <div
             className={`text-2xl font-semibold tabular-nums ${
               (isLiveIronCondorPreview && liveIronCondorSetup?.exceedsOnePctRiskCap) ||
-              (isLiveDebitSpreadPreview && liveDebitSpreadSetup?.exceedsOnePctRiskCap)
+              (isLiveDebitSpreadPreview && liveDebitSpreadSetup?.exceedsOnePctRiskCap) ||
+              (isSingleLegStrategyActive && activeSingleLegSizing && !activeSingleLegSizing.canExecute)
                 ? 'text-[#F59E0B]'
                 : 'text-[#F87171]'
             }`}
@@ -1446,25 +2386,74 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
               ? `-$${liveIronCondorSetup.maxDefinedLossUsd.toFixed(2)}`
               : isLiveDebitSpreadPreview && liveDebitSpreadSetup
               ? `-$${liveDebitSpreadSetup.maxDefinedLossUsd.toFixed(2)}`
+              : isSingleLegStrategyActive && activeSingleLegSizing && !(pos && viewMode === 'ACTIVE')
+              ? activeSingleLegSizing.canExecute
+                ? `-$${activeSingleLegSizing.maxDefinedLossUsd.toFixed(2)}`
+                : `-$${activeSingleLegSizing.oneLotMaxLossUsd.toFixed(2)} (1L)`
               : pos && viewMode === 'ACTIVE' && maxRiskUsdVal > 0
               ? `-$${Math.abs(maxRiskUsdVal).toFixed(2)}`
               : `≤$${maxNetDebitAllowedUsd.toFixed(2)}`}
           </div>
           <div className="flex items-center justify-between text-xs text-[#94A3B8] pt-1.5 border-t border-[#23324B]">
-            <span>Defined Risk Cap</span>
-            <span>1.0% Equity</span>
+            <span>{isSingleLegStrategyActive ? 'Defined Max Loss' : 'Defined Risk Cap'}</span>
+            <span>
+              {isSingleLegStrategyActive
+                ? `${singleLegRiskPercent.toFixed(1)}% Cap (1–2%)`
+                : '1.0% Equity'}
+            </span>
           </div>
         </div>
 
         <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 space-y-2 flex flex-col justify-between">
           <div className="text-xs font-medium text-[#94A3B8] font-sans">Breakeven Range</div>
           <div className="text-lg font-semibold tabular-nums text-[#F8FAFC] leading-snug">
-            {isLiveIronCondorPreview && liveIronCondorSetup
-              ? `$${liveIronCondorSetup.lowerBreakeven.toLocaleString()} – $${liveIronCondorSetup.upperBreakeven.toLocaleString()}`
+            {unifiedPayoffMetrics.breakevens.length >= 2
+              ? `$${unifiedPayoffMetrics.breakevens[0].toLocaleString(undefined, {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })} – $${unifiedPayoffMetrics.breakevens[unifiedPayoffMetrics.breakevens.length - 1].toLocaleString(undefined, {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}`
+              : unifiedPayoffMetrics.breakevens.length === 1
+              ? `$${unifiedPayoffMetrics.breakevens[0].toLocaleString(undefined, {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}`
+              : isLiveIronCondorPreview && liveIronCondorSetup
+              ? `$${liveIronCondorSetup.lowerBreakeven.toLocaleString(undefined, {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })} – $${liveIronCondorSetup.upperBreakeven.toLocaleString(undefined, {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}`
               : isLiveDebitSpreadPreview && liveDebitSpreadSetup
-              ? `$${liveDebitSpreadSetup.breakevenPrice.toLocaleString()}`
+              ? `$${liveDebitSpreadSetup.breakevenPrice.toLocaleString(undefined, {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}`
+              : isLiveSingleLegPreview && liveSingleLegSetup
+              ? `$${liveSingleLegSetup.breakevenPrice.toLocaleString(undefined, {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}`
               : strikeBounds
-              ? `$${strikeBounds.min.toLocaleString()} – $${strikeBounds.max.toLocaleString()}`
+              ? strikeBounds.min === strikeBounds.max && isSingleLegStrategyActive && activeSingleLegSizing
+                ? `$${(selectedStrategyName === 'Long Put'
+                    ? strikeBounds.min - activeSingleLegSizing.entryPremium
+                    : strikeBounds.min + activeSingleLegSizing.entryPremium
+                  ).toLocaleString(undefined, {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}`
+                : `$${strikeBounds.min.toLocaleString(undefined, {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })} – $${strikeBounds.max.toLocaleString(undefined, {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}`
               : `$${livePrice.toLocaleString(undefined, { maximumFractionDigits: 0 })}`}
           </div>
           <div className="flex items-center justify-between text-xs text-[#94A3B8] pt-1.5 border-t border-[#23324B]">
@@ -1495,17 +2484,35 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           </div>
         </button>
 
-        <div className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 space-y-2 flex flex-col justify-between">
-          <div className="text-xs font-medium text-[#94A3B8] font-sans">Pre-Flight Gates</div>
+        <div
+          className="rounded-lg bg-[#141E30] border border-[#23324B] p-4 space-y-2 flex flex-col justify-between"
+          title={autoPilotEvaluation.blockReason || autoPilotEvaluation.nearMissReason}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[#94A3B8] font-sans">Pre-Flight Gates</span>
+            <span className="text-[10px] font-bold text-[#94A3B8] tabular-nums">
+              Total {autoPilotEvaluation.totalPassedCount}/7
+            </span>
+          </div>
           <div className="flex items-baseline justify-between gap-2">
             <span className={`text-2xl font-semibold tabular-nums ${preFlightPassedCount >= 5 ? 'text-[#10B981]' : 'text-[#F59E0B]'}`}>
               {preFlightPassedCount}/5
             </span>
-            <span className="text-xs text-[#94A3B8]">Scan {nextAutoScanSec}s</span>
+            <span className="text-xs text-[#94A3B8]">
+              {autoPilotEvaluation.all7Passed && autoPilotEvaluation.canDispatchNow
+                ? '7/7 READY'
+                : `Scan ${nextAutoScanSec}s`}
+            </span>
           </div>
-          <div className="flex items-center justify-between text-xs text-[#94A3B8] pt-1.5 border-t border-[#23324B]">
-            <span>Cutoff 12:00 UTC</span>
-            <span>{optionsEngine.squareOffTime}</span>
+          <div className="flex items-center justify-between text-xs text-[#94A3B8] pt-1.5 border-t border-[#23324B] gap-2">
+            {autoPilotEvaluation.blockStage ? (
+              <span className="text-[#F59E0B] font-bold truncate" title={autoPilotEvaluation.blockReason || undefined}>
+                {autoPilotEvaluation.blockStage}
+              </span>
+            ) : (
+              <span>Cutoff 12:00 UTC</span>
+            )}
+            <span className="shrink-0">{optionsEngine.squareOffTime}</span>
           </div>
         </div>
       </div>
@@ -1523,7 +2530,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
             legs={displayPosition.legs}
             currentSpot={pos && viewMode === 'ACTIVE' ? (pos.underlyingPrice || curMarket.markPrice) : curMarket.markPrice}
             entrySpot={displayPosition.entryUnderlyingPrice}
-            unrealisedPnl={displayPosition.unrealisedPnlUsd}
+            unrealisedPnl={pos && viewMode === 'ACTIVE' ? activeUnrealisedUsd : 0}
             currentProfitPercent={displayPosition.currentProfitPercent}
             currencyPrefix={currencyPrefix}
             usdInrRate={liveUsdInrRate}
@@ -1531,6 +2538,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
             configuredTargetUsd={unifiedPayoffMetrics.configuredTargetUsd}
             targetBasisLabel={unifiedPayoffMetrics.targetBasis}
             payoffMetrics={unifiedPayoffMetrics}
+            tradingMode={optionsLabMode}
           />
         </div>
 
@@ -1542,14 +2550,12 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
             const cprWidthVal = Number(optionsLabCprRouting?.cprWidthPct ?? 0);
             const isNarrowCpr = cprWidthVal > 0 && cprWidthVal < 0.25;
             const isWideCpr = cprWidthVal >= 0.45;
-            const gate1Pass = Boolean(optionsLabCprRouting?.allowAutoPilot || isNarrowCpr || isWideCpr);
-            const gate2Pass = Boolean(
-              !isLiveUnverified &&
-                !isHardNoTradeBlocked &&
-                basketLots >= 1 &&
-                (displayPosition?.legs?.length ?? 0) >= 2
-            );
-            const passedCount = (gate1Pass ? 1 : 0) + (gate2Pass ? 1 : 0);
+            const riskGate1 = autoPilotEvaluation.riskGates[0];
+            const riskGate2 = autoPilotEvaluation.riskGates[1];
+            const gate1Pass = Boolean(riskGate1?.passed);
+            const gate2Pass = Boolean(riskGate2?.passed);
+            const passedCount = autoPilotEvaluation.riskPassedCount;
+            const isSpreadBlocked = riskGate2?.blockStage === 'SPREAD_GUARD';
 
             return (
               <>
@@ -1562,13 +2568,13 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                           Options Lab Risk Gates &amp; Strategy Risk Engine
                         </h2>
                         <p className="text-[11px] text-[#94A3B8] font-sans">
-                          2-Gate CPR filter · {OPTIONS_NO_SL_LABEL} · Deterministic margin guard
+                          2-Gate CPR filter · Spread &lt;=1.5% · {OPTIONS_NO_SL_LABEL}
                         </p>
                       </div>
                     </div>
                     <span
                       className={`px-2.5 py-1 rounded-md text-[10.5px] font-bold border tabular-nums shrink-0 ${
-                        emergencyRiskEvaluation.severity === 'EMERGENCY'
+                        emergencyRiskEvaluation.severity === 'EMERGENCY' || isSpreadBlocked
                           ? 'bg-[#2A0E14] border-[#F87171] text-[#F87171]'
                           : passedCount === 2
                           ? 'bg-[#141E30] border-[#10B981]/50 text-[#10B981]'
@@ -1584,9 +2590,10 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                     <div className="p-3 rounded-lg bg-[#141E30] border border-[#23324B] flex items-center justify-between gap-2">
                       <span
                         className="text-[#E2E8F0] truncate font-sans font-medium"
-                        title="01 · CPR Width Regime (Narrow < 0.25% Debit Spread vs Wide >= 0.45% Iron Condor — zero ADX gate)"
+                        title={riskGate1?.detail || '01 · CPR Width Regime / Directional Alignment'}
                       >
-                        <span className="text-[#64748B] font-mono mr-1.5">01</span>CPR Width Regime
+                        <span className="text-[#64748B] font-mono mr-1.5">01</span>
+                        {riskGate1?.title || (isSingleLegStrategyActive ? 'Directional Setup & CPR' : 'CPR Width Regime')}
                       </span>
                       <span
                         className={`px-2 py-0.5 rounded text-[10.5px] font-bold border shrink-0 tabular-nums ${
@@ -1594,10 +2601,15 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                             ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
                             : 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
                         }`}
+                        title={riskGate1?.detail}
                       >
-                        {isNarrowCpr
+                        {isSingleLegStrategyActive
+                          ? gate1Pass
+                            ? `${selectedStrategyName} · Aligned`
+                            : `${cprWidthVal.toFixed(2)}% (Standby)`
+                          : isNarrowCpr && gate1Pass
                           ? `${cprWidthVal.toFixed(2)}% (Spread)`
-                          : isWideCpr
+                          : isWideCpr && gate1Pass
                           ? `${cprWidthVal.toFixed(2)}% (Condor)`
                           : `Neutral ${cprWidthVal.toFixed(2)}%`}
                       </span>
@@ -1606,9 +2618,12 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                     <div className="p-3 rounded-lg bg-[#141E30] border border-[#23324B] flex items-center justify-between gap-2">
                       <span
                         className="text-[#E2E8F0] truncate font-sans font-medium"
-                        title="02 · Simultaneous All-Leg Dispatch & Risk Cap"
+                        title={riskGate2?.detail || '02 · Simultaneous All-Leg Dispatch, Spread Guard <=1.5% & Risk Cap'}
                       >
-                        <span className="text-[#64748B] font-mono mr-1.5">02</span>All-Leg Dispatch &amp; 1% Cap
+                        <span className="text-[#64748B] font-mono mr-1.5">02</span>
+                        {isSingleLegStrategyActive
+                          ? `1-Leg Dispatch & ${singleLegRiskPercent.toFixed(1)}% Cap`
+                          : 'All-Leg, Spread <=1.5% & 1% Cap'}
                       </span>
                       <span
                         className={`px-2 py-0.5 rounded text-[10.5px] font-bold border shrink-0 tabular-nums ${
@@ -1616,12 +2631,15 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                             ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
                             : 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
                         }`}
+                        title={riskGate2?.detail}
                       >
                         {gate2Pass
-                          ? `${displayPosition.legs.length} Legs · ${basketLots}L · <=1%`
+                          ? riskGate2?.detail || `${displayPosition.legs.length}L · <=${isSingleLegStrategyActive ? singleLegRiskPercent.toFixed(1) : '1'}%`
+                          : isSpreadBlocked
+                          ? 'Spread >1.5% (Blocked)'
                           : isLiveUnverified
                           ? 'API Keys Req'
-                          : 'Risk Hold'}
+                          : riskGate2?.detail || 'Risk Hold'}
                       </span>
                     </div>
                   </div>
@@ -1803,7 +2821,14 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                           : 'border border-transparent text-[#E2E8F0] hover:bg-[#1B283E] font-medium'
                       }`}
                     >
-                      <span className="truncate">{strat.name}</span>
+                      <span className="truncate flex items-center gap-1.5">
+                        <span>{strat.name}</span>
+                        {isSingleLegOptionStrategy(strat.name) && (
+                          <span className="text-[9.5px] px-1 py-0.5 rounded bg-[#0E1626] border border-[#23324B] text-[#10B981] font-mono shrink-0">
+                            1-Leg · 1–2%
+                          </span>
+                        )}
+                      </span>
                       {isActive && <Check className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />}
                     </button>
                   );
@@ -1884,7 +2909,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                           }`}
                         >
                           <span className="flex items-center gap-1.5 truncate">
-                            <span className="font-bold text-[#38BDF8]">{mapPairToOptionsUnderlying(sym)}</span>
+                            <span className="font-bold text-[#38BDF8]">{extractPairBaseSymbol(sym)}</span>
                             <span className="text-[10px] text-[#94A3B8]">{sym}</span>
                           </span>
                           <span className="flex items-center gap-1.5 shrink-0 tabular-nums text-[#E2E8F0]">
@@ -1908,94 +2933,22 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Prominent Top Cockpit Auto-Pilot & 24/7 Auto-CPR Live Control Cluster */}
-            <div
-              className={`flex flex-wrap items-center gap-1.5 px-2 py-1 rounded-md border transition-all ${
-                isOptionsAutoArmed
-                  ? isAutoPilotPaused
-                    ? 'bg-[#0E1626] border-[#23324B]'
-                    : 'bg-[#0E1626] border-[#23324B]'
-                  : 'bg-[#0E1626] border-[#23324B]'
-              }`}
-            >
-              {/* Primary [AUTO-PILOT: ARMED / OFF] Pill */}
-              <button
-                type="button"
-                disabled={isLiveUnverified}
-                onClick={handleToggleOptionsAutoPilot}
-                title={
-                  isLiveUnverified
-                    ? 'Connect Delta Exchange API Keys in Settings to arm Live Options Auto-Pilot'
-                    : autoPilotPauseReason ||
-                      'Toggle Options Lab Auto-Pilot & 24/7 Auto-CPR simultaneous multi-leg execution'
-                }
-                className={`px-2.5 py-1 rounded-md text-[11px] font-extrabold font-mono uppercase tracking-wide inline-flex items-center gap-1.5 border transition cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
-                  isOptionsAutoArmed
-                    ? isAutoPilotPaused
-                      ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B] hover:bg-[#5B2204]'
-                      : 'bg-[#0E1626] border-[#23324B] text-[#10B981] hover:bg-[#1B283E]'
-                    : 'bg-[#141E30] border-[#23324B] text-[#F59E0B] hover:border-[#F59E0B]/60'
-                }`}
-              >
-                {isOptionsAutoArmed && !isAutoPilotPaused && (
-                  <span className="h-2 w-2 rounded-full bg-[#10B981] shrink-0" />
-                )}
-                <Zap
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    isOptionsAutoArmed
-                      ? isAutoPilotPaused
-                        ? 'text-[#F59E0B]'
-                        : 'text-[#10B981]'
-                      : 'text-[#F59E0B]'
-                  }`}
-                />
-                <span>
-                  AUTO-PILOT:{' '}
-                  {isLiveUnverified
-                    ? 'KEYS'
-                    : !isOptionsAutoArmed
-                    ? 'OFF'
-                    : isAutoPilotPaused && autoPilotSubStatus
-                    ? autoPilotSubStatus
-                    : 'ARMED'}
-                </span>
-              </button>
-
-              {/* Synced 24/7 Auto-CPR Live Switch */}
-              <label
-                className="min-h-[44px] sm:min-h-0 inline-flex items-center gap-1.5 px-2 sm:px-1.5 py-1 sm:py-0.5 rounded-md cursor-pointer select-none whitespace-nowrap"
-                title="24/7 Headless Isolated CPR Options Engine (0-DTE >=12h else auto 2-DTE · NO SL · Simultaneous All-Leg Profit Target Close or Hold to Expiry · 1 Active Strategy Lock)."
-              >
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={autoThetaOptionsEnabled}
-                  aria-label="Toggle 24/7 Auto-CPR Live"
-                  onClick={handleToggleAutoCprLive}
-                  className={`relative inline-flex h-4 w-8 shrink-0 rounded-full border-2 border-transparent transition-colors cursor-pointer ${
-                    autoThetaOptionsEnabled
-                      ? 'bg-[#10B981]'
-                      : 'bg-[#23324B]'
-                  }`}
-                >
-                  <span
-                    className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-[#E2E8F0] transition ${
-                      autoThetaOptionsEnabled ? 'translate-x-4' : 'translate-x-0'
-                    }`}
-                  />
-                </button>
-                <span className="text-[10.5px] font-bold text-[#E2E8F0]">24/7 Auto-CPR Live</span>
+            {/* Explicit Exact Blocker / Execution State Strip when Armed */}
+            {isOptionsAutoArmed && autoPilotEvaluation.blockReason && (
+              <div className="inline-flex flex-wrap items-center gap-1.5 px-2 py-1 rounded-md border border-[#23324B] bg-[#0E1626]">
                 <span
-                  className={`font-mono text-[10px] font-extrabold px-1 py-0.5 rounded ${
-                    autoThetaOptionsEnabled
-                      ? 'text-[#10B981] bg-[#0E1626]'
-                      : 'text-[#94A3B8] bg-[#1B283E]'
+                  className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border max-w-[340px] truncate ${
+                    autoPilotEvaluation.phase === 'BLOCKED' || autoPilotEvaluation.phase === 'HALTED'
+                      ? 'bg-[#2A0E14] border-[#F87171]/50 text-[#FCA5A5]'
+                      : 'bg-[#1B283E] border-[#F59E0B]/40 text-[#FCD34D]'
                   }`}
+                  title={`[${autoPilotEvaluation.blockStage || 'GUARD'}] ${autoPilotEvaluation.blockReason}`}
                 >
-                  {autoThetaOptionsEnabled ? 'ON' : 'OFF'}
+                  [{autoPilotEvaluation.blockStage || 'GUARD'}] {autoPilotEvaluation.blockReason}
                 </span>
-              </label>
-            </div>
+                {renderBlockerActionButton(true)}
+              </div>
+            )}
 
             {/* Status Badge */}
             {isHardNoTradeBlocked ? (
@@ -2053,7 +3006,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
               disabled={isLoadingLiveChain}
               onClick={() =>
                 void fetchLiveIronCondorChain(
-                  activeRoutedSetup?.underlying || underlyingCode,
+                  activeRoutedSetup?.underlying || supportedUnderlying || undefined,
                   activeRoutedSetup?.expiryDdMmYy
                 )
               }
@@ -2179,66 +3132,110 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
             </span>
           </div>
 
-          {/* 1:1 Equal Lots Stepper */}
-          <div
-            className="flex items-center gap-1 bg-[#0E1626] border border-[#23324B] rounded-md px-2 py-1 font-mono-numbers"
-            title={`1:1 Equal Lots across all ${displayPosition.legs.length} legs (~$${netSpreadMarginPerLotUsd.toFixed(2)}/lot · Auto=${autoBasketLots})`}
-          >
-            <span className="text-[10px] font-bold text-[#94A3B8] uppercase tracking-wider mr-0.5">
-              1:1 Lots
-            </span>
-            <button
-              type="button"
-              onClick={() => setBasketLots((prev) => Math.max(1, prev - 1))}
-              disabled={basketLots <= 1}
-              aria-label="Decrease Equal Lots"
-              className="h-9 w-9 sm:h-5 sm:w-5 rounded bg-[#141E30] border border-[#23324B] hover:border-[#38BDF8] text-[#38BDF8] flex items-center justify-center disabled:opacity-40 cursor-pointer"
+          {/* Single-Leg 1%-2% Risk Cap Auto-Sizer OR Multi-Leg 1:1 Equal Lots Stepper */}
+          {isSingleLegStrategyActive ? (
+            <div
+              className="flex flex-wrap items-center gap-2 bg-[#0E1626] border border-[#23324B] rounded-md px-2.5 py-1.5 font-mono-numbers"
+              title="Defined-risk Single-Leg lot sizing strictly clamped between 1% and 2% of active mode account balance (default 1%)."
             >
-              <Minus className="w-3 h-3" />
-            </button>
-            <input
-              type="number"
-              min={1}
-              max={500}
-              step={1}
-              value={basketLots}
-              onChange={(e) => {
-                const parsed = parseInt(e.target.value, 10);
-                if (Number.isFinite(parsed) && parsed >= 1) {
-                  setBasketLots(parsed);
-                }
-              }}
-              aria-label="1:1 Equal Lots"
-              className="w-12 sm:w-10 h-9 sm:h-5 rounded bg-[#141E30] border border-[#23324B] text-center text-[11px] font-extrabold text-[#10B981] focus:outline-none focus:border-[#38BDF8] tabular-nums"
-            />
-            <button
-              type="button"
-              onClick={() => setBasketLots((prev) => Math.min(500, prev + 1))}
-              aria-label="Increase Equal Lots"
-              className="h-9 w-9 sm:h-5 sm:w-5 rounded bg-[#141E30] border border-[#23324B] hover:border-[#38BDF8] text-[#38BDF8] flex items-center justify-center cursor-pointer"
+              <span className="text-[10px] font-bold text-[#94A3B8] uppercase tracking-wider">
+                Risk Cap (1–2%)
+              </span>
+              <input
+                type="range"
+                min={SINGLE_LEG_MIN_RISK_PCT}
+                max={SINGLE_LEG_MAX_RISK_PCT}
+                step={0.25}
+                value={singleLegRiskPercent}
+                onChange={(e) => setSingleLegRiskPercent(Number(e.target.value))}
+                aria-label="Single-Leg Risk Percent Slider"
+                className="w-20 accent-[#10B981] cursor-pointer"
+              />
+              <input
+                type="number"
+                min={SINGLE_LEG_MIN_RISK_PCT}
+                max={SINGLE_LEG_MAX_RISK_PCT}
+                step={0.25}
+                value={singleLegRiskPercent}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  if (Number.isFinite(val)) setSingleLegRiskPercent(val);
+                }}
+                aria-label="Single-Leg Risk Percent Input"
+                className="w-14 h-6 rounded bg-[#141E30] border border-[#23324B] text-center text-[11px] font-extrabold text-[#38BDF8] focus:outline-none focus:border-[#38BDF8] tabular-nums"
+              />
+              <span className="text-[10px] font-bold text-[#94A3B8]">%</span>
+              <span
+                className={`px-1.5 py-0.5 rounded border text-[10px] font-extrabold tabular-nums ${
+                  activeSingleLegSizing && activeSingleLegSizing.canExecute
+                    ? 'bg-[#141E30] border-[#10B981]/50 text-[#10B981]'
+                    : 'bg-[#2A0E14] border-[#F87171]/60 text-[#F87171]'
+                }`}
+              >
+                {activeSingleLegSizing ? `${activeSingleLegSizing.lots} Lots` : '0 Lots'}
+              </span>
+            </div>
+          ) : (
+            <div
+              className="flex items-center gap-1 bg-[#0E1626] border border-[#23324B] rounded-md px-2 py-1 font-mono-numbers"
+              title={`1:1 Equal Lots across all ${displayPosition.legs.length} legs (~$${netSpreadMarginPerLotUsd.toFixed(2)}/lot · Auto=${autoBasketLots})`}
             >
-              <Plus className="w-3 h-3" />
-            </button>
-            {isCustomBasketLots && (
+              <span className="text-[10px] font-bold text-[#94A3B8] uppercase tracking-wider mr-0.5">
+                1:1 Lots
+              </span>
               <button
                 type="button"
-                onClick={resetBasketLotsToAuto}
-                title={`Reset to auto-calculated ${autoBasketLots} lots`}
-                className="ml-0.5 min-h-[36px] sm:min-h-0 px-2 sm:px-1.5 py-1 sm:py-0.5 rounded bg-[#38BDF8] border border-[#38BDF8] text-[9px] font-bold text-[#082F49] hover:bg-[#7DD3FC] cursor-pointer"
+                onClick={() => setBasketLots((prev) => Math.max(1, prev - 1))}
+                disabled={basketLots <= 1}
+                aria-label="Decrease Equal Lots"
+                className="h-9 w-9 sm:h-5 sm:w-5 rounded bg-[#141E30] border border-[#23324B] hover:border-[#38BDF8] text-[#38BDF8] flex items-center justify-center disabled:opacity-40 cursor-pointer"
               >
-                AUTO
+                <Minus className="w-3 h-3" />
               </button>
-            )}
-          </div>
+              <input
+                type="number"
+                min={1}
+                max={500}
+                step={1}
+                value={basketLots}
+                onChange={(e) => {
+                  const parsed = parseInt(e.target.value, 10);
+                  if (Number.isFinite(parsed) && parsed >= 1) {
+                    setBasketLots(parsed);
+                  }
+                }}
+                aria-label="1:1 Equal Lots"
+                className="w-12 sm:w-10 h-9 sm:h-5 rounded bg-[#141E30] border border-[#23324B] text-center text-[11px] font-extrabold text-[#10B981] focus:outline-none focus:border-[#38BDF8] tabular-nums"
+              />
+              <button
+                type="button"
+                onClick={() => setBasketLots((prev) => Math.min(500, prev + 1))}
+                aria-label="Increase Equal Lots"
+                className="h-9 w-9 sm:h-5 sm:w-5 rounded bg-[#141E30] border border-[#23324B] hover:border-[#38BDF8] text-[#38BDF8] flex items-center justify-center cursor-pointer"
+              >
+                <Plus className="w-3 h-3" />
+              </button>
+              {isCustomBasketLots && (
+                <button
+                  type="button"
+                  onClick={resetBasketLotsToAuto}
+                  title={`Reset to auto-calculated ${autoBasketLots} lots`}
+                  className="ml-0.5 min-h-[36px] sm:min-h-0 px-2 sm:px-1.5 py-1 sm:py-0.5 rounded bg-[#38BDF8] border border-[#38BDF8] text-[9px] font-bold text-[#082F49] hover:bg-[#7DD3FC] cursor-pointer"
+                >
+                  AUTO
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
-        {/* Single Active Strategy Lock Banner (Blocks Manual & Auto-Pilot while >= 1 strategy is open) */}
+        {/* Per-Symbol Options Lock Banner (Blocks Manual & Auto-Pilot only for this underlying/contract in active mode) */}
         {isSingleStrategyLocked && (
           <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-md bg-[#1B283E] border border-[#23324B] text-[#F59E0B] text-[10.5px] font-mono-numbers">
             <div className="flex items-center gap-1.5 min-w-0">
               <Lock className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
               <span className="font-extrabold tracking-wide break-words">
-                {OPTIONS_SINGLE_STRATEGY_LOCK_MSG}
+                {activePerSymbolLockMsg}
               </span>
             </div>
             {pos?.strategyGroupId && (
@@ -2260,6 +3257,9 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
               <span className={`font-extrabold tabular-nums ${liveMtmFormatted.sentimentClass}`}>
                 {liveMtmFormatted.usdText}
                 <span className="text-[10px] text-[#94A3B8] font-normal ml-1">({liveMtmFormatted.inrText})</span>
+              </span>
+              <span className="text-[10px] text-[#F59E0B] font-sans font-medium">
+                Open (not in Trade History until closed)
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -2341,12 +3341,14 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           </div>
         )}
 
-        {/* Multi-Leg Compact Grid with Live Bid/Ask Spread % & Net Margin Required */}
+        {/* Multi-Leg / Single-Leg Compact Grid with Live Bid/Ask Spread % & Net Margin Required */}
         <div className="rounded-md bg-[#0E1626] border border-[#23324B] overflow-hidden">
           {isLoadingLiveChain &&
           ((selectedStrategyName === 'Iron Condor' && !liveIronCondorSetup) ||
             ((selectedStrategyName === 'Bull Call Spread' || selectedStrategyName === 'Bear Put Spread') &&
-              !liveDebitSpreadSetup)) ? (
+              !liveDebitSpreadSetup) ||
+            ((selectedStrategyName === 'Long Call' || selectedStrategyName === 'Long Put') &&
+              !liveSingleLegSetup)) ? (
             <div className="flex items-center gap-2 px-3 py-3 text-[11px] font-mono text-[#38BDF8]">
               <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
               <span>
@@ -2385,6 +3387,26 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                     isActiveLeg: false,
                     rawLeg: null as OptionLeg | null,
                   }))
+                : isLiveSingleLegPreview && liveSingleLegSetup
+                ? [
+                    {
+                      id: liveSingleLegSetup.leg.symbol,
+                      symbol: liveSingleLegSetup.leg.symbol,
+                      action: liveSingleLegSetup.leg.action,
+                      type: liveSingleLegSetup.leg.optionType,
+                      strike: liveSingleLegSetup.leg.strike,
+                      delta: liveSingleLegSetup.leg.delta,
+                      price: liveSingleLegSetup.entryPremium,
+                      spreadPct: liveSingleLegSetup.leg.bidAskSpreadPct,
+                      netMarginUsd:
+                        activeSingleLegSizing && activeSingleLegSizing.lots >= 1
+                          ? activeSingleLegSizing.maxDefinedLossUsd
+                          : liveSingleLegSetup.oneLotMaxLossUsd,
+                      contracts: activeSingleLegSizing?.lots ?? liveSingleLegSetup.lots,
+                      isActiveLeg: false,
+                      rawLeg: null as OptionLeg | null,
+                    },
+                  ]
                 : displayPosition.legs.map((leg, idx) => {
                     const liveG = leg.symbol ? liveGreeksBySymbol[leg.symbol] : undefined;
                     const legMid =
@@ -2398,8 +3420,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                         ? +(((Number(liveG.bestAsk) - Number(liveG.bestBid)) / legMid) * 100).toFixed(2)
                         : null;
                     const estLegMargin = +(
-                      Math.max(1, Number(leg.contracts || 1)) *
-                      (netSpreadMarginPerLotUsd / Math.max(1, displayPosition.legs.length))
+                      authoritativeBasketMarginUsd / Math.max(1, displayPosition.legs.length)
                     ).toFixed(2);
                     return {
                       id: leg.id || leg.symbol || `leg-${idx}`,
@@ -2486,18 +3507,95 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           {/* Unified Net Strategy Profit Target & Hold-to-Expiry Policy Footer */}
           <div className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-2 bg-[#141E30] border-t border-[#23324B] text-[10.5px] font-mono-numbers text-[#94A3B8]">
             <span className="font-semibold text-[#E2E8F0]">
-              Simultaneous Exit: <span className="text-[#10B981]">+{optionsProfitTargetPct}% Net PnL</span> · {OPTIONS_NO_SL_LABEL} · Hold to Expiry
+              {isSingleLegStrategyActive ? (
+                <>
+                  Defined Max Loss = Premium Paid · Min <span className="text-[#10B981]">1:2 R:R</span> · Naked Shorts Blocked
+                </>
+              ) : (
+                <>
+                  Simultaneous Exit: <span className="text-[#10B981]">+{optionsProfitTargetPct}% Net PnL</span> · {OPTIONS_NO_SL_LABEL} · Hold to Expiry
+                </>
+              )}
             </span>
             <span className="text-[#64748B] whitespace-nowrap">
-              {displayPosition.legs.length} Legs · {basketLots} Lot Basket
+              {displayPosition.legs.length} {displayPosition.legs.length === 1 ? 'Leg' : 'Legs'} ·{' '}
+              {isSingleLegStrategyActive && activeSingleLegSizing
+                ? `${activeSingleLegSizing.lots} Lots (${activeSingleLegSizing.riskPercent}% Cap)`
+                : `${basketLots} Lot Basket`}
             </span>
           </div>
         </div>
 
+        {/* Single-Leg 1%-2% Defined-Risk Breakdown & Minimum 1:2 R:R (2R) Suggestion Card */}
+        {isSingleLegStrategyActive && activeSingleLegSizing && (
+          <div className="p-3 rounded-md bg-[#0E1626] border border-[#23324B] space-y-2.5 text-[10.5px] font-mono-numbers">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-[#23324B]">
+              <span className="font-bold uppercase tracking-wider text-[#38BDF8]">
+                {selectedStrategyName} · Defined-Risk Sizing ({optionsLabMode})
+              </span>
+              <span className="text-[#94A3B8] tabular-nums">
+                Bal ${activeSingleLegSizing.accountBalanceUsd.toFixed(2)} · Mult {activeSingleLegSizing.contractMultiplier}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <div className="p-2 rounded bg-[#141E30] border border-[#23324B]">
+                <span className="text-[9.5px] text-[#94A3B8] uppercase block">Risk Budget ({activeSingleLegSizing.riskPercent}%)</span>
+                <span className="text-xs font-bold text-[#38BDF8] tabular-nums">
+                  ${activeSingleLegSizing.maxRiskUsd.toFixed(2)}
+                </span>
+              </div>
+              <div className="p-2 rounded bg-[#141E30] border border-[#23324B]">
+                <span className="text-[9.5px] text-[#94A3B8] uppercase block">1-Lot Risk (Prem × Mult)</span>
+                <span className="text-xs font-bold text-[#E2E8F0] tabular-nums">
+                  ${activeSingleLegSizing.oneLotMaxLossUsd.toFixed(2)}
+                </span>
+              </div>
+              <div className="p-2 rounded bg-[#141E30] border border-[#23324B]">
+                <span className="text-[9.5px] text-[#94A3B8] uppercase block">Auto Lots (Floor)</span>
+                <span
+                  className={`text-xs font-bold tabular-nums ${
+                    activeSingleLegSizing.canExecute ? 'text-[#10B981]' : 'text-[#F87171]'
+                  }`}
+                >
+                  {activeSingleLegSizing.lots} {activeSingleLegSizing.lots === 1 ? 'Lot' : 'Lots'}
+                </span>
+              </div>
+              <div className="p-2 rounded bg-[#141E30] border border-[#23324B]">
+                <span className="text-[9.5px] text-[#94A3B8] uppercase block">Max Loss Paid</span>
+                <span className="text-xs font-bold text-[#F87171] tabular-nums">
+                  -${activeSingleLegSizing.maxDefinedLossUsd.toFixed(2)} ({activeSingleLegSizing.actualRiskPctOfBalance.toFixed(2)}%)
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded bg-[#141E30] border border-[#23324B] text-[10.5px]">
+              <span className="font-bold text-[#10B981]">
+                Min 1:2 R:R Target: Exit Prem ${activeSingleLegSizing.suggestedTwoRTargetPremium.toFixed(2)} (+${activeSingleLegSizing.suggestedTwoRTargetProfitUsd.toFixed(2)} vs -{activeSingleLegSizing.suggestedStopLossPct}% ref @ ${activeSingleLegSizing.suggestedStopPremium.toFixed(2)})
+              </span>
+              <span className="text-[#94A3B8] tabular-nums">
+                Full 2R (+200% Prem): ${activeSingleLegSizing.fullDefinedTwoRTargetPremium.toFixed(2)} (+${activeSingleLegSizing.fullDefinedTwoRProfitUsd.toFixed(2)})
+              </span>
+            </div>
+
+            {!activeSingleLegSizing.canExecute && (
+              <div
+                role="alert"
+                className="flex items-center gap-2 px-2.5 py-2 rounded bg-[#2A0E14] border border-[#F87171] text-[#FCA5A5] text-[11px] font-semibold"
+              >
+                <AlertTriangle className="w-4 h-4 text-[#F87171] shrink-0" />
+                <span>{activeSingleLegSizing.blockReason || 'Risk exceeds 2% cap for 1 lot'}</span>
+              </div>
+            )}
+          </div>
+        )}
+
         {liveChainError &&
           ((selectedStrategyName === 'Iron Condor' && !liveIronCondorSetup) ||
             ((selectedStrategyName === 'Bull Call Spread' || selectedStrategyName === 'Bear Put Spread') &&
-              !liveDebitSpreadSetup)) && (
+              !liveDebitSpreadSetup) ||
+            ((selectedStrategyName === 'Long Call' || selectedStrategyName === 'Long Put') &&
+              !liveSingleLegSetup)) && (
             <div className="px-2.5 py-1.5 rounded-md bg-[#1B283E] border border-[#23324B] text-[10.5px] font-mono text-[#F59E0B]">
               Liquidity Guard note: {liveChainError}.
             </div>
@@ -2590,15 +3688,18 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
             effectiveHardNoTradeBlocked ||
             isSingleStrategyLocked ||
             recoveryRequired ||
-            unifiedPayoffMetrics.activationBlocked
+            unifiedPayoffMetrics.activationBlocked ||
+            (isSingleLegStrategyActive && !(activeSingleLegSizing && activeSingleLegSizing.canExecute))
           }
           title={
             recoveryRequired
               ? 'RECOVERY_REQUIRED: Retry Coordinated Exit before opening new strategies'
+              : isSingleLegStrategyActive && activeSingleLegSizing && !activeSingleLegSizing.canExecute
+              ? activeSingleLegSizing.blockReason || 'Risk exceeds 2% cap for 1 lot'
               : unifiedPayoffMetrics.activationBlocked
               ? unifiedPayoffMetrics.blockReasons.join('; ')
               : isSingleStrategyLocked
-              ? OPTIONS_SINGLE_STRATEGY_LOCK_MSG
+              ? activePerSymbolLockMsg
               : isLiveUnverified
               ? 'Connect Delta Exchange API Keys in Settings to trade live'
               : effectiveHardNoTradeBlocked
@@ -2619,7 +3720,16 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
           ) : isSingleStrategyLocked ? (
             <>
               <Lock className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
-              <span className="whitespace-normal text-center">{OPTIONS_SINGLE_STRATEGY_LOCK_MSG}</span>
+              <span className="whitespace-normal text-center">{activePerSymbolLockMsg}</span>
+            </>
+          ) : isSingleLegStrategyActive && activeSingleLegSizing && !activeSingleLegSizing.canExecute ? (
+            <>
+              <AlertTriangle className="w-3.5 h-3.5 text-[#F87171] shrink-0" />
+              <span className="whitespace-normal text-center">
+                {activeSingleLegSizing.exceedsTwoPctForOneLot
+                  ? 'RISK EXCEEDS 2% CAP FOR 1 LOT'
+                  : `BLOCKED: 1 LOT EXCEEDS ${activeSingleLegSizing.riskPercent}% CAP`}
+              </span>
             </>
           ) : unifiedPayoffMetrics.requiresAlternativeTargetBasis ? (
             <>
@@ -2632,6 +3742,8 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
               <span>
                 {selectedStrategyName === 'Iron Condor'
                   ? `DEPLOY 4-LEG IRON CONDOR (${resolvedExpiryPolicy.dteLabel}) · ${optionsLabMode === 'LIVE' ? 'LIVE ALL LEGS' : 'PAPER'}`
+                  : isSingleLegStrategyActive && activeSingleLegSizing
+                  ? `DEPLOY ${selectedTemplate.name.toUpperCase()} (${activeSingleLegSizing.lots} LOTS · ${activeSingleLegSizing.riskPercent}% CAP) · ${optionsLabMode}`
                   : `DEPLOY ${selectedTemplate.name.toUpperCase()} (${resolvedExpiryPolicy.dteLabel}) · ${optionsLabMode === 'LIVE' ? 'LIVE ALL LEGS' : 'PAPER'}`}
               </span>
             </>
@@ -2656,7 +3768,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
       {/* ═══════════════════════════════════════════════════════════════════════
           FULL-WIDTH: SECONDARY DIAGNOSTICS & PAYOFF CURVE DRAWER
           ═══════════════════════════════════════════════════════════════════════ */}
-      <div className="w-full @container bg-[#0E1626] border border-[#23324B] shadow-none rounded-xl overflow-hidden min-w-0 max-w-full">
+      <div id="options-diagnostics-drawer" className="w-full @container bg-[#0E1626] border border-[#23324B] shadow-none rounded-xl overflow-hidden min-w-0 max-w-full">
         {/* Clean Scrollable Diagnostic Tab Bar */}
         <div className="flex flex-wrap items-center gap-1.5 p-3.5 bg-[#0A101D] border-b border-[#23324B]">
           {(
@@ -2789,7 +3901,6 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                 <span className="font-bold text-[#38BDF8]">
                   2D Spot × IV Stress Matrix [SIMULATED]
                 </span>
-                <span>{currentScenarioMatrix.disclaimer}</span>
               </div>
               <div className="overflow-x-auto rounded-md border border-[#23324B]">
                 <table className="w-full text-center text-[10.5px] tabular-nums">
@@ -3026,8 +4137,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#23324B]">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-bold text-[#38BDF8]">
-                  Confluence: {institutionalSniperResult?.confluence?.totalScore ?? '—'}/16 (Grade{' '}
-                  {institutionalSniperResult?.confluence?.grade || 'STANDBY'})
+                  Authoritative Gate Sync: Risk {autoPilotEvaluation.riskPassedCount}/2 + Pre-Flight {autoPilotEvaluation.preFlightPassedCount}/5 = {autoPilotEvaluation.totalPassedCount}/7
                 </span>
                 <span className="text-[#94A3B8]">
                   CPR {institutionalSniperResult?.dailyCpr?.widthRegime || 'NORMAL'} (
@@ -3036,79 +4146,49 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
                 </span>
               </div>
               <span className="text-[#94A3B8]">
-                Scan: {nextAutoScanSec}s · {regimeRouter?.isNoTrade ? 'RANGE / HOLD' : effectiveResolvedStrategy}
+                Phase: <strong className="text-[#E2E8F0]">{autoPilotEvaluation.bannerText}</strong> · {effectiveResolvedStrategy}
               </span>
             </div>
 
-            {autoPilotGates ? (
-              <div className="grid grid-cols-1 @[480px]:grid-cols-2 @[720px]:grid-cols-5 gap-2">
-                {[
-                  {
-                    title: '1. Fresh Signal',
-                    passed: Boolean(autoPilotGates.freshSignal),
-                    detail: autoPilotGates.isAnalyzingAutoPilot
-                      ? 'Scanning...'
-                      : autoPilotGates.freshSignal
-                      ? 'Fresh'
-                      : 'Wait / Stale',
-                  },
-                  {
-                    title: `2. Conviction ≥${autoPilotGates.requiredConviction || 78}%`,
-                    passed: Boolean(autoPilotGates.convictionSynergy),
-                    detail: `${signalOptionsCorrelation?.convictionPct || 0}% (${signalOptionsCorrelation?.synergyScore || 0}% Syn)`,
-                  },
-                  {
-                    title: '3. Regime / Trend',
-                    passed: Boolean(autoPilotGates.trendAligned),
-                    detail:
-                      executionLane === 'NEUTRAL_THETA_HARVEST'
-                        ? 'Theta Neutral'
-                        : autoPilotGates.trendAligned
-                        ? 'Aligned'
-                        : 'Misaligned',
-                  },
-                  {
-                    title: '4. Zero Positions',
-                    passed: Boolean(autoPilotGates.zeroPositions),
-                    detail: autoPilotGates.zeroPositions ? '0 Open' : 'Active Slot',
-                  },
-                  {
-                    title: '5. Cooldown & Cap',
-                    passed: Boolean(autoPilotGates.cooldownClear && autoPilotGates.equityMarginSafe),
-                    detail: !autoPilotGates.cooldownClear
-                      ? 'In Cooldown'
-                      : autoPilotGates.equityMarginSafe
-                      ? 'Ready'
-                      : 'Margin Low',
-                  },
-                ].map((gate) => (
-                  <div
-                    key={gate.title}
-                    className={`p-2 rounded-md border ${
-                      gate.passed
-                        ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
-                        : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8]'
-                    }`}
-                  >
-                    <span className="text-[9.5px] uppercase text-[#94A3B8] block truncate">{gate.title}</span>
-                    <span className="font-bold flex items-center gap-1 mt-1 text-[11px] whitespace-nowrap">
-                      {gate.passed ? (
-                        <Check className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
-                      ) : (
-                        <XCircle className="w-3.5 h-3.5 text-[#F87171] shrink-0" />
-                      )}
-                      <span className="truncate">{gate.detail}</span>
-                    </span>
+            <div className="grid grid-cols-1 @[480px]:grid-cols-2 @[720px]:grid-cols-5 gap-2">
+              {autoPilotEvaluation.preFlightGates.map((gate) => (
+                <div
+                  key={gate.id}
+                  title={gate.detail}
+                  className={`p-2.5 rounded-md border ${
+                    gate.passed
+                      ? 'bg-[#0E1626] border-[#10B981]/30 text-[#10B981]'
+                      : 'bg-[#0E1626] border-[#F87171]/40 text-[#FCA5A5]'
+                  }`}
+                >
+                  <span className="text-[9.5px] uppercase text-[#94A3B8] block truncate">
+                    {gate.title}
+                  </span>
+                  <span className="font-bold flex items-center gap-1 mt-1 text-[11px] whitespace-nowrap">
+                    {gate.passed ? (
+                      <Check className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+                    ) : (
+                      <XCircle className="w-3.5 h-3.5 text-[#F87171] shrink-0" />
+                    )}
+                    <span className="truncate">{gate.passed ? gate.shortLabel : (gate.blockStage || gate.shortLabel)}</span>
+                  </span>
+                  <div className="text-[9.5px] text-[#94A3B8] mt-1 truncate" title={gate.detail}>
+                    {gate.detail}
                   </div>
-                ))}
-              </div>
-            ) : (
-              <div className="text-[#94A3B8] text-[11px]">Pre-flight gate telemetry initializing...</div>
-            )}
+                </div>
+              ))}
+            </div>
 
-            {nearMissReason && autoPilotGates && !autoPilotGates.allPassed && (
-              <div className="px-2.5 py-1.5 rounded-md bg-[#1B283E] border border-[#23324B] text-[#F59E0B] text-[10.5px]">
-                Near-Miss: {nearMissReason}
+            {(autoPilotEvaluation.blockReason || (!autoPilotEvaluation.all7Passed && autoPilotEvaluation.nearMissReason)) && (
+              <div
+                className={`px-3 py-2 rounded-md border text-[11px] ${
+                  autoPilotEvaluation.phase === 'BLOCKED' || autoPilotEvaluation.phase === 'HALTED'
+                    ? 'bg-[#2A0E14] border-[#F87171]/50 text-[#FCA5A5]'
+                    : 'bg-[#1B283E] border-[#23324B] text-[#F59E0B]'
+                }`}
+              >
+                {autoPilotEvaluation.blockStage ? `[${autoPilotEvaluation.blockStage}] ` : ''}
+                {autoPilotEvaluation.blockReason || autoPilotEvaluation.nearMissReason}
               </div>
             )}
           </div>
@@ -3208,71 +4288,124 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
         {activeDiagnosticTab === 'AUDIT' && (
           <div className="p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#23324B] text-[10.5px] font-mono-numbers">
-              <div className="text-[#E2E8F0]">
-                Live Audit:{' '}
-                <strong className="text-[#38BDF8]">
-                  {portfolioTelemetry.positions.length} Pos ({liveOptionPositions?.length || 0} Opt)
-                </strong>
-                {' · '}Avail Margin:{' '}
-                <strong className="text-[#E2E8F0]">
-                  {currencyPrefix}
-                  {(portfolioTelemetry.availableMargin * exchangeRate).toFixed(2)}
-                </strong>
-                {' · '}Fees:{' '}
-                <span className={`${auditCashflowsFormatted.sentimentClass} font-semibold`}>
-                  {auditCashflowsFormatted.usdText}
-                </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="text-[#E2E8F0]">
+                  Live Audit:{' '}
+                  <strong className="text-[#38BDF8]">
+                    {portfolioTelemetry.positions.length} Pos ({liveOptionPositions?.length || 0} Opt)
+                  </strong>
+                  {' · '}Avail Margin:{' '}
+                  <strong className="text-[#E2E8F0]">
+                    {currencyPrefix}
+                    {(portfolioTelemetry.availableMargin * exchangeRate).toFixed(2)}
+                  </strong>
+                  {' · '}Fees:{' '}
+                  <span className={`${auditCashflowsFormatted.sentimentClass} font-semibold`}>
+                    {auditCashflowsFormatted.usdText}
+                  </span>
+                </div>
+                <div className="inline-flex items-center rounded border border-[#23324B] bg-[#060B14] p-0.5 text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => setAuditViewMode('OPTIONS_LOG')}
+                    className={`px-2 py-0.5 rounded font-bold cursor-pointer ${
+                      auditViewMode === 'OPTIONS_LOG'
+                        ? 'bg-[#1B283E] text-[#38BDF8]'
+                        : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+                    }`}
+                  >
+                    Options Log ({auditLogs.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAuditViewMode('UNIFIED')}
+                    className={`px-2 py-0.5 rounded font-bold cursor-pointer ${
+                      auditViewMode === 'UNIFIED'
+                        ? 'bg-[#1B283E] text-[#38BDF8]'
+                        : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+                    }`}
+                  >
+                    Unified Timeline (Fut + Opt)
+                  </button>
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => portfolioTelemetry.syncNow()}
-                disabled={portfolioTelemetry.isSyncingLive}
-                className="px-2 py-1 rounded bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-[#38BDF8] text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
-              >
-                <RefreshCw className={`w-3 h-3 ${portfolioTelemetry.isSyncingLive ? 'animate-spin' : ''}`} />
-                <span>Sync</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleRunOptionsReconcile()}
+                  disabled={isReconcilingOptions}
+                  className="px-2 py-1 rounded bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-[#10B981] text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isReconcilingOptions ? 'animate-spin' : ''}`} />
+                  <span>{isReconcilingOptions ? 'Reconciling...' : 'Reconcile Exchange'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => portfolioTelemetry.syncNow()}
+                  disabled={portfolioTelemetry.isSyncingLive}
+                  className="px-2 py-1 rounded bg-[#0E1626] hover:bg-[#1B283E] border border-[#23324B] text-[#38BDF8] text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3 h-3 ${portfolioTelemetry.isSyncingLive ? 'animate-spin' : ''}`} />
+                  <span>Sync</span>
+                </button>
+              </div>
             </div>
 
-            <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
-              {auditLogs.length === 0 ? (
-                <div className="text-[11px] text-[#64748B] font-mono py-2">No audit events recorded yet.</div>
-              ) : (
-                auditLogs.map((log) => (
-                  <div
-                    key={log.id}
-                    className="rounded-md bg-[#0E1626] p-2 border border-[#23324B] flex items-start gap-2 text-[11px] font-mono-numbers"
-                  >
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase shrink-0 border ${
-                        log.type === 'EXECUTION'
-                          ? 'bg-[#1B283E] border-[#23324B] text-[#38BDF8]'
-                          : log.type === 'PROFIT_LOCK'
-                          ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
-                          : log.type === 'ROLL'
-                          ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
-                          : log.type === 'RISK_TRIGGER'
-                          ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
-                          : 'bg-[#141E30] border-[#23324B] text-[#94A3B8]'
-                      }`}
+            {optionsReconcileFeedback && (
+              <div className="px-2.5 py-1.5 rounded bg-[#0E1626] border border-[#23324B] text-[10.5px] font-mono text-[#38BDF8]">
+                {optionsReconcileFeedback}
+              </div>
+            )}
+
+            {auditViewMode === 'UNIFIED' ? (
+              <TradeAuditTimelinePanel
+                compact
+                tradingMode={optionsLabMode}
+                defaultDomainFilter="OPTIONS"
+                optionsAuditLogs={auditLogs}
+                onReconcileNow={handleRunOptionsReconcile}
+              />
+            ) : (
+              <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
+                {auditLogs.length === 0 ? (
+                  <div className="text-[11px] text-[#64748B] font-mono py-2">No audit events recorded yet.</div>
+                ) : (
+                  auditLogs.map((log) => (
+                    <div
+                      key={log.id}
+                      className="rounded-md bg-[#0E1626] p-2 border border-[#23324B] flex items-start gap-2 text-[11px] font-mono-numbers"
                     >
-                      {log.type}
-                    </span>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-bold text-[#E2E8F0] truncate">{log.title}</span>
-                        <span className="text-[9.5px] text-[#64748B] shrink-0">
-                          {new Date(log.timestamp).toLocaleTimeString()}
-                        </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase shrink-0 border ${
+                          log.type === 'EXECUTION'
+                            ? 'bg-[#1B283E] border-[#23324B] text-[#38BDF8]'
+                            : log.type === 'PROFIT_LOCK'
+                            ? 'bg-[#0E1626] border-[#23324B] text-[#10B981]'
+                            : log.type === 'ROLL'
+                            ? 'bg-[#0E1626] border-[#23324B] text-[#F59E0B]'
+                            : log.type === 'RISK_TRIGGER'
+                            ? 'bg-[#0E1626] border-[#23324B] text-[#F87171]'
+                            : 'bg-[#141E30] border-[#23324B] text-[#94A3B8]'
+                        }`}
+                      >
+                        {log.type}
+                      </span>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-[#E2E8F0] truncate">{log.title}</span>
+                          <span className="text-[9.5px] text-[#64748B] shrink-0">
+                            {new Date(log.timestamp).toLocaleTimeString()}
+                          </span>
+                        </div>
+                        <p className="text-[10.5px] text-[#94A3B8] mt-0.5 break-words leading-snug">
+                          {log.description}
+                        </p>
                       </div>
-                      <p className="text-[10.5px] text-[#94A3B8] mt-0.5 break-words leading-snug">
-                        {log.description}
-                      </p>
                     </div>
-                  </div>
-                ))
-              )}
-            </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -3302,7 +4435,7 @@ export const OptionsStrategyEngine: React.FC<OptionsStrategyEngineProps> = React
             <div className="panel-delta-body space-y-4">
               <div className="rounded-md bg-[#0E1626] p-4 font-mono text-xs text-[#10B981] space-y-3 leading-relaxed border border-[#23324B]">
                 <div className="text-[#E2E8F0] font-bold pb-2 border-b border-[#23324B]">
-                  Strategy: Iron Condor | Confidence: 94% (Strong)
+                  Strategy: {displayPosition.strategyName} ({underlyingCode}) | Confidence: {displayPosition.confidence}% ({displayPosition.signalStrength})
                 </div>
                 <div className="text-[#E2E8F0]">
                   Simultaneous Profit Target: +{optionsProfitTargetPct}% | Stop Loss: {OPTIONS_NO_SL_LABEL}

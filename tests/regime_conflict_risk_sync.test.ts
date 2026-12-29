@@ -58,14 +58,18 @@ function buildTrendCandles(direction: 'UP' | 'DOWN', count = 35) {
 
 console.log('\n=== 1. AUTO REGIME ROUTING, HYSTERESIS, HOLD PERIOD & DIRECTIONAL DECOUPLING ===');
 
-runTest('Pure ADX routing enforces <18 -> $25 Snapback, 18..25 inclusive -> $15 Micro, >25 -> $50 Swing', () => {
+runTest('AUTO REGIME priority map enforces ADX>=22 or CPR>=threshold -> $50 Swing, valid SNAP -> $25 Snap, fallback -> $15 Micro', () => {
   assert.equal(mapAdxToAutoRegimeStrategy(12.4), 'CAMARILLA_SNAPBACK_25');
   assert.equal(mapAdxToAutoRegimeStrategy(17.99), 'CAMARILLA_SNAPBACK_25');
   assert.equal(mapAdxToAutoRegimeStrategy(18.0), 'EMA_9_21_MOMENTUM_5M');
   assert.equal(mapAdxToAutoRegimeStrategy(21.5), 'EMA_9_21_MOMENTUM_5M');
-  assert.equal(mapAdxToAutoRegimeStrategy(25.0), 'EMA_9_21_MOMENTUM_5M');
-  assert.equal(mapAdxToAutoRegimeStrategy(25.01), 'UNIFIED_MTF_PULLBACK');
+  assert.equal(mapAdxToAutoRegimeStrategy(22.0), 'UNIFIED_MTF_PULLBACK');
+  assert.equal(mapAdxToAutoRegimeStrategy(25.0), 'UNIFIED_MTF_PULLBACK');
   assert.equal(mapAdxToAutoRegimeStrategy(34.2), 'UNIFIED_MTF_PULLBACK');
+  // Wide 5M CPR >= 0.40% routes to $50 SWING even when ADX < 22
+  assert.equal(mapAdxToAutoRegimeStrategy(14.0, { cpr5mWidthPct: 0.45 }), 'UNIFIED_MTF_PULLBACK');
+  // Explicit hasValidSnapRegime: false skips $25 SNAP and falls back to $15 MICRO
+  assert.equal(mapAdxToAutoRegimeStrategy(14.0, { cpr5mWidthPct: 0.15, hasValidSnapRegime: false }), 'EMA_9_21_MOMENTUM_5M');
 
   assert.equal(classifyMarketRegimePhase(12), 'RANGING');
   assert.equal(classifyMarketRegimePhase(16.5), 'TRANSITION');
@@ -109,7 +113,7 @@ runTest('ADX never determines direction; directional bias comes from EMA alignme
   assert.equal(resDown.directionalBias, 'BEARISH');
 });
 
-runTest('Requires 2 consecutive confirmed closed candles + hysteresis + min hold period before switching', () => {
+runTest('Requires 2 consecutive confirmed closed candles + hysteresis + min hold period before switching (and SWING exit < 20)', () => {
   const t0 = 1_700_000_000_000;
   // Seed initial state in $25 Snapback (ADX = 14)
   const r0 = evaluateAutoRegimeStateMachine({
@@ -155,11 +159,11 @@ runTest('Requires 2 consecutive confirmed closed candles + hysteresis + min hold
   assert.equal(rHyst.selectedStrategy, 'CAMARILLA_SNAPBACK_25');
   assert.equal(rHyst.hysteresisBlocked, true);
 
-  // 1st closed candle clearly in $15 Micro band (ADX = 21.5), but BEFORE min hold expires (only 5m elapsed)
+  // 1st closed candle clearly in $15 Micro band (ADX = 20.5), but BEFORE min hold expires (only 5m elapsed)
   const rHoldBlocked = evaluateAutoRegimeStateMachine({
     autoRegimeEnabled: true,
     manualSelectedStrategy: 'CAMARILLA_SNAPBACK_25',
-    closedCandleAdx: 21.5,
+    closedCandleAdx: 20.5,
     closedCandleTs: t0 + 5 * 60 * 1000,
     isCandleClosed: true,
     prevState: r0.nextState,
@@ -169,11 +173,11 @@ runTest('Requires 2 consecutive confirmed closed candles + hysteresis + min hold
   assert.equal(rHoldBlocked.selectedStrategy, 'CAMARILLA_SNAPBACK_25');
   assert.ok(rHoldBlocked.holdRemainingMs > 0);
 
-  // After min hold (20m), 1st confirmed closed candle at ADX 21.5 -> confirmation 1/2 (NO switch yet)
+  // After min hold (20m), 1st confirmed closed candle at ADX 20.5 -> confirmation 1/2 (NO switch yet)
   const rConf1 = evaluateAutoRegimeStateMachine({
     autoRegimeEnabled: true,
     manualSelectedStrategy: 'CAMARILLA_SNAPBACK_25',
-    closedCandleAdx: 21.5,
+    closedCandleAdx: 20.5,
     closedCandleTs: t0 + 20 * 60 * 1000,
     isCandleClosed: true,
     prevState: r0.nextState,
@@ -186,11 +190,11 @@ runTest('Requires 2 consecutive confirmed closed candles + hysteresis + min hold
   assert.equal(rConf1.consecutiveConfirmations, 1);
   assert.equal(rConf1.pendingCandidate, 'EMA_9_21_MOMENTUM_5M');
 
-  // 2nd consecutive confirmed closed candle at ADX 22.0 -> confirmation 2/2 -> SWITCHES to $15 Micro!
+  // 2nd consecutive confirmed closed candle at ADX 21.0 -> confirmation 2/2 -> SWITCHES to $15 Micro!
   const rConf2 = evaluateAutoRegimeStateMachine({
     autoRegimeEnabled: true,
     manualSelectedStrategy: 'CAMARILLA_SNAPBACK_25',
-    closedCandleAdx: 22.0,
+    closedCandleAdx: 21.0,
     closedCandleTs: t0 + 35 * 60 * 1000,
     isCandleClosed: true,
     prevState: rConf1.nextState,
@@ -201,6 +205,34 @@ runTest('Requires 2 consecutive confirmed closed candles + hysteresis + min hold
   assert.equal(rConf2.selectedStrategy, 'EMA_9_21_MOMENTUM_5M');
   assert.equal(rConf2.switched, true);
   assert.equal(rConf2.pendingCandidate, null);
+
+  // Verify $50 SWING hysteresis: enter at ADX 22, stay at ADX 20.5 (blocked), exit only when ADX < 20
+  const swingSeed = evaluateAutoRegimeStateMachine({
+    autoRegimeEnabled: true,
+    manualSelectedStrategy: 'UNIFIED_MTF_PULLBACK',
+    closedCandleAdx: 22.0,
+    closedCandleTs: t0 + 40 * 60 * 1000,
+    isCandleClosed: true,
+    nowMs: t0 + 40 * 60 * 1000,
+    cpr5mWidthPct: 0.15,
+  });
+  assert.equal(swingSeed.selectedStrategy, 'UNIFIED_MTF_PULLBACK');
+
+  const swingHold205 = evaluateAutoRegimeStateMachine({
+    autoRegimeEnabled: true,
+    manualSelectedStrategy: 'UNIFIED_MTF_PULLBACK',
+    closedCandleAdx: 20.5,
+    closedCandleTs: t0 + 60 * 60 * 1000,
+    isCandleClosed: true,
+    prevState: swingSeed.nextState,
+    nowMs: t0 + 60 * 60 * 1000,
+    cpr5mWidthPct: 0.15,
+    hysteresisBuffer: 1.0,
+    requiredConfirmations: 2,
+    minHoldMs: 15 * 60 * 1000,
+  });
+  assert.equal(swingHold205.selectedStrategy, 'UNIFIED_MTF_PULLBACK');
+  assert.equal(swingHold205.hysteresisBlocked, true);
 });
 
 runTest('Manual override & SMC_FVG_SWEEP independence + open position owner preservation', () => {

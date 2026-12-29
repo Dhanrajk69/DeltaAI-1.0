@@ -38,6 +38,12 @@ import {
   type ExchangeActualOrder,
   type MarketCandleSample,
 } from '../src/server/reliabilityEngine';
+import {
+  buildSystemHealthReport,
+  buildLivePaperParityReport,
+  buildPrioritizedAlerts,
+} from '../src/server/controlObservability';
+import { evaluateMarketDataReliability } from '../src/utils/marketDataReliability';
 
 let passed = 0;
 let failed = 0;
@@ -334,16 +340,24 @@ runTest('3.1 Watchdog transitions cleanly across HEALTHY, DEGRADED, and CRITICAL
   assert.strictEqual(healthy.alerts.length, 0);
   assert.strictEqual(healthy.entriesRecommendedPaused, false);
 
-  // Trigger DEGRADED via elevated cycle duration & high API latency
-  wd.recordEngineTick(9500, t0 + 3000);
+  // Single 3.2s REST spike alone MUST remain HEALTHY (informational INFO alert, entries NOT paused)
+  wd.recordEngineTick(180, t0 + 2500);
   wd.recordApiCall(3200, true);
+  const restSpikeOnly = wd.evaluate(t0 + 2600);
+  assert.strictEqual(restSpikeOnly.health, 'HEALTHY');
+  assert.strictEqual(restSpikeOnly.entriesRecommendedPaused, false);
+  const latAlert = restSpikeOnly.alerts.find((a) => a.code === 'HIGH_API_LATENCY');
+  assert.ok(latAlert);
+  assert.strictEqual(latAlert?.severity, 'INFO');
+
+  // Trigger DEGRADED via elevated worker cycle duration (not REST latency)
+  wd.recordEngineTick(9500, t0 + 3000);
   const degraded = wd.evaluate(t0 + 3500);
   assert.strictEqual(degraded.health, 'DEGRADED');
   assert.ok(degraded.alerts.some((a) => a.code === 'SLOW_PROCESSING_DELAY'));
-  assert.ok(degraded.alerts.some((a) => a.code === 'HIGH_API_LATENCY'));
   assert.strictEqual(degraded.entriesRecommendedPaused, false);
 
-  // Trigger CRITICAL via unverified stop sync + consecutive API errors + market data disconnect
+  // Trigger CRITICAL via unverified stop sync + 3 consecutive API errors + market data disconnect
   wd.recordApiCall(500, false);
   wd.recordApiCall(500, false);
   wd.recordApiCall(500, false);
@@ -360,6 +374,156 @@ runTest('3.1 Watchdog transitions cleanly across HEALTHY, DEGRADED, and CRITICAL
   assert.ok(codes.has('API_CONNECTIVITY_FAILURE'));
   assert.ok(codes.has('STOP_SYNC_UNVERIFIED'));
   assert.ok(codes.has('RECONCILIATION_DISCREPANCY'));
+});
+
+runTest('3.2 Market data reliability bases HEALTHY on WS tick age < 15s and ignores 1-3s REST spikes', () => {
+  const now = 1_700_000_100_000;
+
+  // WS connected, tickAge 12s, REST spike 2800ms, 2 REST errors (<3) -> HEALTHY
+  const healthyWithRestSpike = evaluateMarketDataReliability({
+    wsStatus: 'CONNECTED',
+    lastTickTimestamp: now - 12_000,
+    latencyMs: 2800,
+    restLatencyMs: 2950,
+    consecutiveRestFailures: 2,
+    packetGapMs: 11_000,
+    nowMs: now,
+  });
+  assert.strictEqual(healthyWithRestSpike.status, 'HEALTHY');
+  assert.strictEqual(healthyWithRestSpike.allowNewEntries, true);
+  assert.ok(healthyWithRestSpike.summary.includes('2950ms'));
+
+  // WS silent for >= 15s -> STALE and blocked
+  const staleWs = evaluateMarketDataReliability({
+    wsStatus: 'CONNECTED',
+    lastTickTimestamp: now - 15_500,
+    latencyMs: 25,
+    packetGapMs: 15_500,
+    nowMs: now,
+  });
+  assert.strictEqual(staleWs.status, 'STALE');
+  assert.strictEqual(staleWs.allowNewEntries, false);
+
+  // WS disconnected -> DISCONNECTED and blocked
+  const disconnectedWs = evaluateMarketDataReliability({
+    wsStatus: 'DISCONNECTED',
+    lastTickTimestamp: now - 500,
+    latencyMs: 20,
+    packetGapMs: 500,
+    nowMs: now,
+  });
+  assert.strictEqual(disconnectedWs.status, 'DISCONNECTED');
+  assert.strictEqual(disconnectedWs.allowNewEntries, false);
+
+  // 3 consecutive REST failures -> DEGRADED and blocked even with fresh WS tick
+  const threeRestFailures = evaluateMarketDataReliability({
+    wsStatus: 'CONNECTED',
+    lastTickTimestamp: now - 1_500,
+    latencyMs: 30,
+    restLatencyMs: 3000,
+    consecutiveRestFailures: 3,
+    packetGapMs: 1_500,
+    nowMs: now,
+  });
+  assert.strictEqual(threeRestFailures.status, 'DEGRADED');
+  assert.strictEqual(threeRestFailures.allowNewEntries, false);
+
+  // Spread anomaly still blocks entries
+  const wideSpread = evaluateMarketDataReliability({
+    wsStatus: 'CONNECTED',
+    lastTickTimestamp: now - 500,
+    latencyMs: 20,
+    packetGapMs: 500,
+    markPrice: 50000,
+    bidPrice: 48000,
+    askPrice: 52000,
+    nowMs: now,
+  });
+  assert.strictEqual(wideSpread.status, 'DEGRADED');
+  assert.strictEqual(wideSpread.allowNewEntries, false);
+});
+
+runTest('3.3 Control observability keeps Exchange API & Market Data HEALTHY during 1-3s REST spikes when WS tick < 15s', () => {
+  const tmpDir = makeTempDir('deltaai-obs-');
+  try {
+    const hub = getOrCreateReliabilityHub(tmpDir);
+    // Clear recovery block with a clean reconciliation
+    const cleanRec = reconcileExchangeState({
+      internalPositions: [],
+      exchangePositions: [],
+      exchangeOpenOrders: [],
+      exchangeReachable: true,
+    });
+    hub.lastReconciliation = cleanRec;
+    hub.recovery.completeExchangeReconciliation(cleanRec);
+
+    const now = Date.now();
+    hub.watchdog.recordEngineTick(180, now);
+    hub.watchdog.recordMarketDataHeartbeat(true, now - 4_000);
+    hub.watchdog.recordPositionUpdate(now);
+    // Simulate brief 1-3s REST spikes (2850ms) and < 3 consecutive errors
+    hub.watchdog.recordApiCall(2850, true);
+    hub.watchdog.recordApiCall(2400, false);
+    hub.watchdog.recordApiCall(2750, false);
+
+    const commonHealthInput = {
+      dataDir: tmpDir,
+      relHub: hub,
+      orderSafetyActiveCount: 0,
+      orderSafetyDuplicateBlocks: 0,
+      adaptiveConfig: null,
+      hasGeminiApiKey: true,
+      hasDeltaApiCredentials: true,
+      isLiveApiAuthenticated: true,
+      wsUpstreamConnected: true,
+      wsClientCount: 1,
+      lastMarketTickMs: now - 12_000, // 12s < 15s
+      autoEngineStatus: { running: true, lastHeartbeatMs: now, killSwitchActive: false },
+      controlState: { killSwitchActive: false },
+      notificationsConfigured: true,
+      telegramConfigured: false,
+      pushConfigured: false,
+      frontendHeartbeatHeaderMs: now,
+    };
+
+    const health = buildSystemHealthReport(commonHealthInput);
+    const exchangeSub = health.subsystems.find((s) => s.id === 'exchange_api');
+    const mdSub = health.subsystems.find((s) => s.id === 'market_data');
+    assert.strictEqual(exchangeSub?.status, 'HEALTHY');
+    assert.ok(exchangeSub?.detail.includes('info'));
+    assert.strictEqual(mdSub?.status, 'HEALTHY');
+
+    const parity = buildLivePaperParityReport({
+      dataDir: tmpDir,
+      adaptiveConfig: null,
+      hasDeltaCredentials: true,
+    });
+    const alerts = buildPrioritizedAlerts({
+      dataDir: tmpDir,
+      health,
+      parity,
+      relHub: hub,
+      killSwitchActive: false,
+    });
+    const latAlert = alerts.find((a) => a.dedupKey === 'WD_HIGH_API_LATENCY');
+    assert.ok(latAlert);
+    assert.strictEqual(latAlert?.severity, 'LOW');
+
+    // WS silent >= 15s -> Market Data DEGRADED
+    const staleHealth = buildSystemHealthReport({
+      ...commonHealthInput,
+      lastMarketTickMs: now - 15_500,
+    });
+    assert.strictEqual(staleHealth.subsystems.find((s) => s.id === 'market_data')?.status, 'DEGRADED');
+
+    // 3rd consecutive REST failure -> Exchange API DEGRADED & watchdog entriesRecommendedPaused = true
+    hub.watchdog.recordApiCall(2900, false);
+    const failedHealth = buildSystemHealthReport(commonHealthInput);
+    assert.strictEqual(failedHealth.subsystems.find((s) => s.id === 'exchange_api')?.status, 'DEGRADED');
+    assert.strictEqual(hub.getPublicStatus().newEntriesPaused, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 console.log('\n=== 4. EMERGENCY PROTECTION FAIL-SAFE TESTS ===');

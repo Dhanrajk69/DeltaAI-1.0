@@ -43,16 +43,12 @@ interface SmartChartControlsBarProps {
   canJumpToLatest: boolean;
   onJumpToLatest: () => void;
   onResetScale: () => void;
-  timeframe: string;
-  onSelectTimeframe: (tf: string) => void;
   mtfSyncEnabled: boolean;
   onToggleMtfSync: () => void;
   observedTrendLabel?: 'BULLISH' | 'BEARISH' | 'RANGE' | 'N/A';
   executionSummary?: ActiveExecutionSummary | null;
   currencyPrefix?: string;
 }
-
-const MTF_TIMEFRAMES = ['5m', '15m', '1h', '4h'] as const;
 
 const fmtPx = (v: number | null | undefined): string => {
   if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return '—';
@@ -73,8 +69,6 @@ export const SmartChartControlsBar: React.FC<SmartChartControlsBarProps> = ({
   canJumpToLatest,
   onJumpToLatest,
   onResetScale,
-  timeframe,
-  onSelectTimeframe,
   mtfSyncEnabled,
   onToggleMtfSync,
   observedTrendLabel = 'N/A',
@@ -92,10 +86,10 @@ export const SmartChartControlsBar: React.FC<SmartChartControlsBarProps> = ({
   return (
     <div
       data-testid="smart-chart-controls-bar"
-      className="bg-[#080E18] border-b border-[#233244] px-2.5 py-1 flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-mono shrink-0 select-none"
+      className="bg-[#080E18] border-b border-[#233244] px-2 sm:px-2.5 py-1 flex flex-nowrap sm:flex-wrap items-center justify-between gap-1.5 text-[11px] sm:text-[10px] font-mono shrink-0 select-none overflow-x-auto no-scrollbar sm:overflow-visible"
     >
       {/* Left: Experience Mode (Analysis / Execution / Clean) + Smart Visual Density */}
-      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar max-w-full">
+      <div className="flex items-center gap-1.5 shrink-0 sm:shrink sm:overflow-x-auto sm:no-scrollbar max-w-none sm:max-w-full">
         <div
           className="inline-flex items-center rounded border border-[#233244] bg-[#101925] p-0.5 shrink-0"
           role="group"
@@ -116,7 +110,7 @@ export const SmartChartControlsBar: React.FC<SmartChartControlsBarProps> = ({
                 type="button"
                 onClick={() => onChangeExperience(item.id)}
                 title={item.title}
-                className={`chip-compact inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold transition cursor-pointer whitespace-nowrap min-h-[28px] sm:min-h-0 sm:h-5 ${
+                className={`chip-compact inline-flex items-center gap-1 px-2 py-1 sm:py-0.5 rounded text-[11px] sm:text-[10px] font-semibold transition cursor-pointer whitespace-nowrap sm:h-5 ${
                   active
                     ? item.id === 'EXECUTION'
                       ? 'bg-[#20C997]/20 text-[#20C997]'
@@ -136,7 +130,7 @@ export const SmartChartControlsBar: React.FC<SmartChartControlsBarProps> = ({
           type="button"
           onClick={onToggleHideMitigatedFvgs}
           title="Hide fully mitigated Fair Value Gaps without changing underlying calculations"
-          className={`chip-compact inline-flex items-center gap-1 px-2 py-0.5 rounded border transition cursor-pointer whitespace-nowrap shrink-0 min-h-[28px] sm:min-h-0 sm:h-6 ${
+          className={`chip-compact inline-flex items-center gap-1 px-2 py-1 sm:py-0.5 rounded border transition cursor-pointer whitespace-nowrap shrink-0 text-[11px] sm:text-[10px] sm:h-6 ${
             hideMitigatedFvgs
               ? 'bg-[#38BDF8]/15 border-[#38BDF8]/50 text-[#38BDF8]'
               : 'bg-[#101925] border-[#233244] text-[#94A3B8] hover:text-[#E2E8F0]'
@@ -150,49 +144,25 @@ export const SmartChartControlsBar: React.FC<SmartChartControlsBarProps> = ({
           type="button"
           onClick={onCycleDensity}
           title="Cycle overlay annotation density (COMPACT → STANDARD → FULL)"
-          className="chip-compact inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#233244] bg-[#101925] text-[#CBD5E1] hover:border-[#38BDF8]/40 transition cursor-pointer whitespace-nowrap shrink-0 min-h-[28px] sm:min-h-0 sm:h-6"
+          className="chip-compact inline-flex items-center gap-1 px-2 py-1 sm:py-0.5 rounded border border-[#233244] bg-[#101925] text-[#CBD5E1] hover:border-[#38BDF8]/40 transition cursor-pointer whitespace-nowrap shrink-0 text-[11px] sm:text-[10px] sm:h-6"
         >
           <span className="text-[#64748B]">Density:</span>
           <span className="text-[#38BDF8] font-semibold">{annotationDensity}</span>
         </button>
 
-        {/* Compact Multi-Timeframe Alignment Strip */}
-        <div
-          className="hidden md:inline-flex items-center gap-1 pl-1.5 border-l border-[#233244] shrink-0"
-          role="group"
-          aria-label="Multi-Timeframe Quick Switch"
+        {/* Observed Structure Bias Readout (timeframe switcher lives once in top chart bar) */}
+        <span
+          className={`hidden md:inline-flex items-center px-1.5 py-0.5 rounded border text-[9.5px] font-semibold whitespace-nowrap shrink-0 ${
+            observedTrendLabel === 'BULLISH'
+              ? 'bg-[#20C997]/10 border-[#20C997]/40 text-[#20C997]'
+              : observedTrendLabel === 'BEARISH'
+              ? 'bg-[#F05B65]/10 border-[#F05B65]/40 text-[#F05B65]'
+              : 'bg-[#101925] border-[#233244] text-[#94A3B8]'
+          }`}
+          title="Observed structure bias from currently loaded candles (never synthetic)"
         >
-          {MTF_TIMEFRAMES.map((tf) => {
-            const active = timeframe.toLowerCase() === tf.toLowerCase();
-            return (
-              <button
-                key={tf}
-                type="button"
-                onClick={() => onSelectTimeframe(tf)}
-                title={`Switch chart to ${tf.toUpperCase()}`}
-                className={`chip-compact px-1.5 py-0.5 rounded border text-[9.5px] font-semibold transition cursor-pointer ${
-                  active
-                    ? 'bg-[#1B283E] border-[#38BDF8]/60 text-[#38BDF8]'
-                    : 'bg-[#101925] border-[#233244] text-[#94A3B8] hover:text-[#E2E8F0]'
-                }`}
-              >
-                {tf.toUpperCase()}
-              </button>
-            );
-          })}
-          <span
-            className={`px-1.5 py-0.5 rounded border text-[9.5px] font-semibold whitespace-nowrap ${
-              observedTrendLabel === 'BULLISH'
-                ? 'bg-[#20C997]/10 border-[#20C997]/40 text-[#20C997]'
-                : observedTrendLabel === 'BEARISH'
-                ? 'bg-[#F05B65]/10 border-[#F05B65]/40 text-[#F05B65]'
-                : 'bg-[#101925] border-[#233244] text-[#94A3B8]'
-            }`}
-            title="Observed structure bias from currently loaded candles (never synthetic)"
-          >
-            {observedTrendLabel === 'N/A' ? 'BIAS: N/A' : `BIAS: ${observedTrendLabel}`}
-          </span>
-        </div>
+          {observedTrendLabel === 'N/A' ? 'BIAS: N/A' : `BIAS: ${observedTrendLabel}`}
+        </span>
       </div>
 
       {/* Right: Scale Lock, Hide Price Scale, Jump to Latest, Crosshair Sync, Reset */}
@@ -205,9 +175,11 @@ export const SmartChartControlsBar: React.FC<SmartChartControlsBarProps> = ({
             <span className={executionSummary.side === 'LONG' ? 'text-[#20C997] font-bold' : 'text-[#F05B65] font-bold'}>
               {executionSummary.side} {executionSummary.contracts}c @ {fmtPx(executionSummary.entryPrice)}
             </span>
-            {executionSummary.initialStopLoss && Math.abs(executionSummary.initialStopLoss - executionSummary.stopLoss) > 1e-6 && (
-              <span className="text-[#94A3B8]">INIT SL {fmtPx(executionSummary.initialStopLoss)}</span>
-            )}
+            {typeof executionSummary.initialStopLoss === 'number' &&
+              executionSummary.initialStopLoss > 0 &&
+              Math.abs(executionSummary.initialStopLoss - executionSummary.stopLoss) > 1e-6 && (
+                <span className="text-[#94A3B8]">INIT SL {fmtPx(executionSummary.initialStopLoss)}</span>
+              )}
             <span className={isTrailed ? 'text-[#20C997]' : 'text-[#F05B65]'}>
               {isTrailed ? 'TRAIL' : 'SL'} {fmtPx(executionSummary.stopLoss)}
             </span>

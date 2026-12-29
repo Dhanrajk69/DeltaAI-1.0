@@ -18,9 +18,14 @@ import {
   getStoredDeltaCredentials,
 } from '../services/deltaExchangeService';
 import { parseOptionSymbolExpiryUtcMs } from '../utils/optionsExpiryUtils';
-import { computeReconciledDailyPnlSnapshot } from '../utils/dailyPnlBucketing';
+import { computeReconciledDailyPnlSnapshot, collectReconciledClosedTrades } from '../utils/dailyPnlBucketing';
 import { DEFAULT_USD_INR_RATE } from '../utils/frictionUtils';
 import { matchesPositionIdentifier } from '../utils/positionMatcher';
+import {
+  POSITION_CLOSED_EVENT,
+  PAPER_DATA_RESET_EVENT,
+  isGlobalPositionSuppressed,
+} from '../utils/modeStorage';
 import {
   isOptionContractSymbol,
   resolveContractValue,
@@ -160,6 +165,24 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
   initialRate = DEFAULT_USD_INR_RATE,
 }) => {
   const [usdInrRate, setUsdInrRateState] = useState<number>(initialRate);
+  const initialTradingMode: 'PAPER' | 'LIVE' =
+    typeof window !== 'undefined' && window.localStorage.getItem('deltaai_trading_mode') === 'LIVE'
+      ? 'LIVE'
+      : 'PAPER';
+  const [activeTradingMode, setActiveTradingMode] = useState<'PAPER' | 'LIVE'>(initialTradingMode);
+  const tradingModeRef = useRef<'PAPER' | 'LIVE'>(initialTradingMode);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleModeChange = (e: Event) => {
+      const next = (e as CustomEvent)?.detail?.mode;
+      if (next === 'LIVE' || next === 'PAPER') {
+        tradingModeRef.current = next;
+        setActiveTradingMode(next);
+      }
+    };
+    window.addEventListener('delta:trading-mode-changed', handleModeChange);
+    return () => window.removeEventListener('delta:trading-mode-changed', handleModeChange);
+  }, []);
 
   // Raw USD values
   const [sniperUnrealizedPnlUsd, setSniperUnrealizedUsd] = useState<number>(0);
@@ -424,10 +447,35 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
   const [history, setHistoryState] = useState<ClosedTrade[]>([]);
   const positionsRef = useRef<Position[]>(positions);
   const historyRef = useRef<ClosedTrade[]>(history);
+  const positionsRequestIdRef = useRef<number>(0);
 
   useEffect(() => {
     positionsRef.current = positions;
   }, [positions]);
+
+  // Immediately purge closed positions from PortfolioContext when close/kill-switch finishes
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePositionClosed = () => {
+      positionsRequestIdRef.current += 1;
+      const mode: 'PAPER' | 'LIVE' = tradingModeRef.current === 'LIVE' ? 'LIVE' : 'PAPER';
+      if (mode === 'LIVE') {
+        const next = positionsRef.current.filter((p) => !isGlobalPositionSuppressed(p, 'LIVE'));
+        if (next.length !== positionsRef.current.length) {
+          positionsRef.current = next;
+          setPositionsState(next);
+        }
+      } else {
+        const next = positionsRef.current.filter((p) => !isGlobalPositionSuppressed(p, 'PAPER'));
+        if (next.length !== positionsRef.current.length) {
+          positionsRef.current = next;
+          setPositionsState(next);
+        }
+      }
+    };
+    window.addEventListener(POSITION_CLOSED_EVENT, handlePositionClosed);
+    return () => window.removeEventListener(POSITION_CLOSED_EVENT, handlePositionClosed);
+  }, []);
 
   useEffect(() => {
     historyRef.current = history;
@@ -585,6 +633,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
       const effectiveCreds =
         creds && creds.apiKey && creds.apiSecret ? creds : getStoredDeltaCredentials();
 
+      const reqId = ++positionsRequestIdRef.current;
       setIsSyncingLive(true);
       try {
         const result = await fetchDeltaLiveWalletAndPositions(effectiveCreds, options);
@@ -631,9 +680,15 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
           }
         }
 
-        if (positionsResponse.status === 'success' && Array.isArray(positionsResponse.positions)) {
+        if (reqId !== positionsRequestIdRef.current) {
+          return result;
+        }
+        if (tradingModeRef.current === 'LIVE' && positionsResponse.status === 'success' && Array.isArray(positionsResponse.positions)) {
           const activeOnly = positionsResponse.positions.filter(
-            (p) => !isExpiredOptionPosition(p) && Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
+            (p) =>
+              !isExpiredOptionPosition(p) &&
+              !isGlobalPositionSuppressed(p, 'LIVE') &&
+              Math.abs(Number(p.size || (p as any).contracts || 0)) > 0
           );
 
           const prevPositions = positionsRef.current;
@@ -769,6 +824,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
   // Full Authoritative REST Resync (/v2/positions/margined, /v2/orders?state=open, /v2/fills, /v2/wallet/balances)
   // Overwrites in-memory positions, openOrders, fills history, realized PnL, and wallet cleanly on mount & WS reconnect
   const resyncAuthoritativeState = useCallback(async () => {
+    if (tradingModeRef.current !== 'LIVE') return;
     if (isSyncingInFlightRef.current) return;
     isSyncingInFlightRef.current = true;
     const creds = getStoredDeltaCredentials();
@@ -917,8 +973,9 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
         return true;
       });
 
-      const mergedActiveOnly =
-        retainedGraceOptions.length > 0 ? [...activeOnly, ...retainedGraceOptions] : activeOnly;
+      const mergedActiveOnly = (
+        retainedGraceOptions.length > 0 ? [...activeOnly, ...retainedGraceOptions] : activeOnly
+      ).filter((p) => !isGlobalPositionSuppressed(p, 'LIVE'));
       positionsRef.current = mergedActiveOnly;
       setPositionsState(mergedActiveOnly);
 
@@ -983,6 +1040,7 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
     };
 
     const handleWsPositions = (e: any) => {
+      if (tradingModeRef.current !== 'LIVE') return;
       const payload = e?.detail;
       if (!payload) return;
       const items = Array.isArray(payload.result)
@@ -1258,14 +1316,41 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
     };
     const handleModeSwitch = () => {
       setHistoryState([]);
+      setSniperUnrealizedUsd(0);
+      setSniperRealizedUsd(0);
+      setOptionsUnrealizedUsd(0);
+      setOptionsRealizedUsd(0);
+      setBasePositionsUsd(0);
+      setBaseRealizedUsd(0);
+    };
+    const handlePaperDataReset = () => {
+      if (tradingModeRef.current !== 'PAPER') return;
+      positionsRef.current = [];
+      setPositionsState([]);
+      setOpenOrdersState([]);
+      setHistoryState([]);
+      setSniperUnrealizedUsd(0);
+      setSniperRealizedUsd(0);
+      setOptionsUnrealizedUsd(0);
+      setOptionsRealizedUsd(0);
+      setBasePositionsUsd(0);
+      setBaseRealizedUsd(0);
+      setTotalEquity(1000.0);
+      setWalletBalance(1000.0);
+      setAvailableMargin(1000.0);
+      setAvailableBalance(1000.0);
+      setMarginUsed(0.0);
+      setOpenPositionValueUsd(0.0);
     };
     window.addEventListener('delta:update-position-sl', handleSlUpdate);
     window.addEventListener('delta:sl-ratchet-synced', handleSlUpdate);
     window.addEventListener('delta:trading-mode-changed', handleModeSwitch);
+    window.addEventListener(PAPER_DATA_RESET_EVENT, handlePaperDataReset);
     return () => {
       window.removeEventListener('delta:update-position-sl', handleSlUpdate);
       window.removeEventListener('delta:sl-ratchet-synced', handleSlUpdate);
       window.removeEventListener('delta:trading-mode-changed', handleModeSwitch);
+      window.removeEventListener(PAPER_DATA_RESET_EVENT, handlePaperDataReset);
     };
   }, [updatePositionStopLoss]);
 
@@ -1373,11 +1458,62 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
   const effectiveBaseUpnlInr =
     liveFuturesPositions.length > 0 ? rawFuturesUpnlInr : positions.length > 0 ? rawPositionsUpnlInr : basePositionsPnlInr;
 
-  // Unified Computed Totals (never double-count live option positions already inside `positions`)
-  const totalPortfolioUnrealizedPnlUsd =
-    positions.length > 0
-      ? +(rawPositionsUpnlUsd + (liveOptionPositions.length === 0 ? optionsUnrealizedPnlUsd : 0)).toFixed(4)
-      : +optionsUnrealizedPnlUsd.toFixed(4);
+  // Unified Computed Totals (strictly mode-isolated: PAPER never adds stale Options Lab MTM or legacy realized caches)
+  const isPaperModeActive = activeTradingMode === 'PAPER';
+  const paperOpenPositions = useMemo(
+    () => (isPaperModeActive ? positions.filter((p) => p && p.mode !== 'LIVE') : []),
+    [isPaperModeActive, positions]
+  );
+  const paperPerpPositions = useMemo(
+    () =>
+      paperOpenPositions.filter((p) => {
+        const sym = String(p.rawSymbol || p.symbol || '').toUpperCase();
+        return !(
+          p.contract_type === 'call_options' ||
+          p.contract_type === 'put_options' ||
+          sym.startsWith('C-') ||
+          sym.startsWith('P-')
+        );
+      }),
+    [paperOpenPositions]
+  );
+  const paperOptionPositionsInStore = useMemo(
+    () =>
+      paperOpenPositions.filter((p) => {
+        const sym = String(p.rawSymbol || p.symbol || '').toUpperCase();
+        return (
+          p.contract_type === 'call_options' ||
+          p.contract_type === 'put_options' ||
+          sym.startsWith('C-') ||
+          sym.startsWith('P-')
+        );
+      }),
+    [paperOpenPositions]
+  );
+  const paperPerpUpnlUsd = useMemo(
+    () =>
+      +paperPerpPositions
+        .reduce((acc, p) => acc + (Number(p.unrealisedPnl ?? p.unrealized_pnl ?? 0) || 0), 0)
+        .toFixed(4),
+    [paperPerpPositions]
+  );
+  const paperOptionFallbackUpnlUsd = useMemo(
+    () =>
+      +paperOptionPositionsInStore
+        .reduce((acc, p) => acc + (Number(p.unrealisedPnl ?? p.unrealized_pnl ?? 0) || 0), 0)
+        .toFixed(4),
+    [paperOptionPositionsInStore]
+  );
+  const paperOptionsUpnlUsd =
+    Math.abs(optionsUnrealizedPnlUsd) > 0.00001
+      ? +optionsUnrealizedPnlUsd.toFixed(4)
+      : paperOptionFallbackUpnlUsd;
+  const paperLivePositionsUpnlUsd = +(paperPerpUpnlUsd + paperOptionsUpnlUsd).toFixed(4);
+  const totalPortfolioUnrealizedPnlUsd = isPaperModeActive
+    ? paperLivePositionsUpnlUsd
+    : positions.length > 0
+    ? +(rawPositionsUpnlUsd + (liveOptionPositions.length === 0 ? optionsUnrealizedPnlUsd : 0)).toFixed(4)
+    : +optionsUnrealizedPnlUsd.toFixed(4);
 
   const totalPortfolioUnrealizedPnlInr = +(totalPortfolioUnrealizedPnlUsd * usdInrRate).toFixed(2);
 
@@ -1392,8 +1528,47 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
     .toFixed(6);
   const totalFeesAndCashflowsInr = +(totalFeesAndCashflowsUsd * usdInrRate).toFixed(2);
 
-  // Reconciled TODAY LIVE & 30-Day daily PnL store (shared with 30-Day Heatmap, Cumulative Curve, Trade Summary & Header NET P&L)
+  // Authoritative PAPER realized P&L strictly from reconciled PAPER trade history (0 trades => $0.00)
+  const paperAuthoritativeRealizedStats = useMemo(() => {
+    if (!isPaperModeActive) return { realizedUsd: 0, count: 0 };
+    const paperTrades = collectReconciledClosedTrades({
+      history,
+      historicalClosedTrades: [],
+      tradingMode: 'PAPER',
+      instrumentScope: 'ALL',
+      symbolFilter: 'ALL',
+    });
+    const realizedUsd = +paperTrades
+      .reduce(
+        (sum, t) =>
+          sum + (Number(t.isStrategyGroupSummary ? (t.netStrategyPnlUsd ?? t.realisedPnl) : t.realisedPnl) || 0),
+        0
+      )
+      .toFixed(2);
+    return { realizedUsd, count: paperTrades.length };
+  }, [isPaperModeActive, history]);
+
+  // Reconciled TODAY LIVE & 30-Day daily PnL store (strictly mode-isolated: never leaks LIVE historicalPnl into PAPER)
   const reconciledDailySnapshot = useMemo(() => {
+    if (isPaperModeActive) {
+      return computeReconciledDailyPnlSnapshot({
+        portfolio: {
+          initialCapital: totalEquity > 0 ? totalEquity : 1000,
+          dailyPnl: 0,
+          unrealisedPnlTotal: paperLivePositionsUpnlUsd,
+          tradesToday: 0,
+          winRate: 0,
+        },
+        history,
+        positions: paperOpenPositions,
+        tradingMode: 'PAPER',
+        isLiveApiAuthenticated: false,
+        days: 30,
+        timezone: 'IST',
+        historicalPnl: undefined,
+        instrumentScope: 'ALL',
+      });
+    }
     const isLiveContext =
       historicalPnl.ok ||
       positions.some((p) => p.mode === 'LIVE') ||
@@ -1415,7 +1590,16 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
       historicalPnl,
       instrumentScope: 'ALL',
     });
-  }, [historicalPnl, history, positions, totalEquity, totalPortfolioUnrealizedPnlUsd]);
+  }, [
+    isPaperModeActive,
+    paperLivePositionsUpnlUsd,
+    paperOpenPositions,
+    historicalPnl,
+    history,
+    positions,
+    totalEquity,
+    totalPortfolioUnrealizedPnlUsd,
+  ]);
 
   const legacyCombinedRealizedPnlUsd = +(
     baseRealizedPnlUsd +
@@ -1423,11 +1607,14 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
     optionsRealizedPnlUsd
   ).toFixed(2);
 
-  // Sync Header NET P&L strictly with reconciled TODAY LIVE realized fills + live floating uPnL
-  const totalPortfolioRealizedPnlUsd =
-    historicalPnl.ok || reconciledDailySnapshot.todayFillsCount > 0
-      ? reconciledDailySnapshot.todayRealizedUsd
-      : legacyCombinedRealizedPnlUsd;
+  // Sync Header NET P&L strictly:
+  // - PAPER: authoritative PAPER trade history realized + live open PAPER positions uPnL ($0.00 when both are 0)
+  // - LIVE: strictly untouched existing reconciled LIVE derivation
+  const totalPortfolioRealizedPnlUsd = isPaperModeActive
+    ? paperAuthoritativeRealizedStats.realizedUsd
+    : historicalPnl.ok || reconciledDailySnapshot.todayFillsCount > 0
+    ? reconciledDailySnapshot.todayRealizedUsd
+    : legacyCombinedRealizedPnlUsd;
 
   // Derive INR strictly from ONE signed USD float so INR & USD signs never diverge
   const totalPortfolioRealizedPnlInr = +(totalPortfolioRealizedPnlUsd * usdInrRate).toFixed(2);
@@ -1476,8 +1663,12 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
 
       positions,
       openOrders,
-      activeOpenPositionsCount: positions.length,
-      totalUnrealizedPnl: positions.length === 0 && effectiveOptionsUnrealizedUsd === 0 ? 0.00 : totalPortfolioUnrealizedPnlUsd,
+      activeOpenPositionsCount: isPaperModeActive ? paperOpenPositions.length : positions.length,
+      totalUnrealizedPnl: isPaperModeActive
+        ? totalPortfolioUnrealizedPnlUsd
+        : positions.length === 0 && effectiveOptionsUnrealizedUsd === 0
+        ? 0.0
+        : totalPortfolioUnrealizedPnlUsd,
 
       history,
       tradeJournalMap,
@@ -1579,6 +1770,8 @@ export const PortfolioProvider: React.FC<{ children: React.ReactNode; initialRat
       reconciledDailySnapshot,
       historicalPnl,
       refreshHistoricalPnl,
+      isPaperModeActive,
+      paperOpenPositions,
     ]
   );
 

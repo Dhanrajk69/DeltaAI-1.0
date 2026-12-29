@@ -25,7 +25,9 @@ export interface TrackedOrderSafetyRecord {
   exchangeOrderId: string | null;
   accountScope: string;
   symbol: string;
+  tradingMode?: 'PAPER' | 'LIVE';
   strategyId: string;
+  signalId?: string | null;
   side: 'LONG' | 'SHORT' | 'BUY' | 'SELL';
   requestedContracts: number;
   filledContracts: number;
@@ -39,6 +41,7 @@ export interface TrackedOrderSafetyRecord {
   lastError: string | null;
   createdAtMs: number;
   updatedAtMs: number;
+  lastExchangeUpdateMs?: number | null;
   expiresAtMs: number | null;
   history: OrderSafetyTransition[];
 }
@@ -48,7 +51,9 @@ export interface OrderSafetyRegistrationInput {
   clientOrderId?: string;
   accountScope?: string;
   symbol: string;
+  tradingMode?: 'PAPER' | 'LIVE';
   strategyId?: string;
+  signalId?: string | null;
   side: 'LONG' | 'SHORT' | 'BUY' | 'SELL';
   requestedContracts: number;
   orderType: string;
@@ -277,7 +282,9 @@ export class OrderSafetyEngine {
       exchangeOrderId: null,
       accountScope: input.accountScope || 'DEFAULT',
       symbol: String(input.symbol || 'BTCUSD').toUpperCase(),
+      tradingMode: input.tradingMode,
       strategyId: input.strategyId || 'MANUAL',
+      signalId: input.signalId ?? null,
       side: input.side,
       requestedContracts: reqContracts,
       filledContracts: 0,
@@ -291,6 +298,7 @@ export class OrderSafetyEngine {
       lastError: null,
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
+      lastExchangeUpdateMs: null,
       expiresAtMs:
         typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs) && input.ttlMs > 0
           ? nowMs + input.ttlMs
@@ -334,6 +342,7 @@ export class OrderSafetyEngine {
 
     if (patch?.exchangeOrderId !== undefined && patch.exchangeOrderId !== null) {
       rec.exchangeOrderId = String(patch.exchangeOrderId);
+      rec.lastExchangeUpdateMs = nowMs;
     }
     if (typeof patch?.filledContracts === 'number' && Number.isFinite(patch.filledContracts)) {
       const filled = Math.max(0, Math.min(rec.requestedContracts, Math.round(patch.filledContracts)));
@@ -471,6 +480,145 @@ export class OrderSafetyEngine {
 
   getRecord(idempotencyKey: string): TrackedOrderSafetyRecord | null {
     return this.records.get(idempotencyKey) || null;
+  }
+
+  getOrdersByMode(mode: 'PAPER' | 'LIVE'): TrackedOrderSafetyRecord[] {
+    const target = mode === 'LIVE' ? 'LIVE' : 'PAPER';
+    return Array.from(this.records.values())
+      .filter((r) => {
+        if (r.tradingMode) return r.tradingMode === target;
+        const scope = String(r.accountScope || '').toUpperCase();
+        if (scope.includes('PAPER')) return target === 'PAPER';
+        if (scope.includes('LIVE')) return target === 'LIVE';
+        return target === 'LIVE';
+      })
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  }
+
+  /**
+   * Development 2: Compares local open positions against authoritative exchange positions
+   * to surface quantity mismatches, missing local records, or phantom local records.
+   * Never performs blind order retries or destroys protective orders.
+   */
+  reconcilePositionsAgainstExchange(params: {
+    mode: 'PAPER' | 'LIVE';
+    localPositions: ReadonlyArray<{
+      symbol: string;
+      side: 'LONG' | 'SHORT';
+      contracts: number;
+      strategyId?: string;
+    }>;
+    exchangePositions: ReadonlyArray<{
+      symbol: string;
+      side: 'LONG' | 'SHORT';
+      contracts: number;
+    }>;
+    nowMs?: number;
+  }): {
+    mode: 'PAPER' | 'LIVE';
+    inSync: boolean;
+    checkedAtMs: number;
+    discrepancies: Array<{
+      symbol: string;
+      type: 'QTY_MISMATCH' | 'SIDE_MISMATCH' | 'MISSING_LOCAL' | 'PHANTOM_LOCAL';
+      localSide: 'LONG' | 'SHORT' | null;
+      localContracts: number;
+      exchangeSide: 'LONG' | 'SHORT' | null;
+      exchangeContracts: number;
+      action: 'UPDATE_LOCAL_FROM_EXCHANGE' | 'IMPORT_EXCHANGE_POSITION' | 'FLAG_RECONCILIATION_REQUIRED';
+      summary: string;
+    }>;
+  } {
+    const nowMs = params.nowMs ?? Date.now();
+    const normSym = (s: string) =>
+      String(s || '')
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '')
+        .replace(/USDT$/, 'USD');
+
+    const localMap = new Map<string, { side: 'LONG' | 'SHORT'; contracts: number; strategyId?: string }>();
+    for (const lp of params.localPositions || []) {
+      const qty = Math.abs(Number(lp.contracts || 0));
+      if (qty <= 0) continue;
+      localMap.set(normSym(lp.symbol), { side: lp.side, contracts: qty, strategyId: lp.strategyId });
+    }
+    const exMap = new Map<string, { side: 'LONG' | 'SHORT'; contracts: number }>();
+    for (const ep of params.exchangePositions || []) {
+      const qty = Math.abs(Number(ep.contracts || 0));
+      if (qty <= 0) continue;
+      exMap.set(normSym(ep.symbol), { side: ep.side, contracts: qty });
+    }
+
+    const allSymbols = new Set<string>([...localMap.keys(), ...exMap.keys()]);
+    const discrepancies: Array<{
+      symbol: string;
+      type: 'QTY_MISMATCH' | 'SIDE_MISMATCH' | 'MISSING_LOCAL' | 'PHANTOM_LOCAL';
+      localSide: 'LONG' | 'SHORT' | null;
+      localContracts: number;
+      exchangeSide: 'LONG' | 'SHORT' | null;
+      exchangeContracts: number;
+      action: 'UPDATE_LOCAL_FROM_EXCHANGE' | 'IMPORT_EXCHANGE_POSITION' | 'FLAG_RECONCILIATION_REQUIRED';
+      summary: string;
+    }> = [];
+
+    for (const symbol of allSymbols) {
+      const loc = localMap.get(symbol);
+      const ex = exMap.get(symbol);
+      if (loc && !ex) {
+        discrepancies.push({
+          symbol,
+          type: 'PHANTOM_LOCAL',
+          localSide: loc.side,
+          localContracts: loc.contracts,
+          exchangeSide: null,
+          exchangeContracts: 0,
+          action: 'FLAG_RECONCILIATION_REQUIRED',
+          summary: `${params.mode} ${symbol}: local shows ${loc.side} ${loc.contracts} cts, exchange shows flat`,
+        });
+      } else if (!loc && ex) {
+        discrepancies.push({
+          symbol,
+          type: 'MISSING_LOCAL',
+          localSide: null,
+          localContracts: 0,
+          exchangeSide: ex.side,
+          exchangeContracts: ex.contracts,
+          action: 'IMPORT_EXCHANGE_POSITION',
+          summary: `${params.mode} ${symbol}: exchange holds ${ex.side} ${ex.contracts} cts missing locally`,
+        });
+      } else if (loc && ex) {
+        if (loc.side !== ex.side) {
+          discrepancies.push({
+            symbol,
+            type: 'SIDE_MISMATCH',
+            localSide: loc.side,
+            localContracts: loc.contracts,
+            exchangeSide: ex.side,
+            exchangeContracts: ex.contracts,
+            action: 'FLAG_RECONCILIATION_REQUIRED',
+            summary: `${params.mode} ${symbol}: local ${loc.side} ${loc.contracts} vs exchange ${ex.side} ${ex.contracts}`,
+          });
+        } else if (Math.abs(loc.contracts - ex.contracts) > 1e-6) {
+          discrepancies.push({
+            symbol,
+            type: 'QTY_MISMATCH',
+            localSide: loc.side,
+            localContracts: loc.contracts,
+            exchangeSide: ex.side,
+            exchangeContracts: ex.contracts,
+            action: 'UPDATE_LOCAL_FROM_EXCHANGE',
+            summary: `${params.mode} ${symbol}: qty mismatch local ${loc.contracts} vs exchange ${ex.contracts}`,
+          });
+        }
+      }
+    }
+
+    return {
+      mode: params.mode,
+      inSync: discrepancies.length === 0,
+      checkedAtMs: nowMs,
+      discrepancies,
+    };
   }
 
   getPublicSnapshot(nowMs: number = Date.now()) {

@@ -1,5 +1,8 @@
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
+import os from 'os';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   formatUsdInr,
   NOTIFICATION_USD_TO_INR,
@@ -50,6 +53,9 @@ import {
   isTier1WhitelistedPerp,
   computeAntiWhipsawMinSlDistance,
   computeLiveBidAskSpreadPct,
+  resolveStrategyDefaultFixedLots,
+  computeInstrumentAwareOrderSize,
+  formatInstrumentSizingAuditEntry,
 } from '../utils/pairSpecs';
 import {
   resolveOptionContractValue,
@@ -88,7 +94,24 @@ import {
   type SyncNativeStopLossDeps,
   type SyncNativeStopLossResult,
 } from './stopLossWatchdog';
+import {
+  processLiveExchangeFills,
+} from '../utils/dailyGuardLossClassifier';
 import { resolveCprRouteTier } from '../utils/liveSetupState';
+import {
+  formatDispatchOutcomeTitle,
+  formatDispatchTraceId,
+  formatGateEngineAuditLine,
+  formatTraceTag,
+  selectRegimeForGateEngine,
+  evaluateIntelligentGateDecision,
+  type AiCandidateSignal,
+} from '../utils/executionPipeline';
+import {
+  formatPerSymbolLockConflictMessage,
+  hasOpenOptionForSymbol,
+} from '../utils/unifiedConfluence';
+import { computeVerifiedMarketIntelligence } from '../utils/marketIntelligenceSnapshot';
 import { detectCandleRangeTheorySweeps } from '../utils/crtDetector';
 import {
   detectFairValueGaps,
@@ -97,6 +120,7 @@ import {
   evaluatePendingSmcOrderLifecycle,
 } from '../utils/fvgDetector';
 import { evaluateCamarillaSnapback25 } from '../utils/aiMatrixEngine';
+import { evaluatePaSniper25, type PaSniperEvaluation } from '../utils/paSniperEngine';
 import {
   getStrategyContextProfile,
   evaluateStrategyAdxGate,
@@ -110,6 +134,7 @@ import {
   evaluateMicro15AntiChasePullback,
   evaluateMicro15HtfFilter,
   evaluateStrictMicro15EmaCross,
+  evaluateStrategyTargetRule,
   validateMicro15StopAndRisk,
   evaluateSwing50MtfBreakout,
   resolveEffectiveDailyRiskCap,
@@ -123,6 +148,7 @@ import {
   evaluateAutoRegimeStateMachine,
   computeDirectionalBiasFromStructure,
   normalizeRegimeTimeframe,
+  clampAutoRegimeCprThresholdPct,
   type AutoRegimeState,
 } from '../utils/regimeGates';
 import {
@@ -142,6 +168,7 @@ import {
   RECOVERY_MAX_RISK_PCT,
   computeNext1HCloseUtcMs,
   evaluate1HAutoRearmSchedule,
+  findActiveOptionsLock,
   format1HRearmTimestamps,
   loadEngineState,
   saveEngineState,
@@ -167,7 +194,186 @@ import {
 } from './reliabilityEngine';
 import { evaluateAccountCapitalExposure } from './strategyDriftMonitor';
 import { getOrCreateOrderSafetyEngine } from './orderSafetyEngine';
+import { getOrCreateTriggerSafetyService } from './triggerSafetyService';
+import { getOrCreatePairSafetyService } from './pairSafetyService';
+import { resolveSignalConflict } from '../utils/signalConflictResolver';
+import {
+  evaluateFinalExecutionAuthorization,
+  buildExecutionFailureDiagnostic,
+  FinalExecutionDiagnosticStore,
+  type FinalExecutionDiagnostic,
+} from '../utils/finalExecutionAuthorization';
 import { loadAdaptiveConfig } from './aiAnalystService';
+import {
+  MicroSignalCoordinator,
+  normalizeMicroUpgradeFlags,
+  type MicroCandidateRecord,
+} from '../micro';
+import {
+  getOrCreateEngineHeartbeatRegistry,
+  withOperationTimeout,
+  executeWithBoundedRetry,
+  SERVER_BUILD_ID,
+  type EngineModeHeartbeatRecord,
+  type SafeRecoveryChecks,
+} from './engineHeartbeat';
+import type { MarketDataService, PairMarketFeedStatus } from './marketDataService';
+
+export interface CentralizedServerSizingInput {
+  symbol: string;
+  strategyMode?: string | null;
+  mode: 'PAPER' | 'LIVE';
+  lotConfig?: {
+    capitalAllocationMode?: string;
+    allocationMode?: string;
+    lotSizeByPair?: Record<string, number>;
+    fixedLots?: number;
+    defaultLeverage?: number;
+    maxRiskPerTradePct?: number;
+  };
+  availableMarginUsd: number;
+  availableEquityUsd: number;
+  markPrice: number;
+  slDistanceUsd: number;
+  atr14?: number;
+  leverage: number;
+  maxRiskPerTradePct?: number;
+  maxMarginUtilPct?: number;
+  currentMarginUsedUsd?: number;
+  existingExposureUsd?: number;
+  maxPortfolioExposureUsd?: number;
+  openPositions?: Array<{
+    symbol: string;
+    contracts: number;
+    entryPrice: number;
+    leverage?: number;
+  }>;
+  marketDataTimestampMs?: number;
+  maxMarketDataAgeMs?: number;
+  requireVerifiedMetadata?: boolean;
+  nowMs?: number;
+}
+
+export interface CentralizedServerSizingResult {
+  approved: boolean;
+  contracts: number;
+  coinQty: number;
+  defaultRequestedLots: number;
+  contractMultiplier: number;
+  isFixedLotsOverride: boolean;
+  currentMarginUsedUsd: number;
+  existingExposureUsd: number;
+  limitingFactor: string;
+  rejectionCode: string | null;
+  rejectionReason: string | null;
+  sizingResult: ReturnType<typeof computeInstrumentAwareOrderSize>;
+  auditEntry: ReturnType<typeof formatInstrumentSizingAuditEntry>;
+}
+
+/**
+ * Single centralized instrument-aware sizing entry point for serverAutoEngine.ts.
+ * Applies strategy default lots (50 / 75 / 100 / 100) across ALL supported perpetual pairs
+ * (or user's explicit per-pair fixed override when fixed_lots mode is enabled) and clamps
+ * strictly by hard margin, exposure, liquidity, and exchange constraints via
+ * `computeInstrumentAwareOrderSize` — never overwriting defaults with riskBudget/slDistance.
+ */
+export function resolveCentralizedServerOrderSize(
+  input: CentralizedServerSizingInput
+): CentralizedServerSizingResult {
+  const strategyId = String(input.strategyMode || '').trim() || 'EMA_9_21_MOMENTUM_5M';
+  const strategyDefaultLots = resolveStrategyDefaultFixedLots(strategyId);
+  const pairSpec = getPairSpec(input.symbol);
+  const isFixedLotsOverride =
+    input.lotConfig?.capitalAllocationMode === 'fixed_lots' ||
+    input.lotConfig?.allocationMode === 'fixed_lots';
+  const requestedLots = isFixedLotsOverride
+    ? normalizeContractsInput(
+        input.lotConfig?.lotSizeByPair?.[pairSpec.pair] ??
+          input.lotConfig?.lotSizeByPair?.[input.symbol] ??
+          input.lotConfig?.fixedLots ??
+          strategyDefaultLots,
+        pairSpec.pair,
+        strategyDefaultLots
+      )
+    : strategyDefaultLots;
+
+  let derivedMarginUsed = 0;
+  let derivedExposureUsd = 0;
+  if (Array.isArray(input.openPositions) && input.openPositions.length > 0) {
+    for (const pos of input.openPositions) {
+      const qty = computePairCoinQty(Math.abs(Number(pos.contracts || 0)), pos.symbol);
+      const px = Math.max(0, Number(pos.entryPrice || 0));
+      const posNotional = qty * px;
+      const posLev = Math.max(1, Number(pos.leverage || input.leverage || 10));
+      derivedExposureUsd += posNotional;
+      derivedMarginUsed += posNotional / posLev;
+    }
+  }
+  const hasPositionContext =
+    input.currentMarginUsedUsd !== undefined || Array.isArray(input.openPositions);
+  const currentMarginUsedUsd =
+    input.currentMarginUsedUsd !== undefined
+      ? Math.max(0, Number(input.currentMarginUsedUsd || 0))
+      : +derivedMarginUsed.toFixed(2);
+  const existingExposureUsd =
+    input.existingExposureUsd !== undefined
+      ? Math.max(0, Number(input.existingExposureUsd || 0))
+      : +derivedExposureUsd.toFixed(2);
+
+  const sizingResult = computeInstrumentAwareOrderSize({
+    pair: pairSpec.pair,
+    strategyMode: strategyId,
+    mode: input.mode === 'LIVE' ? 'LIVE' : 'PAPER',
+    defaultFixedContracts: requestedLots,
+    availableMarginUsd: input.availableMarginUsd,
+    availableEquityUsd: input.availableEquityUsd,
+    markPrice: input.markPrice,
+    slDistanceUsd: input.slDistanceUsd,
+    atr14: input.atr14,
+    leverage: input.leverage,
+    maxRiskPerTradePct: input.maxRiskPerTradePct ?? input.lotConfig?.maxRiskPerTradePct,
+    maxMarginUtilPct: input.maxMarginUtilPct ?? 50,
+    currentMarginUsedUsd: hasPositionContext ? currentMarginUsedUsd : undefined,
+    existingExposureUsd: existingExposureUsd > 0 ? existingExposureUsd : undefined,
+    maxPortfolioExposureUsd: input.maxPortfolioExposureUsd,
+    marketDataTimestampMs: input.marketDataTimestampMs,
+    maxMarketDataAgeMs: input.maxMarketDataAgeMs,
+    requireVerifiedMetadata: input.requireVerifiedMetadata ?? input.mode === 'LIVE',
+    nowMs: input.nowMs,
+    enforceRiskCap: false,
+  });
+
+  return {
+    approved: sizingResult.approved,
+    contracts: sizingResult.approved ? sizingResult.effectiveContracts : 0,
+    coinQty: sizingResult.approved ? sizingResult.coinQty : 0,
+    defaultRequestedLots: requestedLots,
+    contractMultiplier: sizingResult.contractSize,
+    isFixedLotsOverride,
+    currentMarginUsedUsd,
+    existingExposureUsd,
+    limitingFactor: sizingResult.limitingFactor,
+    rejectionCode: sizingResult.rejectionCode,
+    rejectionReason: sizingResult.rejectionReason ?? null,
+    sizingResult,
+    auditEntry: formatInstrumentSizingAuditEntry(sizingResult.sizingAudit),
+  };
+}
+
+export type StandardizedEngineReasonCode =
+  | 'WORKER_NOT_RUNNING'
+  | 'MARKET_DATA_STALE'
+  | 'CANDLE_NOT_CONFIRMED'
+  | 'PAIR_DISABLED'
+  | 'AUTO_MODE_DISABLED'
+  | 'STRATEGY_GATE_FAILED'
+  | 'DAILY_RISK_CAP'
+  | 'DUPLICATE_SIGNAL'
+  | 'EXECUTION_RECONCILIATION_REQUIRED'
+  | 'ORDER_SUBMISSION_FAILED'
+  | 'READY'
+  | 'EXECUTING'
+  | 'MANAGING';
 
 export interface ServerAutoEngineDiagnostic {
   state: 'READY' | 'EXECUTING' | 'SKIPPED' | 'MANAGING' | 'STANDBY';
@@ -181,7 +387,18 @@ export interface ServerAutoEngineDiagnostic {
 
 export interface PairExecutionDiagnostic extends ServerAutoEngineDiagnostic {
   symbol: string;
+  mode?: 'PAPER' | 'LIVE';
   primaryBlocker: string;
+  reasonCode?: StandardizedEngineReasonCode;
+  workerStatus?: 'RUNNING' | 'RECOVERING' | 'STOPPED' | 'STALLED';
+  marketFeedStatus?: 'ACTIVE' | 'STALE' | 'DISCONNECTED';
+  lastCandleConfirmed?: number | null;
+  strategy?: string;
+  lastEvaluationUtc?: string;
+  signalStatus?: 'IDLE' | 'SCANNING' | 'SIGNAL_DETECTED' | 'CONFIRMED' | 'EXECUTING' | 'MANAGING' | 'BLOCKED';
+  finalAuthorization?: 'AUTHORIZED' | 'BLOCKED' | 'STANDBY' | 'MANAGING';
+  orderStatus?: 'NONE' | 'PENDING_LIMIT' | 'SUBMITTED' | 'FILLED' | 'FAILED';
+  browserConnected?: boolean;
   passedCount?: number;
   requiredCount?: number;
   strategyMode?: string;
@@ -190,20 +407,52 @@ export interface PairExecutionDiagnostic extends ServerAutoEngineDiagnostic {
 // 24/7 Server-Side Autonomous Sniper & Hybrid Runner Execution Worker State
 export interface ServerAutoEngineStatus {
   enabled: boolean;
+  enabledByMode?: { PAPER: boolean; LIVE: boolean };
   running: boolean;
   headlessActive: boolean;
+  browserConnectedCount?: number;
+  browserConnected?: boolean;
   lastEngineTickAt: number;
+  lastHeartbeatAt?: number;
+  lastSuccessfulCycleAt?: number;
+  lastAttemptMs?: number;
   lastCheckMs: number;
   lastCycleDurationMs: number;
   totalCycles: number;
+  cycleSequence?: number;
+  workerId?: string;
+  processId?: number;
+  engineStatus?: string;
+  serverBuildId?: string;
+  isolatedHeartbeats?: {
+    LIVE: EngineModeHeartbeatRecord;
+    PAPER: EngineModeHeartbeatRecord;
+  };
   armedPairs: string[];
+  armedPairsByMode?: { PAPER: string[]; LIVE: string[] };
   activeTier: string;
   tradingMode: 'PAPER' | 'LIVE';
   diagnosticStatus?: ServerAutoEngineDiagnostic;
   pairDiagnostics?: Record<string, PairExecutionDiagnostic>;
+  pairDiagnosticsByMode?: {
+    PAPER: Record<string, PairExecutionDiagnostic>;
+    LIVE: Record<string, PairExecutionDiagnostic>;
+  };
+  marketFeedByPair?: Record<string, PairMarketFeedStatus>;
+  finalExecutionAuthorizationByMode?: {
+    PAPER: Record<string, FinalExecutionDiagnostic>;
+    LIVE: Record<string, FinalExecutionDiagnostic>;
+  };
+  finalExecutionDiagnosticsByMode?: {
+    PAPER: FinalExecutionDiagnostic[];
+    LIVE: FinalExecutionDiagnostic[];
+  };
   lastSignal?: any;
   lastGateEvaluation?: any;
+  lastGateEvaluationByPair?: Record<string, any>;
   lastExecution?: any;
+  lastExecutionByMode?: { PAPER: any; LIVE: any };
+  profitLadderStateByMode?: { PAPER: any; LIVE: any };
   lastError?: string;
   openPosition?: any;
   engineState?: PersistedEngineState;
@@ -261,6 +510,13 @@ export interface ServerAutoEngineStatus {
     updatedAt: number;
   };
   reliability?: ReturnType<ReliabilityRuntimeHub['getPublicStatus']>;
+  microShadowStatus?: {
+    enabled: boolean;
+    shadowOnly: boolean;
+    mode: 'PAPER' | 'LIVE';
+    candidates: Record<string, MicroCandidateRecord>;
+    updatedAt: number;
+  };
 }
 
 export interface ServerAutoEngineDeps {
@@ -344,6 +600,119 @@ export interface ServerAutoEngineDeps {
     reason: string | null;
   };
   pushNotification?: (input: PushNotificationInput) => any;
+  getMicroAntiChopStatus?: (mode: 'PAPER' | 'LIVE', symbol?: string) => {
+    symbol: string;
+    microTradesLastHour: number;
+    maxMicroTradesPerHour: number;
+    slCooldownRemainingSec: number;
+    lastSlHitAt: number;
+    hourlyCapReached: boolean;
+    antiChopPassed: boolean;
+  };
+  recordMicroTradeExecution?: (mode: 'PAPER' | 'LIVE', symbol?: string) => any;
+  recordMicroSlHit?: (mode: 'PAPER' | 'LIVE', symbol?: string) => any;
+  getPaperAccountSnapshot?: () => {
+    availableMarginUsd: number;
+    totalEquityUsd: number;
+    marginUsedUsd: number;
+    existingExposureUsd: number;
+    openPositionsCount: number;
+    dailyPnlUsd?: number;
+  };
+  getPaperPositions?: () => any[];
+  executePaperPerpOrder?: (params: {
+    symbol: string;
+    side: 'LONG' | 'SHORT';
+    contracts: number;
+    entryPrice: number;
+    stopLoss: number;
+    takeProfit1?: number;
+    takeProfit2?: number;
+    takeProfit3?: number;
+    leverage: number;
+    strategyMode: string;
+    executionMethod: string;
+    signalId?: string;
+    clientOrderId?: string;
+  }) => Promise<{ ok: boolean; orderId?: string | number | null; fillPrice?: number; error?: string }>;
+  closePaperPerpPosition?: (params: {
+    symbol: string;
+    side?: 'LONG' | 'SHORT';
+    reason: string;
+    exitPrice?: number;
+  }) => Promise<{ ok: boolean; realisedPnl?: number; error?: string }>;
+  updatePaperPerpStopLoss?: (params: {
+    symbol: string;
+    stopLoss: number;
+    stageLabel?: string;
+  }) => { ok: boolean; confirmedStopLoss?: number };
+  executePaperOptionsStrategy?: (params: {
+    strategyName: string;
+    underlying: string;
+    spotPrice: number;
+    targetPct: number;
+    legs: Array<{
+      symbol: string;
+      optionType: 'CALL' | 'PUT';
+      side: 'buy' | 'sell';
+      strike: number;
+      contracts: number;
+      entryPremium: number;
+      contractValue: number;
+      expiry?: string;
+    }>;
+  }) => Promise<{
+    ok: boolean;
+    strategyGroupId?: string;
+    strategyGroupName?: string;
+    expiryPolicy?: string;
+    error?: string;
+  }>;
+  closePaperOptionsBasket?: (params: {
+    strategyName: string;
+    strategyGroupId?: string | null;
+    reason: string;
+    underlying?: string;
+    spotPrice?: number;
+    legs: Array<{
+      symbol: string;
+      isShort: boolean;
+      contracts: number;
+      entryPrice: number;
+      exitRefPrice: number;
+      contractValue: number;
+    }>;
+    maxPossibleNetProfitUsd?: number | null;
+    configuredTargetPct?: number;
+    configuredTargetUsd?: number | null;
+    targetBasis?: 'PCT_OF_MAX_PROFIT' | 'PREMIUM_ROI_PCT' | 'USD_TARGET';
+  }) => Promise<{
+    ok: boolean;
+    realizedNetPnlUsd?: number;
+    closedShortsCount: number;
+    closedLongsCount: number;
+    lifecycleState?: string;
+    error?: string;
+  }>;
+  marketDataService?: MarketDataService;
+  getConnectedBrowserCount?: () => number;
+  getPaperDailyGuardSnapshot?: () => {
+    tradesToday: number;
+    maxDailyTrades: number;
+    isLocked: boolean;
+    isResetting?: boolean;
+    lockReason?: string | null;
+    blockingReason?: string | null;
+    consecutiveLosses?: number;
+    maxConsecutiveLosses?: number;
+  } | null;
+  hasPendingOrderForSymbol?: (mode: 'PAPER' | 'LIVE', symbol: string) => boolean;
+  /** Optional prefix for replica-unique worker IDs (defaults to hostname/revision + pid + nonce). */
+  workerIdPrefix?: string;
+  /** Optional background loop cadence override in ms (defaults to 5000ms). */
+  workerIntervalMs?: number;
+  /** Set false to disable automatic boot cycles/interval (defaults to true). */
+  autoStart?: boolean;
 }
 
 interface PersistedRunnerRecord {
@@ -480,6 +849,78 @@ export function inferPrimaryBlockerCode(
   return 'EXECUTION_BLOCKED';
 }
 
+export function toStandardizedReasonCode(
+  state: ServerAutoEngineDiagnostic['state'],
+  blockCode?: string,
+  reason?: string
+): StandardizedEngineReasonCode {
+  if (state === 'MANAGING') return 'MANAGING';
+  if (state === 'EXECUTING') return 'EXECUTING';
+  const code = String(blockCode || '').toUpperCase();
+  const txt = `${code} ${String(reason || '')}`.toUpperCase();
+  if (state === 'STANDBY') {
+    if (code === 'PAIR_DISABLED') return 'PAIR_DISABLED';
+    return 'AUTO_MODE_DISABLED';
+  }
+  if (txt.includes('WORKER_NOT_RUNNING') || txt.includes('ENGINE_STOPPED') || txt.includes('ENGINE_STALLED')) {
+    return 'WORKER_NOT_RUNNING';
+  }
+  if (txt.includes('RECONCILIATION') || txt.includes('RELIABILITY_PAUSE') || txt.includes('UNCERTAIN')) {
+    return 'EXECUTION_RECONCILIATION_REQUIRED';
+  }
+  if (txt.includes('STALE') || txt.includes('MARKET_DATA') || txt.includes('DISCONNECTED') || txt.includes('TICKER PRICE UNAVAILABLE')) {
+    return 'MARKET_DATA_STALE';
+  }
+  if (txt.includes('DUPLICATE') || txt.includes('ALREADY_PROCESSED') || txt.includes('BAR_DEDUP')) {
+    return 'DUPLICATE_SIGNAL';
+  }
+  if (txt.includes('PAIR_DISABLED') || txt.includes('WHITELIST')) {
+    return 'PAIR_DISABLED';
+  }
+  if (txt.includes('DISARMED') || txt.includes('NOT_ARMED') || txt.includes('AUTO_MODE_DISABLED') || txt.includes('AUTO-PILOT OFF')) {
+    return 'AUTO_MODE_DISABLED';
+  }
+  if (
+    txt.includes('DAILY_RISK_CAP') ||
+    txt.includes('KILL_SWITCH') ||
+    txt.includes('THREE_SL') ||
+    txt.includes('DAILY_SL') ||
+    txt.includes('CIRCUIT_BREAKER') ||
+    txt.includes('DRAWDOWN') ||
+    txt.includes('MARGIN') ||
+    txt.includes('MAX_DAILY') ||
+    txt.includes('SIZE_LIMIT') ||
+    txt.includes('CONSECUTIVE SL')
+  ) {
+    return 'DAILY_RISK_CAP';
+  }
+  if (
+    txt.includes('CANDLE_NOT_CONFIRMED') ||
+    txt.includes('WAITING_NEW_CANDLE') ||
+    txt.includes('BASELINE_AWAITING') ||
+    txt.includes('SYNCING 5M CANDLES') ||
+    txt.includes('NEXT 5M') ||
+    txt.includes('FIRES ON')
+  ) {
+    return 'CANDLE_NOT_CONFIRMED';
+  }
+  if (
+    txt.includes('ORDER_SUBMISSION_FAILED') ||
+    txt.includes('DISPATCH_ERROR') ||
+    txt.includes('API_ERROR') ||
+    txt.includes('REJECTED') ||
+    txt.includes('EXCHANGE_ORDER_REJECTED') ||
+    txt.includes('DISPATCH_UNAVAILABLE') ||
+    txt.includes('API_KEYS_MISSING')
+  ) {
+    return 'ORDER_SUBMISSION_FAILED';
+  }
+  if (state === 'READY') {
+    return txt.includes('READY (MANUAL)') ? 'AUTO_MODE_DISABLED' : 'CANDLE_NOT_CONFIRMED';
+  }
+  return 'STRATEGY_GATE_FAILED';
+}
+
 function setAutoDiagnostic(
   state: ServerAutoEngineDiagnostic['state'],
   label: string,
@@ -487,9 +928,19 @@ function setAutoDiagnostic(
   symbol?: string,
   extra?: {
     primaryBlocker?: string;
+    reasonCode?: StandardizedEngineReasonCode;
     passedCount?: number;
     requiredCount?: number;
     strategyMode?: string;
+    mode?: 'PAPER' | 'LIVE';
+    marketFeedStatus?: 'ACTIVE' | 'STALE' | 'DISCONNECTED';
+    lastCandleConfirmed?: number | null;
+    workerStatus?: 'RUNNING' | 'RECOVERING' | 'STOPPED' | 'STALLED';
+    signalStatus?: PairExecutionDiagnostic['signalStatus'];
+    finalAuthorization?: PairExecutionDiagnostic['finalAuthorization'];
+    orderStatus?: PairExecutionDiagnostic['orderStatus'];
+    browserConnected?: boolean;
+    updateTopLevelDiagnostic?: boolean;
   }
 ) {
   const nowMs = Date.now();
@@ -504,47 +955,145 @@ function setAutoDiagnostic(
     symbol: cleanSym || symbol,
     updatedAt: nowMs,
   };
-  serverAutoEngineStatus.diagnosticStatus = payload;
+  const diagMode: 'PAPER' | 'LIVE' = extra?.mode || serverAutoEngineStatus.tradingMode || 'LIVE';
+  if (extra?.updateTopLevelDiagnostic !== false && diagMode === serverAutoEngineStatus.tradingMode) {
+    serverAutoEngineStatus.diagnosticStatus = payload;
+  }
   if (cleanSym) {
-    serverAutoEngineStatus.pairDiagnostics = {
-      ...(serverAutoEngineStatus.pairDiagnostics || {}),
-      [cleanSym]: {
-        ...payload,
-        symbol: cleanSym,
-        primaryBlocker: extra?.primaryBlocker || inferPrimaryBlockerCode(state, label, reason),
-        passedCount: extra?.passedCount,
-        requiredCount: extra?.requiredCount,
-        strategyMode: extra?.strategyMode,
-      },
+    const primaryBlocker = extra?.primaryBlocker || inferPrimaryBlockerCode(state, label, reason);
+    const reasonCode = extra?.reasonCode || toStandardizedReasonCode(state, primaryBlocker, reason);
+    const feedSnap = serverAutoEngineStatus.marketFeedByPair?.[cleanSym];
+    const diagEntry: PairExecutionDiagnostic = {
+      ...payload,
+      symbol: cleanSym,
+      mode: diagMode,
+      primaryBlocker,
+      reasonCode,
+      workerStatus: extra?.workerStatus || 'RUNNING',
+      marketFeedStatus: extra?.marketFeedStatus || feedSnap?.feedStatus || 'ACTIVE',
+      lastCandleConfirmed:
+        extra?.lastCandleConfirmed !== undefined
+          ? extra.lastCandleConfirmed
+          : feedSnap?.lastCandleConfirmedByTf?.['5m'] ?? null,
+      strategy: extra?.strategyMode,
+      lastEvaluationUtc: new Date(nowMs).toISOString(),
+      signalStatus:
+        extra?.signalStatus ||
+        (state === 'MANAGING'
+          ? 'MANAGING'
+          : state === 'EXECUTING'
+          ? 'EXECUTING'
+          : state === 'SKIPPED'
+          ? 'BLOCKED'
+          : 'SCANNING'),
+      finalAuthorization:
+        extra?.finalAuthorization ||
+        (state === 'MANAGING'
+          ? 'MANAGING'
+          : state === 'EXECUTING'
+          ? 'AUTHORIZED'
+          : state === 'STANDBY'
+          ? 'STANDBY'
+          : 'BLOCKED'),
+      orderStatus: extra?.orderStatus || (state === 'MANAGING' ? 'FILLED' : 'NONE'),
+      browserConnected: extra?.browserConnected ?? serverAutoEngineStatus.browserConnected ?? false,
+      passedCount: extra?.passedCount,
+      requiredCount: extra?.requiredCount,
+      strategyMode: extra?.strategyMode,
+    };
+    if (diagMode === serverAutoEngineStatus.tradingMode) {
+      serverAutoEngineStatus.pairDiagnostics = {
+        ...(serverAutoEngineStatus.pairDiagnostics || {}),
+        [cleanSym]: diagEntry,
+      };
+    }
+    const curByMode = serverAutoEngineStatus.pairDiagnosticsByMode || { PAPER: {}, LIVE: {} };
+    serverAutoEngineStatus.pairDiagnosticsByMode = {
+      PAPER: diagMode === 'PAPER' ? { ...curByMode.PAPER, [cleanSym]: diagEntry } : { ...curByMode.PAPER },
+      LIVE: diagMode === 'LIVE' ? { ...curByMode.LIVE, [cleanSym]: diagEntry } : { ...curByMode.LIVE },
     };
   }
 }
 
 let serverAutoEngineStatus: ServerAutoEngineStatus = {
   enabled: false,
+  enabledByMode: { PAPER: false, LIVE: false },
   running: false,
   headlessActive: true,
+  browserConnectedCount: 0,
+  browserConnected: false,
   lastEngineTickAt: 0,
+  lastHeartbeatAt: 0,
+  lastSuccessfulCycleAt: 0,
+  lastAttemptMs: 0,
   lastCheckMs: 0,
   lastCycleDurationMs: 0,
   totalCycles: 0,
+  cycleSequence: 0,
+  workerId: `delta-live-p${process.pid}`,
+  processId: process.pid,
+  engineStatus: 'PROCESS_ONLINE',
+  serverBuildId: SERVER_BUILD_ID,
   armedPairs: [],
+  armedPairsByMode: { PAPER: [], LIVE: [] },
   activeTier: 'MICRO_15',
-  tradingMode: 'LIVE',
+  tradingMode: 'PAPER',
   diagnosticStatus: {
     state: 'STANDBY',
     label: 'STANDBY: Auto-Pilot Off',
-    reason: 'Arm Auto-Pilot on a pair to enable 24/7 live execution.',
+    reason: 'Arm Auto-Pilot on a pair to enable 24/7 cloud execution.',
     updatedAt: Date.now(),
   },
   pairDiagnostics: {},
+  pairDiagnosticsByMode: { PAPER: {}, LIVE: {} },
+  marketFeedByPair: {},
+  finalExecutionAuthorizationByMode: { PAPER: {}, LIVE: {} },
+  finalExecutionDiagnosticsByMode: { PAPER: [], LIVE: [] },
+  lastExecutionByMode: { PAPER: null, LIVE: null },
   profitLadderState: null,
+  profitLadderStateByMode: { PAPER: null, LIVE: null },
 };
 
+const microShadowCoordinators: Record<'PAPER' | 'LIVE', MicroSignalCoordinator> = {
+  PAPER: new MicroSignalCoordinator({ mode: 'PAPER' }),
+  LIVE: new MicroSignalCoordinator({ mode: 'LIVE' }),
+};
+const micro4hCandleCache = new Map<string, { bucket4h: number; candles: any[] }>();
+
 export function getServerAutoEngineStatus(): ServerAutoEngineStatus {
+  const byMode = serverAutoEngineStatus.pairDiagnosticsByMode || { PAPER: {}, LIVE: {} };
+  const authByMode = serverAutoEngineStatus.finalExecutionAuthorizationByMode || { PAPER: {}, LIVE: {} };
+  const diagHistByMode = serverAutoEngineStatus.finalExecutionDiagnosticsByMode || { PAPER: [], LIVE: [] };
+  const feedByPair = serverAutoEngineStatus.marketFeedByPair || {};
   return {
     ...serverAutoEngineStatus,
+    enabledByMode: { ...(serverAutoEngineStatus.enabledByMode || { PAPER: false, LIVE: false }) },
+    armedPairsByMode: {
+      PAPER: [...(serverAutoEngineStatus.armedPairsByMode?.PAPER || [])],
+      LIVE: [...(serverAutoEngineStatus.armedPairsByMode?.LIVE || [])],
+    },
     pairDiagnostics: { ...(serverAutoEngineStatus.pairDiagnostics || {}) },
+    pairDiagnosticsByMode: {
+      PAPER: { ...(byMode.PAPER || {}) },
+      LIVE: { ...(byMode.LIVE || {}) },
+    },
+    marketFeedByPair: { ...feedByPair },
+    finalExecutionAuthorizationByMode: {
+      PAPER: { ...(authByMode.PAPER || {}) },
+      LIVE: { ...(authByMode.LIVE || {}) },
+    },
+    finalExecutionDiagnosticsByMode: {
+      PAPER: [...(diagHistByMode.PAPER || [])],
+      LIVE: [...(diagHistByMode.LIVE || [])],
+    },
+    lastExecutionByMode: {
+      PAPER: serverAutoEngineStatus.lastExecutionByMode?.PAPER ?? null,
+      LIVE: serverAutoEngineStatus.lastExecutionByMode?.LIVE ?? null,
+    },
+    profitLadderStateByMode: {
+      PAPER: serverAutoEngineStatus.profitLadderStateByMode?.PAPER ?? null,
+      LIVE: serverAutoEngineStatus.profitLadderStateByMode?.LIVE ?? null,
+    },
   };
 }
 
@@ -557,7 +1106,10 @@ export function setServerAutoEngineStatus(patch: Partial<ServerAutoEngineStatus>
  * Profit Ladder stage, ownerStrategyId, signalId, exchange sync state) for unified cloud sync
  * across Mac Desktop and Android PWA.
  */
-export function getAuthoritativePositionSnapshots(dataDir: string): Array<{
+export function getAuthoritativePositionSnapshots(
+  dataDir: string,
+  mode: 'PAPER' | 'LIVE' = 'LIVE'
+): Array<{
   key: string;
   symbol: string;
   side: ProfitLadderSide;
@@ -575,7 +1127,7 @@ export function getAuthoritativePositionSnapshots(dataDir: string): Array<{
   exchangeSyncError: string | null;
   updatedAt: number;
 }> {
-  const map = loadRunnerStateMap(dataDir);
+  const map = loadRunnerStateMap(dataDir, mode);
   return Object.values(map).map((rec) => ({
     key: rec.key,
     symbol: rec.symbol,
@@ -624,16 +1176,41 @@ function parseOptionContractSymbol(sym: string): {
 }
 
 const MAX_OPTIONS_ROLLS_PER_POSITION = 2;
-const lastOptionsRollTsBySymbol: Record<string, number> = {};
-let isRollingOptions = false;
-let isRunningSl70OptionRescue = false;
-let isManagingOptionsBasket = false;
-let lastOptionsBasketExitTs = 0;
-let lastLegacyOptionSlStripTs = 0;
-const loggedOptionsLadderStepsByKey = new Set<string>();
-let isDeployingOptionsCpr = false;
-let lastOptionsCprDeployTs = 0;
 const OPTIONS_CPR_DEPLOY_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes between automated isolated Options Lab deployments
+const optionsWorkerFlagsByMode: Record<
+  'PAPER' | 'LIVE',
+  {
+    lastRollTsBySymbol: Record<string, number>;
+    isRolling: boolean;
+    isRunningSl70: boolean;
+    isManagingBasket: boolean;
+    lastBasketExitTs: number;
+    lastLegacySlStripTs: number;
+    isDeployingCpr: boolean;
+    lastCprDeployTs: number;
+  }
+> = {
+  PAPER: {
+    lastRollTsBySymbol: {},
+    isRolling: false,
+    isRunningSl70: false,
+    isManagingBasket: false,
+    lastBasketExitTs: 0,
+    lastLegacySlStripTs: 0,
+    isDeployingCpr: false,
+    lastCprDeployTs: 0,
+  },
+  LIVE: {
+    lastRollTsBySymbol: {},
+    isRolling: false,
+    isRunningSl70: false,
+    isManagingBasket: false,
+    lastBasketExitTs: 0,
+    lastLegacySlStripTs: 0,
+    isDeployingCpr: false,
+    lastCprDeployTs: 0,
+  },
+};
 
 interface PendingMakerEntryRecord {
   orderId: number | string;
@@ -667,16 +1244,24 @@ interface PendingMakerEntryRecord {
 const MAKER_LIMIT_AUTO_CANCEL_MS = 15 * 60 * 1000; // 15 minutes (3x 5m candles)
 const POST_SL_COOLDOWN_MS = PER_SYMBOL_PERP_COOLDOWN_MS; // 15 minutes per-symbol cooldown after ANY closed perp trade
 
-function getPendingMakerFilePath(dataDir: string): string {
-  return path.join(dataDir, 'analytics', 'pending-maker-entries.json');
+function getPendingMakerFilePath(dataDir: string, mode: 'PAPER' | 'LIVE' = 'LIVE'): string {
+  return path.join(
+    dataDir,
+    'analytics',
+    mode === 'PAPER' ? 'pending-maker-entries-paper.json' : 'pending-maker-entries.json'
+  );
 }
 
-function getConsumedSmcEventsFilePath(dataDir: string): string {
-  return path.join(dataDir, 'analytics', 'smc-consumed-events.json');
+function getConsumedSmcEventsFilePath(dataDir: string, mode: 'PAPER' | 'LIVE' = 'LIVE'): string {
+  return path.join(
+    dataDir,
+    'analytics',
+    mode === 'PAPER' ? 'smc-consumed-events-paper.json' : 'smc-consumed-events.json'
+  );
 }
 
-function loadConsumedSmcEvents(dataDir: string): Set<string> {
-  const filePath = getConsumedSmcEventsFilePath(dataDir);
+function loadConsumedSmcEvents(dataDir: string, mode: 'PAPER' | 'LIVE' = 'LIVE'): Set<string> {
+  const filePath = getConsumedSmcEventsFilePath(dataDir, mode);
   try {
     if (!fs.existsSync(filePath)) return new Set<string>();
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -687,22 +1272,63 @@ function loadConsumedSmcEvents(dataDir: string): Set<string> {
   return new Set<string>();
 }
 
-function saveConsumedSmcEventsAtomic(dataDir: string, eventIds: Set<string>) {
-  const filePath = getConsumedSmcEventsFilePath(dataDir);
+let atomicWriteSeq = 0;
+function nextAtomicTmpPath(filePath: string): string {
+  atomicWriteSeq = (atomicWriteSeq + 1) % 1_000_000_000;
+  return `${filePath}.${process.pid}.${atomicWriteSeq}.tmp`;
+}
+
+function composeAbortSignals(
+  parentSignal: AbortSignal | undefined,
+  timeoutMs: number
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Operation timed out after ${timeoutMs}ms`));
+  }, Math.max(100, timeoutMs));
+  const onParentAbort = () => {
+    controller.abort(parentSignal?.reason ?? new Error('Parent operation aborted'));
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parentSignal) {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
+    },
+  };
+}
+
+function saveConsumedSmcEventsAtomic(dataDir: string, eventIds: Set<string>, mode: 'PAPER' | 'LIVE' = 'LIVE') {
+  const filePath = getConsumedSmcEventsFilePath(dataDir, mode);
   try {
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const tmp = `${filePath}.${process.pid}.tmp`;
+    const tmp = nextAtomicTmpPath(filePath);
     const list = Array.from(eventIds).slice(-200);
     fs.writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf8');
     fs.renameSync(tmp, filePath);
   } catch (err) {
-    console.warn('[ServerAutoEngine] Failed to persist consumed SMC liquidity events:', err);
+    console.warn(`[ServerAutoEngine][${mode}] Failed to persist consumed SMC liquidity events:`, err);
   }
 }
 
-function loadPendingMakerEntries(dataDir: string): Record<string, PendingMakerEntryRecord> {
-  const filePath = getPendingMakerFilePath(dataDir);
+function addConsumedSmcEventAtomic(dataDir: string, eventId: string, mode: 'PAPER' | 'LIVE' = 'LIVE') {
+  const latest = loadConsumedSmcEvents(dataDir, mode);
+  latest.add(eventId);
+  saveConsumedSmcEventsAtomic(dataDir, latest, mode);
+}
+
+function loadPendingMakerEntries(dataDir: string, mode: 'PAPER' | 'LIVE' = 'LIVE'): Record<string, PendingMakerEntryRecord> {
+  const filePath = getPendingMakerFilePath(dataDir, mode);
   try {
     if (!fs.existsSync(filePath)) return {};
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -713,25 +1339,33 @@ function loadPendingMakerEntries(dataDir: string): Record<string, PendingMakerEn
   return {};
 }
 
-function savePendingMakerEntriesAtomic(dataDir: string, map: Record<string, PendingMakerEntryRecord>) {
-  const filePath = getPendingMakerFilePath(dataDir);
+function savePendingMakerEntriesAtomic(
+  dataDir: string,
+  map: Record<string, PendingMakerEntryRecord>,
+  mode: 'PAPER' | 'LIVE' = 'LIVE'
+) {
+  const filePath = getPendingMakerFilePath(dataDir, mode);
   try {
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const tmp = `${filePath}.${process.pid}.tmp`;
+    const tmp = nextAtomicTmpPath(filePath);
     fs.writeFileSync(tmp, JSON.stringify(map, null, 2), 'utf8');
     fs.renameSync(tmp, filePath);
   } catch (err) {
-    console.warn('[ServerAutoEngine] Failed to persist pending maker entries:', err);
+    console.warn(`[ServerAutoEngine][${mode}] Failed to persist pending maker entries:`, err);
   }
 }
 
-function getRunnerStateFilePath(dataDir: string): string {
-  return path.join(dataDir, 'analytics', 'hybrid-runner-state.json');
+function getRunnerStateFilePath(dataDir: string, mode: 'PAPER' | 'LIVE' = 'LIVE'): string {
+  return path.join(
+    dataDir,
+    'analytics',
+    mode === 'PAPER' ? 'hybrid-runner-state-paper.json' : 'hybrid-runner-state.json'
+  );
 }
 
-function loadRunnerStateMap(dataDir: string): Record<string, PersistedRunnerRecord> {
-  const filePath = getRunnerStateFilePath(dataDir);
+function loadRunnerStateMap(dataDir: string, mode: 'PAPER' | 'LIVE' = 'LIVE'): Record<string, PersistedRunnerRecord> {
+  const filePath = getRunnerStateFilePath(dataDir, mode);
   try {
     if (!fs.existsSync(filePath)) return {};
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -744,18 +1378,22 @@ function loadRunnerStateMap(dataDir: string): Record<string, PersistedRunnerReco
   return {};
 }
 
-function saveRunnerStateMapAtomic(dataDir: string, map: Record<string, PersistedRunnerRecord>): void {
-  const filePath = getRunnerStateFilePath(dataDir);
+function saveRunnerStateMapAtomic(
+  dataDir: string,
+  map: Record<string, PersistedRunnerRecord>,
+  mode: 'PAPER' | 'LIVE' = 'LIVE'
+): void {
+  const filePath = getRunnerStateFilePath(dataDir, mode);
   try {
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    const tmpPath = `${filePath}.${process.pid}.tmp`;
+    const tmpPath = nextAtomicTmpPath(filePath);
     fs.writeFileSync(tmpPath, JSON.stringify(map, null, 2), 'utf8');
     fs.renameSync(tmpPath, filePath);
   } catch (err: any) {
-    console.warn('[ServerAutoEngine] Failed to persist hybrid runner state:', err?.message || err);
+    console.warn(`[ServerAutoEngine][${mode}] Failed to persist hybrid runner state:`, err?.message || err);
   }
 }
 
@@ -1021,6 +1659,7 @@ function evaluateServerCamarillaSnapback25(
   netRrAfterCosts: number;
   opposing1hTrendBlocked: boolean;
   reason: string;
+  snapbackV2?: any;
 } {
   const slice15m =
     Array.isArray(rawCandles15m) && rawCandles15m.length >= 10
@@ -1146,6 +1785,7 @@ function evaluateServerCamarillaSnapback25(
     netRrAfterCosts: camEval.netRrAfterCosts ?? 0,
     opposing1hTrendBlocked: Boolean(camEval.opposing1hTrendBlocked),
     reason: camEval.statusLabel,
+    snapbackV2: camEval.snapbackV2,
   };
 }
 
@@ -1165,13 +1805,100 @@ export function initServerAutoEngine(
 ) {
   console.log('[ServerAutoEngine] Initializing 24/7 autonomous execution & Hybrid Runner worker loop...');
 
-  let isWorkerBusy = false;
-  let isExecutingOrder = false;
-  const runnerStateMap: Record<string, PersistedRunnerRecord> = loadRunnerStateMap(DATA_DIR);
+  let isEngineStopped = false;
+  const isBusyByMode: Record<'PAPER' | 'LIVE', boolean> = { PAPER: false, LIVE: false };
+  const activeCycleTokenByMode: Record<'PAPER' | 'LIVE', number> = { PAPER: 0, LIVE: 0 };
+  const activeCycleAbortByMode: Record<'PAPER' | 'LIVE', AbortController | null> = {
+    PAPER: null,
+    LIVE: null,
+  };
+  const admissionQueueTailByMode: Record<'PAPER' | 'LIVE', Promise<void>> = {
+    PAPER: Promise.resolve(),
+    LIVE: Promise.resolve(),
+  };
+  const enqueueModeOrderAdmission = <T>(
+    mode: 'PAPER' | 'LIVE',
+    task: () => Promise<T>
+  ): Promise<T> => {
+    const prevTail = admissionQueueTailByMode[mode];
+    const resultPromise = prevTail.then(task, task);
+    admissionQueueTailByMode[mode] = resultPromise.then(
+      () => undefined,
+      () => undefined
+    );
+    return resultPromise;
+  };
+  const executingOrderByModeAndPair: Record<'PAPER' | 'LIVE', Map<string, boolean>> = {
+    PAPER: new Map(),
+    LIVE: new Map(),
+  };
+  const runnerStateMapByMode: Record<'PAPER' | 'LIVE', Record<string, PersistedRunnerRecord>> = {
+    PAPER: loadRunnerStateMap(DATA_DIR, 'PAPER'),
+    LIVE: loadRunnerStateMap(DATA_DIR, 'LIVE'),
+  };
+  const ALL_TRACKED_PAIRS = ['BTCUSD', 'ETHUSD', 'SOLUSD', 'XRPUSD'];
+  const PAIR_EVAL_CONCURRENCY = 4;
+  const PAIR_EVAL_TIMEOUT_MS = 12_000;
+  const CYCLE_TIMEOUT_MS = 25_000;
+  const getBrowserConnectedCount = () => Math.max(0, Number(deps.getConnectedBrowserCount?.() ?? 0));
+  serverAutoEngineStatus.browserConnectedCount = getBrowserConnectedCount();
+  serverAutoEngineStatus.browserConnected = serverAutoEngineStatus.browserConnectedCount > 0;
 
   // Initialize unified Reliability, Reconciliation, Disaster Recovery, Watchdog, Journal & Config Versioning Hub
   const reliabilityHub = getOrCreateReliabilityHub(DATA_DIR);
+  const heartbeatRegistry = getOrCreateEngineHeartbeatRegistry(DATA_DIR);
   const orderSafetyEngine = getOrCreateOrderSafetyEngine(DATA_DIR);
+  const triggerSafetyService = getOrCreateTriggerSafetyService(DATA_DIR);
+  const pairSafetyService = getOrCreatePairSafetyService(DATA_DIR);
+  const finalExecDiagStore = new FinalExecutionDiagnosticStore(120);
+  const recordFinalExecutionDiagnostic = (diag: FinalExecutionDiagnostic) => {
+    finalExecDiagStore.record(diag);
+    serverAutoEngineStatus.finalExecutionAuthorizationByMode = {
+      PAPER: finalExecDiagStore.getLatestByMode('PAPER'),
+      LIVE: finalExecDiagStore.getLatestByMode('LIVE'),
+    };
+    serverAutoEngineStatus.finalExecutionDiagnosticsByMode = {
+      PAPER: finalExecDiagStore.getHistoryByMode('PAPER', 50),
+      LIVE: finalExecDiagStore.getHistoryByMode('LIVE', 50),
+    };
+    return diag;
+  };
+  const hostTag = String(process.env.K_REVISION || process.env.HOSTNAME || os.hostname() || 'node')
+    .replace(/[^a-zA-Z0-9-]/g, '')
+    .slice(0, 20);
+  const bootNonce = crypto.randomBytes(3).toString('hex');
+  const idPrefix = deps.workerIdPrefix ? String(deps.workerIdPrefix).replace(/[^a-zA-Z0-9_-]/g, '') : '';
+  const workerIdByMode: Record<'LIVE' | 'PAPER', string> = {
+    LIVE: idPrefix ? `${idPrefix}-live` : `delta-live-${hostTag}-p${process.pid}-${bootNonce}`,
+    PAPER: idPrefix ? `${idPrefix}-paper` : `delta-paper-${hostTag}-p${process.pid}-${bootNonce}`,
+  };
+  const cycleModeStorage = new AsyncLocalStorage<'PAPER' | 'LIVE'>();
+  const boundedDeltaFetch = async (
+    url: string,
+    opts: any = {},
+    timeoutMs: number = 8_000,
+    maxAttempts: number = 2
+  ) => {
+    return executeWithBoundedRetry(
+      () =>
+        deltaFetch(url, {
+          ...opts,
+          executionMode:
+            opts?.executionMode || cycleModeStorage.getStore() || serverAutoEngineStatus.tradingMode,
+          signal: opts?.signal || AbortSignal.timeout(timeoutMs),
+        }),
+      {
+        maxAttempts,
+        baseDelayMs: 250,
+        maxDelayMs: 1200,
+        shouldRetry: (res, err) => {
+          if (err) return !String(err?.message || '').toLowerCase().includes('abort');
+          const st = Number(res?.status || 0);
+          return st >= 500 || st === 504;
+        },
+      }
+    );
+  };
   const safePushNotification = (input: PushNotificationInput) => {
     try {
       return deps.pushNotification ? deps.pushNotification(input) : null;
@@ -1180,20 +1907,23 @@ export function initServerAutoEngine(
       return null;
     }
   };
-  const initialTrackedPositions: InternalTrackedPosition[] = Object.values(runnerStateMap).map((r) => ({
-    symbol: r.symbol,
-    side: r.side,
-    contracts: r.initialLots,
-    entryPrice: r.entryPrice,
-    initialStopLoss: r.initialStopLoss,
-    activeStopLoss: r.activeTrailSl || r.liveExchangeStopLoss || r.initialStopLoss,
-    highestStageReached: r.highestStageReached || 0,
-    ownerStrategyId: r.ownerStrategyId || 'UNIFIED_MTF_PULLBACK',
-    signalId: r.signalId || null,
-    activeStopOrderId: r.activeStopOrderId ?? null,
-    configVersionId: reliabilityHub.configVersions.getOpenPositionConfig(r.key)?.configVersionId || null,
-    openedAt: r.openedAt || r.updatedAt,
-  }));
+  const toTrackedPositions = (map: Record<string, PersistedRunnerRecord>): InternalTrackedPosition[] =>
+    Object.values(map).map((r) => ({
+      symbol: r.symbol,
+      side: r.side,
+      contracts: r.initialLots,
+      entryPrice: r.entryPrice,
+      initialStopLoss: r.initialStopLoss,
+      activeStopLoss: r.activeTrailSl || r.liveExchangeStopLoss || r.initialStopLoss,
+      highestStageReached: r.highestStageReached || 0,
+      ownerStrategyId: r.ownerStrategyId || 'UNIFIED_MTF_PULLBACK',
+      signalId: r.signalId || null,
+      activeStopOrderId: r.activeStopOrderId ?? null,
+      configVersionId: reliabilityHub.configVersions.getOpenPositionConfig(r.key)?.configVersionId || null,
+      openedAt: r.openedAt || r.updatedAt,
+    }));
+  const initialTrackedPositions = toTrackedPositions(runnerStateMapByMode.LIVE);
+  const initialPaperTrackedPositions = toTrackedPositions(runnerStateMapByMode.PAPER);
   const startupCtrl = loadControlState() || {};
   const startupCfg = deps.loadConfig ? deps.loadConfig() || {} : {};
   reliabilityHub.configVersions.saveVersion({
@@ -1217,19 +1947,22 @@ export function initServerAutoEngine(
     activeStrategyId: String(startupCtrl.sniperStrategyMode || 'UNIFIED_MTF_PULLBACK'),
     regimeTimeframe: String(startupCtrl.regimeTimeframe || '15m'),
     killSwitchActive: Boolean(startupCtrl.killSwitchActive),
-    tradingMode: startupCfg.tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+    tradingMode: startupCtrl.tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
   });
-  // In PAPER mode or when no live exchange credentials exist, mark reconciliation clean so paper monitoring stays operational
-  if (startupCfg.tradingMode !== 'LIVE') {
+  heartbeatRegistry.markRecovering('LIVE', 'Startup safe recovery pending fresh execution cycle & reconciliation.');
+  // Paper worker is independent of live exchange credentials — always initialize its reconciliation & checklist on boot.
+  {
+    const bootPaperPos = deps.getPaperPositions ? deps.getPaperPositions() : [];
+    const bootPaperPerps = bootPaperPos.filter((p: any) => !isOptionContractSymbol(String(p?.symbol || p?.product_symbol || '')));
     const paperRec = reconcileExchangeState({
-      internalPositions: initialTrackedPositions,
-      exchangePositions: initialTrackedPositions.map((p) => ({
-        symbol: p.symbol,
-        side: p.side,
-        contracts: p.contracts,
-        entryPrice: p.entryPrice,
+      internalPositions: initialPaperTrackedPositions,
+      exchangePositions: bootPaperPerps.map((p: any) => ({
+        symbol: normalizePairKey(p?.symbol || p?.product_symbol || ''),
+        side: (String(p?.side || '').toUpperCase() === 'SHORT' || Number(p?.size || 0) < 0 ? 'SHORT' : 'LONG') as 'LONG' | 'SHORT',
+        contracts: Math.abs(Number(p?.contracts ?? p?.size ?? 1)),
+        entryPrice: Number(p?.entryPrice ?? p?.entry_price ?? 0),
       })),
-      exchangeOpenOrders: initialTrackedPositions.map((p, idx) => ({
+      exchangeOpenOrders: initialPaperTrackedPositions.map((p, idx) => ({
         orderId: p.activeStopOrderId || `paper-sl-${idx}`,
         symbol: p.symbol,
         side: p.side === 'LONG' ? 'sell' : 'buy',
@@ -1242,8 +1975,18 @@ export function initServerAutoEngine(
       })),
       exchangeReachable: true,
     });
-    reliabilityHub.lastReconciliation = paperRec;
-    reliabilityHub.recovery.completeExchangeReconciliation(paperRec);
+    if (startupCfg.tradingMode !== 'LIVE') {
+      reliabilityHub.lastReconciliation = paperRec;
+      reliabilityHub.recovery.completeExchangeReconciliation(paperRec);
+    }
+    reliabilityHub.lastReconciliationByMode.PAPER = paperRec;
+    heartbeatRegistry.updateRecoveryChecklist('PAPER', {
+      healthyExchangeConnection: true,
+      reconciliationClean: !paperRec.newEntriesPaused,
+      validMarketData: true,
+      validRiskEngineState: !startupCtrl.killSwitchActive_paper,
+      autoPilotStateValid: true,
+    });
   }
   let lastEmergencyAlertTs = 0;
 
@@ -1272,7 +2015,7 @@ export function initServerAutoEngine(
         updatedAt: new Date().toISOString(),
         updatedBy,
       };
-      const tmpPath = `${ctrlStatePath}.${process.pid}.tmp`;
+      const tmpPath = nextAtomicTmpPath(ctrlStatePath);
       fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2), 'utf8');
       fs.renameSync(tmpPath, ctrlStatePath);
       return next;
@@ -1282,14 +2025,40 @@ export function initServerAutoEngine(
     }
   };
 
-  // Snapshot latest closed 5m candle timestamp at server startup so restarts never trigger on historical candles
+  // Snapshot latest closed 5m candle timestamp at server startup per pair & mode so restarts never trigger on historical candles
   const startupBaselineCandleTs = Math.floor(Date.now() / 300_000) * 300_000;
-  let needsStartupCandleSnapshot = true;
-  let latestObservedClosedCandleCloseTs = startupBaselineCandleTs;
-  let prevPerpAutoMode = Boolean(loadControlState()?.perpAutoMode);
+  const modeLoopState: Record<
+    'PAPER' | 'LIVE',
+    {
+      lastScanAuditTsByPair: Map<string, number>;
+      previousOpenPerpSymbols: Set<string>;
+      hasSyncedOpenPerpsOnce: boolean;
+      initializedBaselinePairs: Set<string>;
+      latestObservedClosedCandleCloseTs: number;
+      prevArmedPairsSet: Set<string>;
+    }
+  > = {
+    PAPER: {
+      lastScanAuditTsByPair: new Map<string, number>(),
+      previousOpenPerpSymbols: new Set<string>(),
+      hasSyncedOpenPerpsOnce: false,
+      initializedBaselinePairs: new Set<string>(),
+      latestObservedClosedCandleCloseTs: startupBaselineCandleTs,
+      prevArmedPairsSet: new Set<string>(),
+    },
+    LIVE: {
+      lastScanAuditTsByPair: new Map<string, number>(),
+      previousOpenPerpSymbols: new Set<string>(),
+      hasSyncedOpenPerpsOnce: false,
+      initializedBaselinePairs: new Set<string>(),
+      latestObservedClosedCandleCloseTs: startupBaselineCandleTs,
+      prevArmedPairsSet: new Set<string>(),
+    },
+  };
 
   persistControlPatch((cur) => ({
     initialBaselineCandleTs: Math.max(Number(cur?.initialBaselineCandleTs || 0), startupBaselineCandleTs),
+    initialBaselineCandleTs_paper: Math.max(Number(cur?.initialBaselineCandleTs_paper || 0), startupBaselineCandleTs),
   }), 'server-startup-baseline');
   serverAutoEngineStatus.initialBaselineCandleTs = Math.max(
     Number(loadControlState()?.initialBaselineCandleTs || 0),
@@ -1444,9 +2213,9 @@ export function initServerAutoEngine(
             cancelOrder: deps.cancelOrder,
             stopLossStore: deps.stopLossStore,
             onStateChange: (syncState: ExchangeStopSyncState) => {
-              const cur = serverAutoEngineStatus.profitLadderState;
+              const cur = serverAutoEngineStatus.profitLadderStateByMode?.LIVE ?? serverAutoEngineStatus.profitLadderState;
               if (cur && cur.symbol.replace(/USDT$/, 'USD') === syncState.symbol.replace(/USDT$/, 'USD')) {
-                serverAutoEngineStatus.profitLadderState = {
+                const updatedLadder = {
                   ...cur,
                   intendedStopLoss: syncState.intendedStopLoss,
                   liveExchangeStopLoss: syncState.confirmedStopLoss ?? cur.liveExchangeStopLoss,
@@ -1455,6 +2224,12 @@ export function initServerAutoEngine(
                   protectedStopContracts: syncState.confirmedContracts ?? cur.protectedStopContracts ?? null,
                   updatedAt: Date.now(),
                 };
+                if (serverAutoEngineStatus.profitLadderStateByMode) {
+                  serverAutoEngineStatus.profitLadderStateByMode.LIVE = updatedLadder;
+                }
+                if (serverAutoEngineStatus.tradingMode === 'LIVE') {
+                  serverAutoEngineStatus.profitLadderState = updatedLadder;
+                }
               }
             },
             onVerificationFailed: (failedState: ExchangeStopSyncState, req) => {
@@ -1642,11 +2417,15 @@ export function initServerAutoEngine(
 
   // Legacy automatic partial-close helper removed: Full-Position Ratchet keeps 100% open across TP1/TP2/TP3.
 
-  let lastScanAuditTs = 0;
-  let previousOpenPerpSymbols = new Set<string>();
-  let hasSyncedOpenPerpsOnce = false;
   const lastLogged7Of7EvalByKey = new Map<string, number>();
   const HEADLESS_WORKER_INTERVAL_MS = 5000;
+  const recordGateEvaluation = (sym: string, payload: any) => {
+    serverAutoEngineStatus.lastGateEvaluation = payload;
+    serverAutoEngineStatus.lastGateEvaluationByPair = {
+      ...(serverAutoEngineStatus.lastGateEvaluationByPair || {}),
+      [normalizePairKey(sym)]: payload,
+    };
+  };
 
   const log7Of7EvaluationAudit = (params: {
     key: string;
@@ -1660,66 +2439,286 @@ export function initServerAutoEngine(
     requiredCount?: number;
     strategyMode?: string;
     mode: 'LIVE' | 'PAPER';
+    traceId?: string | null;
   }) => {
     if (!deps.appendAuditLog) return;
-    if (lastLogged7Of7EvalByKey.has(params.key)) return;
-    lastLogged7Of7EvalByKey.set(params.key, Date.now());
-    if (lastLogged7Of7EvalByKey.size > 100) {
+    const modeScopedKey = `${params.mode}:${params.key}`;
+    if (lastLogged7Of7EvalByKey.has(modeScopedKey)) return;
+    lastLogged7Of7EvalByKey.set(modeScopedKey, Date.now());
+    if (lastLogged7Of7EvalByKey.size > 400) {
       const oldestKey = lastLogged7Of7EvalByKey.keys().next().value;
       if (oldestKey) lastLogged7Of7EvalByKey.delete(oldestKey);
     }
     const reqCount = params.requiredCount ?? 7;
     const gateLabel =
       reqCount === 3 ? '3/3 MICRO' : reqCount === 4 ? '4/4' : '7/7';
-    const entryType =
-      params.status === 'SKIPPED'
-        ? 'ALL_GATES_PASSED_SKIPPED'
-        : params.status === 'REJECTED'
-        ? 'AUTO_PILOT_REJECTED'
-        : 'AUTO_PILOT_7_OF_7_EVAL';
+    const isDispatchError = params.blockCode === 'DISPATCH_ERROR';
+    const entryType = isDispatchError
+      ? 'DISPATCH_ERROR'
+      : params.status === 'SKIPPED'
+      ? 'ALL_GATES_PASSED_SKIPPED'
+      : params.status === 'REJECTED'
+      ? 'AUTO_PILOT_REJECTED'
+      : 'AUTO_PILOT_7_OF_7_EVAL';
     const codePrefix = params.blockCode ? `${params.blockCode}: ` : '';
+    const traceTag = formatTraceTag(params.traceId);
+    const title =
+      params.status === 'SKIPPED' || params.status === 'REJECTED'
+        ? formatDispatchOutcomeTitle({
+            outcome: isDispatchError ? 'DISPATCH_ERROR' : params.status,
+            mode: params.mode,
+            symbol: params.symbol,
+            code: params.blockCode || params.status,
+            detail: params.reason,
+            traceId: params.traceId,
+          })
+        : `[${params.status}] ${gateLabel} ${params.symbol} ${params.direction}${traceTag ? ` ${traceTag}` : ''}`;
     deps.appendAuditLog({
       type: entryType,
       category: 'AUTO_PILOT',
-      title: `[${params.status}] ${gateLabel} ${params.symbol} ${params.direction}${params.blockCode ? ` · ${params.blockCode}` : ''}`,
+      title,
       message: `[${params.status}] ${codePrefix}${params.reason}${
         params.matrixScore ? ` | Matrix ${params.matrixScore}/180` : ''
       }${params.passedCount !== undefined ? ` | Gates ${params.passedCount}/${reqCount}` : ''}${
         params.strategyMode ? ` | Tier ${params.strategyMode}` : ''
-      }`,
+      }${traceTag ? ` | ${traceTag}` : ''}`,
       symbol: params.symbol,
       side: params.direction,
       status: params.status,
       blockCode: params.blockCode || null,
       reason: params.reason,
       mode: params.mode,
+      traceId: params.traceId || null,
       timestamp: Date.now(),
     });
   };
 
-  const runHeadlessEngineCycle = async () => {
-    if (isWorkerBusy) return;
-    isWorkerBusy = true;
-    const startMs = Date.now();
-    // Always update headless heartbeat immediately on every 5-second tick
-    serverAutoEngineStatus.headlessActive = true;
-    serverAutoEngineStatus.lastEngineTickAt = startMs;
-    serverAutoEngineStatus.lastCheckMs = startMs;
-    serverAutoEngineStatus.totalCycles += 1;
+  const lastLogged5mBarSummaryByKey = new Map<string, number>();
+  const getStrategyAuditLabel = (strategyMode?: string): string => {
+    const id = normalizeStrategyContextId(strategyMode);
+    if (id === 'PA_SNIPER_25') return '$25 PA SNIPER';
+    if (id === 'CAMARILLA_SNAPBACK_25') return '$25 SNAP';
+    if (id === 'UNIFIED_MTF_PULLBACK') return '$50 SWING';
+    if (id === 'SMC_FVG_SWEEP') return 'SMC FVG';
+    return '$15 MICRO';
+  };
+  const log5mClosedBarSummary = (params: {
+    symbol: string;
+    strategyMode?: string;
+    candleCloseTs: number;
+    direction: string;
+    passed: boolean;
+    passedCount: number;
+    requiredCount: number;
+    blockerSummary?: string;
+    mode: 'LIVE' | 'PAPER';
+    traceId?: string | null;
+  }) => {
+    if (!deps.appendAuditLog) return;
+    const dedupeKey = `${params.mode}:${params.symbol}:${params.candleCloseTs}:BAR_SUMMARY`;
+    if (lastLogged5mBarSummaryByKey.has(dedupeKey)) return;
+    lastLogged5mBarSummaryByKey.set(dedupeKey, Date.now());
+    if (lastLogged5mBarSummaryByKey.size > 240) {
+      const oldestKey = lastLogged5mBarSummaryByKey.keys().next().value;
+      if (oldestKey) lastLogged5mBarSummaryByKey.delete(oldestKey);
+    }
+    const strategyLabel = getStrategyAuditLabel(params.strategyMode);
+    const traceTag = formatTraceTag(params.traceId);
+    const summaryLine = formatGateEngineAuditLine({
+      symbol: params.symbol,
+      mode: params.mode,
+      selectedRegime: strategyLabel,
+      passed: params.passed,
+      passedCount: params.passedCount,
+      totalGates: params.requiredCount,
+      blockerReason: params.blockerSummary,
+      traceId: params.traceId,
+    });
+    deps.appendAuditLog({
+      type: 'AUTO_PILOT_5M_BAR_SUMMARY',
+      category: 'AUTO_PILOT',
+      title: summaryLine,
+      message: params.passed
+        ? `${summaryLine} · ${params.direction} armed for execution${traceTag ? ` · ${traceTag}` : ''}`
+        : `${summaryLine} · Gates ${params.passedCount}/${params.requiredCount} (${params.direction})${traceTag ? ` · ${traceTag}` : ''}`,
+      symbol: params.symbol,
+      side: params.direction,
+      status: params.passed ? 'PASSED' : 'SKIPPED',
+      blockCode: params.passed ? null : 'GATE_SUMMARY_BLOCK',
+      reason: params.passed
+        ? `PASSED (${params.passedCount}/${params.requiredCount})`
+        : params.blockerSummary || 'WAIT_GATE_ALIGNMENT',
+      mode: params.mode,
+      traceId: params.traceId || null,
+      timestamp: Date.now(),
+    });
+  };
 
+  const runModeEngineCycleScoped = async (tradingMode: 'LIVE' | 'PAPER') => {
+    if (isEngineStopped || isBusyByMode[tradingMode]) return;
+    isBusyByMode[tradingMode] = true;
+    const myCycleToken = ++activeCycleTokenByMode[tradingMode];
+    const cycleAbortController = new AbortController();
+    activeCycleAbortByMode[tradingMode] = cycleAbortController;
+    const isCycleStale = () =>
+      isEngineStopped ||
+      cycleAbortController.signal.aborted ||
+      activeCycleTokenByMode[tradingMode] !== myCycleToken;
+    const startMs = Date.now();
+    const workerId = workerIdByMode[tradingMode];
+    const modeState = modeLoopState[tradingMode];
+    const modeOptFlags = optionsWorkerFlagsByMode[tradingMode];
+    const runnerStateMap = runnerStateMapByMode[tradingMode];
+    const executingOrderByPair = executingOrderByModeAndPair[tradingMode];
+    const isPairExecutingOrder = (sym: string) => executingOrderByPair.get(normalizePairKey(sym)) === true;
+    const ctrlField = (base: string) => (tradingMode === 'PAPER' ? `${base}_paper` : base);
+    const readModeCtrl = <T = any>(c: any, base: string, fallback?: T): T =>
+      (tradingMode === 'PAPER' ? c?.[`${base}_paper`] ?? fallback : c?.[base] ?? fallback) as T;
+    const browserCountNow = getBrowserConnectedCount();
+    const browserConnNow = browserCountNow > 0;
+    serverAutoEngineStatus.browserConnectedCount = browserCountNow;
+    serverAutoEngineStatus.browserConnected = browserConnNow;
+    let cyclePrimaryUiPair = '';
+    let inCycleDailyTradesCount = 0;
+    let inCycleReservedMarginUsd = 0;
+    let inCycleOpenedPositionsCount = 0;
+    const inCycleOpenedPerpSymbols = new Set<string>();
+    const setModeDiagnostic = (
+      state: ServerAutoEngineDiagnostic['state'],
+      label: string,
+      reason: string,
+      symbol?: string,
+      extra: Parameters<typeof setAutoDiagnostic>[4] = {}
+    ) => {
+      if (isCycleStale()) return;
+      const uiIsMode = serverAutoEngineStatus.tradingMode === tradingMode;
+      const cleanDiagSym = symbol ? normalizePairKey(symbol) : '';
+      const shouldUpdateTopLevel =
+        uiIsMode &&
+        (!cleanDiagSym ||
+          !cyclePrimaryUiPair ||
+          cleanDiagSym === cyclePrimaryUiPair ||
+          state === 'EXECUTING' ||
+          state === 'MANAGING');
+      setAutoDiagnostic(state, label, reason, symbol, {
+        ...extra,
+        mode: tradingMode,
+        browserConnected: browserConnNow,
+        updateTopLevelDiagnostic: shouldUpdateTopLevel,
+      });
+    };
+    const setLastExecutionForMode = (payload: any) => {
+      const stamped = { ...payload, mode: tradingMode };
+      if (!serverAutoEngineStatus.lastExecutionByMode) {
+        serverAutoEngineStatus.lastExecutionByMode = { PAPER: null, LIVE: null };
+      }
+      serverAutoEngineStatus.lastExecutionByMode[tradingMode] = stamped;
+      if (serverAutoEngineStatus.tradingMode === tradingMode) {
+        serverAutoEngineStatus.lastExecution = stamped;
+      }
+    };
+    const setProfitLadderForMode = (payload: any) => {
+      if (!serverAutoEngineStatus.profitLadderStateByMode) {
+        serverAutoEngineStatus.profitLadderStateByMode = { PAPER: null, LIVE: null };
+      }
+      serverAutoEngineStatus.profitLadderStateByMode[tradingMode] = payload;
+      if (serverAutoEngineStatus.tradingMode === tradingMode) {
+        serverAutoEngineStatus.profitLadderState = payload;
+      }
+    };
+
+    let cycleFinalized = false;
+    let cycleFailed = false;
     try {
+      // Note: Do NOT advance lastEngineTickAt/lastHeartbeatAt at cycle start!
+      // Only a verified completed cycle may update heartbeat timestamps.
+      serverAutoEngineStatus.headlessActive = true;
       const creds = resolveCredentialsSafe();
       const ctrl = loadControlState();
       const cfg = deps.loadConfig ? deps.loadConfig() : {};
-      const tradingMode =
+      const uiPreferredMode: 'LIVE' | 'PAPER' =
         ctrl?.tradingMode === 'PAPER' ? 'PAPER' : creds.hasCredentials ? 'LIVE' : 'PAPER';
+      serverAutoEngineStatus.tradingMode = uiPreferredMode;
+      if (uiPreferredMode === tradingMode) {
+        serverAutoEngineStatus.lastAttemptMs = startMs;
+        serverAutoEngineStatus.lastCheckMs = startMs;
+      }
+
+      const cycleBegin = heartbeatRegistry.beginCycle(tradingMode, workerId, startMs);
+      if (!cycleBegin.allowed) {
+        if (uiPreferredMode === tradingMode) {
+          serverAutoEngineStatus.running = false;
+          serverAutoEngineStatus.lastError = cycleBegin.conflictReason || 'Worker lock held by another process';
+        }
+        const hbSummary = heartbeatRegistry.getPublicSummary();
+        serverAutoEngineStatus.isolatedHeartbeats = hbSummary.modes;
+        if (uiPreferredMode === tradingMode) {
+          serverAutoEngineStatus.engineStatus = hbSummary.modes[tradingMode].engineStatus;
+        }
+        return;
+      }
+
+      const finalizeModeCycle = (opts: {
+        isArmedOrActive?: boolean;
+        recoveryChecks?: Partial<SafeRecoveryChecks>;
+        pendingOrdersDetected?: number;
+        partialFillsDetected?: number;
+        protectiveStopsVerified?: boolean;
+      } = {}) => {
+        if (cycleFinalized || cycleFailed || isCycleStale()) return;
+        cycleFinalized = true;
+        const endMs = Date.now();
+        const elapsedMs = Math.max(1, endMs - startMs);
+        const res = heartbeatRegistry.recordSuccessfulCycle({
+          mode: tradingMode,
+          workerId: cycleBegin.workerId,
+          cycleDurationMs: elapsedMs,
+          nowMs: endMs,
+          isArmedOrActive: opts.isArmedOrActive,
+          recoveryChecks: opts.recoveryChecks,
+          pendingOrdersDetected: opts.pendingOrdersDetected,
+          partialFillsDetected: opts.partialFillsDetected,
+          protectiveStopsVerified: opts.protectiveStopsVerified,
+        });
+        if (res.accepted) {
+          reliabilityHub.getWatchdogForMode(tradingMode).recordEngineTick(elapsedMs, endMs);
+          if (serverAutoEngineStatus.tradingMode === tradingMode) {
+            reliabilityHub.watchdog.recordEngineTick(elapsedMs, endMs);
+            serverAutoEngineStatus.lastEngineTickAt = res.snapshot.lastHeartbeatAt;
+            serverAutoEngineStatus.lastHeartbeatAt = res.snapshot.lastHeartbeatAt;
+            serverAutoEngineStatus.lastSuccessfulCycleAt = res.snapshot.lastSuccessfulCycleAt;
+            serverAutoEngineStatus.lastCheckMs = startMs;
+            serverAutoEngineStatus.lastCycleDurationMs = elapsedMs;
+            serverAutoEngineStatus.totalCycles += 1;
+            serverAutoEngineStatus.cycleSequence = res.snapshot.cycleSequence;
+            serverAutoEngineStatus.workerId = res.snapshot.workerId;
+            serverAutoEngineStatus.processId = res.snapshot.processId;
+            serverAutoEngineStatus.engineStatus = res.snapshot.engineStatus;
+            serverAutoEngineStatus.serverBuildId = res.snapshot.serverBuildId;
+            serverAutoEngineStatus.lastError = undefined;
+          }
+        }
+        const hbSummary = heartbeatRegistry.getPublicSummary(endMs);
+        serverAutoEngineStatus.isolatedHeartbeats = hbSummary.modes;
+        if (serverAutoEngineStatus.tradingMode === tradingMode) {
+          serverAutoEngineStatus.reliability = reliabilityHub.getPublicStatus(tradingMode);
+        }
+      };
+
+      const executeCycleInner = async () => {
 
       // AUTOMATIC DAILY SESSION NORMALISATION (00:00 UTC / 05:30 AM IST)
       const curSession = new Date().toISOString().slice(0, 10);
-      const recordedSession = String(cfg?.killSwitchSessionDate || ctrl?.killSwitchSessionDate || '');
-      const isManualHardLock = Boolean(cfg?.manualHardLock || ctrl?.manualHardLock);
+      const recordedSession = String(
+        tradingMode === 'LIVE'
+          ? (cfg?.killSwitchSessionDate || ctrl?.killSwitchSessionDate || '')
+          : (ctrl?.killSwitchSessionDate_paper || '')
+      );
+      const isManualHardLock = Boolean(
+        tradingMode === 'LIVE' ? (cfg?.manualHardLock || ctrl?.manualHardLock) : ctrl?.manualHardLock_paper
+      );
 
-      if (recordedSession && recordedSession !== curSession && !isManualHardLock) {
+      if (tradingMode === 'LIVE' && recordedSession && recordedSession !== curSession && !isManualHardLock) {
         const needsReset = Boolean(
           ctrl?.killSwitchActive ||
           cfg?.isKillSwitchActive ||
@@ -1730,11 +2729,12 @@ export function initServerAutoEngine(
 
         if (needsReset) {
           console.log(
-            `[ServerAutoEngine] Session boundary reached (${recordedSession} -> ${curSession}). Auto-normalising Kill Switch & 3-SL lock at 05:30 AM IST (00:00 UTC).`
+            `[ServerAutoEngine] Session boundary reached (${recordedSession} -> ${curSession}). Auto-normalising Live Kill Switch & 3-SL lock at 05:30 AM IST (00:00 UTC).`
           );
           persistControlPatch(
             () => ({
               killSwitchActive: false,
+              killSwitchActive_live: false,
               threeSlLocked: false,
               consecutiveSlCount: 0,
               lastStopLossTs: 0,
@@ -1742,6 +2742,7 @@ export function initServerAutoEngine(
               slTimestamps24h: [],
               dailyRealizedPnlUsd: 0,
               killSwitchActivatedAt: null,
+              killSwitchActivatedAt_live: null,
               killSwitchSessionDate: curSession,
             }),
             'server-daily-normalisation'
@@ -1786,157 +2787,197 @@ export function initServerAutoEngine(
         }
       }
 
-      // Strictly read per-pair autoPilotByPair ONLY — NO legacy global autoPilotArmed override
-      let autoPilotByPair = normalizeAutoPilotMap(cfg?.autoPilotByPair);
+      // Strictly read per-pair, mode-partitioned Sniper AUTO watchlist ONLY — NO global override or cross-mode fallback
+      const sniperAutoMapKey = tradingMode === 'PAPER' ? 'sniperAutoPairs_paper' : 'sniperAutoPairs_live';
+      let autoPilotByPair = normalizeAutoPilotMap(
+        cfg?.[sniperAutoMapKey] ?? (tradingMode === 'LIVE' ? cfg?.autoPilotByPair : undefined)
+      );
       let armedPairs = Object.entries(autoPilotByPair)
         .filter(([, armed]) => armed === true)
         .map(([p]) => normalizePairKey(p));
 
-      // Load ~/.deltaai-data/engine_state.json & evaluate 1-Hour Candle Close Auto-Re-Arm Scheduler
+      // Load ~/.deltaai-data/engine_state.json & evaluate 1-Hour Candle Close Auto-Re-Arm Scheduler (LIVE)
       let engineState = loadEngineState(DATA_DIR, startMs);
-      const cfgAutoRearm1hEnabled =
-        typeof cfg?.autoRearm1hEnabled === 'boolean' ? cfg.autoRearm1hEnabled : engineState.autoRearm1hEnabled;
-      const sessionDailyPnlSnapshotUsd = Number(ctrl?.dailyRealizedPnlUsd ?? cfg?.dailyRealizedPnlUsd ?? 0);
-      const knownEquitySnapshotUsd = Math.max(50, Number(cfg?.lastKnownWalletEquityUsd || 1000));
+      const sessionDailyPnlSnapshotUsd = Number(
+        tradingMode === 'PAPER'
+          ? (deps.getPaperAccountSnapshot?.()?.dailyPnlUsd ?? readModeCtrl(ctrl, 'dailyRealizedPnlUsd', 0))
+          : (ctrl?.dailyRealizedPnlUsd ?? cfg?.dailyRealizedPnlUsd ?? 0)
+      );
+      const knownEquitySnapshotUsd = Math.max(
+        50,
+        Number(
+          tradingMode === 'PAPER'
+            ? (deps.getPaperAccountSnapshot?.()?.totalEquityUsd ?? 1000)
+            : (cfg?.lastKnownWalletEquityUsd || 1000)
+        )
+      );
 
-      if (engineState.autoRearm1hEnabled !== cfgAutoRearm1hEnabled) {
-        engineState = saveEngineState(DATA_DIR, { autoRearm1hEnabled: cfgAutoRearm1hEnabled }, startMs);
-      }
+      let killSwitch = Boolean(
+        tradingMode === 'PAPER'
+          ? (ctrl?.killSwitchActive_paper || cfg?.isKillSwitchActive_paper)
+          : (ctrl?.killSwitchActive_live ?? ctrl?.killSwitchActive ?? cfg?.isKillSwitchActive)
+      );
+      const paperGuardBoot = tradingMode === 'PAPER' ? deps.getPaperDailyGuardSnapshot?.() : null;
+      let threeSlLocked = Boolean(
+        tradingMode === 'PAPER'
+          ? (paperGuardBoot?.isLocked || ctrl?.threeSlLocked_paper || (Number(ctrl?.consecutiveSlCount_paper || 0) >= 3))
+          : (ctrl?.threeSlLocked || (ctrl?.consecutiveSlCount && ctrl.consecutiveSlCount >= 3))
+      );
 
-      // Clear 0.5% recovery sizing cap once daily Net P&L recovers to >= $0.00
-      if (engineState.recoveryRiskCapActive && sessionDailyPnlSnapshotUsd >= 0) {
-        engineState = saveEngineState(
-          DATA_DIR,
-          { recoveryRiskCapActive: false, dailyLossPct: +((sessionDailyPnlSnapshotUsd / knownEquitySnapshotUsd) * 100).toFixed(3) },
-          startMs
-        );
-      }
+      let rearmEval: ReturnType<typeof evaluate1HAutoRearmSchedule> = {
+        shouldRearmNow: false,
+        isWaitingFor1HClose: false,
+        shouldEnableRecoverySizing: false,
+        nextRearmUtcMs: null,
+        dailyLossPct: +((sessionDailyPnlSnapshotUsd / knownEquitySnapshotUsd) * 100).toFixed(3),
+        badgeLabel: null,
+        blockedByHardCap: false,
+        blockedReason: null,
+      };
 
-      // Sync engine_state.json armedPairs if user armed via config without touching engine_state
-      if (armedPairs.length > 0 && !engineState.autoPilotArmed && engineState.disarmReason === null) {
-        engineState = saveEngineState(
-          DATA_DIR,
-          { autoPilotArmed: true, armedPairs, lastArmedPairs: armedPairs },
-          startMs
-        );
-      }
+      if (tradingMode === 'LIVE') {
+        const cfgAutoRearm1hEnabled =
+          typeof cfg?.autoRearm1hEnabled === 'boolean' ? cfg.autoRearm1hEnabled : engineState.autoRearm1hEnabled;
 
-      const rearmEval = evaluate1HAutoRearmSchedule({
-        state: engineState,
-        dailyRealizedPnlUsd: sessionDailyPnlSnapshotUsd,
-        walletEquityUsd: knownEquitySnapshotUsd,
-        nowMs: startMs,
-      });
-
-      let killSwitch = Boolean(ctrl?.killSwitchActive || cfg?.isKillSwitchActive);
-      let threeSlLocked = Boolean(ctrl?.threeSlLocked || (ctrl?.consecutiveSlCount && ctrl.consecutiveSlCount >= 3));
-
-      if (rearmEval.shouldRearmNow) {
-        const pairsToRestore =
-          engineState.lastArmedPairs.length > 0
-            ? engineState.lastArmedPairs
-            : [normalizePairKey(cfg?.activePair || 'BTCUSD')];
-        const restoredMap: Record<string, boolean> = { ...autoPilotByPair };
-        for (const p of pairsToRestore) {
-          restoredMap[normalizePairKey(p)] = true;
+        if (engineState.autoRearm1hEnabled !== cfgAutoRearm1hEnabled) {
+          engineState = saveEngineState(DATA_DIR, { autoRearm1hEnabled: cfgAutoRearm1hEnabled }, startMs);
         }
-        autoPilotByPair = normalizeAutoPilotMap(restoredMap);
-        armedPairs = Object.entries(autoPilotByPair)
-          .filter(([_, armed]) => armed === true)
-          .map(([p]) => normalizePairKey(p));
 
-        if (deps.saveConfig) {
-          deps.saveConfig({
-            autoPilotByPair,
-            isKillSwitchActive: false,
-            circuitBreakerTripped: false,
-            circuitBreakerReason: null,
-            consecutiveLosses: 0,
-            manualHardLock: false,
-          });
+        // Clear 0.5% recovery sizing cap once daily Net P&L recovers to >= $0.00
+        if (engineState.recoveryRiskCapActive && sessionDailyPnlSnapshotUsd >= 0) {
+          engineState = saveEngineState(
+            DATA_DIR,
+            { recoveryRiskCapActive: false, dailyLossPct: +((sessionDailyPnlSnapshotUsd / knownEquitySnapshotUsd) * 100).toFixed(3) },
+            startMs
+          );
         }
-        persistControlPatch(
-          () => ({
-            killSwitchActive: false,
-            threeSlLocked: false,
-            consecutiveSlCount: 0,
-            perpAutoMode: true,
-            manualHardLock: false,
-            newEvent: {
-              event: 'AUTO_REARMED_ON_1H_CLOSE',
-              details: {
-                pairs: pairsToRestore,
-                recoveryRiskCapActive: rearmEval.shouldEnableRecoverySizing,
-                recoveryMaxRiskPct: RECOVERY_MAX_RISK_PCT,
-                dailyLossPct: rearmEval.dailyLossPct,
+
+        // Sync engine_state.json armedPairs if user armed via config without touching engine_state
+        if (armedPairs.length > 0 && !engineState.autoPilotArmed && engineState.disarmReason === null) {
+          engineState = saveEngineState(
+            DATA_DIR,
+            { autoPilotArmed: true, armedPairs, lastArmedPairs: armedPairs },
+            startMs
+          );
+        }
+
+        rearmEval = evaluate1HAutoRearmSchedule({
+          state: engineState,
+          dailyRealizedPnlUsd: sessionDailyPnlSnapshotUsd,
+          walletEquityUsd: knownEquitySnapshotUsd,
+          nowMs: startMs,
+        });
+
+        if (rearmEval.shouldRearmNow) {
+          const pairsToRestore =
+            engineState.lastArmedPairs.length > 0
+              ? engineState.lastArmedPairs
+              : [normalizePairKey(cfg?.activePair || 'BTCUSD')];
+          const restoredMap: Record<string, boolean> = { ...autoPilotByPair };
+          for (const p of pairsToRestore) {
+            restoredMap[normalizePairKey(p)] = true;
+          }
+          autoPilotByPair = normalizeAutoPilotMap(restoredMap);
+          armedPairs = Object.entries(autoPilotByPair)
+            .filter(([, armed]) => armed === true)
+            .map(([p]) => normalizePairKey(p));
+
+          if (deps.saveConfig) {
+            deps.saveConfig({
+              [sniperAutoMapKey]: autoPilotByPair,
+              autoPilotByPair,
+              isKillSwitchActive: false,
+              circuitBreakerTripped: false,
+              circuitBreakerReason: null,
+              consecutiveLosses: 0,
+              manualHardLock: false,
+            });
+          }
+          persistControlPatch(
+            () => ({
+              killSwitchActive: false,
+              threeSlLocked: false,
+              consecutiveSlCount: 0,
+              perpAutoMode: true,
+              manualHardLock: false,
+              newEvent: {
+                event: 'AUTO_REARMED_ON_1H_CLOSE',
+                details: {
+                  pairs: pairsToRestore,
+                  recoveryRiskCapActive: rearmEval.shouldEnableRecoverySizing,
+                  recoveryMaxRiskPct: RECOVERY_MAX_RISK_PCT,
+                  dailyLossPct: rearmEval.dailyLossPct,
+                },
               },
+            }),
+            'auto-rearm-1h-close'
+          );
+
+          engineState = saveEngineState(
+            DATA_DIR,
+            {
+              autoPilotArmed: true,
+              armedPairs,
+              lastArmedPairs: armedPairs,
+              killSwitchActive: false,
+              consecutiveStopouts: 0,
+              disarmReason: null,
+              disarmedAt: null,
+              nextRearmUtcMs: null,
+              recoveryRiskCapActive: rearmEval.shouldEnableRecoverySizing,
+              recoveryMaxRiskPct: RECOVERY_MAX_RISK_PCT,
+              lastRearmedAt: startMs,
+              dailyLossPct: rearmEval.dailyLossPct,
             },
-          }),
-          'auto-rearm-1h-close'
-        );
+            startMs
+          );
+          killSwitch = false;
+          threeSlLocked = false;
 
-        engineState = saveEngineState(
-          DATA_DIR,
-          {
-            autoPilotArmed: true,
-            armedPairs,
-            lastArmedPairs: armedPairs,
-            killSwitchActive: false,
-            consecutiveStopouts: 0,
-            disarmReason: null,
-            disarmedAt: null,
-            nextRearmUtcMs: null,
-            recoveryRiskCapActive: rearmEval.shouldEnableRecoverySizing,
-            recoveryMaxRiskPct: RECOVERY_MAX_RISK_PCT,
-            lastRearmedAt: startMs,
-            dailyLossPct: rearmEval.dailyLossPct,
-          },
-          startMs
-        );
-        killSwitch = false;
-        threeSlLocked = false;
-
-        if (deps.appendAuditLog) {
-          deps.appendAuditLog({
-            type: 'AUTO_REARMED_ON_1H_CLOSE',
-            category: 'AUTO_PILOT',
-            title: 'AUTO_REARMED_ON_1H_CLOSE · 1H CANDLE CLOSE RE-ARM',
-            message: `Auto-Pilot automatically re-armed (${armedPairs.join(', ')}) on 1H candle close after 2-stopout pause (Daily Loss ${rearmEval.dailyLossPct.toFixed(2)}% > ${HARD_DAILY_DRAWDOWN_CAP_PCT}% hard cap). Reset consecutiveStopouts=0 & killSwitchActive=false.${rearmEval.shouldEnableRecoverySizing ? ` Max Risk % capped at ${RECOVERY_MAX_RISK_PCT}% recovery sizing until daily Net P&L >= $0.00.` : ''}`,
-            symbol: armedPairs[0] || 'BTCUSD',
-            armedPairs,
-            recoveryRiskCapActive: rearmEval.shouldEnableRecoverySizing,
-            recoveryMaxRiskPct: RECOVERY_MAX_RISK_PCT,
-            dailyLossPct: rearmEval.dailyLossPct,
-            mode: tradingMode,
-            timestamp: startMs,
-          });
+          if (deps.appendAuditLog) {
+            deps.appendAuditLog({
+              type: 'AUTO_REARMED_ON_1H_CLOSE',
+              category: 'AUTO_PILOT',
+              title: 'AUTO_REARMED_ON_1H_CLOSE · 1H CANDLE CLOSE RE-ARM',
+              message: `Auto-Pilot automatically re-armed (${armedPairs.join(', ')}) on 1H candle close after 2-stopout pause (Daily Loss ${rearmEval.dailyLossPct.toFixed(2)}% > ${HARD_DAILY_DRAWDOWN_CAP_PCT}% hard cap). Reset consecutiveStopouts=0 & killSwitchActive=false.${rearmEval.shouldEnableRecoverySizing ? ` Max Risk % capped at ${RECOVERY_MAX_RISK_PCT}% recovery sizing until daily Net P&L >= $0.00.` : ''}`,
+              symbol: armedPairs[0] || 'BTCUSD',
+              armedPairs,
+              recoveryRiskCapActive: rearmEval.shouldEnableRecoverySizing,
+              recoveryMaxRiskPct: RECOVERY_MAX_RISK_PCT,
+              dailyLossPct: rearmEval.dailyLossPct,
+              mode: tradingMode,
+              timestamp: startMs,
+            });
+          }
+          console.log(
+            `[ServerAutoEngine] AUTO_REARMED_ON_1H_CLOSE: Re-armed ${armedPairs.join(', ')} (recoveryRiskCapActive=${rearmEval.shouldEnableRecoverySizing}, dailyLossPct=${rearmEval.dailyLossPct}%)`
+          );
+        } else if (rearmEval.isWaitingFor1HClose && rearmEval.nextRearmUtcMs && engineState.nextRearmUtcMs !== rearmEval.nextRearmUtcMs) {
+          engineState = saveEngineState(
+            DATA_DIR,
+            { nextRearmUtcMs: rearmEval.nextRearmUtcMs, dailyLossPct: rearmEval.dailyLossPct },
+            startMs
+          );
         }
-        console.log(
-          `[ServerAutoEngine] AUTO_REARMED_ON_1H_CLOSE: Re-armed ${armedPairs.join(', ')} (recoveryRiskCapActive=${rearmEval.shouldEnableRecoverySizing}, dailyLossPct=${rearmEval.dailyLossPct}%)`
-        );
-      } else if (rearmEval.isWaitingFor1HClose && rearmEval.nextRearmUtcMs && engineState.nextRearmUtcMs !== rearmEval.nextRearmUtcMs) {
-        engineState = saveEngineState(
-          DATA_DIR,
-          { nextRearmUtcMs: rearmEval.nextRearmUtcMs, dailyLossPct: rearmEval.dailyLossPct },
-          startMs
-        );
-      }
 
-      serverAutoEngineStatus.engineState = engineState;
+        serverAutoEngineStatus.engineState = engineState;
+      }
 
       const activeTier = String(ctrl?.sniperTier || 'MICRO_15');
       const activeStrategyMode = String(
-        ctrl?.sniperStrategyMode || cfg?.activeStrategyMode || 'UNIFIED_MTF_PULLBACK'
+        readModeCtrl(ctrl, 'sniperStrategyMode') || cfg?.activeStrategyMode || 'UNIFIED_MTF_PULLBACK'
       );
       const isMicro15GlobalActive = normalizeStrategyContextId(activeStrategyMode) === 'EMA_9_21_MOMENTUM_5M';
       const autoHedgeArmed = Boolean(ctrl?.autoHedgeShieldArmed || cfg?.autoHedgeShieldArmed);
       const sl70OptionRescueArmed = Boolean(ctrl?.sl70OptionRescueArmed || cfg?.sl70OptionRescueArmed);
       const hasActiveSl70RescuePairs =
-        Object.keys(loadSl70RescueStore(DATA_DIR).activeByPairKey || {}).length > 0;
-      serverAutoEngineStatus.sl70OptionRescue = getSl70RescuePublicSnapshot(
-        DATA_DIR,
-        sl70OptionRescueArmed
-      );
+        tradingMode === 'LIVE' && Object.keys(loadSl70RescueStore(DATA_DIR).activeByPairKey || {}).length > 0;
+      if (tradingMode === 'LIVE') {
+        serverAutoEngineStatus.sl70OptionRescue = getSl70RescuePublicSnapshot(
+          DATA_DIR,
+          sl70OptionRescueArmed
+        );
+      }
       const autoHedgeTriggerR = clampStrategyAutoHedgeTriggerR(
         cfg?.autoHedgeTriggerR ?? (isMicro15GlobalActive ? MICRO_15_RISK_RULES.minAutoHedgeTriggerR : -0.35),
         activeStrategyMode
@@ -1944,10 +2985,15 @@ export function initServerAutoEngine(
       const trailingStopOffsetPct = clampTrailingStopOffsetPct(cfg?.trailingStopOffsetPct);
       const optionsAutoRollArmed =
         typeof cfg?.optionsAutoRollArmed === 'boolean' ? cfg.optionsAutoRollArmed : true;
-      // Options Lab is strictly isolated from Perpetuals Sniper Engine:
-      // Armed via Options Auto-Pilot OR 24/7 Auto-CPR Live toggle without requiring any perp pair armed.
+      // Options Lab is strictly isolated from Perpetuals Sniper Engine and strictly isolated between PAPER & LIVE
       const optionsLabIsolatedArmed = Boolean(
-        ctrl?.optionsAutoPilotArmed || cfg?.optionsAutoPilotArmed || cfg?.autoThetaOptionsEnabled
+        tradingMode === 'PAPER'
+          ? (ctrl?.optionsAutoPilotArmed_paper || cfg?.optionsAutoPilotArmed_paper || cfg?.autoThetaOptionsEnabled_paper)
+          : (ctrl?.optionsAutoPilotArmed_live ??
+              ctrl?.optionsAutoPilotArmed ??
+              cfg?.optionsAutoPilotArmed_live ??
+              cfg?.optionsAutoPilotArmed ??
+              cfg?.autoThetaOptionsEnabled)
       );
       const rawDeltaRollThreshold = Number(cfg?.optionsDeltaRollThreshold ?? 0.5);
       const optionsDeltaRollThreshold =
@@ -1960,7 +3006,7 @@ export function initServerAutoEngine(
         serverRiskSettings?.maxRiskPerTradePct || DEFAULT_RISK_PER_TRADE_PCT
       );
       const effectiveRecoveryMaxRiskPct =
-        engineState.recoveryRiskCapActive && sessionDailyPnlSnapshotUsd < 0
+        tradingMode === 'LIVE' && engineState.recoveryRiskCapActive && sessionDailyPnlSnapshotUsd < 0
           ? Math.min(configuredBaseMaxRiskPct, RECOVERY_MAX_RISK_PCT)
           : configuredBaseMaxRiskPct;
       const lotConfig = {
@@ -1996,36 +3042,69 @@ export function initServerAutoEngine(
         ),
       };
 
-      serverAutoEngineStatus.enabled = hasAnyArmedPair;
-      serverAutoEngineStatus.armedPairs = armedPairs;
-      serverAutoEngineStatus.tradingMode = tradingMode;
-      serverAutoEngineStatus.activeTier = activeTier;
-      serverAutoEngineStatus.initialBaselineCandleTs = Number(ctrl?.initialBaselineCandleTs || startupBaselineCandleTs);
-      serverAutoEngineStatus.lastProcessedClosedCandleTs = Number(ctrl?.lastProcessedClosedCandleTs || 0);
+      if (!serverAutoEngineStatus.enabledByMode) {
+        serverAutoEngineStatus.enabledByMode = { PAPER: false, LIVE: false };
+      }
+      if (!serverAutoEngineStatus.armedPairsByMode) {
+        serverAutoEngineStatus.armedPairsByMode = { PAPER: [], LIVE: [] };
+      }
+      serverAutoEngineStatus.enabledByMode[tradingMode] = hasAnyArmedPair;
+      serverAutoEngineStatus.armedPairsByMode[tradingMode] = [...armedPairs];
+      if (serverAutoEngineStatus.tradingMode === tradingMode) {
+        serverAutoEngineStatus.enabled = hasAnyArmedPair;
+        serverAutoEngineStatus.armedPairs = armedPairs;
+        serverAutoEngineStatus.activeTier = activeTier;
+        serverAutoEngineStatus.initialBaselineCandleTs = Number(
+          readModeCtrl(ctrl, 'initialBaselineCandleTs') || startupBaselineCandleTs
+        );
+        serverAutoEngineStatus.lastProcessedClosedCandleTs = Number(
+          readModeCtrl(ctrl, 'lastProcessedClosedCandleTs') || 0
+        );
+      }
 
-      // Snapshot fresh baseline when Auto-Pilot transitions from 0 armed pairs -> >=1 armed pair
-      if (hasAnyArmedPair && !prevPerpAutoMode) {
+      // Snapshot per-pair fresh baseline when any pair transitions from disarmed -> armed without blocking other pairs
+      const newlyArmedPairs = armedPairs.filter((p) => !modeState.prevArmedPairsSet.has(p));
+      if (newlyArmedPairs.length > 0) {
         const armBaselineTs = Math.max(
           Math.floor(Date.now() / 300_000) * 300_000,
-          latestObservedClosedCandleCloseTs,
-          Number(ctrl?.initialBaselineCandleTs || 0)
+          modeState.latestObservedClosedCandleCloseTs,
+          Number(readModeCtrl(ctrl, 'initialBaselineCandleTs') || 0)
         );
-        persistControlPatch(() => ({ initialBaselineCandleTs: armBaselineTs }), 'server-arm-baseline');
-        serverAutoEngineStatus.initialBaselineCandleTs = armBaselineTs;
-        prevPerpAutoMode = true;
+        const baselineKey = ctrlField('initialBaselineCandleTs');
+        const baselineByPairKey = ctrlField('initialBaselineCandleTsByPair');
+        persistControlPatch(
+          (cur) => {
+            const nextByPair: Record<string, number> = {
+              ...(cur?.[baselineByPairKey] && typeof cur[baselineByPairKey] === 'object'
+                ? cur[baselineByPairKey]
+                : {}),
+            };
+            for (const p of newlyArmedPairs) {
+              nextByPair[p] = Math.max(Number(nextByPair[p] || 0), armBaselineTs);
+            }
+            return {
+              [baselineKey]: Math.max(Number(cur?.[baselineKey] || 0), armBaselineTs),
+              [baselineByPairKey]: nextByPair,
+            };
+          },
+          `server-arm-baseline-${tradingMode.toLowerCase()}`
+        );
+        if (serverAutoEngineStatus.tradingMode === tradingMode) {
+          serverAutoEngineStatus.initialBaselineCandleTs = armBaselineTs;
+        }
         const nextInfo = computeNext5mCloseInfo(Date.now());
-        setAutoDiagnostic(
-          'READY',
-          `READY: Fires on ${nextInfo.utcLabel} close`,
-          `Auto-Pilot armed for ${armedPairs.join(', ')}. Ready to execute on next 5m candle close (${nextInfo.utcLabel}).`,
-          armedPairs[0]
-        );
-        serverAutoEngineStatus.lastEngineTickAt = Date.now();
-        serverAutoEngineStatus.lastCheckMs = startMs;
-        serverAutoEngineStatus.lastCycleDurationMs = Date.now() - startMs;
-        return;
+        for (const p of newlyArmedPairs) {
+          modeState.initializedBaselinePairs.add(p);
+          setModeDiagnostic(
+            'READY',
+            `READY: Fires on ${nextInfo.utcLabel} close`,
+            `Auto-Pilot armed for ${tradingMode} ${p}. Ready to execute on next 5m candle close (${nextInfo.utcLabel}).`,
+            p,
+            { strategyMode: activeStrategyMode }
+          );
+        }
       }
-      prevPerpAutoMode = hasAnyArmedPair;
+      modeState.prevArmedPairsSet = new Set(armedPairs);
 
       const runEmergencySl70LinkedExitGuardIfNeeded = async () => {
         if (
@@ -2034,11 +3113,11 @@ export function initServerAutoEngine(
           !creds.hasCredentials ||
           !deps.fetchSignedGet ||
           !deps.dispatchOrder ||
-          isRunningSl70OptionRescue
+          modeOptFlags.isRunningSl70
         ) {
           return;
         }
-        isRunningSl70OptionRescue = true;
+        modeOptFlags.isRunningSl70 = true;
         try {
           const guardBaseUrl =
             creds.environment === 'TESTNET'
@@ -2089,72 +3168,52 @@ export function initServerAutoEngine(
         } catch (err: any) {
           console.warn('[ServerAutoEngine] SL70 linked exit guard error:', err?.message || err);
         } finally {
-          isRunningSl70OptionRescue = false;
+          modeOptFlags.isRunningSl70 = false;
         }
       };
 
+      const hasPaperOpenPositionsBoot =
+        tradingMode === 'PAPER' && (deps.getPaperPositions?.() || []).length > 0;
+
       if (killSwitch) {
         await runEmergencySl70LinkedExitGuardIfNeeded();
-        serverAutoEngineStatus.running = false;
+        if (serverAutoEngineStatus.tradingMode === tradingMode) {
+          serverAutoEngineStatus.running = false;
+        }
         if (rearmEval.isWaitingFor1HClose && rearmEval.badgeLabel) {
-          setAutoDiagnostic(
+          setModeDiagnostic(
             'STANDBY',
             rearmEval.badgeLabel,
             `Disarmed after 2 consecutive stop-outs (Daily Loss ${rearmEval.dailyLossPct.toFixed(2)}% > -2.5% cap). Will auto-re-arm at ${rearmEval.badgeLabel.replace('AUTO-RE-ARM AT ', '')} with 0.5% recovery risk.`
           );
         } else {
-          setAutoDiagnostic('SKIPPED', 'SKIPPED: Kill Switch Active', 'Emergency Kill Switch is engaged. Reset Kill Switch to resume.');
+          setModeDiagnostic('SKIPPED', 'SKIPPED: Kill Switch Active', 'Emergency Kill Switch is engaged. Reset Kill Switch to resume.', undefined, {
+            reasonCode: 'DAILY_RISK_CAP',
+          });
         }
-        serverAutoEngineStatus.lastEngineTickAt = Date.now();
-        serverAutoEngineStatus.lastCheckMs = startMs;
-        serverAutoEngineStatus.lastCycleDurationMs = Date.now() - startMs;
-        return;
+        if (!hasPaperOpenPositionsBoot) {
+          finalizeModeCycle({
+            isArmedOrActive: false,
+            recoveryChecks: {
+              validMarketData: true,
+              healthyExchangeConnection: tradingMode === 'PAPER' || creds.hasCredentials,
+              reconciliationClean: tradingMode === 'PAPER' || reliabilityHub.lastReconciliation?.status === 'CLEAN',
+              validRiskEngineState: false,
+              autoPilotStateValid: true,
+              noExecutionConflicts: true,
+            },
+          });
+          return;
+        }
       }
 
-      if (
-        !hasAnyArmedPair &&
-        !autoHedgeArmed &&
-        !sl70OptionRescueArmed &&
-        !hasActiveSl70RescuePairs &&
-        !optionsAutoRollArmed &&
-        !optionsLabIsolatedArmed
-      ) {
-        serverAutoEngineStatus.running = false;
-        if (rearmEval.isWaitingFor1HClose && rearmEval.badgeLabel) {
-          setAutoDiagnostic(
-            'STANDBY',
-            rearmEval.badgeLabel,
-            `Disarmed after 2 consecutive stop-outs (Daily Loss ${rearmEval.dailyLossPct.toFixed(2)}% > -2.5% cap). Will auto-re-arm on next 1H candle close with 0.5% recovery sizing.`
-          );
-        } else if (threeSlLocked) {
-          setAutoDiagnostic('SKIPPED', 'SKIPPED: 3-SL Daily Halt', 'Daily 3-SL circuit breaker locked Perpetuals Auto-Pilot until 00:00 UTC reset.');
-        } else {
-          setAutoDiagnostic('STANDBY', 'STANDBY: Auto-Pilot Off', 'Arm Auto-Pilot on a pair or Options Lab to enable automated execution.');
-        }
-        serverAutoEngineStatus.lastEngineTickAt = Date.now();
-        serverAutoEngineStatus.lastCheckMs = startMs;
-        serverAutoEngineStatus.lastCycleDurationMs = Date.now() - startMs;
-        return;
+      if (serverAutoEngineStatus.tradingMode === tradingMode) {
+        serverAutoEngineStatus.running =
+          hasAnyArmedPair ||
+          optionsLabIsolatedArmed ||
+          hasPaperOpenPositionsBoot ||
+          !threeSlLocked;
       }
-
-      if (threeSlLocked && !optionsAutoRollArmed && !optionsLabIsolatedArmed && !sl70OptionRescueArmed && !hasActiveSl70RescuePairs) {
-        serverAutoEngineStatus.running = false;
-        if (rearmEval.isWaitingFor1HClose && rearmEval.badgeLabel) {
-          setAutoDiagnostic(
-            'STANDBY',
-            rearmEval.badgeLabel,
-            `Disarmed after 2 consecutive stop-outs (Daily Loss ${rearmEval.dailyLossPct.toFixed(2)}% > -2.5% cap). Will auto-re-arm on next 1H candle close with 0.5% recovery sizing.`
-          );
-        } else {
-          setAutoDiagnostic('SKIPPED', 'SKIPPED: 3-SL Daily Halt', 'Daily 3-SL circuit breaker locked Perpetuals Auto-Pilot until 00:00 UTC reset.');
-        }
-        serverAutoEngineStatus.lastEngineTickAt = Date.now();
-        serverAutoEngineStatus.lastCheckMs = startMs;
-        serverAutoEngineStatus.lastCycleDurationMs = Date.now() - startMs;
-        return;
-      }
-
-      serverAutoEngineStatus.running = true;
 
       const baseUrl =
         creds.environment === 'TESTNET'
@@ -2168,15 +3227,21 @@ export function initServerAutoEngine(
         const apiCallStartMs = Date.now();
         try {
           const [posRes, openOrdRes] = await Promise.all([
-            deps.fetchSignedGet(creds.apiKey, creds.apiSecret, '/v2/positions/margined'),
-            deps.fetchSignedGet(creds.apiKey, creds.apiSecret, '/v2/orders?state=open'),
+            deps.fetchSignedGet(creds.apiKey, creds.apiSecret, '/v2/positions/margined', { timeoutMs: 8_000 }),
+            deps.fetchSignedGet(creds.apiKey, creds.apiSecret, '/v2/orders?state=open', { timeoutMs: 8_000 }),
           ]);
           const apiLatencyMs = Date.now() - apiCallStartMs;
           const exchangeOk = Boolean(posRes?.ok);
-          reliabilityHub.watchdog.recordApiCall(apiLatencyMs, exchangeOk);
-          reliabilityHub.watchdog.recordMarketDataHeartbeat(exchangeOk);
+          const posWasCooldownSkip = Boolean(posRes?.rateLimited && !posRes?.fromCache && posRes?.status === 429);
+          if (!posWasCooldownSkip) {
+            reliabilityHub.watchdog.recordApiCall(apiLatencyMs, exchangeOk);
+            reliabilityHub.getWatchdogForMode('LIVE').recordApiCall(apiLatencyMs, exchangeOk);
+          }
           if (exchangeOk) {
+            reliabilityHub.watchdog.recordMarketDataHeartbeat(true);
             reliabilityHub.watchdog.recordPositionUpdate();
+            reliabilityHub.getWatchdogForMode('LIVE').recordMarketDataHeartbeat(true);
+            reliabilityHub.getWatchdogForMode('LIVE').recordPositionUpdate();
           }
 
           const rawPositions = posRes?.ok && Array.isArray(posRes.json?.result)
@@ -2246,9 +3311,18 @@ export function initServerAutoEngine(
             exchangeOpenOrders: actualExOrders,
             exchangeReachable: exchangeOk,
           });
-          reliabilityHub.lastReconciliation = recResult;
-          reliabilityHub.watchdog.recordReconciliationStatus(recResult.newEntriesPaused, recResult.pauseReason);
-          reliabilityHub.recovery.completeExchangeReconciliation(recResult);
+          reliabilityHub.lastReconciliationByMode.LIVE = recResult;
+          reliabilityHub.getWatchdogForMode('LIVE').recordReconciliationStatus(recResult.newEntriesPaused, recResult.pauseReason);
+          if (serverAutoEngineStatus.tradingMode === 'LIVE') {
+            reliabilityHub.lastReconciliation = recResult;
+            reliabilityHub.watchdog.recordReconciliationStatus(recResult.newEntriesPaused, recResult.pauseReason);
+            reliabilityHub.recovery.completeExchangeReconciliation(recResult);
+          }
+
+          // Clear ownership handover reconciliation block once exchange sync passes cleanly
+          if (cycleBegin.reconciliationRequired && exchangeOk && !recResult.newEntriesPaused) {
+            heartbeatRegistry.lockManager.markOwnershipReconciled('LIVE', workerId, cycleBegin.fenceToken);
+          }
 
           // Update stop synchronization summary on watchdog
           let syncedStops = 0;
@@ -2261,12 +3335,36 @@ export function initServerAutoEngine(
             else if (rec.stopLossSyncStatus === 'FAILED') failedStops += 1;
             else unverifiedStops += 1;
           }
-          reliabilityHub.watchdog.recordStopSyncStatus({
+          const stopSyncSummary = {
             synced: syncedStops,
             retrying: retryingStops,
             failed: failedStops,
             unverified: unverifiedStops,
-          });
+          };
+          reliabilityHub.getWatchdogForMode('LIVE').recordStopSyncStatus(stopSyncSummary);
+          if (serverAutoEngineStatus.tradingMode === 'LIVE') {
+            reliabilityHub.watchdog.recordStopSyncStatus(stopSyncSummary);
+          }
+
+          const partialFillsDetected = actualExOrders.filter(
+            (o) => typeof o.unfilledSize === 'number' && o.unfilledSize > 0 && o.unfilledSize < o.size
+          ).length;
+          heartbeatRegistry.updateRecoveryChecklist(
+            'LIVE',
+            {
+              healthyExchangeConnection: exchangeOk,
+              reconciliationClean: !recResult.newEntriesPaused,
+              validMarketData: exchangeOk,
+              validRiskEngineState: !killSwitch && !threeSlLocked,
+              autoPilotStateValid: true,
+            },
+            {
+              pendingOrdersDetected: actualExOrders.length,
+              partialFillsDetected,
+              protectiveStopsVerified: failedStops === 0 && unverifiedStops === 0,
+              reason: recResult.summary,
+            }
+          );
 
           // Trigger emergency protection policy evaluation (pauses new entries, NEVER auto-closes without explicit policy)
           if (!exchangeOk) {
@@ -2323,9 +3421,9 @@ export function initServerAutoEngine(
               .map((p: any) => normalizePairKey(p?.product_symbol || p?.symbol || ''))
               .filter(Boolean)
           );
-          if (hasSyncedOpenPerpsOnce && previousOpenPerpSymbols.size > 0) {
+          if (modeState.hasSyncedOpenPerpsOnce && modeState.previousOpenPerpSymbols.size > 0) {
             const closedSymbols: string[] = [];
-            for (const prevSym of previousOpenPerpSymbols) {
+            for (const prevSym of modeState.previousOpenPerpSymbols) {
               if (!currentOpenPerpSymbols.has(prevSym)) {
                 closedSymbols.push(prevSym);
               }
@@ -2362,11 +3460,156 @@ export function initServerAutoEngine(
               );
             }
           }
-          previousOpenPerpSymbols = currentOpenPerpSymbols;
-          hasSyncedOpenPerpsOnce = true;
+          modeState.previousOpenPerpSymbols = currentOpenPerpSymbols;
+          modeState.hasSyncedOpenPerpsOnce = true;
         } catch (err: any) {
-          serverAutoEngineStatus.lastError = `Position check error: ${err?.message || 'unknown'}`;
+          if (serverAutoEngineStatus.tradingMode === 'LIVE') {
+            serverAutoEngineStatus.lastError = `Position check error: ${err?.message || 'unknown'}`;
+          }
         }
+      } else if (tradingMode === 'PAPER') {
+        const paperPosRaw = deps.getPaperPositions ? deps.getPaperPositions() : [];
+        const normalizedPaperRows = (Array.isArray(paperPosRaw) ? paperPosRaw : []).map((p: any) => {
+          const sym = String(p?.symbol || p?.product_symbol || '').toUpperCase();
+          const contracts = Math.abs(Number(p?.contracts ?? p?.size ?? 0));
+          const isShort = String(p?.side || '').toUpperCase() === 'SHORT' || Number(p?.size || 0) < 0;
+          return {
+            ...p,
+            product_symbol: sym,
+            symbol: sym,
+            size: isShort ? -contracts : contracts,
+            entry_price: Number(p?.entryPrice ?? p?.entry_price ?? 0),
+            mark_price: Number(p?.markPrice ?? p?.mark_price ?? p?.entryPrice ?? p?.entry_price ?? 0),
+            product_id: Number(p?.productId ?? p?.product_id ?? 27),
+            contract_value: p?.contractValue ?? p?.contract_value,
+            stopLoss: Number(p?.stopLoss ?? p?.stop_loss_price ?? 0),
+            leverage: Number(p?.leverage || 10),
+            created_at: p?.openedAt || p?.created_at || Date.now(),
+          };
+        });
+        openPerpPositions = normalizedPaperRows.filter((p: any) => {
+          const sz = Math.abs(Number(p?.size || 0));
+          const sym = String(p?.product_symbol || '').toUpperCase();
+          return sz > 0 && sym && !isOptionContractSymbol(sym);
+        });
+        openOptionPositions = normalizedPaperRows.filter((p: any) => {
+          const sz = Math.abs(Number(p?.size || 0));
+          const sym = String(p?.product_symbol || '').toUpperCase();
+          return sz > 0 && sym && isOptionContractSymbol(sym);
+        });
+        const trackedPaperInternal: InternalTrackedPosition[] = Object.values(runnerStateMap).map((r) => ({
+          symbol: r.symbol,
+          side: r.side,
+          contracts: r.initialLots,
+          entryPrice: r.entryPrice,
+          initialStopLoss: r.initialStopLoss,
+          activeStopLoss: r.activeTrailSl || r.liveExchangeStopLoss || r.initialStopLoss,
+          highestStageReached: r.highestStageReached || 0,
+          ownerStrategyId: r.ownerStrategyId || 'UNIFIED_MTF_PULLBACK',
+          signalId: r.signalId || null,
+          activeStopOrderId: r.activeStopOrderId ?? null,
+          configVersionId: reliabilityHub.configVersions.getOpenPositionConfig(r.key)?.configVersionId || null,
+          openedAt: r.openedAt || r.updatedAt,
+        }));
+        const actualPaperPos: ExchangeActualPosition[] = openPerpPositions.map((p: any) => ({
+          symbol: normalizePairKey(p.symbol),
+          side: Number(p.size) >= 0 ? 'LONG' : 'SHORT',
+          contracts: Math.abs(Number(p.size)),
+          entryPrice: Number(p.entry_price || 0),
+          markPrice: Number(p.mark_price || 0),
+          productId: Number(p.product_id || 27),
+        }));
+        const paperPendingMap = loadPendingMakerEntries(DATA_DIR, 'PAPER');
+        const actualPaperOrders: ExchangeActualOrder[] = [
+          ...openPerpPositions
+            .filter((p: any) => Number(p.stopLoss || 0) > 0)
+            .map((p: any, idx: number) => ({
+              orderId: `paper-sl-${p.symbol}-${idx}`,
+              clientOrderId: null,
+              symbol: normalizePairKey(p.symbol),
+              side: (Number(p.size) >= 0 ? 'sell' : 'buy') as 'buy' | 'sell',
+              size: Math.abs(Number(p.size)),
+              unfilledSize: Math.abs(Number(p.size)),
+              orderType: 'market_order',
+              stopOrderType: 'stop_loss_order',
+              stopPrice: Number(p.stopLoss),
+              limitPrice: null,
+              reduceOnly: true,
+              state: 'open',
+            })),
+          ...Object.values(paperPendingMap).map((po) => ({
+            orderId: po.orderId,
+            clientOrderId: po.signalFingerprint,
+            symbol: normalizePairKey(po.symbol),
+            side: (po.side === 'LONG' ? 'buy' : 'sell') as 'buy' | 'sell',
+            size: po.contracts,
+            unfilledSize: po.contracts,
+            orderType: 'limit_order',
+            stopOrderType: null,
+            stopPrice: null,
+            limitPrice: po.limitPrice,
+            reduceOnly: false,
+            state: 'open',
+          })),
+        ];
+        const paperRec = reconcileExchangeState({
+          internalPositions: trackedPaperInternal,
+          exchangePositions: actualPaperPos,
+          exchangeOpenOrders: actualPaperOrders,
+          exchangeReachable: true,
+        });
+        reliabilityHub.lastReconciliationByMode.PAPER = paperRec;
+        reliabilityHub.getWatchdogForMode('PAPER').recordReconciliationStatus(paperRec.newEntriesPaused, paperRec.pauseReason);
+        reliabilityHub.getWatchdogForMode('PAPER').recordMarketDataHeartbeat(true);
+        reliabilityHub.getWatchdogForMode('PAPER').recordPositionUpdate();
+        if (serverAutoEngineStatus.tradingMode === 'PAPER') {
+          reliabilityHub.lastReconciliation = paperRec;
+          reliabilityHub.watchdog.recordReconciliationStatus(paperRec.newEntriesPaused, paperRec.pauseReason);
+          reliabilityHub.recovery.completeExchangeReconciliation(paperRec);
+        }
+        if (cycleBegin.reconciliationRequired && !paperRec.newEntriesPaused) {
+          heartbeatRegistry.lockManager.markOwnershipReconciled('PAPER', workerId, cycleBegin.fenceToken);
+        }
+        heartbeatRegistry.updateRecoveryChecklist(
+          'PAPER',
+          {
+            healthyExchangeConnection: true,
+            reconciliationClean: !paperRec.newEntriesPaused,
+            validMarketData: true,
+            validRiskEngineState: !killSwitch && !threeSlLocked,
+            autoPilotStateValid: true,
+          },
+          {
+            pendingOrdersDetected: actualPaperOrders.length,
+            partialFillsDetected: 0,
+            protectiveStopsVerified: true,
+            reason: paperRec.summary,
+          }
+        );
+        const currentPaperPerpSymbols = new Set<string>(
+          openPerpPositions.map((p: any) => normalizePairKey(p.symbol)).filter(Boolean)
+        );
+        if (modeState.hasSyncedOpenPerpsOnce && modeState.previousOpenPerpSymbols.size > 0) {
+          const closedPaperSyms: string[] = [];
+          for (const prevSym of modeState.previousOpenPerpSymbols) {
+            if (!currentPaperPerpSymbols.has(prevSym)) closedPaperSyms.push(prevSym);
+          }
+          if (closedPaperSyms.length > 0) {
+            const closedNowMs = Date.now();
+            persistControlPatch(
+              (cur) => {
+                const nextMap = { ...(cur?.lastClosedPerpTradeByPair_paper || {}) };
+                for (const cSym of closedPaperSyms) {
+                  nextMap[cSym] = Math.max(Number(nextMap[cSym] || 0), closedNowMs);
+                }
+                return { lastClosedPerpTradeByPair_paper: nextMap };
+              },
+              'server-paper-close-cooldown'
+            );
+          }
+        }
+        modeState.previousOpenPerpSymbols = currentPaperPerpSymbols;
+        modeState.hasSyncedOpenPerpsOnce = true;
       }
 
       // 1.05 Symmetric 70% SL Covered Call & Covered Put Rescue Engine (BTCUSD & ETHUSD ONLY)
@@ -2378,9 +3621,9 @@ export function initServerAutoEngine(
         deps.fetchSignedGet &&
         deps.dispatchOrder &&
         (sl70OptionRescueArmed || hasActiveSl70RescuePairs) &&
-        !isRunningSl70OptionRescue
+        !modeOptFlags.isRunningSl70
       ) {
-        isRunningSl70OptionRescue = true;
+        modeOptFlags.isRunningSl70 = true;
         try {
           const runnerInitialSlByPosKey: Record<string, number> = {};
           const latestRunnerByKey = new Map<string, { sl: number; updatedAt: number }>();
@@ -2426,7 +3669,7 @@ export function initServerAutoEngine(
         } catch (sl70Err: any) {
           console.warn('[ServerAutoEngine] 70% SL Option Rescue cycle error:', sl70Err?.message || sl70Err);
         } finally {
-          isRunningSl70OptionRescue = false;
+          modeOptFlags.isRunningSl70 = false;
         }
       }
 
@@ -2437,9 +3680,9 @@ export function initServerAutoEngine(
         optionsAutoRollArmed &&
         openOptionPositions.length > 0 &&
         deps.dispatchOrder &&
-        !isRollingOptions
+        !modeOptFlags.isRolling
       ) {
-        isRollingOptions = true;
+        modeOptFlags.isRolling = true;
         try {
           const shortOptionLegs = openOptionPositions.filter((p: any) => Number(p?.size || 0) < 0);
           const rollCountMap: Record<string, number> = {
@@ -2457,10 +3700,10 @@ export function initServerAutoEngine(
             if (parsedLeg.underlying !== 'BTC' && parsedLeg.underlying !== 'ETH') continue;
 
             // Per-leg 60s throttle so exchange settlement finishes before re-evaluating
-            if (nowRollMs - Number(lastOptionsRollTsBySymbol[legSym] || 0) < 60_000) continue;
+            if (nowRollMs - Number(modeOptFlags.lastRollTsBySymbol[legSym] || 0) < 60_000) continue;
 
             // Fetch live Greeks from Delta Exchange India GET /v2/tickers/{symbol}
-            const tkRes = await deltaFetch(
+            const tkRes = await boundedDeltaFetch(
               `${baseUrl}/v2/tickers/${encodeURIComponent(legSym)}`
             ).catch(() => null);
             if (!tkRes || (!tkRes.ok && tkRes.status !== 200)) continue;
@@ -2475,7 +3718,7 @@ export function initServerAutoEngine(
               continue;
             }
 
-            lastOptionsRollTsBySymbol[legSym] = nowRollMs;
+            modeOptFlags.lastRollTsBySymbol[legSym] = nowRollMs;
             const groupKey = `${parsedLeg.underlying}_${parsedLeg.expiryDdMmYy}`;
             const currentRolls = Number(rollCountMap[groupKey] || 0);
             const absContracts = Math.max(1, Math.round(Math.abs(Number(shortLeg?.size || 1))));
@@ -2598,7 +3841,7 @@ export function initServerAutoEngine(
 
             const contractTypeParam =
               parsedLeg.optionType === 'CALL' ? 'call_options' : 'put_options';
-            const chainRes = await deltaFetch(
+            const chainRes = await boundedDeltaFetch(
               `${baseUrl}/v2/tickers?contract_types=${contractTypeParam}&underlying_asset_symbols=${encodeURIComponent(parsedLeg.underlying)}`
             ).catch(() => null);
             const chainJson: any = chainRes && (chainRes.ok || chainRes.status === 200) ? await chainRes.json() : null;
@@ -2697,7 +3940,7 @@ export function initServerAutoEngine(
                   timestamp: Date.now(),
                 });
               }
-              serverAutoEngineStatus.lastExecution = {
+              setLastExecutionForMode({
                 stage: 'OPTIONS_DELTA_ROLL_EXECUTED',
                 symbol: pairCanonical,
                 oldSymbol: legSym,
@@ -2707,7 +3950,7 @@ export function initServerAutoEngine(
                 newAbsDelta: +targetLeg.absDelta.toFixed(3),
                 rollCount: nextRolls,
                 timestamp: Date.now(),
-              };
+              });
               console.log(
                 `[ServerAutoEngine] OPTIONS 0.50 DELTA ROLL EXECUTED: ${legSym} (|Δ|=${absDelta.toFixed(2)}) -> ${targetLeg.symbol} (|Δ|=${targetLeg.absDelta.toFixed(2)}), qty=${absContracts}, roll ${nextRolls}/${MAX_OPTIONS_ROLLS_PER_POSITION}`
               );
@@ -2720,7 +3963,7 @@ export function initServerAutoEngine(
         } catch (rollErr: any) {
           console.warn('[ServerAutoEngine] 0.50 Delta Auto-Roll error:', rollErr?.message || rollErr);
         } finally {
-          isRollingOptions = false;
+          modeOptFlags.isRolling = false;
         }
       }
 
@@ -2731,9 +3974,9 @@ export function initServerAutoEngine(
         openOptionPositions.length > 0 &&
         deps.fetchSignedGet &&
         deps.cancelOrder &&
-        Date.now() - lastLegacyOptionSlStripTs >= 60_000
+        Date.now() - modeOptFlags.lastLegacySlStripTs >= 60_000
       ) {
-        lastLegacyOptionSlStripTs = Date.now();
+        modeOptFlags.lastLegacySlStripTs = Date.now();
         try {
           const openOrdRes = await deps.fetchSignedGet(
             creds.apiKey,
@@ -2816,16 +4059,15 @@ export function initServerAutoEngine(
         }
       }
 
-      // 1.1b Isolated Options Lab: Simultaneous All-Leg Net Strategy Profit Target Monitor (NO SL · NO PARTIAL SCALING)
+      // 1.1b Isolated Options Lab: Simultaneous All-Leg Net Strategy Profit Target & Expiry Settlement Monitor (PAPER & LIVE)
       if (
-        tradingMode === 'LIVE' &&
-        creds.hasCredentials &&
+        ((tradingMode === 'LIVE' && creds.hasCredentials && deps.dispatchOrder) ||
+          (tradingMode === 'PAPER' && deps.closePaperOptionsBasket)) &&
         openOptionPositions.length > 0 &&
-        deps.dispatchOrder &&
-        !isManagingOptionsBasket &&
-        Date.now() - lastOptionsBasketExitTs >= 30_000
+        !modeOptFlags.isManagingBasket &&
+        Date.now() - modeOptFlags.lastBasketExitTs >= 30_000
       ) {
-        isManagingOptionsBasket = true;
+        modeOptFlags.isManagingBasket = true;
         try {
           const nowBasketMs = Date.now();
           const groups = new Map<
@@ -2857,7 +4099,7 @@ export function initServerAutoEngine(
             groupLegs: any[],
             reasonTag: string
           ) => {
-            // Immediately close ALL legs of the strategy simultaneously via reduce_only market orders
+            if (!deps.dispatchOrder) return [];
             const closeTs = Date.now();
             const settled = await Promise.allSettled(
               groupLegs.map(async (leg, idx) => {
@@ -2895,11 +4137,11 @@ export function initServerAutoEngine(
           };
 
           for (const [gKey, grp] of groups.entries()) {
-            const quoteMap = new Map<string, { bestBid: number; bestAsk: number; markPrice: number }>();
+            const quoteMap = new Map<string, { bestBid: number; bestAsk: number; markPrice: number; spotPrice?: number }>();
             await Promise.all(
               grp.legs.map(async (leg) => {
                 const sym = String(leg?.product_symbol || leg?.symbol || '').toUpperCase();
-                const tkRes = await deltaFetch(`${baseUrl}/v2/tickers/${encodeURIComponent(sym)}`).catch(() => null);
+                const tkRes = await boundedDeltaFetch(`${baseUrl}/v2/tickers/${encodeURIComponent(sym)}`).catch(() => null);
                 if (tkRes && (tkRes.ok || tkRes.status === 200)) {
                   const tkJson: any = await tkRes.json();
                   const tk = tkJson?.result || tkJson || {};
@@ -2908,14 +4150,12 @@ export function initServerAutoEngine(
                     bestBid: Number(q?.best_bid ?? tk?.best_bid ?? 0) || 0,
                     bestAsk: Number(q?.best_ask ?? tk?.best_ask ?? 0) || 0,
                     markPrice: Number(tk?.mark_price ?? leg?.mark_price ?? leg?.entry_price ?? 0) || 0,
+                    spotPrice: Number(tk?.spot_price ?? 0) || 0,
                   });
                 }
               })
             );
 
-            // Real-Time Combined Net Strategy PnL Tracker (NO SL · NO PARTIAL SCALING · NO T-12H EXIT)
-            // When combined Net Strategy PnL reaches the configured Profit Target, immediately close ALL legs simultaneously.
-            // Otherwise keep all legs open until expiry settlement.
             const mtmLegs = grp.legs.map((leg) => {
               const sym = String(leg?.product_symbol || leg?.symbol || '').toUpperCase();
               const signed = Number(leg?.size || 0);
@@ -2943,9 +4183,14 @@ export function initServerAutoEngine(
             const configuredTargetPct =
               Number(cfg?.optionsProfitTargetPct) > 0
                 ? Number(cfg.optionsProfitTargetPct)
-                : OPTIONS_LAB_CONTEXT.profitTargetPct; // Default +50% of Max Possible Net Profit
+                : OPTIONS_LAB_CONTEXT.profitTargetPct;
 
-            const persistedLock = loadEngineState(DATA_DIR).optionsStrategyLock;
+            const persistedLock = findActiveOptionsLock(
+              DATA_DIR,
+              tradingMode,
+              `${grp.underlying}USD`,
+              mtmLegs.map((ml) => ml.symbol)
+            );
             const authoritativePayoff = computeOptionsPayoffMetrics({
               legs: mtmLegs.map((ml) => ({
                 symbol: ml.symbol,
@@ -2977,9 +4222,10 @@ export function initServerAutoEngine(
             const targetReached = authoritativePayoff.configuredTargetUsd
               ? authoritativePayoff.isProfitTargetReached
               : mtm.midPriceRoiPct >= configuredTargetPct;
+            const expiryReached = Boolean(grp.expiryUtcMs && nowBasketMs >= grp.expiryUtcMs);
 
-            if (targetReached || emergencyCheck.shouldExitAllLegs) {
-              lastOptionsBasketExitTs = nowBasketMs;
+            if (targetReached || emergencyCheck.shouldExitAllLegs || (tradingMode === 'PAPER' && expiryReached)) {
+              modeOptFlags.lastBasketExitTs = nowBasketMs;
               const isShortStrangleBasket =
                 grp.legs.length === 2 &&
                 grp.legs.every((l: any) => Number(l?.size || 0) < 0) &&
@@ -2997,50 +4243,81 @@ export function initServerAutoEngine(
                   ? `${grp.underlying} Credit/Debit Spread`
                   : `${grp.underlying} Options Strategy`;
 
-              const exitReason = emergencyCheck.shouldExitAllLegs
+              const exitReason = expiryReached
+                ? `12:00 UTC EXPIRY SETTLEMENT REACHED (${grp.expiryDdMmYy})`
+                : emergencyCheck.shouldExitAllLegs
                 ? `EMERGENCY RISK POLICY TRIGGERED: ${emergencyCheck.reasons[0] || 'Strategy risk cap exceeded'}`
                 : `PROFIT TARGET +${configuredTargetPct}% REACHED ($${authoritativePayoff.estimatedNetPnlUsd.toFixed(2)} >= $${(authoritativePayoff.configuredTargetUsd ?? 0).toFixed(2)})`;
 
-              const coordExit = await executeCoordinatedAllLegExit({
-                deps: {
-                  dataDir: DATA_DIR,
-                  apiKey: creds.apiKey,
-                  apiSecret: creds.apiSecret,
-                  environment: creds.environment,
-                  fetchSignedGet: deps.fetchSignedGet!,
-                  dispatchOrder: deps.dispatchOrder!,
-                  cancelOrder: deps.cancelOrder,
-                },
-                mode: 'LIVE',
-                strategyName: strategyDisplayLabel,
-                strategyGroupId: persistedLock?.strategyGroupId || gKey,
-                reason: exitReason,
-                fallbackLegs: mtmLegs.map((ml) => ({
-                  symbol: ml.symbol,
-                  isShort: ml.action === 'SELL',
-                  contracts: ml.contracts,
-                  entryPrice: ml.entryPrice,
-                  exitRefPrice: ml.markPrice,
-                  contractValue: ml.contractValue,
-                })),
-                maxPossibleNetProfitUsd: authoritativePayoff.maxPossibleNetProfitUsd,
-                configuredTargetPct,
-                configuredTargetUsd: authoritativePayoff.configuredTargetUsd,
-                targetBasis: authoritativePayoff.targetBasis,
-              });
+              const fallbackExitLegs = mtmLegs.map((ml) => ({
+                symbol: ml.symbol,
+                isShort: ml.action === 'SELL',
+                contracts: ml.contracts,
+                entryPrice: ml.entryPrice,
+                exitRefPrice: ml.markPrice,
+                contractValue: ml.contractValue,
+              }));
 
-              if (!coordExit.ok) {
-                await closeOptionsGroupSimultaneously(grp.legs, emergencyCheck.shouldExitAllLegs ? 'emg' : 'tpall');
+              let coordExit: any = { closedShortsCount: 0, closedLongsCount: 0, lifecycleState: 'CLOSED', ok: false };
+              if (tradingMode === 'PAPER' && deps.closePaperOptionsBasket) {
+                const spotFromQuote = Array.from(quoteMap.values()).find((v) => (v.spotPrice || 0) > 0)?.spotPrice || 0;
+                coordExit = await deps.closePaperOptionsBasket({
+                  strategyName: strategyDisplayLabel,
+                  strategyGroupId: persistedLock?.strategyGroupId || gKey,
+                  reason: exitReason,
+                  underlying: `${grp.underlying}USD`,
+                  spotPrice: spotFromQuote,
+                  legs: fallbackExitLegs,
+                  maxPossibleNetProfitUsd: authoritativePayoff.maxPossibleNetProfitUsd,
+                  configuredTargetPct,
+                  configuredTargetUsd: authoritativePayoff.configuredTargetUsd,
+                  targetBasis:
+                    authoritativePayoff.targetBasis === 'FIXED_NET_USD' ||
+                    authoritativePayoff.targetBasis === 'MARGIN_ROI_PCT'
+                      ? 'USD_TARGET'
+                      : authoritativePayoff.targetBasis,
+                });
+              } else if (tradingMode === 'LIVE') {
+                coordExit = await executeCoordinatedAllLegExit({
+                  deps: {
+                    dataDir: DATA_DIR,
+                    apiKey: creds.apiKey,
+                    apiSecret: creds.apiSecret,
+                    environment: creds.environment,
+                    fetchSignedGet: deps.fetchSignedGet!,
+                    dispatchOrder: deps.dispatchOrder!,
+                    cancelOrder: deps.cancelOrder,
+                  },
+                  mode: 'LIVE',
+                  strategyName: strategyDisplayLabel,
+                  strategyGroupId: persistedLock?.strategyGroupId || gKey,
+                  reason: exitReason,
+                  fallbackLegs: fallbackExitLegs,
+                  maxPossibleNetProfitUsd: authoritativePayoff.maxPossibleNetProfitUsd,
+                  configuredTargetPct,
+                  configuredTargetUsd: authoritativePayoff.configuredTargetUsd,
+                  targetBasis: authoritativePayoff.targetBasis,
+                });
+                if (!coordExit.ok) {
+                  await closeOptionsGroupSimultaneously(grp.legs, emergencyCheck.shouldExitAllLegs ? 'emg' : 'tpall');
+                }
+                deltaCache.invalidateAccountTradingState(creds.apiKey, true);
               }
-              deltaCache.invalidateAccountTradingState(creds.apiKey, true);
-              const netPnlToLog = authoritativePayoff.estimatedNetPnlUsd;
-              const notifTitle = emergencyCheck.shouldExitAllLegs
-                ? `[${strategyDisplayLabel}] STRATEGY EMERGENCY RISK EXIT — ALL LEGS CLOSED`
-                : `[${strategyDisplayLabel}] +${configuredTargetPct}% PROFIT TARGET REACHED — ALL LEGS CLOSED SIMULTANEOUSLY`;
-              const notifBody = `${notifTitle} · ${exitReason} · Closed ${coordExit.closedShortsCount + coordExit.closedLongsCount}/${grp.legs.length} legs (${grp.expiryDdMmYy}) · Est. Net Strategy PnL: ${formatUsdInr(netPnlToLog)}.`;
+
+              const netPnlToLog = Number(coordExit?.realizedNetPnlUsd ?? authoritativePayoff.estimatedNetPnlUsd);
+              const notifTitle = expiryReached
+                ? `[${strategyDisplayLabel}] [${tradingMode}] 12:00 UTC EXPIRY SETTLED — ALL LEGS CLOSED`
+                : emergencyCheck.shouldExitAllLegs
+                ? `[${strategyDisplayLabel}] [${tradingMode}] STRATEGY EMERGENCY RISK EXIT — ALL LEGS CLOSED`
+                : `[${strategyDisplayLabel}] [${tradingMode}] +${configuredTargetPct}% PROFIT TARGET REACHED — ALL LEGS CLOSED SIMULTANEOUSLY`;
+              const notifBody = `${notifTitle} · ${exitReason} · Closed ${coordExit.closedShortsCount + coordExit.closedLongsCount}/${grp.legs.length} legs (${grp.expiryDdMmYy}) · Net Strategy PnL: ${formatUsdInr(netPnlToLog)}.`;
               if (deps.appendAuditLog) {
                 deps.appendAuditLog({
-                  type: emergencyCheck.shouldExitAllLegs ? 'OPTIONS_EMERGENCY_RISK_EXIT' : 'OPTIONS_BASKET_TP_EXIT',
+                  type: expiryReached
+                    ? 'OPTIONS_EXPIRY_SETTLED'
+                    : emergencyCheck.shouldExitAllLegs
+                    ? 'OPTIONS_EMERGENCY_RISK_EXIT'
+                    : 'OPTIONS_BASKET_TP_EXIT',
                   category: 'OPTIONS_LAB',
                   title: notifTitle,
                   message: notifBody,
@@ -3048,7 +4325,7 @@ export function initServerAutoEngine(
                   midPriceRoiPct: mtm.midPriceRoiPct,
                   netMidPnlUsd: netPnlToLog,
                   lifecycleState: coordExit.lifecycleState,
-                  mode: 'LIVE',
+                  mode: tradingMode,
                   timestamp: nowBasketMs,
                 });
               }
@@ -3061,15 +4338,19 @@ export function initServerAutoEngine(
                   severity: emergencyCheck.shouldExitAllLegs ? 'CRITICAL' : 'NORMAL',
                   symbol: `${grp.underlying}USD`,
                   strategy: `Options Lab · ${strategyDisplayLabel}`,
-                  rung: emergencyCheck.shouldExitAllLegs ? 'STRATEGY EMERGENCY' : `PROFIT TARGET +${configuredTargetPct}%`,
+                  rung: expiryReached ? '12:00 UTC EXPIRY' : emergencyCheck.shouldExitAllLegs ? 'STRATEGY EMERGENCY' : `PROFIT TARGET +${configuredTargetPct}%`,
                   pnlUsd: netPnlToLog,
                   pnlInr: Math.round(netPnlToLog * NOTIFICATION_USD_TO_INR),
-                  fingerprint: `OPT_TP_ALL:${gKey}`,
+                  fingerprint: `OPT_TP_ALL:${tradingMode}:${gKey}`,
                   cooldownMs: 5 * 60 * 1000,
                 });
               }
-              serverAutoEngineStatus.lastExecution = {
-                stage: emergencyCheck.shouldExitAllLegs ? 'OPTIONS_EMERGENCY_RISK_EXIT' : 'OPTIONS_BASKET_TP_EXIT',
+              setLastExecutionForMode({
+                stage: expiryReached
+                  ? 'OPTIONS_EXPIRY_SETTLED'
+                  : emergencyCheck.shouldExitAllLegs
+                  ? 'OPTIONS_EMERGENCY_RISK_EXIT'
+                  : 'OPTIONS_BASKET_TP_EXIT',
                 symbol: `${grp.underlying}USD`,
                 expiry: grp.expiryDdMmYy,
                 midPriceRoiPct: mtm.midPriceRoiPct,
@@ -3077,66 +4358,80 @@ export function initServerAutoEngine(
                 lifecycleState: coordExit.lifecycleState,
                 closedLegs: coordExit.closedShortsCount + coordExit.closedLongsCount,
                 timestamp: nowBasketMs,
-              };
+              });
             }
           }
         } catch (basketErr: any) {
-          console.warn('[ServerAutoEngine] Options Lab MTM monitor error:', basketErr?.message || basketErr);
+          console.warn(`[ServerAutoEngine][${tradingMode}] Options Lab MTM monitor error:`, basketErr?.message || basketErr);
         } finally {
-          isManagingOptionsBasket = false;
+          modeOptFlags.isManagingBasket = false;
         }
       }
 
-      // 1.2 Isolated 24/7 CPR-Only Options Lab Live Auto-Execution
-      // Completely decoupled from Perpetuals Sniper Engine (never gated by hasAnyArmedPair, threeSlLocked, ADX < 18, or HTF locks).
-      // Driven strictly by 1D / 4H CPR Width %:
-      //  • Narrow CPR (< 0.25%): Bull Call Spread (Spot > TC) or Bear Put Spread (Spot < BC)
-      //  • Wide CPR (>= 0.45%): Iron Condor framed outside R1/S1
-      //  • Moderate CPR (0.25%–0.44%): Hold standby ("CPR NEUTRAL — AWAITING NARROW (<0.25%) OR WIDE (>=0.45%) CPR")
-      // Strict Single Active Strategy Lock (1 Strategy at a Time):
-      // Whenever >= 1 option strategy leg is open on exchange, block any new option strategy from triggering.
-      if (openOptionPositions.length > 0) {
-        (serverAutoEngineStatus as any).optionsSingleStrategyLock = {
-          locked: true,
-          openLegsCount: openOptionPositions.length,
-          message: OPTIONS_SINGLE_STRATEGY_LOCK_MSG,
-        };
-      } else {
-        (serverAutoEngineStatus as any).optionsSingleStrategyLock = {
-          locked: false,
-          openLegsCount: 0,
-          message: null,
-        };
+      // 1.2 Isolated 24/7 CPR-Only Options Lab Auto-Execution (PAPER & LIVE)
+      const optPairRawForLock = String(cfg?.optionsUnderlying || cfg?.activePair || 'BTCUSD');
+      const optUnderlyingForLock = mapPairToOptionsUnderlying(optPairRawForLock);
+      const hasOpenOptionForTargetUnderlying = hasOpenOptionForSymbol(
+        openOptionPositions,
+        optUnderlyingForLock,
+        tradingMode,
+        tradingMode
+      );
+      if (serverAutoEngineStatus.tradingMode === tradingMode) {
+        if (hasOpenOptionForTargetUnderlying) {
+          (serverAutoEngineStatus as any).optionsSingleStrategyLock = {
+            locked: true,
+            underlying: optUnderlyingForLock,
+            openLegsCount: openOptionPositions.length,
+            message: formatPerSymbolLockConflictMessage({
+              symbol: optPairRawForLock,
+              assetType: 'option',
+              mode: tradingMode,
+            }),
+          };
+        } else {
+          (serverAutoEngineStatus as any).optionsSingleStrategyLock = {
+            locked: false,
+            underlying: optUnderlyingForLock,
+            openLegsCount: 0,
+            message: null,
+          };
+        }
       }
+
+      const canDeployOptionsInMode =
+        (tradingMode === 'LIVE' &&
+          creds.hasCredentials &&
+          Boolean(deps.dispatchOrder) &&
+          Boolean(deps.fetchSignedGet) &&
+          !deltaCache.getCooldownStatus(creds.apiKey).inCooldown) ||
+        (tradingMode === 'PAPER' &&
+          Boolean(deps.executePaperOptionsStrategy) &&
+          Boolean(deps.getPaperAccountSnapshot));
 
       if (
         optionsLabIsolatedArmed &&
-        tradingMode === 'LIVE' &&
-        creds.hasCredentials &&
-        openOptionPositions.length === 0 &&
+        canDeployOptionsInMode &&
+        !hasOpenOptionForTargetUnderlying &&
         !killSwitch &&
-        deps.dispatchOrder &&
-        deps.fetchSignedGet &&
-        !isDeployingOptionsCpr &&
-        !deltaCache.getCooldownStatus(creds.apiKey).inCooldown &&
-        Date.now() - lastOptionsCprDeployTs >= OPTIONS_CPR_DEPLOY_COOLDOWN_MS
+        !modeOptFlags.isDeployingCpr &&
+        Date.now() - modeOptFlags.lastCprDeployTs >= OPTIONS_CPR_DEPLOY_COOLDOWN_MS
       ) {
-        isDeployingOptionsCpr = true;
+        modeOptFlags.isDeployingCpr = true;
         try {
-          const optPairRaw = String(cfg?.optionsUnderlying || cfg?.activePair || 'BTCUSD');
-          const optUnderlying = mapPairToOptionsUnderlying(optPairRaw);
+          const optUnderlying = optUnderlyingForLock;
           const optCandleSym = `${optUnderlying}USD`;
           const nowSecOpt = Math.floor(Date.now() / 1000);
           const resolvedOptionsExpiry = resolveOptionsLabTargetExpiry(Date.now());
 
           const [res1d, res4h, res15mOpt] = await Promise.all([
-            deltaFetch(
+            boundedDeltaFetch(
               `${baseUrl}/v2/history/candles?resolution=1d&symbol=${encodeURIComponent(optCandleSym)}&start=${nowSecOpt - 7 * 86400}&end=${nowSecOpt}`
             ).catch(() => null),
-            deltaFetch(
+            boundedDeltaFetch(
               `${baseUrl}/v2/history/candles?resolution=4h&symbol=${encodeURIComponent(optCandleSym)}&start=${nowSecOpt - 3 * 86400}&end=${nowSecOpt}`
             ).catch(() => null),
-            deltaFetch(
+            boundedDeltaFetch(
               `${baseUrl}/v2/history/candles?resolution=15m&symbol=${encodeURIComponent(optCandleSym)}&start=${nowSecOpt - 36 * 3600}&end=${nowSecOpt}`
             ).catch(() => null),
           ]);
@@ -3186,27 +4481,46 @@ export function initServerAutoEngine(
               ? `EXPIRY: 2-DTE (DEAD-CHOP ADX ${optAdx15m.toFixed(1)} < ${optDeadChopThreshold.toFixed(1)})`
               : resolvedOptionsExpiry.badgeText;
 
-            if ((isDeadChopOptionsRoute || cprRoute.allowAutoPilot) && effectiveOptionsStrategy) {
-              const balRes = await deps.fetchSignedGet(
-                creds.apiKey,
-                creds.apiSecret,
-                '/v2/wallet/balances'
-              );
-              const balances = Array.isArray(balRes?.json?.result) ? balRes.json.result : [];
-              const usdBal =
-                balances.find((b: any) =>
-                  ['USD', 'USDT'].includes(String(b?.asset_symbol || '').toUpperCase())
-                ) || balances[0];
-              const walletEquityUsd = Number(usdBal?.balance ?? usdBal?.available_balance ?? 0);
-              const availableMarginUsd = Number(usdBal?.available_balance ?? usdBal?.balance ?? 0);
+            const optHbAuth = heartbeatRegistry.canAuthorizeAutomatedEntries(tradingMode);
+            const optLeaseAuth = heartbeatRegistry.verifyExecutionLease(
+              tradingMode,
+              cycleBegin.workerId,
+              cycleBegin.fenceToken
+            );
+            if (
+              (isDeadChopOptionsRoute || cprRoute.allowAutoPilot) &&
+              effectiveOptionsStrategy &&
+              optHbAuth.authorized &&
+              optLeaseAuth.valid
+            ) {
+              let walletEquityUsd = 0;
+              let availableMarginUsd = 0;
+              if (tradingMode === 'PAPER' && deps.getPaperAccountSnapshot) {
+                const pSnap = deps.getPaperAccountSnapshot();
+                walletEquityUsd = Number(pSnap?.totalEquityUsd || 0);
+                availableMarginUsd = Number(pSnap?.availableMarginUsd || 0);
+              } else if (deps.fetchSignedGet) {
+                const balRes = await deps.fetchSignedGet(
+                  creds.apiKey,
+                  creds.apiSecret,
+                  '/v2/wallet/balances'
+                );
+                const balances = Array.isArray(balRes?.json?.result) ? balRes.json.result : [];
+                const usdBal =
+                  balances.find((b: any) =>
+                    ['USD', 'USDT'].includes(String(b?.asset_symbol || '').toUpperCase())
+                  ) || balances[0];
+                walletEquityUsd = Number(usdBal?.balance ?? usdBal?.available_balance ?? 0);
+                availableMarginUsd = Number(usdBal?.available_balance ?? usdBal?.balance ?? 0);
+              }
 
               if (walletEquityUsd > 0 && availableMarginUsd > 0) {
                 const chainUrl = `${baseUrl}/v2/tickers?contract_types=call_options,put_options&underlying_asset_symbols=${encodeURIComponent(optUnderlying)}`;
-                const chainRes = await deltaFetch(chainUrl).catch(() => null);
+                const chainRes = await boundedDeltaFetch(chainUrl).catch(() => null);
                 if (chainRes && (chainRes.ok || chainRes.status === 200)) {
                   const chainJson: any = await chainRes.json();
                   const rawList: any[] = Array.isArray(chainJson?.result) ? chainJson.result : [];
-                  const defaultMult = optUnderlying === 'ETH' ? 0.01 : 0.001;
+                  const defaultMult = getPairSpec(`${optUnderlying}USD`).contractSize;
                   const mappedTickers: LiveOptionChainTicker[] = [];
                   let chainSpot = cprSnap.spotPrice;
 
@@ -3340,102 +4654,171 @@ export function initServerAutoEngine(
                   }
 
                   if (atomicLegs.length >= 2) {
-                    lastOptionsCprDeployTs = Date.now();
-                    const atomicRes = await executeMultiLegOptionsAtomic({
-                      strategyName: deployStrategyTitle,
-                      legs: atomicLegs,
-                      apiKey: creds.apiKey,
-                      apiSecret: creds.apiSecret,
-                      environment: creds.environment,
-                      minDteDays: OPTIONS_ZERO_DTE_MIN_HOURS / 24, // >= 12h for 0-DTE, else auto-rolled to 2-DTE
-                      clientOrderPrefix: 'optcpr',
-                      dispatchOrder: deps.dispatchOrder,
-                      cancelOrder: deps.cancelOrder,
-                      getOrderStatus: deps.getOrderStatus,
-                      appendAuditLog: deps.appendAuditLog,
-                    });
+                    const configuredDeployTargetPct =
+                      Number(cfg?.optionsProfitTargetPct) >= 10 && Number(cfg?.optionsProfitTargetPct) <= 100
+                        ? Math.round(Number(cfg.optionsProfitTargetPct))
+                        : OPTIONS_LAB_CONTEXT.profitTargetPct;
+                    modeOptFlags.lastCprDeployTs = Date.now();
 
-                    deltaCache.invalidateAccountTradingState(creds.apiKey, true);
-
-                    if (atomicRes.ok && atomicRes.executedLegs.length === atomicLegs.length) {
-                      const placedOrderIds = atomicRes.executedLegs
-                        .map((r) => r.orderId)
-                        .filter((id): id is string | number => id !== null && id !== undefined);
-                      const strategyGroupId = atomicRes.strategyGroupId;
-                      const strategyGroupName = atomicRes.strategyGroupName || cprRoute.recommendedStrategy;
-                      const configuredDeployTargetPct =
-                        Number(cfg?.optionsProfitTargetPct) >= 10 && Number(cfg?.optionsProfitTargetPct) <= 100
-                          ? Math.round(Number(cfg.optionsProfitTargetPct))
-                          : OPTIONS_LAB_CONTEXT.profitTargetPct;
-                      const summaryMsg = `${deployStrategyTitle} deployed (${deployLots} lot${deployLots > 1 ? 's' : ''}) simultaneously (${atomicRes.totalExecutionMs}ms, group=${strategyGroupId}) | ${deploySummaryDetail} · Max Loss $${deployMaxLossUsd.toFixed(2)} (${deployMaxRiskPct.toFixed(2)}% Eq) · Profit Target +${configuredDeployTargetPct}% (Close All Legs) or Hold to Expiry · SL: NONE (DEFINED RISK / EXPIRY).`;
-                      if (deps.appendAuditLog) {
-                        deps.appendAuditLog({
-                          type: 'OPTIONS_CPR_LIVE_DEPLOYED',
-                          category: 'OPTIONS_LAB',
-                          title: `OPTIONS LAB LIVE CPR DEPLOYED (${optUnderlying} · ${strategyGroupName})`,
-                          message: summaryMsg,
+                    if (tradingMode === 'PAPER' && deps.executePaperOptionsStrategy) {
+                      const paperOptRes = await deps.executePaperOptionsStrategy({
+                        strategyName: deployStrategyTitle,
+                        underlying: `${optUnderlying}USD`,
+                        spotPrice: chainSpot,
+                        targetPct: configuredDeployTargetPct,
+                        legs: atomicLegs.map((l) => ({
+                          symbol: l.symbol,
+                          optionType: l.symbol.startsWith('P-') ? 'PUT' : 'CALL',
+                          side: l.side,
+                          strike: Number(l.strike || 0),
+                          contracts: l.contracts,
+                          entryPremium: Number(l.markPrice || l.bestAsk || l.bestBid || 0),
+                          contractValue: getPairSpec(`${optUnderlying}USD`).contractSize,
+                          expiry: deployExpiry,
+                        })),
+                      });
+                      if (paperOptRes?.ok) {
+                        const summaryMsg = `${deployStrategyTitle} deployed [PAPER] (${deployLots} lot${deployLots > 1 ? 's' : ''}, group=${paperOptRes.strategyGroupId}) | ${deploySummaryDetail} · Max Loss $${deployMaxLossUsd.toFixed(2)} (${deployMaxRiskPct.toFixed(2)}% Eq) · Profit Target +${configuredDeployTargetPct}% · SL: NONE.`;
+                        if (deps.appendAuditLog) {
+                          deps.appendAuditLog({
+                            id: `opt-log-paper-exec-${paperOptRes.strategyGroupId}`,
+                            engine: 'OPTIONS',
+                            type: 'EXECUTION',
+                            category: 'OPTIONS_LAB',
+                            title: `EXECUTED [PAPER] OPTIONS LAB CPR DEPLOYED (${optUnderlying} · ${paperOptRes.strategyGroupName || effectiveOptionsStrategy})`,
+                            message: summaryMsg,
+                            description: summaryMsg,
+                            symbol: `${optUnderlying}USD`,
+                            strategy: paperOptRes.strategyGroupName || effectiveOptionsStrategy,
+                            strategyGroupId: paperOptRes.strategyGroupId,
+                            groupId: paperOptRes.strategyGroupId,
+                            cprWidthPct: cprRoute.cprWidthPct,
+                            cprRegime: cprRoute.regime,
+                            legSymbols: atomicLegs.map((l) => l.symbol),
+                            lots: deployLots,
+                            mode: 'PAPER',
+                            timestamp: Date.now(),
+                          });
+                        }
+                        setLastExecutionForMode({
+                          stage: 'OPTIONS_CPR_PAPER_DEPLOYED',
+                          strategy: paperOptRes.strategyGroupName || effectiveOptionsStrategy,
+                          strategyGroupId: paperOptRes.strategyGroupId,
                           symbol: `${optUnderlying}USD`,
+                          expiry: deployExpiry,
+                          lots: deployLots,
+                          cprWidthPct: cprRoute.cprWidthPct,
+                          maxDefinedLossUsd: deployMaxLossUsd,
+                          legsSubmitted: atomicLegs.length,
+                          timestamp: Date.now(),
+                        });
+                        console.log(`[ServerAutoEngine][PAPER] ${summaryMsg}`);
+                      } else {
+                        if (deps.appendAuditLog) {
+                          deps.appendAuditLog({
+                            type: 'DISPATCH_ERROR',
+                            category: 'OPTIONS_LAB',
+                            title: `BLOCKED [DISPATCH_ERROR] [PAPER] ${optUnderlying}USD`,
+                            message: paperOptRes?.error || 'Paper options deployment failed',
+                            symbol: `${optUnderlying}USD`,
+                            mode: 'PAPER',
+                            timestamp: Date.now(),
+                          });
+                        }
+                      }
+                    } else if (tradingMode === 'LIVE' && deps.dispatchOrder) {
+                      const atomicRes = await executeMultiLegOptionsAtomic({
+                        strategyName: deployStrategyTitle,
+                        legs: atomicLegs,
+                        apiKey: creds.apiKey,
+                        apiSecret: creds.apiSecret,
+                        environment: creds.environment,
+                        minDteDays: OPTIONS_ZERO_DTE_MIN_HOURS / 24,
+                        clientOrderPrefix: 'optcpr',
+                        dispatchOrder: deps.dispatchOrder,
+                        cancelOrder: deps.cancelOrder,
+                        getOrderStatus: deps.getOrderStatus,
+                        appendAuditLog: deps.appendAuditLog,
+                      });
+
+                      deltaCache.invalidateAccountTradingState(creds.apiKey, true);
+
+                      if (atomicRes.ok && atomicRes.executedLegs.length === atomicLegs.length) {
+                        const placedOrderIds = atomicRes.executedLegs
+                          .map((r) => r.orderId)
+                          .filter((id): id is string | number => id !== null && id !== undefined);
+                        const strategyGroupId = atomicRes.strategyGroupId;
+                        const strategyGroupName = atomicRes.strategyGroupName || cprRoute.recommendedStrategy;
+                        const summaryMsg = `${deployStrategyTitle} deployed (${deployLots} lot${deployLots > 1 ? 's' : ''}) simultaneously (${atomicRes.totalExecutionMs}ms, group=${strategyGroupId}) | ${deploySummaryDetail} · Max Loss $${deployMaxLossUsd.toFixed(2)} (${deployMaxRiskPct.toFixed(2)}% Eq) · Profit Target +${configuredDeployTargetPct}% (Close All Legs) or Hold to Expiry · SL: NONE (DEFINED RISK / EXPIRY).`;
+                        if (deps.appendAuditLog) {
+                          deps.appendAuditLog({
+                            type: 'OPTIONS_CPR_LIVE_DEPLOYED',
+                            category: 'OPTIONS_LAB',
+                            title: `OPTIONS LAB LIVE CPR DEPLOYED (${optUnderlying} · ${strategyGroupName})`,
+                            message: summaryMsg,
+                            symbol: `${optUnderlying}USD`,
+                            strategy: strategyGroupName,
+                            strategyGroupId,
+                            strategyGroupName,
+                            cprWidthPct: cprRoute.cprWidthPct,
+                            cprRegime: cprRoute.regime,
+                            orderIds: placedOrderIds,
+                            legSymbols: atomicRes.executedLegs.map((l) => l.leg.symbol),
+                            lots: deployLots,
+                            executionProtocol: 'SIMULTANEOUS_ALL_LEG_BATCH',
+                            totalExecutionMs: atomicRes.totalExecutionMs,
+                            mode: 'LIVE',
+                            timestamp: Date.now(),
+                          });
+                        }
+                        setLastExecutionForMode({
+                          stage: 'OPTIONS_CPR_LIVE_DEPLOYED',
+                          executionProtocol: 'SIMULTANEOUS_ALL_LEG_BATCH',
                           strategy: strategyGroupName,
                           strategyGroupId,
                           strategyGroupName,
-                          cprWidthPct: cprRoute.cprWidthPct,
-                          cprRegime: cprRoute.regime,
-                          orderIds: placedOrderIds,
-                          legSymbols: atomicRes.executedLegs.map((l) => l.leg.symbol),
+                          symbol: `${optUnderlying}USD`,
+                          expiry: deployExpiry,
                           lots: deployLots,
-                          executionProtocol: 'SIMULTANEOUS_ALL_LEG_BATCH',
+                          cprWidthPct: cprRoute.cprWidthPct,
+                          maxDefinedLossUsd: deployMaxLossUsd,
+                          legsSubmitted: placedOrderIds.length,
                           totalExecutionMs: atomicRes.totalExecutionMs,
-                          mode: 'LIVE',
                           timestamp: Date.now(),
                         });
-                      }
-                      serverAutoEngineStatus.lastExecution = {
-                        stage: 'OPTIONS_CPR_LIVE_DEPLOYED',
-                        executionProtocol: 'SIMULTANEOUS_ALL_LEG_BATCH',
-                        strategy: strategyGroupName,
-                        strategyGroupId,
-                        strategyGroupName,
-                        symbol: `${optUnderlying}USD`,
-                        expiry: deployExpiry,
-                        lots: deployLots,
-                        cprWidthPct: cprRoute.cprWidthPct,
-                        maxDefinedLossUsd: deployMaxLossUsd,
-                        legsSubmitted: placedOrderIds.length,
-                        totalExecutionMs: atomicRes.totalExecutionMs,
-                        timestamp: Date.now(),
-                      };
-                      if (deps.pushNotification) {
-                        const legSummary = atomicRes.executedLegs
-                          .map((l) => `${l.leg.side.toUpperCase()} ${l.leg.symbol} @ $${Number(l.fillPrice || l.limitPrice || l.leg.markPrice || 0).toFixed(2)}`)
-                          .join(' | ');
-                        deps.pushNotification({
-                          title: `OPTIONS ALL-LEG BATCH FILLED · ${optUnderlying}USD ${cprRoute.recommendedStrategy}`,
-                          message: `${deployStrategyTitle} (${placedOrderIds.length} legs, ${deployLots} lot${deployLots > 1 ? 's' : ''}) executed simultaneously (${atomicRes.totalExecutionMs}ms) · ${resolvedOptionsExpiry.badgeText} · Profit Target +${configuredDeployTargetPct}% (Close All Legs) · SL: NONE (DEFINED RISK / EXPIRY) · ${legSummary}`,
-                          type: 'TRADE',
-                          category: 'EXECUTIONS',
-                          severity: 'NORMAL',
+                        if (deps.pushNotification) {
+                          const legSummary = atomicRes.executedLegs
+                            .map((l) => `${l.leg.side.toUpperCase()} ${l.leg.symbol} @ $${Number(l.fillPrice || l.limitPrice || l.leg.markPrice || 0).toFixed(2)}`)
+                            .join(' | ');
+                          deps.pushNotification({
+                            title: `OPTIONS ALL-LEG BATCH FILLED · ${optUnderlying}USD ${cprRoute.recommendedStrategy}`,
+                            message: `${deployStrategyTitle} (${placedOrderIds.length} legs, ${deployLots} lot${deployLots > 1 ? 's' : ''}) executed simultaneously (${atomicRes.totalExecutionMs}ms) · ${resolvedOptionsExpiry.badgeText} · Profit Target +${configuredDeployTargetPct}% (Close All Legs) · SL: NONE (DEFINED RISK / EXPIRY) · ${legSummary}`,
+                            type: 'TRADE',
+                            category: 'EXECUTIONS',
+                            severity: 'NORMAL',
+                            symbol: `${optUnderlying}USD`,
+                            strategy: `Options Lab · ${cprRoute.recommendedStrategy}`,
+                            fingerprint: `OPT_DEPLOY:${optUnderlying}:${deployExpiry}:${placedOrderIds.join('_')}`,
+                            cooldownMs: 30_000,
+                          });
+                        }
+                        console.log(`[ServerAutoEngine] ${summaryMsg}`);
+                      } else {
+                        setLastExecutionForMode({
+                          stage: atomicRes.code || 'ATOMIC_SPREAD_ROLLBACK',
+                          executionProtocol: 'TWO_WAVE_MAKER_ATOMIC',
+                          strategy: cprRoute.recommendedStrategy,
                           symbol: `${optUnderlying}USD`,
-                          strategy: `Options Lab · ${cprRoute.recommendedStrategy}`,
-                          fingerprint: `OPT_DEPLOY:${optUnderlying}:${deployExpiry}:${placedOrderIds.join('_')}`,
-                          cooldownMs: 30_000,
+                          expiry: deployExpiry,
+                          rollbackExecuted: atomicRes.rollbackExecuted,
+                          rollbackDurationMs: atomicRes.rollbackDurationMs,
+                          error: atomicRes.error,
+                          timestamp: Date.now(),
                         });
+                        console.warn(
+                          `[ServerAutoEngine] Options Lab CPR deployment aborted (${atomicRes.code || 'ATOMIC_SPREAD_ROLLBACK'}): ${atomicRes.error}`
+                        );
                       }
-                      console.log(`[ServerAutoEngine] ${summaryMsg}`);
-                    } else {
-                      serverAutoEngineStatus.lastExecution = {
-                        stage: atomicRes.code || 'ATOMIC_SPREAD_ROLLBACK',
-                        executionProtocol: 'TWO_WAVE_MAKER_ATOMIC',
-                        strategy: cprRoute.recommendedStrategy,
-                        symbol: `${optUnderlying}USD`,
-                        expiry: deployExpiry,
-                        rollbackExecuted: atomicRes.rollbackExecuted,
-                        rollbackDurationMs: atomicRes.rollbackDurationMs,
-                        error: atomicRes.error,
-                        timestamp: Date.now(),
-                      };
-                      console.warn(
-                        `[ServerAutoEngine] Options Lab CPR deployment aborted (${atomicRes.code || 'ATOMIC_SPREAD_ROLLBACK'}): ${atomicRes.error}`
-                      );
                     }
                   }
                 }
@@ -3443,16 +4826,16 @@ export function initServerAutoEngine(
             }
           }
         } catch (optCprErr: any) {
-          console.warn('[ServerAutoEngine] Isolated Options Lab CPR error:', optCprErr?.message || optCprErr);
+          console.warn(`[ServerAutoEngine][${tradingMode}] Isolated Options Lab CPR error:`, optCprErr?.message || optCprErr);
         } finally {
-          isDeployingOptionsCpr = false;
+          modeOptFlags.isDeployingCpr = false;
         }
       }
 
-      // 1.2 Sweep pending Maker Limit Pullback entries: attach SL once filled, or auto-cancel after 15m (3 candles)
-      if (tradingMode === 'LIVE' && creds.hasCredentials) {
+      // 1.2 Sweep pending Maker Limit Pullback entries: attach SL once filled (or fill on mark touch in PAPER), or auto-cancel after 15m TTL
+      if ((tradingMode === 'LIVE' && creds.hasCredentials) || tradingMode === 'PAPER') {
         try {
-          const pendingMap = loadPendingMakerEntries(DATA_DIR);
+          const pendingMap = loadPendingMakerEntries(DATA_DIR, tradingMode);
           const pendingKeys = Object.keys(pendingMap);
           if (pendingKeys.length > 0) {
             let pendingChanged = false;
@@ -3460,16 +4843,60 @@ export function initServerAutoEngine(
             for (const pairKey of pendingKeys) {
               const pending = pendingMap[pairKey];
               if (!pending) continue;
-              const matchedOpenPos = openPerpPositions.find((p: any) => {
+
+              // In PAPER mode, simulate limit touch against latest mark price when not already open
+              let matchedOpenPos = openPerpPositions.find((p: any) => {
                 const symKey = normalizePairKey(p?.product_symbol || p?.symbol || '');
                 return symKey === pairKey && Math.abs(Number(p?.size || 0)) > 0;
               });
+
+              if (!matchedOpenPos && tradingMode === 'PAPER' && deps.executePaperPerpOrder) {
+                let livePaperMark = 0;
+                const feedMark = deps.marketDataService?.getPairFeedStatus(pairKey)?.markPrice || 0;
+                if (feedMark > 0) livePaperMark = feedMark;
+                if (!(livePaperMark > 0)) {
+                  const tkRes = await boundedDeltaFetch(`${baseUrl}/v2/tickers/${encodeURIComponent(pending.productSymbol)}`).catch(() => null);
+                  if (tkRes && (tkRes.ok || tkRes.status === 200)) {
+                    const tkJson: any = await tkRes.json();
+                    livePaperMark = Number(tkJson?.result?.mark_price || tkJson?.result?.close || 0);
+                  }
+                }
+                const limitCrossed =
+                  livePaperMark > 0 &&
+                  (pending.side === 'LONG'
+                    ? livePaperMark <= pending.limitPrice
+                    : livePaperMark >= pending.limitPrice);
+                if (limitCrossed) {
+                  const leasePaperFill = heartbeatRegistry.verifyExecutionLease('PAPER', workerId, cycleBegin.fenceToken);
+                  if (leasePaperFill.valid) {
+                    const pFillRes = await deps.executePaperPerpOrder({
+                      symbol: pairKey,
+                      side: pending.side,
+                      contracts: pending.contracts,
+                      entryPrice: pending.limitPrice,
+                      stopLoss: pending.initialSl,
+                      leverage: Number(cfg?.globalLeverage || 10),
+                      strategyMode: pending.strategyMode,
+                      executionMethod: pending.smcOrderMeta ? 'SMC_50_CE_LIMIT' : 'MAKER_LIMIT',
+                      signalId: pending.signalId,
+                      clientOrderId: String(pending.orderId),
+                    });
+                    if (pFillRes?.ok) {
+                      matchedOpenPos = {
+                        symbol: pairKey,
+                        product_symbol: pairKey,
+                        size: pending.side === 'SHORT' ? -pending.contracts : pending.contracts,
+                        entry_price: pending.limitPrice,
+                      };
+                    }
+                  }
+                }
+              }
 
               if (matchedOpenPos) {
                 const filledEntry = Number(matchedOpenPos.entry_price || pending.limitPrice || 0) || pending.limitPrice;
                 const filledSize = Math.abs(Number(matchedOpenPos.size || pending.contracts || 1));
                 const filledSide: ProfitLadderSide = Number(matchedOpenPos.size || 0) >= 0 ? 'LONG' : 'SHORT';
-                // Preserve structural SL for SMC FVG Sweep (beyond sweep extreme); otherwise re-anchor by slDist
                 const recalculatedSl =
                   pending.smcOrderMeta && pending.initialSl > 0
                     ? roundPriceToPairTick(pending.initialSl, pairKey)
@@ -3479,12 +4906,12 @@ export function initServerAutoEngine(
                       );
 
                 if (pending.smcOrderMeta?.liquidityEventId) {
-                  const consumed = loadConsumedSmcEvents(DATA_DIR);
+                  const consumed = loadConsumedSmcEvents(DATA_DIR, tradingMode);
                   consumed.add(pending.smcOrderMeta.liquidityEventId);
-                  saveConsumedSmcEventsAtomic(DATA_DIR, consumed);
+                  saveConsumedSmcEventsAtomic(DATA_DIR, consumed, tradingMode);
                 }
 
-                if (deps.syncStopLoss && deps.stopLossStore && deps.cancelOrder && deps.fetchSignedGet && deps.dispatchOrder) {
+                if (tradingMode === 'LIVE' && deps.syncStopLoss && deps.stopLossStore && deps.cancelOrder && deps.fetchSignedGet && deps.dispatchOrder) {
                   await deps.syncStopLoss({
                     apiKey: creds.apiKey,
                     apiSecret: creds.apiSecret,
@@ -3520,10 +4947,10 @@ export function initServerAutoEngine(
                   slFloor: 0,
                   activeTrailSl: recalculatedSl,
                   lastRunner5mBarTime: pending.candleCloseTs,
-                  activeStopOrderId: null,
+                  activeStopOrderId: tradingMode === 'PAPER' ? `paper-sl-${pairKey}` : null,
                   updatedAt: nowPendingMs,
                 };
-                saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap);
+                saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap, tradingMode);
 
                 const makerStrategyId = normalizeStrategyContextId(pending.strategyMode);
                 const makerTargetUsd = resolveStrategyTargetUsd(makerStrategyId, undefined, ctrl?.strategyTargets || cfg?.strategyTargets);
@@ -3576,12 +5003,12 @@ export function initServerAutoEngine(
                     positionKey: posKey,
                     filledContracts: filledSize,
                     orderId: orderIdStr,
-                    note: `Maker limit order #${pending.orderId} confirmed filled on exchange`,
+                    note: `Maker limit order #${pending.orderId} confirmed filled (${tradingMode})`,
                     nowMs: nowPendingMs,
                   });
                 }
 
-                if (deps.saveConfig) {
+                if (deps.saveConfig && tradingMode === 'LIVE') {
                   deps.saveConfig({
                     lockedLadderState: {
                       positionKey: posKey,
@@ -3596,15 +5023,15 @@ export function initServerAutoEngine(
                     type: 'TRADE_ENTRY',
                     category: 'AUTO_PILOT',
                     title: pending.smcOrderMeta
-                      ? `SMC 50% FVG CE LIMIT FILLED: ${pairKey} ${filledSide} ${filledSize} CTS`
-                      : `MAKER LIMIT FILLED: ${pairKey} ${filledSide} ${filledSize} CTS`,
-                    message: `Pending limit order #${pending.orderId} filled @ $${filledEntry.toFixed(2)}. Native SL attached @ $${recalculatedSl.toFixed(2)}.`,
+                      ? `SMC 50% FVG CE LIMIT FILLED (${tradingMode}): ${pairKey} ${filledSide} ${filledSize} CTS`
+                      : `MAKER LIMIT FILLED (${tradingMode}): ${pairKey} ${filledSide} ${filledSize} CTS`,
+                    message: `Pending limit order #${pending.orderId} filled @ $${filledEntry.toFixed(2)}. SL attached @ $${recalculatedSl.toFixed(2)}.`,
                     symbol: pairKey,
                     side: filledSide,
                     contracts: filledSize,
                     price: filledEntry,
                     stopLoss: recalculatedSl,
-                    mode: 'LIVE',
+                    mode: tradingMode,
                     timestamp: nowPendingMs,
                   });
                 }
@@ -3616,10 +5043,9 @@ export function initServerAutoEngine(
                 let cancelReasonMessage = `Unfilled post-only pullback order #${pending.orderId} (${pending.side} ${pending.contracts} cts @ $${pending.limitPrice}) cancelled after 15m (3 candles).`;
 
                 if (pending.smcOrderMeta) {
-                  // Strategy 4 (SMC FVG SWEEP): check stale TTL, structural invalidation, and missed retest (TP1 hit before fill)
                   let liveMarkForSmc = pending.limitPrice;
                   try {
-                    const tkRes = await deltaFetch(
+                    const tkRes = await boundedDeltaFetch(
                       `${baseUrl}/v2/tickers/${encodeURIComponent(pending.productSymbol)}`
                     ).catch(() => null);
                     if (tkRes && (tkRes.ok || tkRes.status === 200)) {
@@ -3676,8 +5102,8 @@ export function initServerAutoEngine(
                       nowMs: nowPendingMs,
                     });
                   }
-                  let cancelConfirmed = false;
-                  if (deps.cancelOrder) {
+                  let cancelConfirmed = tradingMode === 'PAPER';
+                  if (tradingMode === 'LIVE' && deps.cancelOrder) {
                     try {
                       const cancelRes = await deps.cancelOrder({
                         apiKey: creds.apiKey,
@@ -3709,58 +5135,75 @@ export function initServerAutoEngine(
                       side: pending.side,
                       contracts: pending.contracts,
                       price: pending.limitPrice,
-                      mode: 'LIVE',
+                      mode: tradingMode,
                       timestamp: nowPendingMs,
                     });
                   }
-                  serverAutoEngineStatus.lastExecution = {
+                  setLastExecutionForMode({
                     stage: 'MAKER_LIMIT_AUTO_CANCELLED',
                     symbol: pairKey,
                     side: pending.side,
                     orderId: pending.orderId,
                     limitPrice: pending.limitPrice,
                     timestamp: nowPendingMs,
-                  };
+                  });
                   delete pendingMap[pairKey];
                   pendingChanged = true;
                 }
               }
             }
             if (pendingChanged) {
-              savePendingMakerEntriesAtomic(DATA_DIR, pendingMap);
+              savePendingMakerEntriesAtomic(DATA_DIR, pendingMap, tradingMode);
             }
           }
         } catch (err: any) {
-          console.warn('[ServerAutoEngine] Pending Maker Limit sweep error:', err?.message || err);
+          console.warn(`[ServerAutoEngine][${tradingMode}] Pending Maker Limit sweep error:`, err?.message || err);
         }
       }
 
-      // Perpetuals Sniper Engine isolation boundary:
-      // Options Lab above has already executed independently. If Perpetuals is 3-SL locked or 0 pairs are armed & 0 perp positions open, stop here.
-      if (threeSlLocked || (!hasAnyArmedPair && openPerpPositions.length === 0)) {
-        serverAutoEngineStatus.running = Boolean(optionsLabIsolatedArmed || openOptionPositions.length > 0);
-        if (rearmEval.isWaitingFor1HClose && rearmEval.badgeLabel) {
-          setAutoDiagnostic(
-            'STANDBY',
-            rearmEval.badgeLabel,
-            `Disarmed after 2 consecutive stop-outs (Daily Loss ${rearmEval.dailyLossPct.toFixed(2)}% > -2.5% cap). Will auto-re-arm on next 1H candle close with 0.5% recovery sizing.`
-          );
-        } else if (threeSlLocked) {
-          setAutoDiagnostic('SKIPPED', 'SKIPPED: 3-SL Daily Halt', 'Daily 3-SL circuit breaker locked Perpetuals Auto-Pilot until 00:00 UTC reset.');
-        }
-        serverAutoEngineStatus.lastCheckMs = startMs;
-        return;
+      // Independent Multi-Pair Tracking: always evaluate ALL_TRACKED_PAIRS (BTCUSD, ETHUSD, SOLUSD, XRPUSD),
+      // persisted enabled/tracked/per-pair configured pairs, armed pairs, persisted runner state, and open positions.
+      // Unarmed pairs run indicators/diagnostics cleanly without submitting orders.
+      const pairsToEvaluateSet = new Set<string>(ALL_TRACKED_PAIRS);
+      for (const ap of armedPairs) {
+        if (ap) pairsToEvaluateSet.add(normalizePairKey(ap));
       }
-
-      const canonicalPair = hasAnyArmedPair
-        ? armedPairs[(serverAutoEngineStatus.totalCycles || 0) % armedPairs.length]
-        : normalizePairKey(openPerpPositions[0]?.product_symbol || openPerpPositions[0]?.symbol || 'BTCUSD');
-      const isPairArmedForAutoEntry = armedPairs.includes(canonicalPair);
-      const targetSymbol = canonicalPair;
-      const primaryPos = openPerpPositions.find((p: any) => {
-        const symKey = normalizePairKey(p?.product_symbol || p?.symbol || '');
-        return symKey === canonicalPair;
-      }) || (autoHedgeArmed && openPerpPositions.length > 0 ? openPerpPositions[0] : null);
+      for (const p of openPerpPositions) {
+        const symK = normalizePairKey(p?.product_symbol || p?.symbol || '');
+        if (symK) pairsToEvaluateSet.add(symK);
+      }
+      for (const [rk, rv] of Object.entries(runnerStateMap || {})) {
+        const symK = normalizePairKey(rv?.symbol || rk);
+        if (symK) pairsToEvaluateSet.add(symK);
+      }
+      if (Array.isArray(cfg?.enabledPairs)) {
+        for (const ep of cfg.enabledPairs) {
+          const symK = normalizePairKey(String(ep || ''));
+          if (symK) pairsToEvaluateSet.add(symK);
+        }
+      }
+      if (Array.isArray(cfg?.trackedPairs)) {
+        for (const tp of cfg.trackedPairs) {
+          const symK = normalizePairKey(String(tp || ''));
+          if (symK) pairsToEvaluateSet.add(symK);
+        }
+      }
+      if (cfg?.perPairConfig && typeof cfg.perPairConfig === 'object') {
+        for (const [pk, pv] of Object.entries(cfg.perPairConfig)) {
+          if (pv && (pv as any).enabled !== false) {
+            const symK = normalizePairKey(pk);
+            if (symK) pairsToEvaluateSet.add(symK);
+          }
+        }
+      }
+      const pairsToEvaluate = Array.from(pairsToEvaluateSet);
+      if (deps.marketDataService) {
+        for (const sym of pairsToEvaluate) {
+          deps.marketDataService.ensureTrackedPair(sym);
+        }
+      }
+      const primaryUiPair = normalizePairKey(cfg?.activePair || pairsToEvaluate[0] || 'BTCUSD');
+      cyclePrimaryUiPair = primaryUiPair;
 
       // 1.5 Sync recent fills from Delta Exchange India (/v2/fills) to track SL / TP fills for 3-SL breaker & 30m cooldown
       // Routed through unified 30s deltaCache; skip polling altogether while upstream 429 cooldown is active
@@ -3783,8 +5226,6 @@ export function initServerAutoEngine(
             if (fs.existsSync(ctrlStatePath)) {
               try { ctrl = JSON.parse(fs.readFileSync(ctrlStatePath, 'utf8')); } catch {}
             }
-            const processedIds = new Set(ctrl.processedSlIds || []);
-            let stateChanged = false;
             const nowSyncMs = Date.now();
             const todayUtcSyncDate = new Date(nowSyncMs).toISOString().slice(0, 10);
             const maxConsecutiveLossesCfg = Math.max(
@@ -3798,14 +5239,9 @@ export function initServerAutoEngine(
               )
             );
             let currentSlCount = Number(ctrl.consecutiveSlCount || 0);
-            let lastSlTs = Number(ctrl.lastStopLossTs || 0);
-            let lastTpTs = Number(ctrl.lastTakeProfitTs || 0);
-            let slTimestamps24h: number[] = Array.isArray(ctrl.slTimestamps24h)
-              ? ctrl.slTimestamps24h.filter((ts: any) => typeof ts === 'number' && ts >= nowSyncMs - 86_400_000)
-              : [];
-            let lastProcessedId = String(ctrl.lastProcessedFillId || '');
             let perpAuto = Boolean(ctrl.perpAutoMode);
             let threeLocked = Boolean(ctrl.threeSlLocked);
+            let rolloverReset = false;
             if (
               ctrl.dailyConsecutiveSlHaltedDate &&
               ctrl.dailyConsecutiveSlHaltedDate !== todayUtcSyncDate
@@ -3814,72 +5250,65 @@ export function initServerAutoEngine(
               currentSlCount = 0;
               threeLocked = false;
               ctrl.dailyConsecutiveSlHaltedDate = null;
-              stateChanged = true;
+              rolloverReset = true;
             }
-            const postSlCooldownByPair: Record<string, number> = {
-              ...(cfg?.postSlCooldownByPair && typeof cfg.postSlCooldownByPair === 'object'
-                ? cfg.postSlCooldownByPair
-                : {}),
-              ...(ctrl.postSlCooldownByPair && typeof ctrl.postSlCooldownByPair === 'object'
-                ? ctrl.postSlCooldownByPair
-                : {}),
-            };
-            const lastClosedPerpTradeByPair: Record<string, number> = {
-              ...(cfg?.lastClosedPerpTradeByPair && typeof cfg.lastClosedPerpTradeByPair === 'object'
-                ? cfg.lastClosedPerpTradeByPair
-                : {}),
-              ...(ctrl.lastClosedPerpTradeByPair && typeof ctrl.lastClosedPerpTradeByPair === 'object'
-                ? ctrl.lastClosedPerpTradeByPair
-                : {}),
-            };
-            let cooldownMapChanged = false;
 
-            let dailyRealizedPnlUsd = Number(ctrl.dailyRealizedPnlUsd ?? cfg?.dailyRealizedPnlUsd ?? 0);
-            if (!Number.isFinite(dailyRealizedPnlUsd)) dailyRealizedPnlUsd = 0;
+            const openPerpSymbolSet = new Set<string>(
+              openPerpPositions
+                .map((p: any) => normalizePairKey(p?.product_symbol || p?.symbol || ''))
+                .filter(Boolean)
+            );
 
-            for (const fill of rawFills) {
-              const fillId = String(fill?.id || fill?.fill_id || fill?.order_id || '');
-              if (!fillId || processedIds.has(fillId) || fillId === lastProcessedId) continue;
+            const fillsResult = processLiveExchangeFills({
+              rawFills,
+              openPerpSymbols: openPerpSymbolSet,
+              normalizePair: normalizePairKey,
+              isOptionSymbol: isOptionContractSymbol,
+              processedFillIds: Array.isArray(ctrl.processedSlIds) ? ctrl.processedSlIds : [],
+              lastProcessedFillId: String(ctrl.lastProcessedFillId || ''),
+              todayUtcDate: todayUtcSyncDate,
+              dailyLossesUtcDate: ctrl.dailyLossesUtcDate || null,
+              dailyLosses: Number(ctrl.dailyLosses ?? 0),
+              consecutiveSlCount: currentSlCount,
+              maxConsecutiveLosses: maxConsecutiveLossesCfg,
+              dailySlCountByPair:
+                ctrl.dailySlCountByPair && typeof ctrl.dailySlCountByPair === 'object'
+                  ? ctrl.dailySlCountByPair
+                  : {},
+              slTimestamps24h: Array.isArray(ctrl.slTimestamps24h) ? ctrl.slTimestamps24h : [],
+              dailyRealizedPnlUsd: Number(ctrl.dailyRealizedPnlUsd ?? cfg?.dailyRealizedPnlUsd ?? 0),
+              lastStopLossTs: Number(ctrl.lastStopLossTs || 0),
+              lastTakeProfitTs: Number(ctrl.lastTakeProfitTs || 0),
+              postSlCooldownByPair: {
+                ...(cfg?.postSlCooldownByPair && typeof cfg.postSlCooldownByPair === 'object'
+                  ? cfg.postSlCooldownByPair
+                  : {}),
+                ...(ctrl.postSlCooldownByPair && typeof ctrl.postSlCooldownByPair === 'object'
+                  ? ctrl.postSlCooldownByPair
+                  : {}),
+              },
+              lastClosedPerpTradeByPair: {
+                ...(cfg?.lastClosedPerpTradeByPair && typeof cfg.lastClosedPerpTradeByPair === 'object'
+                  ? cfg.lastClosedPerpTradeByPair
+                  : {}),
+                ...(ctrl.lastClosedPerpTradeByPair && typeof ctrl.lastClosedPerpTradeByPair === 'object'
+                  ? ctrl.lastClosedPerpTradeByPair
+                  : {}),
+              },
+              pendingLifecycles:
+                ctrl.livePendingLifecycles && typeof ctrl.livePendingLifecycles === 'object'
+                  ? ctrl.livePendingLifecycles
+                  : {},
+              nowMs: nowSyncMs,
+            });
 
-              const rawFillSymbol = String(fill.product_symbol || fill.symbol || '').toUpperCase();
-              if (rawFillSymbol && isOptionContractSymbol(rawFillSymbol)) {
-                continue;
-              }
+            currentSlCount = fillsResult.consecutiveSlCount;
+            const dailyRealizedPnlUsd = fillsResult.dailyRealizedPnlUsd;
 
-              const realizedPnl = Number(fill.realized_pnl || fill.pnl || fill.realizedPnl || 0);
-              const isSl = realizedPnl < 0;
-              const isTp = realizedPnl > 0;
-              const isClosingBreakeven =
-                realizedPnl === 0 &&
-                Boolean(
-                  fill.reduce_only ||
-                    fill.is_closing ||
-                    fill.meta_data?.reduce_only ||
-                    String(fill.role || '').toLowerCase() === 'close'
-                );
-
-              const fillPair = normalizePairKey(rawFillSymbol || targetSymbol);
-              const rawFillTs = Number(fill.created_at ? Date.parse(fill.created_at) : Date.now());
-              const hitTs =
-                Number.isFinite(rawFillTs) && rawFillTs > 0 && Math.abs(Date.now() - rawFillTs) < 86_400_000
-                  ? rawFillTs
-                  : Date.now();
-
-              if (isSl) {
-                dailyRealizedPnlUsd = +(dailyRealizedPnlUsd + realizedPnl).toFixed(2);
-                lastSlTs = Math.max(lastSlTs, hitTs);
-                postSlCooldownByPair[fillPair] = Math.max(Number(postSlCooldownByPair[fillPair] || 0), hitTs);
-                lastClosedPerpTradeByPair[fillPair] = Math.max(Number(lastClosedPerpTradeByPair[fillPair] || 0), hitTs);
-                
-                const dailySlCountMap = ctrl.dailySlCountByPair && typeof ctrl.dailySlCountByPair === 'object' ? ctrl.dailySlCountByPair : {};
-                const currentPairSlCount = Number(dailySlCountMap[fillPair] || 0) + 1;
-                dailySlCountMap[fillPair] = currentPairSlCount;
-                ctrl.dailySlCountByPair = dailySlCountMap;
-
-                cooldownMapChanged = true;
-                slTimestamps24h = [...slTimestamps24h.filter((t) => t >= hitTs - 86_400_000), hitTs];
-                currentSlCount = Math.min(maxConsecutiveLossesCfg, currentSlCount + 1);
-                const dailyLossPctAfterFill = +((dailyRealizedPnlUsd / knownEquitySnapshotUsd) * 100).toFixed(3);
+            for (const lc of fillsResult.finalizedLifecycles) {
+              const dailyLossPctAfterFill = +((dailyRealizedPnlUsd / knownEquitySnapshotUsd) * 100).toFixed(3);
+              if (lc.classification.countsAsDailyLoss) {
+                deps.recordMicroSlHit?.(tradingMode, lc.pairKey);
 
                 if (dailyLossPctAfterFill <= HARD_DAILY_DRAWDOWN_CAP_PCT) {
                   threeLocked = true;
@@ -3890,6 +5319,7 @@ export function initServerAutoEngine(
                   );
                   if (deps.saveConfig) {
                     deps.saveConfig({
+                      [sniperAutoMapKey]: disarmedMap,
                       autoPilotByPair: disarmedMap,
                       isKillSwitchActive: true,
                       circuitBreakerTripped: true,
@@ -3904,14 +5334,13 @@ export function initServerAutoEngine(
                       killSwitchActive: true,
                       consecutiveStopouts: currentSlCount,
                       disarmReason: 'DAILY_DRAWDOWN_LIMIT',
-                      disarmedAt: hitTs,
+                      disarmedAt: lc.timestampMs,
                       nextRearmUtcMs: null,
                       dailyLossPct: dailyLossPctAfterFill,
                     },
                     nowSyncMs
                   );
                 } else if (currentSlCount >= maxConsecutiveLossesCfg) {
-                  // STRICT REST-OF-UTC-DAY HALT after maxConsecutiveLosses (default 2) consecutive SL hits
                   perpAuto = false;
                   threeLocked = true;
                   ctrl.dailyConsecutiveSlHaltedDate = todayUtcSyncDate;
@@ -3920,14 +5349,15 @@ export function initServerAutoEngine(
                       ? armedPairs
                       : engineState.lastArmedPairs.length > 0
                       ? engineState.lastArmedPairs
-                      : [fillPair];
+                      : [lc.pairKey];
                   const disarmedMap = Object.fromEntries(
                     Object.keys(autoPilotByPair).map((k) => [k, false])
                   );
                   if (deps.saveConfig) {
                     deps.saveConfig({
-                      autoPilotByPair: disarmedMap,
-                      circuitBreakerReason: `${currentSlCount} consecutive SL hits reached — perpetual auto-entries halted for the rest of UTC day (${todayUtcSyncDate}).`,
+                      [sniperAutoMapKey]: disarmedMap,
+                      ...(tradingMode === 'LIVE' ? { autoPilotByPair: disarmedMap } : {}),
+                      circuitBreakerReason: `${currentSlCount} consecutive losing trades reached — perpetual auto-entries halted for the rest of UTC day (${todayUtcSyncDate}).`,
                     });
                   }
                   engineState = saveEngineState(
@@ -3938,7 +5368,7 @@ export function initServerAutoEngine(
                       lastArmedPairs: preservedPairs,
                       consecutiveStopouts: currentSlCount,
                       disarmReason: 'CONSECUTIVE_STOPOUTS',
-                      disarmedAt: hitTs,
+                      disarmedAt: lc.timestampMs,
                       nextRearmUtcMs: null,
                       dailyLossPct: dailyLossPctAfterFill,
                     },
@@ -3948,9 +5378,9 @@ export function initServerAutoEngine(
                     deps.appendAuditLog({
                       type: 'AUTO_PILOT_CONSECUTIVE_STOPOUTS_PAUSE',
                       category: 'AUTO_PILOT',
-                      title: `${currentSlCount} CONSECUTIVE SL HALT — LOCKED UNTIL 00:00 UTC`,
-                      message: `Auto-entries halted for the rest of UTC day (${todayUtcSyncDate}) after ${currentSlCount}/${maxConsecutiveLossesCfg} consecutive SL hits (Daily Loss ${dailyLossPctAfterFill.toFixed(2)}%). Resets at 00:00 UTC.`,
-                      symbol: fillPair,
+                      title: `${currentSlCount} CONSECUTIVE LOSS HALT — LOCKED UNTIL 00:00 UTC`,
+                      message: `Auto-entries halted for the rest of UTC day (${todayUtcSyncDate}) after ${currentSlCount}/${maxConsecutiveLossesCfg} consecutive losing trades (Daily Loss ${dailyLossPctAfterFill.toFixed(2)}%). Resets at 00:00 UTC.`,
+                      symbol: lc.pairKey,
                       consecutiveStopouts: currentSlCount,
                       nextRearmUtcMs: null,
                       mode: tradingMode,
@@ -3967,62 +5397,59 @@ export function initServerAutoEngine(
                     nowSyncMs
                   );
                 }
-
-                processedIds.add(fillId);
-                lastProcessedId = fillId;
-                stateChanged = true;
-                console.log(`[ServerAutoEngine] Detected Negative PnL Fill #${fillId} on ${fillPair} (PnL: $${realizedPnl}, Session Daily PnL: $${dailyRealizedPnlUsd}). Consecutive SL ${currentSlCount}/${maxConsecutiveLossesCfg} — 15m per-symbol cooldown armed.`);
-              } else if (isTp) {
-                dailyRealizedPnlUsd = +(dailyRealizedPnlUsd + realizedPnl).toFixed(2);
-                lastTpTs = Math.max(lastTpTs, hitTs);
-                lastClosedPerpTradeByPair[fillPair] = Math.max(Number(lastClosedPerpTradeByPair[fillPair] || 0), hitTs);
-                cooldownMapChanged = true;
-                currentSlCount = 0; // Reset consecutive SL streak on profitable TP fill (24h rolling timestamps kept)
-                const dailyLossPctAfterTp = +((dailyRealizedPnlUsd / knownEquitySnapshotUsd) * 100).toFixed(3);
+                console.log(
+                  `[ServerAutoEngine] Completed Net-Loss Lifecycle (${lc.exitReason}) on ${lc.pairKey} (Gross: $${lc.grossPnl.toFixed(2)}, Fees: -$${lc.fees.toFixed(2)}, Net: $${lc.netRealizedPnl.toFixed(2)}). Daily Losses: ${fillsResult.dailyLosses}, Streak: ${currentSlCount}/${maxConsecutiveLossesCfg}.`
+                );
+              } else if (lc.classification.resetsConsecutiveStreak) {
                 engineState = saveEngineState(
                   DATA_DIR,
                   {
                     consecutiveStopouts: 0,
-                    dailyLossPct: dailyLossPctAfterTp,
+                    dailyLossPct: dailyLossPctAfterFill,
                     ...(dailyRealizedPnlUsd >= 0 ? { recoveryRiskCapActive: false } : {}),
                   },
                   nowSyncMs
                 );
-                processedIds.add(fillId);
-                lastProcessedId = fillId;
-                stateChanged = true;
-                console.log(`[ServerAutoEngine] Detected Take-Profit Fill #${fillId} on ${fillPair} (PnL: $${realizedPnl}, Session Daily PnL: $${dailyRealizedPnlUsd}). 15m per-symbol cooldown active.`);
-              } else if (isClosingBreakeven) {
-                lastClosedPerpTradeByPair[fillPair] = Math.max(Number(lastClosedPerpTradeByPair[fillPair] || 0), hitTs);
-                cooldownMapChanged = true;
-                processedIds.add(fillId);
-                lastProcessedId = fillId;
-                stateChanged = true;
-                console.log(`[ServerAutoEngine] Detected Breakeven Close Fill #${fillId} on ${fillPair}. 15m per-symbol cooldown active.`);
+                console.log(
+                  `[ServerAutoEngine] Completed Net-Profit Lifecycle (${lc.exitReason}) on ${lc.pairKey} (Gross: $${lc.grossPnl.toFixed(2)}, Fees: -$${lc.fees.toFixed(2)}, Net: +$${lc.netRealizedPnl.toFixed(2)}). Daily Losses unchanged (${fillsResult.dailyLosses}), Streak reset to 0.`
+                );
+              } else {
+                console.log(
+                  `[ServerAutoEngine] Completed Break-Even Lifecycle (${lc.exitReason}) on ${lc.pairKey} (Net: $0.00). Daily Losses (${fillsResult.dailyLosses}) & Streak (${currentSlCount}) unchanged.`
+                );
               }
             }
 
-            if (stateChanged) {
+            if (fillsResult.stateChanged || rolloverReset) {
               serverAutoEngineStatus.engineState = engineState;
               ctrl.consecutiveSlCount = currentSlCount;
-              ctrl.lastStopLossTs = lastSlTs;
-              ctrl.lastTakeProfitTs = lastTpTs;
-              ctrl.postSlCooldownByPair = postSlCooldownByPair;
-              ctrl.lastClosedPerpTradeByPair = lastClosedPerpTradeByPair;
-              ctrl.slTimestamps24h = slTimestamps24h;
+              ctrl.dailyLosses = fillsResult.dailyLosses;
+              ctrl.dailyLossesUtcDate = fillsResult.dailyLossesUtcDate;
+              ctrl.dailySlCountByPair = fillsResult.dailySlCountByPair;
+              ctrl.lastStopLossTs = fillsResult.lastStopLossTs;
+              ctrl.lastTakeProfitTs = fillsResult.lastTakeProfitTs;
+              ctrl.postSlCooldownByPair = fillsResult.postSlCooldownByPair;
+              ctrl.lastClosedPerpTradeByPair = fillsResult.lastClosedPerpTradeByPair;
+              ctrl.slTimestamps24h = fillsResult.slTimestamps24h;
               ctrl.dailyRealizedPnlUsd = dailyRealizedPnlUsd;
-              ctrl.lastProcessedFillId = lastProcessedId;
+              ctrl.lastProcessedFillId = fillsResult.lastProcessedFillId;
               ctrl.threeSlLocked = threeLocked;
               ctrl.perpAutoMode = perpAuto;
-              ctrl.processedSlIds = Array.from(processedIds).slice(-500);
+              ctrl.processedSlIds = fillsResult.processedFillIds;
+              ctrl.livePendingLifecycles = fillsResult.pendingLifecycles;
               ctrl.updatedAt = new Date().toISOString();
-              const tmpPath = `${ctrlStatePath}.${process.pid}.tmp`;
+              const tmpPath = nextAtomicTmpPath(ctrlStatePath);
               fs.writeFileSync(tmpPath, JSON.stringify(ctrl, null, 2), 'utf8');
               fs.renameSync(tmpPath, ctrlStatePath);
               if (deps.saveConfig) {
                 deps.saveConfig({
                   dailyRealizedPnlUsd,
-                  ...(cooldownMapChanged ? { postSlCooldownByPair, lastClosedPerpTradeByPair } : {}),
+                  ...(fillsResult.cooldownMapChanged
+                    ? {
+                        postSlCooldownByPair: fillsResult.postSlCooldownByPair,
+                        lastClosedPerpTradeByPair: fillsResult.lastClosedPerpTradeByPair,
+                      }
+                    : {}),
                 });
               }
             }
@@ -4032,88 +5459,210 @@ export function initServerAutoEngine(
         }
       }
 
-      // 2. Fetch live 5m, 15m & 1h candles from Delta Exchange India
+      const evaluateSinglePerpPair = async (targetSymbol: string, pairAbortSignal?: AbortSignal) => {
+        if (isCycleStale() || pairAbortSignal?.aborted) return;
+        const isPairArmedForAutoEntry = armedPairs.includes(targetSymbol);
+        const primaryPos =
+          openPerpPositions.find((p: any) => {
+            const symKey = normalizePairKey(p?.product_symbol || p?.symbol || '');
+            return symKey === targetSymbol;
+          }) || null;
+        const isExecutingOrder = isPairExecutingOrder(targetSymbol);
+        const setPairExecutingOrder = (busy: boolean) => {
+          executingOrderByPair.set(targetSymbol, busy);
+        };
+
+      // 2. Fetch live 5m, 15m & 1h candles from cached MarketDataService / Delta Exchange India (+ cached 4h)
       let candles5m: any[] = [];
       let candles15m: any[] = [];
       let candles1h: any[] = [];
+      let candles4h: any[] = [];
+      const normalizedCandleSymbol = String(targetSymbol || 'BTCUSD')
+        .trim()
+        .toUpperCase()
+        .replace(/USDT$/i, 'USD');
+      const mds = deps.marketDataService;
       try {
         const nowSec = Math.floor(Date.now() / 1000);
         const fromSec = nowSec - 86400; // 24h history for 5m & 15m
         const fromSec1h = nowSec - 120 * 3600; // 120h history for warmed-up 1H EMA-50 & EMA-20 slope
-        const normalizedCandleSymbol = String(targetSymbol || 'BTCUSD')
-          .trim()
-          .toUpperCase()
-          .replace(/USDT$/i, 'USD');
-        const [res5, res15, res1h] = await Promise.all([
-          deltaFetch(
-            `${baseUrl}/v2/history/candles?resolution=5m&symbol=${encodeURIComponent(normalizedCandleSymbol)}&start=${fromSec}&end=${nowSec}`
-          ).catch(() => null),
-          deltaFetch(
-            `${baseUrl}/v2/history/candles?resolution=15m&symbol=${encodeURIComponent(normalizedCandleSymbol)}&start=${fromSec}&end=${nowSec}`
-          ).catch(() => null),
-          deltaFetch(
-            `${baseUrl}/v2/history/candles?resolution=1h&symbol=${encodeURIComponent(normalizedCandleSymbol)}&start=${fromSec1h}&end=${nowSec}`
-          ).catch(() => null),
-        ]);
+        const microFeatureFlags = normalizeMicroUpgradeFlags(cfg);
+        const pairCtrlState = loadControlState();
+        const rawModeForPair = String(
+          readModeCtrl(pairCtrlState, 'sniperStrategyModeByPair')?.[targetSymbol] ||
+            readModeCtrl(pairCtrlState, 'sniperStrategyMode') ||
+            cfg?.activeStrategyMode ||
+            ''
+        );
+        const needsPa4h =
+          normalizeStrategyContextId(rawModeForPair) === 'PA_SNIPER_25' ||
+          pairCtrlState?.autoRegimeEnabled !== false;
+        const current4hBucket = Math.floor(nowSec / 14_400);
+        const cached4h = micro4hCandleCache.get(normalizedCandleSymbol);
+        const shouldFetch4h =
+          (needsPa4h ||
+            (microFeatureFlags.microUpgradeEnabled && microFeatureFlags.microMTFEnabled)) &&
+          (!cached4h || cached4h.bucket4h !== current4hBucket || cached4h.candles.length === 0);
+        if (cached4h && !shouldFetch4h) {
+          candles4h = cached4h.candles;
+        }
+        const mds5m = mds ? mds.getCandles(normalizedCandleSymbol, '5m') : [];
+        const mds15m = mds ? mds.getCandles(normalizedCandleSymbol, '15m') : [];
+        const mds1h = mds ? mds.getCandles(normalizedCandleSymbol, '1h') : [];
+        const latestClosed5mBucketSec = Math.floor((nowSec - 300) / 300) * 300;
+        const latestClosed15mBucketSec = Math.floor((nowSec - 900) / 900) * 900;
+        const latestClosed1hBucketSec = Math.floor((nowSec - 3600) / 3600) * 3600;
+        const needs5mRest =
+          mds5m.length < 30 ||
+          Number(mds5m[mds5m.length - 1]?.time || 0) < latestClosed5mBucketSec;
+        const needs15mRest =
+          mds15m.length < 25 ||
+          Number(mds15m[mds15m.length - 1]?.time || 0) < latestClosed15mBucketSec;
+        const needs1hRest =
+          mds1h.length < 55 ||
+          Number(mds1h[mds1h.length - 1]?.time || 0) < latestClosed1hBucketSec;
+
+        if (!needs5mRest) candles5m = mds5m;
+        if (!needs15mRest) candles15m = mds15m;
+        if (!needs1hRest) candles1h = mds1h;
+
+        const fromSec4h = nowSec - 480 * 3600; // 20d history for 4H closed candles
+        const fetchSignalScope = composeAbortSignals(pairAbortSignal, 8_000);
+        let res5: any = null;
+        let res15: any = null;
+        let res1h: any = null;
+        let res4h: any = null;
+        try {
+          [res5, res15, res1h, res4h] = await Promise.all([
+            needs5mRest
+              ? boundedDeltaFetch(
+                  `${baseUrl}/v2/history/candles?resolution=5m&symbol=${encodeURIComponent(normalizedCandleSymbol)}&start=${fromSec}&end=${nowSec}`,
+                  { executionMode: tradingMode, signal: fetchSignalScope.signal }
+                ).catch(() => null)
+              : Promise.resolve(null),
+            needs15mRest
+              ? boundedDeltaFetch(
+                  `${baseUrl}/v2/history/candles?resolution=15m&symbol=${encodeURIComponent(normalizedCandleSymbol)}&start=${fromSec}&end=${nowSec}`,
+                  { executionMode: tradingMode, signal: fetchSignalScope.signal }
+                ).catch(() => null)
+              : Promise.resolve(null),
+            needs1hRest
+              ? boundedDeltaFetch(
+                  `${baseUrl}/v2/history/candles?resolution=1h&symbol=${encodeURIComponent(normalizedCandleSymbol)}&start=${fromSec1h}&end=${nowSec}`,
+                  { executionMode: tradingMode, signal: fetchSignalScope.signal }
+                ).catch(() => null)
+              : Promise.resolve(null),
+            shouldFetch4h
+              ? boundedDeltaFetch(
+                  `${baseUrl}/v2/history/candles?resolution=4h&symbol=${encodeURIComponent(normalizedCandleSymbol)}&start=${fromSec4h}&end=${nowSec}`,
+                  { executionMode: tradingMode, signal: fetchSignalScope.signal }
+                ).catch(() => null)
+              : Promise.resolve(null),
+          ]);
+        } finally {
+          fetchSignalScope.cleanup();
+        }
+        if (isCycleStale() || pairAbortSignal?.aborted) return;
 
         if (res5 && (res5.ok || res5.status === 200)) {
           const d5: any = await res5.json();
-          if (Array.isArray(d5?.result)) candles5m = d5.result;
-          else if (Array.isArray(d5?.candles)) candles5m = d5.candles;
-          else if (Array.isArray(d5)) candles5m = d5;
+          const fetched5 = Array.isArray(d5?.result) ? d5.result : Array.isArray(d5?.candles) ? d5.candles : Array.isArray(d5) ? d5 : [];
+          if (fetched5.length > 0) {
+            candles5m = mds ? mds.mergeCandles(normalizedCandleSymbol, '5m', fetched5) : fetched5;
+          }
         }
+        if (candles5m.length === 0 && mds5m.length > 0) candles5m = mds5m;
 
         if (res15 && (res15.ok || res15.status === 200)) {
           const d15: any = await res15.json();
-          if (Array.isArray(d15?.result)) candles15m = d15.result;
-          else if (Array.isArray(d15?.candles)) candles15m = d15.candles;
-          else if (Array.isArray(d15)) candles15m = d15;
+          const fetched15 = Array.isArray(d15?.result) ? d15.result : Array.isArray(d15?.candles) ? d15.candles : Array.isArray(d15) ? d15 : [];
+          if (fetched15.length > 0) {
+            candles15m = mds ? mds.mergeCandles(normalizedCandleSymbol, '15m', fetched15) : fetched15;
+          }
         }
+        if (candles15m.length === 0 && mds15m.length > 0) candles15m = mds15m;
 
         if (res1h && (res1h.ok || res1h.status === 200)) {
           const d1h: any = await res1h.json();
-          if (Array.isArray(d1h?.result)) candles1h = d1h.result;
-          else if (Array.isArray(d1h?.candles)) candles1h = d1h.candles;
-          else if (Array.isArray(d1h)) candles1h = d1h;
+          const fetched1h = Array.isArray(d1h?.result) ? d1h.result : Array.isArray(d1h?.candles) ? d1h.candles : Array.isArray(d1h) ? d1h : [];
+          if (fetched1h.length > 0) {
+            candles1h = mds ? mds.mergeCandles(normalizedCandleSymbol, '1h', fetched1h) : fetched1h;
+          }
+        }
+        if (candles1h.length === 0 && mds1h.length > 0) candles1h = mds1h;
+
+        if (shouldFetch4h && res4h && (res4h.ok || res4h.status === 200)) {
+          const d4h: any = await res4h.json();
+          if (Array.isArray(d4h?.result)) candles4h = d4h.result;
+          else if (Array.isArray(d4h?.candles)) candles4h = d4h.candles;
+          else if (Array.isArray(d4h)) candles4h = d4h;
+          if (candles4h.length > 0) {
+            if (mds) mds.mergeCandles(normalizedCandleSymbol, '4h', candles4h);
+            micro4hCandleCache.set(normalizedCandleSymbol, {
+              bucket4h: current4hBucket,
+              candles: candles4h,
+            });
+          }
         }
       } catch (err: any) {
-        serverAutoEngineStatus.lastError = `Candle fetch error: ${err?.message || 'unknown'}`;
+        const errMsg = `Candle fetch error (${targetSymbol}): ${err?.message || 'unknown'}`;
+        if (serverAutoEngineStatus.tradingMode === tradingMode) {
+          serverAutoEngineStatus.lastError = errMsg;
+        }
+        console.error(`[ServerAutoEngine][${tradingMode}][${targetSymbol}]`, errMsg);
+      }
+      const pairFeedStatusNow = mds ? mds.getPairFeedStatus(normalizedCandleSymbol) : null;
+      if (pairFeedStatusNow) {
+        if (!serverAutoEngineStatus.marketFeedByPair) serverAutoEngineStatus.marketFeedByPair = {};
+        serverAutoEngineStatus.marketFeedByPair[targetSymbol] = pairFeedStatusNow;
       }
 
       // (Isolated Options Lab 24/7 CPR-Only Auto-Execution runs independently in Section 1.2 above.)
 
-      // Append 24/7 scanner telemetry heartbeat to audit log every 60 seconds
+      // Append 24/7 scanner telemetry heartbeat to audit log every 60 seconds per pair
       const nowScanMs = Date.now();
-      if (nowScanMs - lastScanAuditTs >= 60_000 && deps.appendAuditLog) {
-        lastScanAuditTs = nowScanMs;
+      const lastScanAuditTsForPair = modeState.lastScanAuditTsByPair.get(targetSymbol) || 0;
+      if (nowScanMs - lastScanAuditTsForPair >= 60_000 && deps.appendAuditLog) {
+        modeState.lastScanAuditTsByPair.set(targetSymbol, nowScanMs);
         const markVal = Number(
-          primaryPos?.mark_price || (candles5m.length > 0 ? candles5m[candles5m.length - 1]?.close : 0) || 0
+          primaryPos?.mark_price ||
+            pairFeedStatusNow?.markPrice ||
+            (candles5m.length > 0 ? candles5m[candles5m.length - 1]?.close : 0) ||
+            0
         );
         const posDesc = primaryPos
           ? `1 open position (${targetSymbol} ${primaryPos.size || 0} cts)`
           : '0 open positions (scanner awaiting next 5m candle close)';
+        const pairStratMode = String(
+          readModeCtrl(ctrl, 'sniperStrategyModeByPair')?.[targetSymbol] || activeStrategyMode
+        );
         deps.appendAuditLog({
           type: 'SCANNER_HEARTBEAT',
           category: 'AUTO_PILOT',
-          title: '24/7 AUTO-PILOT SCANNER ACTIVE',
-          message: `24/7 background worker active [${activeStrategyMode}]. Mark: $${markVal.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}, ${posDesc}`,
+          title: `24/7 AUTO-PILOT SCANNER ACTIVE · ${targetSymbol}`,
+          message: `24/7 background worker active [${targetSymbol} · ${pairStratMode}]. Mark: $${markVal.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}, ${posDesc}`,
           symbol: targetSymbol,
           mode: tradingMode,
           timestamp: nowScanMs,
         });
       }
 
-      // 3. Manage open live perpetual position with 4-Stage Profit Ladder & Hybrid Runner
-      if (primaryPos && tradingMode === 'LIVE' && creds.hasCredentials) {
+      // 3. Manage open perpetual position (LIVE & PAPER) with 4-Stage Profit Ladder & Hybrid Runner
+      const isLiveModeWithCreds = tradingMode === 'LIVE' && creds.hasCredentials;
+      if (primaryPos && (isLiveModeWithCreds || tradingMode === 'PAPER')) {
         const rawSize = Number(primaryPos.size || 0);
         const side: ProfitLadderSide = rawSize >= 0 ? 'LONG' : 'SHORT';
         const isLong = side === 'LONG';
         const currentContracts = Math.abs(Math.round(rawSize));
-        const productId = Number(primaryPos.product_id || primaryPos.product?.id || 0);
+        const productId = Number(primaryPos.product_id || primaryPos.product?.id || 27);
         const entryPrice = Number(primaryPos.entry_price || 0);
         const latestCandleClose =
-          candles5m.length > 0 ? Number(candles5m[0]?.close || candles5m[candles5m.length - 1]?.close || 0) : 0;
-        const markPrice = Number(primaryPos.mark_price || latestCandleClose || entryPrice);
+          candles5m.length > 0 ? Number(candles5m[candles5m.length - 1]?.close || candles5m[0]?.close || 0) : 0;
+        const markPrice = Number(
+          pairFeedStatusNow?.markPrice && pairFeedStatusNow.markPrice > 0
+            ? pairFeedStatusNow.markPrice
+            : primaryPos.mark_price || latestCandleClose || entryPrice
+        );
 
         if (
           Number.isFinite(entryPrice) &&
@@ -4128,13 +5677,16 @@ export function initServerAutoEngine(
 
           let record = runnerStateMap[posKey];
           if (!record) {
-            const wdEntry = deps.stopLossStore?.getStop(targetSymbol);
+            const wdEntry = isLiveModeWithCreds ? deps.stopLossStore?.getStop(targetSymbol) : null;
+            const paperStoredSl = tradingMode === 'PAPER' ? Number(primaryPos.stopLoss || 0) : 0;
             const fallbackSlDist = Math.max(
               closed5m.isValid && closed5m.atr5m > 0 ? 2.2 * closed5m.atr5m : entryPrice * 0.0085,
               entryPrice * 0.0085 + (targetSymbol.includes('BTC') ? 50 : 0)
             );
             const initialSl =
-              wdEntry && Number.isFinite(Number(wdEntry.stopLossPrice)) && Number(wdEntry.stopLossPrice) > 0
+              paperStoredSl > 0
+                ? paperStoredSl
+                : wdEntry && Number.isFinite(Number(wdEntry.stopLossPrice)) && Number(wdEntry.stopLossPrice) > 0
                 ? Number(wdEntry.stopLossPrice)
                 : isLong
                 ? +(entryPrice - fallbackSlDist).toFixed(2)
@@ -4168,25 +5720,33 @@ export function initServerAutoEngine(
               slFloor: 0,
               activeTrailSl: initialSl,
               lastRunner5mBarTime: 0,
-              activeStopOrderId: wdEntry?.slOrderId ?? null,
+              activeStopOrderId: tradingMode === 'PAPER' ? `paper-sl-${targetSymbol}` : wdEntry?.slOrderId ?? null,
               updatedAt: Date.now(),
               openedAt: parsedPosOpenedMs,
               lastOppositeCrossCheckBarTime: 0,
               oppositeCrossExited: false,
             };
             runnerStateMap[posKey] = record;
-            saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap);
+            saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap, tradingMode);
           }
 
-          // Fetch REAL live Delta Exchange India stop_loss_price before evaluating ladder stages
-          const liveExSlInfo = await fetchLiveExchangeStopLoss({
-            apiKey: creds.apiKey,
-            apiSecret: creds.apiSecret,
-            productId,
-            side,
-            primaryPos,
-            forceRefresh: false,
-          });
+          // Fetch REAL live Delta Exchange India stop_loss_price (or PAPER stored SL) before evaluating ladder stages
+          const liveExSlInfo = isLiveModeWithCreds
+            ? await fetchLiveExchangeStopLoss({
+                apiKey: creds.apiKey,
+                apiSecret: creds.apiSecret,
+                productId,
+                side,
+                primaryPos,
+                forceRefresh: false,
+              })
+            : {
+                exchangeStopLossPrice:
+                  Number(primaryPos.stopLoss || record.activeTrailSl || record.initialStopLoss || 0) || null,
+                stopOrderId: `paper-sl-${targetSymbol}`,
+                isBracketOrder: false,
+                matchedStopOrder: { size: currentContracts },
+              };
           let liveExchangeSl: number | null = liveExSlInfo.exchangeStopLossPrice
             ? roundPriceToPairTick(liveExSlInfo.exchangeStopLossPrice, targetSymbol)
             : null;
@@ -4208,17 +5768,24 @@ export function initServerAutoEngine(
             record.earlyBeRatcheted = false;
             record.highestStageReached = 0;
             record.activeTrailSl = liveExchangeSl;
-            saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap);
+            saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap, tradingMode);
           }
 
+          const resolvedModeForLadder = String(
+            readModeCtrl(ctrl, 'sniperStrategyModeByPair')?.[targetSymbol] ||
+              readModeCtrl(ctrl, 'sniperStrategyMode') ||
+              activeStrategyMode
+          );
           const ladderStrategyType =
-            ctrl?.sniperStrategyMode === 'EMA_9_21_MOMENTUM_5M'
+            resolvedModeForLadder === 'EMA_9_21_MOMENTUM_5M'
               ? 'PERP_MICRO_15'
-              : ctrl?.sniperStrategyMode === 'CAMARILLA_SNAPBACK_25' || activeTier === 'TIER_25'
+              : resolvedModeForLadder === 'PA_SNIPER_25' || activeTier === 'TIER_25'
+              ? 'PERP_PA_SNIPER_25'
+              : resolvedModeForLadder === 'CAMARILLA_SNAPBACK_25'
               ? 'PERP_CAMARILLA_25'
-              : ctrl?.sniperStrategyMode === 'SMC_FVG_SWEEP'
+              : resolvedModeForLadder === 'SMC_FVG_SWEEP'
               ? 'PERP_SMC_FVG_SWEEP'
-              : ctrl?.sniperStrategyMode === 'UNIFIED_MTF_PULLBACK' || activeTier === 'STANDARD_50' || activeTier === 'TIER_50'
+              : resolvedModeForLadder === 'UNIFIED_MTF_PULLBACK' || activeTier === 'STANDARD_50' || activeTier === 'TIER_50'
               ? 'PERP_STANDARD_50'
               : 'PERP_MICRO_15';
 
@@ -4275,7 +5842,7 @@ export function initServerAutoEngine(
           // Monitors EVERY closed 5m candle for active $15 Target positions:
           // - Open LONG + closed 5m EMA 9 crosses BELOW EMA 21 -> Immediate Market Exit (`EXIT: Opposite EMA 9/21 Cross Below`)
           // - Open SHORT + closed 5m EMA 9 crosses ABOVE EMA 21 -> Immediate Market Exit (`EXIT: Opposite EMA 9/21 Cross Above`)
-          // Runs alongside the 1.5x ATR hard exchange SL and 1.5R / 2.5R / 3.5R Profit Ladder.
+          // Runs alongside the 1.5x ATR hard exchange SL and 1.0R / 1.5R / 2.0R / 3.0R Profit Ladder.
           // ═══════════════════════════════════════════════════════════
           let closedByOppositeCross = false;
           if (ladderStrategyType === 'PERP_MICRO_15' && !record.oppositeCrossExited && !record.tp4Hit) {
@@ -4297,24 +5864,30 @@ export function initServerAutoEngine(
                 ? strictMicroExitEval.oppositeExitForLong
                 : strictMicroExitEval.oppositeExitForShort;
 
-              if (oppositeCrossHit && deps.dispatchOrder) {
+              if (oppositeCrossHit && ((isLiveModeWithCreds && deps.dispatchOrder) || (tradingMode === 'PAPER' && deps.closePaperPerpPosition))) {
                 const exitLabel = isLong
                   ? 'EXIT: Opposite EMA 9/21 Cross Below'
                   : 'EXIT: Opposite EMA 9/21 Cross Above';
-                const oppExitRes = await deps.dispatchOrder({
-                  apiKey: creds.apiKey,
-                  apiSecret: creds.apiSecret,
-                  environment: creds.environment,
-                  orderPayload: {
-                    product_id: productId,
-                    product_symbol: targetSymbol,
-                    size: currentContracts,
-                    side: exitOrderSide,
-                    order_type: 'market_order',
-                    reduce_only: true,
-                    client_order_id: `srv-opp-cross-exit-${Date.now()}`,
-                  },
-                });
+                const oppExitRes = isLiveModeWithCreds && deps.dispatchOrder
+                  ? await deps.dispatchOrder({
+                      apiKey: creds.apiKey,
+                      apiSecret: creds.apiSecret,
+                      environment: creds.environment,
+                      orderPayload: {
+                        product_id: productId,
+                        product_symbol: targetSymbol,
+                        size: currentContracts,
+                        side: exitOrderSide,
+                        order_type: 'market_order',
+                        reduce_only: true,
+                        client_order_id: `srv-opp-cross-exit-${Date.now()}`,
+                      },
+                    })
+                  : await deps.closePaperPerpPosition!({
+                      symbol: targetSymbol,
+                      exitPrice: markPrice,
+                      reason: exitLabel,
+                    });
                 if (oppExitRes?.ok) {
                   closedByOppositeCross = true;
                   record.oppositeCrossExited = true;
@@ -4324,7 +5897,7 @@ export function initServerAutoEngine(
                   stateMutated = true;
 
                   // Cancel any resting protective stop-loss order now that position is closed
-                  if (deps.cancelOrder && record.activeStopOrderId) {
+                  if (isLiveModeWithCreds && deps.cancelOrder && record.activeStopOrderId) {
                     await deps.cancelOrder({
                       apiKey: creds.apiKey,
                       apiSecret: creds.apiSecret,
@@ -4353,6 +5926,7 @@ export function initServerAutoEngine(
                       newEvent: {
                         event: 'OPPOSITE_EMA_CROSS_EXIT',
                         details: {
+                          mode: tradingMode,
                           symbol: targetSymbol,
                           side,
                           exitLabel,
@@ -4365,9 +5939,9 @@ export function initServerAutoEngine(
                         },
                       },
                     }),
-                    'server-opposite-cross-exit'
+                    `server-opposite-cross-exit-${tradingMode.toLowerCase()}`
                   );
-                  serverAutoEngineStatus.lastExecution = {
+                  setLastExecutionForMode({
                     stage: 'OPPOSITE_EMA_CROSS_EXIT',
                     reason: exitLabel,
                     symbol: targetSymbol,
@@ -4376,9 +5950,9 @@ export function initServerAutoEngine(
                     exitPrice: markPrice,
                     closedEma9: strictMicroExitEval.closedEma9,
                     closedEma21: strictMicroExitEval.closedEma21,
-                    orderId: oppExitRes.orderId ?? null,
+                    orderId: (oppExitRes as any).orderId ?? null,
                     timestamp: Date.now(),
-                  };
+                  });
                   if (deps.pushNotification) {
                     const oppExitPnlUsd = +(
                       (isLong ? markPrice - entryPrice : entryPrice - markPrice) *
@@ -4394,11 +5968,11 @@ export function initServerAutoEngine(
                       strategy: '$15 Micro',
                       pnlUsd: oppExitPnlUsd,
                       pnlInr: Math.round(oppExitPnlUsd * NOTIFICATION_USD_TO_INR),
-                      fingerprint: `OPP_EMA_EXIT:${posKey}:${strictMicroExitEval.closedCandleTime}`,
+                      fingerprint: `OPP_EMA_EXIT:${tradingMode}:${posKey}:${strictMicroExitEval.closedCandleTime}`,
                       permanentDedup: true,
                     });
                   }
-                  console.log(`[ServerAutoEngine] ${auditMessage}`);
+                  console.log(`[ServerAutoEngine][${tradingMode}] ${auditMessage}`);
                 }
               } else {
                 record.lastOppositeCrossCheckBarTime = strictMicroExitEval.closedCandleTime;
@@ -4408,8 +5982,8 @@ export function initServerAutoEngine(
           }
 
           if (closedByOppositeCross) {
-            saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap);
-            setAutoDiagnostic(
+            saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap, tradingMode);
+            setModeDiagnostic(
               'READY',
               isLong ? 'EXIT: Opposite EMA 9/21 Cross Below' : 'EXIT: Opposite EMA 9/21 Cross Above',
               `Closed ${targetSymbol} ${side} (${currentContracts} cts) at market on closed 5m opposite EMA 9/21 crossover.`,
@@ -4473,7 +6047,7 @@ export function initServerAutoEngine(
             const effectiveLev = Math.max(1, Number(cfg?.globalLeverageConfig?.globalLeverage || 25));
             const requiredHedgeMargin = (currentContracts * contractUnit * markPrice) / effectiveLev;
             let availableMargin = 0;
-            if (tradingMode === 'LIVE' && creds.hasCredentials && deps.fetchSignedGet) {
+            if (isLiveModeWithCreds && deps.fetchSignedGet) {
               try {
                 const balRes = await deps.fetchSignedGet(creds.apiKey, creds.apiSecret, '/v2/wallet/balances');
                 if (balRes?.ok && Array.isArray(balRes.json?.result)) {
@@ -4484,7 +6058,7 @@ export function initServerAutoEngine(
                 }
               } catch {}
             } else {
-              availableMargin = 1000;
+              availableMargin = Number(deps.getPaperAccountSnapshot?.()?.availableMarginUsd ?? 1000);
             }
 
             const tickRoundedMark = roundPriceToPairTick(markPrice, targetSymbol);
@@ -4502,7 +6076,7 @@ export function initServerAutoEngine(
                 targetSymbol
               );
 
-              if (deps.dispatchOrder) {
+              if (isLiveModeWithCreds && deps.dispatchOrder) {
                 await deps.dispatchOrder({
                   apiKey: creds.apiKey,
                   apiSecret: creds.apiSecret,
@@ -4515,7 +6089,6 @@ export function initServerAutoEngine(
                     client_order_id: `srv-auto-hedge-${Date.now()}`,
                   },
                 });
-                // Attach protective stop-loss on the hedge leg (0.5 tick rounded)
                 await deps.dispatchOrder({
                   apiKey: creds.apiKey,
                   apiSecret: creds.apiSecret,
@@ -4531,21 +6104,36 @@ export function initServerAutoEngine(
                     client_order_id: `srv-auto-hedge-sl-${Date.now()}`,
                   },
                 }).catch(() => {});
+                await ratchetExchangeStopLoss({
+                  apiKey: creds.apiKey,
+                  apiSecret: creds.apiSecret,
+                  environment: creds.environment,
+                  symbol: targetSymbol,
+                  productId,
+                  side,
+                  remainingContracts: currentContracts,
+                  stopLossPrice: widenedSl,
+                  entryPrice,
+                  record,
+                });
+              } else if (tradingMode === 'PAPER' && deps.executePaperPerpOrder) {
+                await deps.executePaperPerpOrder({
+                  symbol: pairedHedgeSymbol,
+                  side: isLong ? 'SHORT' : 'LONG',
+                  contracts: currentContracts,
+                  entryPrice: tickRoundedMark,
+                  stopLoss: hedgeSlPrice,
+                  leverage: effectiveLev,
+                  strategyMode: 'AUTO_HEDGE',
+                  executionMethod: 'AUTO_HEDGE_MARKET',
+                  clientOrderId: `paper-auto-hedge-${Date.now()}`,
+                });
+                deps.updatePaperPerpStopLoss?.({
+                  symbol: targetSymbol,
+                  stopLoss: widenedSl,
+                  stageLabel: 'AUTO_HEDGE_WIDEN',
+                });
               }
-
-              // Widen primary SL to -1.5R (0.5 tick rounded) to avoid wicks leaving a naked hedge leg
-              await ratchetExchangeStopLoss({
-                apiKey: creds.apiKey,
-                apiSecret: creds.apiSecret,
-                environment: creds.environment,
-                symbol: targetSymbol,
-                productId,
-                side,
-                remainingContracts: currentContracts,
-                stopLossPrice: widenedSl,
-                entryPrice,
-                record,
-              });
 
               record.hedgeTriggered = true;
               record.hedgeActive = true;
@@ -4567,9 +6155,10 @@ export function initServerAutoEngine(
                   newEvent: {
                     event: 'AUTO_HEDGE_FIRED',
                     details: {
+                      mode: tradingMode,
                       symbol: targetSymbol,
                       hedgeSymbol: pairedHedgeSymbol,
-                      mode: 'OPPOSING_HEDGE',
+                      executionType: 'OPPOSING_HEDGE',
                       currentR,
                       triggerR: autoHedgeTriggerR,
                       contracts: currentContracts,
@@ -4579,9 +6168,9 @@ export function initServerAutoEngine(
                     },
                   },
                 }),
-                'server-auto-hedge'
+                `server-auto-hedge-${tradingMode.toLowerCase()}`
               );
-              serverAutoEngineStatus.lastExecution = {
+              setLastExecutionForMode({
                 stage: 'AUTO_HEDGE_TRIGGERED',
                 symbol: targetSymbol,
                 hedgeSymbol: pairedHedgeSymbol,
@@ -4590,12 +6179,12 @@ export function initServerAutoEngine(
                 triggerPrice: hedgeTriggerPrice,
                 widenedSl,
                 timestamp: Date.now(),
-              };
-              console.log(`[ServerAutoEngine] ${auditMsg}`);
+              });
+              console.log(`[ServerAutoEngine][${tradingMode}] ${auditMsg}`);
             } else {
               // TIGHT MARGIN FALLBACK: Execute zero-margin reduce_only: true 50% partial risk-cut ($0 extra margin required)
               const cutContracts = Math.max(1, Math.floor(currentContracts / 2));
-              if (deps.dispatchOrder) {
+              if (isLiveModeWithCreds && deps.dispatchOrder) {
                 await deps.dispatchOrder({
                   apiKey: creds.apiKey,
                   apiSecret: creds.apiSecret,
@@ -4628,8 +6217,9 @@ export function initServerAutoEngine(
                   newEvent: {
                     event: 'AUTO_HEDGE_FIRED',
                     details: {
+                      mode: tradingMode,
                       symbol: targetSymbol,
-                      mode: 'REDUCE_ONLY_50PCT_CUT',
+                      executionType: 'REDUCE_ONLY_50PCT_CUT',
                       currentR,
                       triggerR: autoHedgeTriggerR,
                       cutContracts,
@@ -4639,33 +6229,31 @@ export function initServerAutoEngine(
                     },
                   },
                 }),
-                'server-auto-hedge'
+                `server-auto-hedge-${tradingMode.toLowerCase()}`
               );
-              serverAutoEngineStatus.lastExecution = {
+              setLastExecutionForMode({
                 stage: 'AUTO_HEDGE_REDUCE_ONLY_CUT',
                 symbol: targetSymbol,
                 contracts: cutContracts,
                 triggerPrice: hedgeTriggerPrice,
                 timestamp: Date.now(),
-              };
-              console.log(`[ServerAutoEngine] ${auditMsg}`);
+              });
+              console.log(`[ServerAutoEngine][${tradingMode}] ${auditMsg}`);
             }
           }
 
           // 2. Auto-Unwind Rules for Active Hedge
           if (record.hedgeActive) {
-            // Rule A (Recovery): If price reclaims 5m EMA 21 in favor of primary trade
             const primaryReclaimedEma21 =
               closed5m.isValid &&
               closed5m.ema21 > 0 &&
               (isLong ? markPrice >= closed5m.ema21 : markPrice <= closed5m.ema21);
-
-            // Rule B (Stop-Out): If price continues against primary trade past -1.25R
             const adversePast125R = adverseMove >= 1.25 * riskDistance;
 
             if (primaryReclaimedEma21) {
               const hedgeCloseSide = record.hedgeSide === 'LONG' ? 'sell' : 'buy';
-              if (deps.dispatchOrder) {
+              const restoredSl = record.originalStopLossBeforeHedge || record.initialStopLoss;
+              if (isLiveModeWithCreds && deps.dispatchOrder) {
                 await deps.dispatchOrder({
                   apiKey: creds.apiKey,
                   apiSecret: creds.apiSecret,
@@ -4680,42 +6268,51 @@ export function initServerAutoEngine(
                     client_order_id: `srv-hedge-unwind-${Date.now()}`,
                   },
                 });
+                await ratchetExchangeStopLoss({
+                  apiKey: creds.apiKey,
+                  apiSecret: creds.apiSecret,
+                  environment: creds.environment,
+                  symbol: targetSymbol,
+                  productId,
+                  side,
+                  remainingContracts: currentContracts,
+                  stopLossPrice: restoredSl,
+                  entryPrice,
+                  record,
+                });
+              } else if (tradingMode === 'PAPER') {
+                await deps.closePaperPerpPosition?.({
+                  symbol: record.hedgeSymbol || pairedHedgeSymbol,
+                  exitPrice: markPrice,
+                  reason: 'Auto-Hedge Unwound on 5m EMA21 reclaim',
+                });
+                deps.updatePaperPerpStopLoss?.({
+                  symbol: targetSymbol,
+                  stopLoss: restoredSl,
+                  stageLabel: 'AUTO_HEDGE_RESTORE',
+                });
               }
-
-              const restoredSl = record.originalStopLossBeforeHedge || record.initialStopLoss;
-              await ratchetExchangeStopLoss({
-                apiKey: creds.apiKey,
-                apiSecret: creds.apiSecret,
-                environment: creds.environment,
-                symbol: targetSymbol,
-                productId,
-                side,
-                remainingContracts: currentContracts,
-                stopLossPrice: restoredSl,
-                entryPrice,
-                record,
-              });
 
               record.hedgeActive = false;
               record.hedgeUnwound = true;
               record.activeTrailSl = restoredSl;
               record.hedgeStatus = 'HEDGE UNWOUND';
               stateMutated = true;
-              serverAutoEngineStatus.lastExecution = {
+              setLastExecutionForMode({
                 stage: 'AUTO_HEDGE_UNWOUND_RECOVERY',
                 symbol: targetSymbol,
                 hedgeSymbol: record.hedgeSymbol || pairedHedgeSymbol,
                 restoredSl,
                 timestamp: Date.now(),
-              };
+              });
               console.log(
-                `[ServerAutoEngine] Auto-Hedge Shield UNWOUND on 5m EMA21 reclaim: Closed hedge leg and restored primary SL to $${restoredSl}`
+                `[ServerAutoEngine][${tradingMode}] Auto-Hedge Shield UNWOUND on 5m EMA21 reclaim: Closed hedge leg and restored primary SL to $${restoredSl}`
               );
             } else if (adversePast125R) {
               const primaryCloseSide = exitOrderSide;
               const hedgeCloseSide = record.hedgeSide === 'LONG' ? 'sell' : 'buy';
 
-              if (deps.dispatchOrder) {
+              if (isLiveModeWithCreds && deps.dispatchOrder) {
                 await Promise.allSettled([
                   deps.dispatchOrder({
                     apiKey: creds.apiKey,
@@ -4746,16 +6343,20 @@ export function initServerAutoEngine(
                     },
                   }),
                 ]);
-              }
-
-              if (deps.cancelOrder && record.activeStopOrderId) {
-                await deps.cancelOrder({
-                  apiKey: creds.apiKey,
-                  apiSecret: creds.apiSecret,
-                  environment: creds.environment,
-                  orderId: record.activeStopOrderId,
-                  productId,
-                }).catch(() => null);
+                if (deps.cancelOrder && record.activeStopOrderId) {
+                  await deps.cancelOrder({
+                    apiKey: creds.apiKey,
+                    apiSecret: creds.apiSecret,
+                    environment: creds.environment,
+                    orderId: record.activeStopOrderId,
+                    productId,
+                  }).catch(() => null);
+                }
+              } else if (tradingMode === 'PAPER' && deps.closePaperPerpPosition) {
+                await Promise.allSettled([
+                  deps.closePaperPerpPosition({ symbol: targetSymbol, exitPrice: markPrice, reason: 'Auto-Hedge Dual Stop -1.25R' }),
+                  deps.closePaperPerpPosition({ symbol: record.hedgeSymbol || pairedHedgeSymbol, exitPrice: markPrice, reason: 'Auto-Hedge Dual Stop -1.25R' }),
+                ]);
               }
 
               record.hedgeActive = false;
@@ -4763,12 +6364,12 @@ export function initServerAutoEngine(
               record.tp4Hit = true;
               record.hedgeStatus = 'HEDGE STOPPED AT -1.25R (CLEAN CAP)';
               stateMutated = true;
-              serverAutoEngineStatus.lastExecution = {
+              setLastExecutionForMode({
                 stage: 'AUTO_HEDGE_DUAL_STOP_OUT',
                 symbol: targetSymbol,
                 hedgeSymbol: record.hedgeSymbol || pairedHedgeSymbol,
                 timestamp: Date.now(),
-              };
+              });
               if (deps.pushNotification) {
                 const dualSlPnlUsd = +(
                   (isLong ? markPrice - entryPrice : entryPrice - markPrice) *
@@ -4784,12 +6385,12 @@ export function initServerAutoEngine(
                   strategy: 'Auto-Hedge Shield',
                   pnlUsd: dualSlPnlUsd,
                   pnlInr: Math.round(dualSlPnlUsd * NOTIFICATION_USD_TO_INR),
-                  fingerprint: `DUAL_SL_EXIT:${posKey}`,
+                  fingerprint: `DUAL_SL_EXIT:${tradingMode}:${posKey}`,
                   permanentDedup: true,
                 });
               }
               console.log(
-                `[ServerAutoEngine] Auto-Hedge Shield DUAL STOP-OUT at -1.25R: Atomically closed both legs to cap net loss.`
+                `[ServerAutoEngine][${tradingMode}] Auto-Hedge Shield DUAL STOP-OUT at -1.25R: Atomically closed both legs to cap net loss.`
               );
             }
           }
@@ -4798,11 +6399,11 @@ export function initServerAutoEngine(
           // FULL-POSITION RATCHET MODEL (CATCH-UP + ZERO AUTO PARTIAL EXITS)
           // - 100% of remaining contracts stay open through STEP 00, TP1, TP2, TP3,
           //   and Extended Runner (manual partial closing remains user-controlled).
-          // - STEP 00 (+1.0R): Dynamic fee-buffered breakeven stop.
-          // - STEP 01 (+1.5R / TP1): Lock +0.75R.
-          // - STEP 02 (+2.5R / TP2): Lock +1.5R (TP1) + activate 5m EMA9+ATR trail.
-          // - STEP 03 (+3.5R / TP3): Lock +2.5R (TP2) + trail full remaining position.
-          // - STEP 04 (Extended Runner): Dynamic trailing only, no mandatory TP exit.
+          // - STEP 01 (+1.0R BE Trigger): Dynamic fee-buffered breakeven stop.
+          // - STEP 02 (+1.5R Profit Lock / TP1): Lock +0.75R.
+          // - STEP 03 (+2.0R Partial/Lock / TP2): Lock +1.5R (TP1) + activate 5m EMA9+ATR trail.
+          // - STEP 04 (+3.0R / Runner / TP3): Lock +2.0R (TP2) + trail full remaining position.
+          // - RUNNER (Extended Runner): Dynamic trailing only, no mandatory TP exit.
           // - Catch-up: Crossing multiple stages computes ONE tightest valid stop and
           //   dispatches ONE consolidated exchange stop update via ExchangeStopLossSynchronizer.
           // - Quantity reconciliation: If manual partial close / partial fill changes
@@ -4811,7 +6412,7 @@ export function initServerAutoEngine(
           const earlyBeTriggerPrice = ladder.oneRPrice;
           const feeBufferedBe1R = ladder.feeBufferedBePrice;
           const isAutoPilotArmedForPair = Boolean(
-            ctrl?.perpAutoMode || autoPilotByPair[normalizePairKey(targetSymbol)]
+            autoPilotByPair[normalizePairKey(targetSymbol)]
           );
           const liveStopOrderContracts = liveExSlInfo.matchedStopOrder
             ? extractStopOrderSize(liveExSlInfo.matchedStopOrder)
@@ -4887,20 +6488,38 @@ export function initServerAutoEngine(
             record.intendedStopLoss = effectiveRatchetTargetSl;
             stateMutated = true;
 
-            const slSyncRes = await ratchetExchangeStopLoss({
-              apiKey: creds.apiKey,
-              apiSecret: creds.apiSecret,
-              environment: creds.environment,
-              symbol: targetSymbol,
-              productId,
-              side,
-              remainingContracts: currentContracts, // 100% of remaining contracts — ZERO auto partial exits!
-              stopLossPrice: effectiveRatchetTargetSl,
-              entryPrice,
-              record,
-              requireBeyondEntry: effectiveRequireBeyondEntry,
-              stageNumForLog: effectiveTargetStageNum,
-            });
+            const slSyncRes = isLiveModeWithCreds
+              ? await ratchetExchangeStopLoss({
+                  apiKey: creds.apiKey,
+                  apiSecret: creds.apiSecret,
+                  environment: creds.environment,
+                  symbol: targetSymbol,
+                  productId,
+                  side,
+                  remainingContracts: currentContracts, // 100% of remaining contracts — ZERO auto partial exits!
+                  stopLossPrice: effectiveRatchetTargetSl,
+                  entryPrice,
+                  record,
+                  requireBeyondEntry: effectiveRequireBeyondEntry,
+                  stageNumForLog: effectiveTargetStageNum,
+                })
+              : (() => {
+                  const slUpd = deps.updatePaperPerpStopLoss
+                    ? deps.updatePaperPerpStopLoss({
+                        symbol: targetSymbol,
+                        stopLoss: effectiveRatchetTargetSl,
+                        stageLabel: 'RATCHET',
+                      })
+                    : { ok: true, confirmedStopLoss: effectiveRatchetTargetSl };
+                  const updatedPaperOk = Boolean(slUpd?.ok);
+                  return {
+                    ok: updatedPaperOk,
+                    confirmedExchangeSl: updatedPaperOk ? (slUpd?.confirmedStopLoss ?? effectiveRatchetTargetSl) : null,
+                    confirmedContracts: currentContracts,
+                    syncStatus: (updatedPaperOk ? 'SYNCED' : 'FAILED') as StopLossSyncStatus,
+                    syncError: updatedPaperOk ? null : 'Paper SL store update rejected',
+                  };
+                })();
 
             if (slSyncRes.confirmedExchangeSl) {
               liveExchangeSl = slSyncRes.confirmedExchangeSl;
@@ -4939,12 +6558,12 @@ export function initServerAutoEngine(
               const newlyCompletedLabels: string[] = [];
               if (!prevStep00 && record.earlyBeRatcheted) newlyCompletedLabels.push('STEP 01 (+1.0R BE+FEES)');
               if (!prevTp1 && record.tp1Hit) newlyCompletedLabels.push('STEP 02 (+1.5R -> +0.75R LOCK)');
-              if (!prevTp2 && record.tp2Hit) newlyCompletedLabels.push('STEP 03 (+2.5R -> +1.5R + 5m EMA9)');
+              if (!prevTp2 && record.tp2Hit) newlyCompletedLabels.push('STEP 03 (+2.0R -> +1.5R + 5m EMA9)');
               if (!prevTp3 && record.tp3Hit) {
                 newlyCompletedLabels.push(
                   resolvedExtendedRunner
-                    ? `STEP 04 FLOOR LOCK ($${resolvedTradeTargetUsd.toFixed(2)} NET) -> RUNNER`
-                    : 'STEP 04 (+3.5R -> +2.5R FULL TRAIL)'
+                    ? `STEP 04 (+3.0R -> +$${(ladder.selectedTargetUsd ?? resolvedTradeTargetUsd).toFixed(2)} EST) -> RUNNER`
+                    : 'STEP 04 (+3.0R -> +2.0R FULL TRAIL)'
                 );
               }
               if (newlyCompletedLabels.length === 0 && ratchetEval.pctTrailCandidate !== null && trailingStopOffsetPct > 0) {
@@ -4955,7 +6574,7 @@ export function initServerAutoEngine(
                 newlyCompletedLabels.push(`QTY RECONCILED (${currentContracts} cts)`);
               }
 
-              serverAutoEngineStatus.lastExecution = {
+              setLastExecutionForMode({
                 stage:
                   newlyCompletedLabels.length > 1
                     ? 'FULL_POSITION_CATCHUP_RATCHET'
@@ -4968,7 +6587,7 @@ export function initServerAutoEngine(
                 ratchetedSl: slSyncRes.confirmedExchangeSl,
                 crossedStages: ratchetEval.crossedStages,
                 timestamp: Date.now(),
-              };
+              });
 
               // Advance Position State Machine into PROFIT_MANAGEMENT when exchange stop tightens
               const activeLifecycleForRatchet =
@@ -5025,6 +6644,8 @@ export function initServerAutoEngine(
                   strategy:
                     ladderStrategyType === 'PERP_MICRO_15'
                       ? '$15 Micro'
+                      : ladderStrategyType === 'PERP_PA_SNIPER_25'
+                      ? '$25 PA SNIPER'
                       : ladderStrategyType === 'PERP_CAMARILLA_25'
                       ? '$25 Target'
                       : '$50 Swing',
@@ -5055,22 +6676,28 @@ export function initServerAutoEngine(
             !resolvedExtendedRunner &&
             !record.tp4Hit &&
             ladder.shouldTriggerFullTargetExit &&
-            deps.dispatchOrder
+            ((isLiveModeWithCreds && deps.dispatchOrder) || (tradingMode === 'PAPER' && deps.closePaperPerpPosition))
           ) {
-            const fullTargetExitRes = await deps.dispatchOrder({
-              apiKey: creds.apiKey,
-              apiSecret: creds.apiSecret,
-              environment: creds.environment,
-              orderPayload: {
-                product_id: productId,
-                product_symbol: targetSymbol,
-                size: currentContracts,
-                side: exitOrderSide,
-                order_type: 'market_order',
-                reduce_only: true,
-                client_order_id: `srv-target-exit-${Date.now()}`,
-              },
-            });
+            const fullTargetExitRes = isLiveModeWithCreds && deps.dispatchOrder
+              ? await deps.dispatchOrder({
+                  apiKey: creds.apiKey,
+                  apiSecret: creds.apiSecret,
+                  environment: creds.environment,
+                  orderPayload: {
+                    product_id: productId,
+                    product_symbol: targetSymbol,
+                    size: currentContracts,
+                    side: exitOrderSide,
+                    order_type: 'market_order',
+                    reduce_only: true,
+                    client_order_id: `srv-target-exit-${Date.now()}`,
+                  },
+                })
+              : await deps.closePaperPerpPosition!({
+                  symbol: targetSymbol,
+                  exitPrice: markPrice,
+                  reason: `Target $${resolvedTradeTargetUsd} net profit reached`,
+                });
             if (fullTargetExitRes?.ok) {
               const exitLifecycleRec =
                 reliabilityHub.positionStates.findActiveByPositionKey(record.key) ||
@@ -5078,7 +6705,7 @@ export function initServerAutoEngine(
               if (exitLifecycleRec) {
                 reliabilityHub.positionStates.transition(exitLifecycleRec.tradeId, 'EXIT_PENDING', {
                   positionKey: record.key,
-                  orderId: fullTargetExitRes.orderId ?? undefined,
+                  orderId: (fullTargetExitRes as any).orderId ?? undefined,
                   note: `STEP 04 target exit submitted (${currentContracts} cts)`,
                 });
                 reliabilityHub.positionStates.transition(exitLifecycleRec.tradeId, 'RECONCILING', {
@@ -5091,7 +6718,7 @@ export function initServerAutoEngine(
               record.highestStageReached = 3;
               record.updatedAt = Date.now();
               stateMutated = true;
-              if (deps.cancelOrder && record.activeStopOrderId) {
+              if (isLiveModeWithCreds && deps.cancelOrder && record.activeStopOrderId) {
                 await deps.cancelOrder({
                   apiKey: creds.apiKey,
                   apiSecret: creds.apiSecret,
@@ -5101,7 +6728,7 @@ export function initServerAutoEngine(
                 }).catch(() => null);
                 record.activeStopOrderId = null;
               }
-              serverAutoEngineStatus.lastExecution = {
+              setLastExecutionForMode({
                 stage: 'NET_PROFIT_TARGET_EXIT',
                 symbol: targetSymbol,
                 side,
@@ -5110,9 +6737,9 @@ export function initServerAutoEngine(
                 estimatedNetPnlUsd: ladder.netProfitBreakdown?.estimatedNetPnlUsd ?? 0,
                 exitPrice: markPrice,
                 timestamp: Date.now(),
-              };
+              });
               console.log(
-                `[ServerAutoEngine][ProfitTargetExit] Closed 100% (${currentContracts} cts) ${targetSymbol} ${side} @ $${markPrice.toFixed(2)} — Target $${resolvedTradeTargetUsd} net profit reached (Extended Runner OFF).`
+                `[ServerAutoEngine][${tradingMode}][ProfitTargetExit] Closed 100% (${currentContracts} cts) ${targetSymbol} ${side} @ $${markPrice.toFixed(2)} — Target $${resolvedTradeTargetUsd} net profit reached (Extended Runner OFF).`
               );
             }
           }
@@ -5131,7 +6758,7 @@ export function initServerAutoEngine(
           record.highestStageReached = finalVerifiedStage;
           const finalIsBeProtected = isSlStrictlyBeyondEntry(side, liveExchangeSl, entryPrice);
           const finalDisplaySl = liveExchangeSl ?? record.activeTrailSl ?? record.initialStopLoss;
-          const syncStateSnap = stopLossSynchronizer?.getState(productId, targetSymbol);
+          const syncStateSnap = isLiveModeWithCreds ? stopLossSynchronizer?.getState(productId, targetSymbol) : null;
           const finalSyncStatus: StopLossSyncStatus =
             syncStateSnap?.status ??
             record.stopLossSyncStatus ??
@@ -5143,7 +6770,7 @@ export function initServerAutoEngine(
           const finalProtectedLabel = !liveExchangeSl
             ? `AWAITING EXCHANGE SL SYNC (${finalSyncStatus})`
             : finalIsBeProtected && finalVerifiedStage >= 2
-            ? `EXCHANGE 5m EMA9 TRAIL SL (FLOOR ${finalVerifiedStage >= 3 ? (resolvedExtendedRunner ? 'STEP 04' : '+2.5R TP2') : '+1.5R TP1'}): $${finalDisplaySl.toFixed(2)}`
+            ? `EXCHANGE 5m EMA9 TRAIL SL (FLOOR ${finalVerifiedStage >= 3 ? (resolvedExtendedRunner ? 'STEP 04 (+3.0R)' : '+2.0R TP2') : '+1.5R TP1'}): $${finalDisplaySl.toFixed(2)}`
             : finalIsBeProtected && finalVerifiedStage >= 1
             ? `EXCHANGE +0.75R LOCK SL: $${finalDisplaySl.toFixed(2)}`
             : finalIsBeProtected
@@ -5151,8 +6778,8 @@ export function initServerAutoEngine(
             : `EXCHANGE INITIAL SL: $${finalDisplaySl.toFixed(2)}`;
 
           if (stateMutated) {
-            saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap);
-            if (deps.saveConfig) {
+            saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap, tradingMode);
+            if (deps.saveConfig && tradingMode === 'LIVE') {
               deps.saveConfig({
                 lockedLadderState: {
                   positionKey: posKey,
@@ -5163,7 +6790,7 @@ export function initServerAutoEngine(
             }
           }
 
-          serverAutoEngineStatus.profitLadderState = {
+          setProfitLadderForMode({
             symbol: targetSymbol,
             side,
             entryPrice,
@@ -5206,7 +6833,7 @@ export function initServerAutoEngine(
             extendedRunnerEnabled: resolvedExtendedRunner,
             netProfitBreakdown: ladder.netProfitBreakdown,
             updatedAt: Date.now(),
-          };
+          });
           // Refresh account-level Capital Exposure metrics across open perpetual positions
           try {
             const exposureInputs = openPerpPositions.map((p: any) => {
@@ -5234,7 +6861,9 @@ export function initServerAutoEngine(
                 contractMultiplier: getPairSpec(symP).contractSize,
               };
             });
-            const equityEst = Number(cfg?.lastKnownWalletEquityUsd || 1000);
+            const equityEst = tradingMode === 'PAPER'
+              ? Number(deps.getPaperAccountSnapshot?.()?.totalEquityUsd ?? 1000)
+              : Number(cfg?.lastKnownWalletEquityUsd || 1000);
             reliabilityHub.lastCapitalExposure = evaluateAccountCapitalExposure({
               openPositions: exposureInputs,
               equityUsd: equityEst,
@@ -5244,28 +6873,40 @@ export function initServerAutoEngine(
             });
           } catch {}
 
-          setAutoDiagnostic(
+          setModeDiagnostic(
             'MANAGING',
             `MANAGING: Open ${side} (${targetSymbol})`,
             `Active ${side} position (${currentContracts} cts) is open on ${targetSymbol}. Single-position lock prevents duplicate entries.`,
-            targetSymbol
+            targetSymbol,
+            { strategyMode: resolvedModeForLadder }
           );
         }
       } else {
-        // No open perpetual position: verify flat + open orders reconciled before marking CLOSED
-        serverAutoEngineStatus.profitLadderState = null;
-        if (Object.keys(runnerStateMap).length > 0 && tradingMode === 'LIVE' && creds.hasCredentials && deps.fetchSignedGet) {
+        // No open perpetual position on targetSymbol: verify flat + open orders reconciled ONLY for targetSymbol before marking CLOSED
+        if (openPerpPositions.length === 0 && inCycleOpenedPositionsCount === 0 && !isCycleStale()) {
+          setProfitLadderForMode(null);
+        }
+        if (
+          Object.keys(runnerStateMap).length > 0 &&
+          ((isLiveModeWithCreds && deps.fetchSignedGet) || tradingMode === 'PAPER')
+        ) {
           let openExchangeOrders: any[] = [];
-          let ordersCheckSucceeded = false;
-          try {
-            const ordRes = await deps.fetchSignedGet(creds.apiKey, creds.apiSecret, '/v2/orders?state=open');
-            if (ordRes?.ok) {
-              ordersCheckSucceeded = true;
-              openExchangeOrders = Array.isArray(ordRes.json?.result) ? ordRes.json.result : [];
-            }
-          } catch {}
+          let ordersCheckSucceeded = tradingMode === 'PAPER';
+          if (isLiveModeWithCreds && deps.fetchSignedGet) {
+            try {
+              const ordRes = await deps.fetchSignedGet(creds.apiKey, creds.apiSecret, '/v2/orders?state=open');
+              if (ordRes?.ok) {
+                ordersCheckSucceeded = true;
+                openExchangeOrders = Array.isArray(ordRes.json?.result) ? ordRes.json.result : [];
+              }
+            } catch {}
+          } else if (tradingMode === 'PAPER') {
+            const pMap = loadPendingMakerEntries(DATA_DIR, 'PAPER');
+            openExchangeOrders = Object.values(pMap).map((o) => ({ product_symbol: o.symbol, symbol: o.symbol }));
+          }
           for (const k of Object.keys(runnerStateMap)) {
             const recSym = normalizePairKey(runnerStateMap[k]?.symbol || '');
+            if (recSym !== targetSymbol) continue;
             const hasRemainingOpenOrders = openExchangeOrders.some(
               (o: any) => normalizePairKey(o?.product_symbol || o?.symbol || '') === recSym
             );
@@ -5277,7 +6918,7 @@ export function initServerAutoEngine(
               if (activeLifecycle.state === 'POSITION_ACTIVE' || activeLifecycle.state === 'PROFIT_MANAGEMENT') {
                 reliabilityHub.positionStates.transition(activeLifecycle.tradeId, 'EXIT_PENDING', {
                   positionKey: k,
-                  note: 'Exchange position confirmed 0 size; reconciling open orders',
+                  note: 'Position confirmed 0 size; reconciling open orders',
                 });
                 reliabilityHub.positionStates.transition(activeLifecycle.tradeId, 'RECONCILING', {
                   positionKey: k,
@@ -5294,7 +6935,7 @@ export function initServerAutoEngine(
                   positionKey: k,
                   exchangePositionConfirmedFlat: true,
                   openOrdersReconciled: true,
-                  note: 'Exchange position confirmed flat and relevant orders reconciled',
+                  note: 'Position confirmed flat and relevant orders reconciled',
                 });
               }
             }
@@ -5303,22 +6944,31 @@ export function initServerAutoEngine(
               delete runnerStateMap[k];
             }
           }
-          saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap);
+          saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap, tradingMode);
         }
-        try {
-          const flatEquityEst = Number(cfg?.lastKnownWalletEquityUsd || 1000);
-          reliabilityHub.lastCapitalExposure = evaluateAccountCapitalExposure({
-            openPositions: [],
-            equityUsd: flatEquityEst,
-            availableMarginUsd: flatEquityEst,
-            btcEthCorrelation: null,
-            correlationReliable: false,
-          });
-        } catch {}
+        if (openPerpPositions.length === 0) {
+          try {
+            const flatEquityEst = tradingMode === 'PAPER'
+              ? Number(deps.getPaperAccountSnapshot?.()?.totalEquityUsd ?? 1000)
+              : Number(cfg?.lastKnownWalletEquityUsd || 1000);
+            reliabilityHub.lastCapitalExposure = evaluateAccountCapitalExposure({
+              openPositions: [],
+              equityUsd: flatEquityEst,
+              availableMarginUsd: flatEquityEst,
+              btcEthCorrelation: null,
+              correlationReliable: false,
+            });
+          } catch {}
+        }
 
         const preCtrlState = loadControlState();
         const preConfiguredMode = normalizeStrategyContextId(
-          String(preCtrlState?.sniperStrategyMode || cfg?.activeStrategyMode || 'EMA_9_21_MOMENTUM_5M')
+          String(
+            readModeCtrl(preCtrlState, 'sniperStrategyModeByPair')?.[targetSymbol] ||
+              readModeCtrl(preCtrlState, 'sniperStrategyMode') ||
+              cfg?.activeStrategyMode ||
+              'EMA_9_21_MOMENTUM_5M'
+          )
         );
         const maybeLogPreEntryUnifiedSkip = (skipCode: string, skipReason: string) => {
           if (!Array.isArray(candles5m) || candles5m.length < 23) return;
@@ -5332,17 +6982,38 @@ export function initServerAutoEngine(
             const cprPre = computeDailyCpr(c5, refPrice);
             const adxPre = compute15mAdx(c15.length >= 15 ? c15 : c5);
             const atrPre = computeClosed5mEmaAtr(c5).atr5m || refPrice * 0.004;
-            const eqPre = Math.max(50, Number(cfg?.lastKnownWalletEquityUsd || 1000));
+            const eqPre = Math.max(
+              50,
+              Number(
+                tradingMode === 'PAPER'
+                  ? deps.getPaperAccountSnapshot?.()?.totalEquityUsd ?? 1000
+                  : cfg?.lastKnownWalletEquityUsd || 1000
+              )
+            );
             const levPre = Math.max(1, Math.round(Number(cfg?.globalLeverage || lotConfig.defaultLeverage || 10)));
             const preSpec = getPairSpec(targetSymbol);
-            const preContracts = normalizeContractsInput(
-              lotConfig.lotSizeByPair?.[targetSymbol] ?? lotConfig.fixedLots ?? 10,
-              targetSymbol,
-              10
-            );
+            const preSized = resolveCentralizedServerOrderSize({
+              symbol: targetSymbol,
+              strategyMode: preConfiguredMode,
+              mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+              lotConfig,
+              availableMarginUsd: eqPre,
+              availableEquityUsd: eqPre,
+              markPrice: refPrice,
+              slDistanceUsd: Math.max(refPrice * 0.003, preSpec.tickSize),
+              atr14: atrPre,
+              leverage: levPre,
+              maxMarginUtilPct: 50,
+              requireVerifiedMetadata: false,
+            });
+            const preContracts = preSized.approved ? preSized.contracts : preSized.defaultRequestedLots;
             const preLot = +(preContracts * preSpec.contractSize).toFixed(6);
             const dailyCapPre = resolveEffectiveDailyRiskCap({
-              dailyNetPnlUsd: Number(preCtrlState?.dailyRealizedPnlUsd ?? cfg?.dailyRealizedPnlUsd ?? 0),
+              dailyNetPnlUsd: Number(
+                tradingMode === 'PAPER'
+                  ? deps.getPaperAccountSnapshot?.()?.dailyPnlUsd ?? readModeCtrl(preCtrlState, 'dailyRealizedPnlUsd', 0)
+                  : preCtrlState?.dailyRealizedPnlUsd ?? cfg?.dailyRealizedPnlUsd ?? 0
+              ),
               walletEquityUsd: eqPre,
               configuredMaxRiskPct: Math.min(
                 MAX_EQUITY_RISK_PER_TRADE_PCT,
@@ -5374,8 +7045,8 @@ export function initServerAutoEngine(
                 ...dailyCapPre,
                 breakerReason: dailyCapPre.breakerReason ?? undefined,
               },
-              isAuthReady: creds.hasCredentials,
-              isFeedHealthy: true,
+              isAuthReady: tradingMode === 'PAPER' || creds.hasCredentials,
+              isFeedHealthy: pairFeedStatusNow?.feedStatus !== 'DISCONNECTED',
               deadChopAdxThreshold: preDeadChopThreshold,
             };
             const lPre = evaluateUnifiedGates(preConfiguredMode, {
@@ -5392,13 +7063,31 @@ export function initServerAutoEngine(
             if (!winner) return;
             const winSide = lPre.allPassed ? 'LONG' : 'SHORT';
             const barTs = Number(lastBar?.time ?? lastBar?.timestamp ?? lastBar?.t ?? 0);
+            const isManualReady = skipCode === 'PAIR_DISARMED';
+            if (isManualReady) {
+              setModeDiagnostic(
+                'READY',
+                'READY (MANUAL)',
+                `${targetSymbol} [${tradingMode}] all ${winner.passedCount}/${winner.totalCount} gates passed (${winner.strategyBadge}) · Auto-Pilot OFF — no order placed.`,
+                targetSymbol,
+                {
+                  primaryBlocker: 'READY_MANUAL',
+                  reasonCode: 'AUTO_MODE_DISABLED',
+                  passedCount: winner.passedCount,
+                  requiredCount: winner.totalCount,
+                  strategyMode: preConfiguredMode,
+                }
+              );
+            }
             log7Of7EvaluationAudit({
               key: `${targetSymbol}:${barTs}:${skipCode}`,
               symbol: targetSymbol,
               direction: winSide,
               status: 'SKIPPED',
-              blockCode: skipCode,
-              reason: skipReason,
+              blockCode: isManualReady ? 'READY_MANUAL' : skipCode,
+              reason: isManualReady
+                ? `READY (MANUAL) — all ${winner.passedCount}/${winner.totalCount} gates passed, Auto-Pilot OFF`
+                : skipReason,
               passedCount: winner.passedCount,
               requiredCount: winner.totalCount,
               strategyMode: preConfiguredMode,
@@ -5410,60 +7099,82 @@ export function initServerAutoEngine(
         // ═════════════════════════════════════════════════════════════════════
         // 4. 24/7 SERVER-SIDE SNIPER AUTOMATED ENTRY EVALUATOR & PRE-TRADE LOCK
         // ═════════════════════════════════════════════════════════════════════
-        if (tradingMode !== 'LIVE') {
-          setAutoDiagnostic(
-            'SKIPPED',
-            'SKIPPED: Paper Mode Active',
-            'Switch top bar to [Live] so all perpetual tiers ($15/$25/$50) execute on Delta Exchange India.',
-            targetSymbol
-          );
-          maybeLogPreEntryUnifiedSkip(
-            'PAPER_MODE',
-            'Paper Mode active — switch top bar to [Live] so server Auto-Pilot can dispatch live orders.'
-          );
-        } else if (!creds.hasCredentials) {
-          setAutoDiagnostic(
+        const isPairStaleFeed = Boolean(
+          pairFeedStatusNow &&
+            pairFeedStatusNow.feedStatus === 'DISCONNECTED' &&
+            candles5m.length < 5
+        );
+        if (tradingMode === 'LIVE' && !creds.hasCredentials) {
+          setModeDiagnostic(
             'SKIPPED',
             'SKIPPED: API Keys Missing',
             'Configure Delta Exchange India API Key & Secret in Settings to enable live Auto-Pilot execution.',
-            targetSymbol
+            targetSymbol,
+            { reasonCode: 'DAILY_RISK_CAP', strategyMode: preConfiguredMode }
           );
           maybeLogPreEntryUnifiedSkip(
             'API_KEYS_MISSING',
             'Delta Exchange India API credentials missing in Settings.'
           );
         } else if (!isPairArmedForAutoEntry) {
-          setAutoDiagnostic(
+          setModeDiagnostic(
             'STANDBY',
-            `STANDBY: ${targetSymbol} Off`,
-            `Auto-Pilot is currently disarmed for ${targetSymbol}.`,
-            targetSymbol
+            `STANDBY: ${tradingMode} ${targetSymbol} Off`,
+            `Auto-Pilot is currently disarmed for ${tradingMode} ${targetSymbol}.`,
+            targetSymbol,
+            {
+              reasonCode: 'AUTO_MODE_DISABLED',
+              primaryBlocker: 'AUTO_MODE_DISABLED',
+              strategyMode: preConfiguredMode,
+            }
           );
           maybeLogPreEntryUnifiedSkip(
             'PAIR_DISARMED',
-            `Auto-Pilot is currently disarmed for ${targetSymbol}.`
+            `Auto-Pilot is currently disarmed for ${tradingMode} ${targetSymbol}.`
           );
         } else if (isExecutingOrder) {
-          setAutoDiagnostic(
+          setModeDiagnostic(
             'EXECUTING',
-            'EXECUTING LIVE ORDER...',
-            `Dispatching live marketable order for ${targetSymbol}.`,
-            targetSymbol
+            `EXECUTING ${tradingMode} ORDER...`,
+            `Dispatching automated ${tradingMode} order for ${targetSymbol}.`,
+            targetSymbol,
+            { strategyMode: preConfiguredMode }
           );
-        } else if (candles5m.length < 5) {
+        } else if (isPairStaleFeed || candles5m.length < 5) {
           const nextInfo = computeNext5mCloseInfo(Date.now());
-          setAutoDiagnostic(
-            'READY',
-            `READY: Syncing 5m Candles (${nextInfo.utcLabel})`,
-            `Waiting for 5m candle feed for ${targetSymbol}.`,
-            targetSymbol
+          setModeDiagnostic(
+            candles5m.length < 5 ? 'READY' : 'SKIPPED',
+            candles5m.length < 5 ? `READY: Syncing 5m Candles (${nextInfo.utcLabel})` : `SKIPPED: MARKET_DATA_STALE (${targetSymbol})`,
+            candles5m.length < 5
+              ? `Waiting for 5m candle feed for ${targetSymbol}.`
+              : `Market data feed for ${targetSymbol} is stale or disconnected.`,
+            targetSymbol,
+            {
+              reasonCode: candles5m.length < 5 ? 'CANDLE_NOT_CONFIRMED' : 'MARKET_DATA_STALE',
+              primaryBlocker: candles5m.length < 5 ? 'CANDLE_NOT_CONFIRMED' : 'MARKET_DATA_STALE',
+              strategyMode: preConfiguredMode,
+            }
           );
         } else if (killSwitch) {
+          setModeDiagnostic(
+            'SKIPPED',
+            `SKIPPED: Kill Switch Active (${tradingMode})`,
+            `Emergency Kill Switch active for ${tradingMode} — automated entries halted.`,
+            targetSymbol,
+            { reasonCode: 'DAILY_RISK_CAP', strategyMode: preConfiguredMode }
+          );
           maybeLogPreEntryUnifiedSkip(
             'KILL_SWITCH',
             'Emergency Kill Switch active — automated entries halted.'
           );
         } else if (threeSlLocked) {
+          setModeDiagnostic(
+            'SKIPPED',
+            `SKIPPED: Daily Risk / 3-SL Halt (${tradingMode})`,
+            `Daily guard lock active for ${tradingMode} — automated entries paused.`,
+            targetSymbol,
+            { reasonCode: 'DAILY_RISK_CAP', strategyMode: preConfiguredMode }
+          );
           maybeLogPreEntryUnifiedSkip(
             'THREE_SL_HALT',
             'Daily 3-SL Halt lock active — automated entries paused for today.'
@@ -5471,8 +7182,7 @@ export function initServerAutoEngine(
         }
 
         if (
-          tradingMode === 'LIVE' &&
-          creds.hasCredentials &&
+          (tradingMode === 'PAPER' || creds.hasCredentials) &&
           isPairArmedForAutoEntry &&
           !killSwitch &&
           !threeSlLocked &&
@@ -5481,6 +7191,8 @@ export function initServerAutoEngine(
         ) {
           const ctrlState = loadControlState();
           const nowMs = Date.now();
+          const paperGuardSection4 = tradingMode === 'PAPER' ? deps.getPaperDailyGuardSnapshot?.() || null : null;
+          const paperAccountSnap4 = tradingMode === 'PAPER' ? deps.getPaperAccountSnapshot?.() || null : null;
           const tier1WhitelistOnly =
             typeof (cfg?.riskSettings?.tier1WhitelistOnly ?? cfg?.tier1WhitelistOnly) === 'boolean'
               ? Boolean(cfg?.riskSettings?.tier1WhitelistOnly ?? cfg?.tier1WhitelistOnly)
@@ -5522,26 +7234,28 @@ export function initServerAutoEngine(
               .map((p: any) => normalizePairKey(p?.product_symbol || p?.symbol || ''))
               .filter(Boolean)
           );
-          const isMaxConcurrentPerpsReached =
-            !distinctOpenPerpSymbols.has(targetSymbol) &&
-            distinctOpenPerpSymbols.size >= maxConcurrentPerpPositions;
+          const isMaxConcurrentPerpsReached = false;
 
-          const pairCooldownMap: Record<string, number> = {
-            ...(cfg?.postSlCooldownByPair && typeof cfg.postSlCooldownByPair === 'object'
-              ? cfg.postSlCooldownByPair
-              : {}),
-            ...(ctrlState?.postSlCooldownByPair && typeof ctrlState.postSlCooldownByPair === 'object'
-              ? ctrlState.postSlCooldownByPair
-              : {}),
-          };
-          const lastClosedPerpMap: Record<string, number> = {
-            ...(cfg?.lastClosedPerpTradeByPair && typeof cfg.lastClosedPerpTradeByPair === 'object'
-              ? cfg.lastClosedPerpTradeByPair
-              : {}),
-            ...(ctrlState?.lastClosedPerpTradeByPair && typeof ctrlState.lastClosedPerpTradeByPair === 'object'
-              ? ctrlState.lastClosedPerpTradeByPair
-              : {}),
-          };
+          const pairCooldownMap: Record<string, number> = tradingMode === 'PAPER'
+            ? { ...(readModeCtrl(ctrlState, 'postSlCooldownByPair', {}) || {}) }
+            : {
+                ...(cfg?.postSlCooldownByPair && typeof cfg.postSlCooldownByPair === 'object'
+                  ? cfg.postSlCooldownByPair
+                  : {}),
+                ...(ctrlState?.postSlCooldownByPair && typeof ctrlState.postSlCooldownByPair === 'object'
+                  ? ctrlState.postSlCooldownByPair
+                  : {}),
+              };
+          const lastClosedPerpMap: Record<string, number> = tradingMode === 'PAPER'
+            ? { ...(readModeCtrl(ctrlState, 'lastClosedPerpTradeByPair', {}) || {}) }
+            : {
+                ...(cfg?.lastClosedPerpTradeByPair && typeof cfg.lastClosedPerpTradeByPair === 'object'
+                  ? cfg.lastClosedPerpTradeByPair
+                  : {}),
+                ...(ctrlState?.lastClosedPerpTradeByPair && typeof ctrlState.lastClosedPerpTradeByPair === 'object'
+                  ? ctrlState.lastClosedPerpTradeByPair
+                  : {}),
+              };
           const todayUtcDate = new Date(nowMs).toISOString().slice(0, 10);
           const maxConsecutiveLosses = Math.max(
             1,
@@ -5553,73 +7267,79 @@ export function initServerAutoEngine(
               )
             )
           );
-          const maxDailyPerpTrades = Math.max(
-            1,
-            Math.round(
-              Number(
-                cfg?.maxDailyPerpTrades ??
-                  cfg?.riskSettings?.maxDailyPerpTrades ??
-                  DEFAULT_MAX_DAILY_PERP_TRADES
-              )
-            )
-          );
-          const storedDailyPerpDate = String(
-            ctrlState?.dailyPerpTradesUtcDate || cfg?.dailyPerpTradesUtcDate || ''
-          );
-          const dailyPerpTradesCount =
-            storedDailyPerpDate === todayUtcDate
-              ? Math.max(
-                  0,
-                  Number(ctrlState?.dailyPerpTradesCount ?? cfg?.dailyPerpTradesCount ?? 0)
+          const maxDailyPerpTrades = tradingMode === 'PAPER'
+            ? Math.max(1, Number(paperGuardSection4?.maxDailyTrades ?? 3))
+            : Math.max(
+                1,
+                Math.round(
+                  Number(
+                    cfg?.maxDailyPerpTrades ??
+                      cfg?.riskSettings?.maxDailyPerpTrades ??
+                      DEFAULT_MAX_DAILY_PERP_TRADES
+                  )
                 )
-              : 0;
-          const isMaxDailyPerpTradesReached = dailyPerpTradesCount >= maxDailyPerpTrades;
+              );
+          const storedDailyPerpDate = String(
+            tradingMode === 'PAPER'
+              ? readModeCtrl(ctrlState, 'dailyPerpTradesUtcDate', todayUtcDate)
+              : (ctrlState?.dailyPerpTradesUtcDate || cfg?.dailyPerpTradesUtcDate || '')
+          );
+          const dailyPerpTradesCount = tradingMode === 'PAPER'
+            ? Math.max(
+                0,
+                Number(
+                  paperGuardSection4?.tradesToday ??
+                    (storedDailyPerpDate === todayUtcDate ? readModeCtrl(ctrlState, 'dailyPerpTradesCount', 0) : 0)
+                )
+              )
+            : storedDailyPerpDate === todayUtcDate
+            ? Math.max(0, Number(ctrlState?.dailyPerpTradesCount ?? cfg?.dailyPerpTradesCount ?? 0))
+            : 0;
+          const isMaxDailyPerpTradesReached = tradingMode === 'PAPER'
+            ? Boolean(paperGuardSection4?.isLocked || dailyPerpTradesCount >= maxDailyPerpTrades)
+            : dailyPerpTradesCount >= maxDailyPerpTrades;
 
-          const dailySlMap = ctrlState?.dailySlCountByPair && typeof ctrlState.dailySlCountByPair === 'object' ? ctrlState.dailySlCountByPair : {};
+          const rawDailySlMap = readModeCtrl(ctrlState, 'dailySlCountByPair', {});
+          const dailySlMap: Record<string, any> = rawDailySlMap && typeof rawDailySlMap === 'object' ? rawDailySlMap : {};
           const pairDailySlCount = Number(dailySlMap[targetSymbol] || 0);
           const isPairDailySlHalted = pairDailySlCount >= Math.max(3, maxConsecutiveLosses);
           const pairLastClosedTs = Math.max(
             Number(lastClosedPerpMap[targetSymbol] || 0),
             Number(pairCooldownMap[targetSymbol] || 0)
           );
-          const lastTakeProfitTs = Number(ctrlState?.lastTakeProfitTs || 0);
-          const slTimestamps24h: number[] = Array.isArray(ctrlState?.slTimestamps24h)
-            ? ctrlState.slTimestamps24h.filter((ts: any) => typeof ts === 'number' && ts >= nowMs - 86_400_000)
+          const lastTakeProfitTs = Number(readModeCtrl(ctrlState, 'lastTakeProfitTs', 0) || 0);
+          const rawSl24h = readModeCtrl(ctrlState, 'slTimestamps24h', []);
+          const slTimestamps24h: number[] = Array.isArray(rawSl24h)
+            ? rawSl24h.filter((ts: any) => typeof ts === 'number' && ts >= nowMs - 86_400_000)
             : [];
-          const consecutiveSlHaltedToday =
-            String(ctrlState?.dailyConsecutiveSlHaltedDate || '') === todayUtcDate;
-          const rawConsecutiveSlCount = Number(ctrlState?.consecutiveSlCount || 0);
+          const storedConsecDate = String(readModeCtrl(ctrlState, 'dailyConsecutiveSlHaltedDate', '') || '');
+          const consecutiveSlHaltedToday = storedConsecDate === todayUtcDate;
+          const rawConsecutiveSlCount = Number(readModeCtrl(ctrlState, 'consecutiveSlCount', 0) || 0);
           const consecutiveSlCount =
-            ctrlState?.dailyConsecutiveSlHaltedDate &&
-            ctrlState.dailyConsecutiveSlHaltedDate !== todayUtcDate
-              ? 0
-              : rawConsecutiveSlCount;
+            storedConsecDate && storedConsecDate !== todayUtcDate ? 0 : rawConsecutiveSlCount;
           const postSlRemainingMs = pairLastClosedTs > 0
             ? Math.max(0, perpSymbolCooldownMs - (nowMs - pairLastClosedTs))
             : 0;
           const isPostSlCooldown = postSlRemainingMs > 0 || isPairDailySlHalted;
-          const isPostTpCooldown = false; // Handled per-symbol via lastClosedPerpTradeByPair (15m cooldown after ANY closed perp)
+          const isPostTpCooldown = false;
           const isConsecutiveSlHalted =
             consecutiveSlHaltedToday || consecutiveSlCount >= maxConsecutiveLosses;
           const isDaily3SlHalted =
-            isConsecutiveSlHalted || slTimestamps24h.length >= Math.max(3, maxConsecutiveLosses) || isPairDailySlHalted;
+            isConsecutiveSlHalted ||
+            slTimestamps24h.length >= Math.max(3, maxConsecutiveLosses) ||
+            isPairDailySlHalted ||
+            Boolean(tradingMode === 'PAPER' && paperGuardSection4?.isLocked);
 
-          if (isDaily3SlHalted && !ctrlState?.threeSlLocked) {
-            try {
-              const ctrlStatePath = path.join(DATA_DIR, 'control-state.json');
-              let curCtrl: any = {};
-              if (fs.existsSync(ctrlStatePath)) {
-                curCtrl = JSON.parse(fs.readFileSync(ctrlStatePath, 'utf8'));
-              }
-              curCtrl.threeSlLocked = true;
-              curCtrl.perpAutoMode = false;
-              curCtrl.dailyConsecutiveSlHaltedDate = todayUtcDate;
-              curCtrl.slTimestamps24h = slTimestamps24h;
-              curCtrl.updatedAt = new Date().toISOString();
-              const tmpPath = `${ctrlStatePath}.${process.pid}.tmp`;
-              fs.writeFileSync(tmpPath, JSON.stringify(curCtrl, null, 2), 'utf8');
-              fs.renameSync(tmpPath, ctrlStatePath);
-            } catch {}
+          if (isDaily3SlHalted && !readModeCtrl(ctrlState, 'threeSlLocked', false)) {
+            persistControlPatch(
+              () => ({
+                [ctrlField('threeSlLocked')]: true,
+                [ctrlField('perpAutoMode')]: false,
+                [ctrlField('dailyConsecutiveSlHaltedDate')]: todayUtcDate,
+                [ctrlField('slTimestamps24h')]: slTimestamps24h,
+              }),
+              `server-daily-sl-halt-${tradingMode.toLowerCase()}`
+            );
           }
 
           const blackoutGuardEnabled = Boolean(cfg?.newsMacroBlackoutGuard);
@@ -5630,15 +7350,21 @@ export function initServerAutoEngine(
 
           const dailyRealizedLossR = Math.max(
             0,
-            Number(ctrlState?.dailyRealizedLossR ?? 0),
-            Number(cfg?.dailyRealizedLossR ?? 0)
+            Number(readModeCtrl(ctrlState, 'dailyRealizedLossR', 0) ?? 0),
+            tradingMode === 'LIVE' ? Number(cfg?.dailyRealizedLossR ?? 0) : 0
           );
           const sessionDailyRealizedPnlUsd = Number(
-            ctrlState?.dailyRealizedPnlUsd ?? cfg?.dailyRealizedPnlUsd ?? 0
+            tradingMode === 'PAPER'
+              ? (paperAccountSnap4?.dailyPnlUsd ?? readModeCtrl(ctrlState, 'dailyRealizedPnlUsd', 0))
+              : (ctrlState?.dailyRealizedPnlUsd ?? cfg?.dailyRealizedPnlUsd ?? 0)
           );
           const knownEquityForCap = Math.max(
             50,
-            Number(cfg?.lastKnownWalletEquityUsd || 1000)
+            Number(
+              tradingMode === 'PAPER'
+                ? (paperAccountSnap4?.totalEquityUsd ?? 1000)
+                : (cfg?.lastKnownWalletEquityUsd || 1000)
+            )
           );
           const dailyRiskCap = resolveEffectiveDailyRiskCap({
             dailyNetPnlUsd: sessionDailyRealizedPnlUsd,
@@ -5649,7 +7375,7 @@ export function initServerAutoEngine(
             ),
           });
           const isDailyLossBreakerTripped = dailyRiskCap.isDailyLossBreakerTripped;
-          if (isDailyLossBreakerTripped && !cfg?.circuitBreakerTripped && deps.saveConfig) {
+          if (isDailyLossBreakerTripped && tradingMode === 'LIVE' && !cfg?.circuitBreakerTripped && deps.saveConfig) {
             deps.saveConfig({
               circuitBreakerTripped: true,
               circuitBreakerReason: dailyRiskCap.breakerReason,
@@ -5658,35 +7384,37 @@ export function initServerAutoEngine(
           const isDaily2RCircuitBreakerTripped =
             dailyRealizedLossR >= 2.0 ||
             isDailyLossBreakerTripped ||
-            Boolean(ctrlState?.circuitBreakerTripped) ||
-            Boolean(cfg?.circuitBreakerTripped) ||
+            Boolean(readModeCtrl(ctrlState, 'circuitBreakerTripped', false)) ||
+            (tradingMode === 'LIVE' && Boolean(cfg?.circuitBreakerTripped)) ||
             isDaily3SlHalted;
 
           if (!isWhitelistedPerp) {
             const wlMsg = `Pair ${targetSymbol} is outside Tier-1 whitelist (${allowedPerpPairs.join(', ')})`;
-            setAutoDiagnostic(
+            setModeDiagnostic(
               'SKIPPED',
               `SKIPPED: Non-Tier-1 Pair (${targetSymbol})`,
               `Tier-1 liquidity whitelist active (${allowedPerpPairs.join(', ')}). Blocked thin-book auto-entry on ${targetSymbol}.`,
-              targetSymbol
+              targetSymbol,
+              { reasonCode: 'PAIR_DISABLED', strategyMode: preConfiguredMode }
             );
-            serverAutoEngineStatus.lastGateEvaluation = {
+            recordGateEvaluation(targetSymbol, {
               timestamp: nowMs,
               symbol: targetSymbol,
               triggeredSide: 'WHITELIST_BLOCKED',
               reason: wlMsg,
               allowedPerpPairs,
-            };
+            });
             maybeLogPreEntryUnifiedSkip('WHITELIST_BLOCKED', wlMsg);
           } else if (isMaxDailyPerpTradesReached) {
             const capMsg = `Max ${maxDailyPerpTrades} perpetual trades per UTC day reached (${dailyPerpTradesCount}/${maxDailyPerpTrades})`;
-            setAutoDiagnostic(
+            setModeDiagnostic(
               'SKIPPED',
               `SKIPPED: Max ${maxDailyPerpTrades} Perp Trades/Day (${dailyPerpTradesCount}/${maxDailyPerpTrades} UTC)`,
               `Daily perpetual trade cap reached (${dailyPerpTradesCount}/${maxDailyPerpTrades} on ${todayUtcDate} UTC). Resets at 00:00 UTC.`,
-              targetSymbol
+              targetSymbol,
+              { reasonCode: 'DAILY_RISK_CAP', strategyMode: preConfiguredMode }
             );
-            serverAutoEngineStatus.lastGateEvaluation = {
+            recordGateEvaluation(targetSymbol, {
               timestamp: nowMs,
               symbol: targetSymbol,
               triggeredSide: 'MAX_DAILY_PERP_TRADES_BLOCKED',
@@ -5694,41 +7422,43 @@ export function initServerAutoEngine(
               dailyPerpTradesCount,
               maxDailyPerpTrades,
               todayUtcDate,
-            };
+            });
             maybeLogPreEntryUnifiedSkip('MAX_DAILY_PERP_TRADES', capMsg);
           } else if (isMaxConcurrentPerpsReached) {
             const concMsg = `[${targetSymbol}] MAX_CONCURRENT_PERPS_REACHED: ${distinctOpenPerpSymbols.size}/${maxConcurrentPerpPositions} open perps (${Array.from(distinctOpenPerpSymbols).join(', ')})`;
-            setAutoDiagnostic(
+            setModeDiagnostic(
               'SKIPPED',
               'MAX_CONCURRENT_PERPS',
               concMsg,
-              targetSymbol
+              targetSymbol,
+              { reasonCode: 'DAILY_RISK_CAP', strategyMode: preConfiguredMode }
             );
-            serverAutoEngineStatus.lastGateEvaluation = {
+            recordGateEvaluation(targetSymbol, {
               timestamp: nowMs,
               symbol: targetSymbol,
               triggeredSide: 'MAX_CONCURRENT_PERPS',
               reason: concMsg,
               openPerpSymbols: Array.from(distinctOpenPerpSymbols),
               maxConcurrentPerpPositions,
-            };
+            });
             maybeLogPreEntryUnifiedSkip('MAX_CONCURRENT_PERPS', concMsg);
           } else if (blackoutEval.inBlackout) {
             const boMsg = blackoutEval.reason || 'High-impact macro event blackout window active.';
-            setAutoDiagnostic(
+            setModeDiagnostic(
               'SKIPPED',
               'SKIPPED: Macro Blackout',
               boMsg,
-              targetSymbol
+              targetSymbol,
+              { reasonCode: 'DAILY_RISK_CAP', strategyMode: preConfiguredMode }
             );
-            serverAutoEngineStatus.lastGateEvaluation = {
+            recordGateEvaluation(targetSymbol, {
               timestamp: nowMs,
               symbol: targetSymbol,
               triggeredSide: 'MACRO_BLACKOUT_PAUSED',
               reason: blackoutEval.reason,
               eventTitle: blackoutEval.event?.title || 'HIGH IMPACT MACRO EVENT',
               minutesUntilEvent: blackoutEval.minutesUntilEvent,
-            };
+            });
             maybeLogPreEntryUnifiedSkip('MACRO_BLACKOUT', boMsg);
           } else if (isDaily2RCircuitBreakerTripped) {
             const breakerBadge = isConsecutiveSlHalted
@@ -5740,13 +7470,14 @@ export function initServerAutoEngine(
               ? `Auto-entries halted for the rest of UTC day (${todayUtcDate}) after ${consecutiveSlCount}/${maxConsecutiveLosses} consecutive SL hits.`
               : dailyRiskCap.breakerReason ||
                 `2R Daily Circuit Breaker tripped (loss=${dailyRealizedLossR.toFixed(2)}R / 24h SL=${slTimestamps24h.length}).`;
-            setAutoDiagnostic(
+            setModeDiagnostic(
               'SKIPPED',
               breakerBadge,
               breakerDetail,
-              targetSymbol
+              targetSymbol,
+              { reasonCode: 'DAILY_RISK_CAP', strategyMode: preConfiguredMode }
             );
-            serverAutoEngineStatus.lastGateEvaluation = {
+            recordGateEvaluation(targetSymbol, {
               timestamp: nowMs,
               symbol: targetSymbol,
               triggeredSide: isConsecutiveSlHalted
@@ -5761,7 +7492,7 @@ export function initServerAutoEngine(
               dailyRealizedPnlUsd: sessionDailyRealizedPnlUsd,
               dailyLossPct: dailyRiskCap.dailyLossPct,
               daily2RCircuitBreakerTripped: true,
-            };
+            });
             maybeLogPreEntryUnifiedSkip('CIRCUIT_BREAKER', breakerDetail);
           } else if (!isPostSlCooldown && !isPostTpCooldown && !isDaily3SlHalted) {
             const cross = computeClosed5mEmaCrossover(candles5m);
@@ -5771,43 +7502,71 @@ export function initServerAutoEngine(
               const closedCandleOpenTsMs =
                 cross.closedCandleTime > 1e11 ? cross.closedCandleTime : cross.closedCandleTime * 1000;
               const candleCloseTs = closedCandleOpenTsMs + 5 * 60 * 1000;
-              latestObservedClosedCandleCloseTs = Math.max(latestObservedClosedCandleCloseTs, candleCloseTs);
-              serverAutoEngineStatus.latestClosedCandleCloseTs = candleCloseTs;
+              modeState.latestObservedClosedCandleCloseTs = Math.max(modeState.latestObservedClosedCandleCloseTs, candleCloseTs);
+              if (serverAutoEngineStatus.tradingMode === tradingMode) {
+                serverAutoEngineStatus.latestClosedCandleCloseTs = candleCloseTs;
+              }
 
-              if (needsStartupCandleSnapshot) {
-                needsStartupCandleSnapshot = false;
-                const nextBaseline = Math.max(
-                  Number(ctrlState?.initialBaselineCandleTs || 0),
+              const baselinePairKey = ctrlField('initialBaselineCandleTsByPair');
+              const baselineRootKey = ctrlField('initialBaselineCandleTs');
+              const lastProcessedPairKey = ctrlField('lastProcessedClosedCandleTsByPair');
+              const lastProcessedRootKey = ctrlField('lastProcessedClosedCandleTs');
+
+              if (!modeState.initializedBaselinePairs.has(targetSymbol)) {
+                modeState.initializedBaselinePairs.add(targetSymbol);
+                const nextPairBaseline = Math.max(
+                  Number(readModeCtrl(ctrlState, 'initialBaselineCandleTsByPair')?.[targetSymbol] || 0),
+                  Number(readModeCtrl(ctrlState, 'initialBaselineCandleTs', 0) || 0),
                   candleCloseTs,
                   startupBaselineCandleTs
                 );
                 persistControlPatch(
-                  () => ({ initialBaselineCandleTs: nextBaseline }),
-                  'server-startup-candle-snapshot'
+                  (cur) => ({
+                    [baselineRootKey]: Math.max(Number(cur?.[baselineRootKey] || 0), nextPairBaseline),
+                    [baselinePairKey]: {
+                      ...(cur?.[baselinePairKey] && typeof cur[baselinePairKey] === 'object'
+                        ? cur[baselinePairKey]
+                        : {}),
+                      [targetSymbol]: nextPairBaseline,
+                    },
+                  }),
+                  `server-startup-candle-snapshot-${tradingMode.toLowerCase()}`
                 );
-                serverAutoEngineStatus.initialBaselineCandleTs = nextBaseline;
-                setAutoDiagnostic(
+                if (serverAutoEngineStatus.tradingMode === tradingMode) {
+                  serverAutoEngineStatus.initialBaselineCandleTs = nextPairBaseline;
+                }
+                setModeDiagnostic(
                   'READY',
                   `READY: Fires on ${nextClose.utcLabel} close`,
-                  `Armed & synced. Evaluating live 7/7 Grade A/A+ setups on ${nextClose.utcLabel} 5m close.`,
-                  targetSymbol
+                  `Armed & synced (${tradingMode} ${targetSymbol}). Evaluating live setups on ${nextClose.utcLabel} 5m close.`,
+                  targetSymbol,
+                  { reasonCode: 'CANDLE_NOT_CONFIRMED', strategyMode: preConfiguredMode }
                 );
-                serverAutoEngineStatus.lastGateEvaluation = {
+                recordGateEvaluation(targetSymbol, {
                   timestamp: nowMs,
+                  symbol: targetSymbol,
                   candleCloseTs,
-                  baselineTs: nextBaseline,
+                  baselineTs: nextPairBaseline,
                   triggeredSide: 'BASELINE_AWAITING_NEXT_CANDLE',
-                };
+                });
+                maybeLogPreEntryUnifiedSkip(
+                  'BASELINE_AWAITING_NEXT_CANDLE',
+                  `Armed & synced (${tradingMode} ${targetSymbol}) — awaiting first new 5m bar close at ${nextClose.utcLabel} before firing.`
+                );
               } else {
                 const baselineTs = Math.max(
-                  Number(ctrlState?.initialBaselineCandleTs || 0),
+                  Number(
+                    readModeCtrl(ctrlState, 'initialBaselineCandleTsByPair')?.[targetSymbol] ??
+                      readModeCtrl(ctrlState, 'initialBaselineCandleTs', 0) ??
+                      0
+                  ),
                   startupBaselineCandleTs
                 );
                 const lastProcessedTs = Number(
-                  ctrlState?.lastProcessedClosedCandleTsByPair?.[targetSymbol] || 0
+                  readModeCtrl(ctrlState, 'lastProcessedClosedCandleTsByPair')?.[targetSymbol] || 0
                 );
                 const lastEntryTs = Number(
-                  ctrlState?.lastEntryCandleTsByPair?.[targetSymbol] || 0
+                  readModeCtrl(ctrlState, 'lastEntryCandleTsByPair')?.[targetSymbol] || 0
                 );
                 const candleAgeMs = nowMs - candleCloseTs;
                 const isAfterBaseline = candleCloseTs > baselineTs;
@@ -5816,108 +7575,119 @@ export function initServerAutoEngine(
                 const isFreshSignal = candleAgeMs >= 0 && candleAgeMs <= 90_000;
 
                 if (!isAfterBaseline) {
-                  setAutoDiagnostic(
+                  setModeDiagnostic(
                     'READY',
                     `READY: Fires on ${nextClose.utcLabel} close`,
                     `Armed & waiting for next 5m candle close at ${nextClose.utcLabel}.`,
-                    targetSymbol
+                    targetSymbol,
+                    { reasonCode: 'CANDLE_NOT_CONFIRMED', strategyMode: preConfiguredMode }
                   );
-                  serverAutoEngineStatus.lastGateEvaluation = {
+                  recordGateEvaluation(targetSymbol, {
                     timestamp: nowMs,
+                    symbol: targetSymbol,
                     candleCloseTs,
                     baselineTs,
                     triggeredSide: 'WAITING_NEW_CANDLE_AFTER_ARM',
-                  };
+                  });
                   maybeLogPreEntryUnifiedSkip(
                     'WAITING_NEW_CANDLE_AFTER_ARM',
                     `Awaiting first new 5m closed candle after Auto-Pilot arm baseline (${nextClose.utcLabel}).`
                   );
                 } else if (!isUnprocessedCandle) {
-                  setAutoDiagnostic(
+                  setModeDiagnostic(
                     'READY',
                     `READY: Fires on ${nextClose.utcLabel} close`,
                     `Last 5m bar evaluated for ${targetSymbol}. Armed for next 5m close at ${nextClose.utcLabel}.`,
-                    targetSymbol
+                    targetSymbol,
+                    { reasonCode: 'CANDLE_NOT_CONFIRMED', strategyMode: preConfiguredMode }
                   );
-                  serverAutoEngineStatus.lastGateEvaluation = {
+                  recordGateEvaluation(targetSymbol, {
                     timestamp: nowMs,
+                    symbol: targetSymbol,
                     candleCloseTs,
                     lastProcessedTs,
                     triggeredSide: 'ALREADY_PROCESSED_CANDLE',
-                  };
+                  });
+                  maybeLogPreEntryUnifiedSkip(
+                    'CANDLE_CLOSE_COUNTDOWN',
+                    `Waiting for next 5m bar close at ${nextClose.utcLabel} (current bar already evaluated; no duplicate mid-bar entry).`
+                  );
                 } else if (!isFreshSignal) {
-                  // Reject aging signal (> 90s old) and persist per-symbol closed candle timestamp so it is never re-evaluated
                   persistControlPatch(
                     (cur) => ({
-                      lastProcessedClosedCandleTsByPair: {
-                        ...(cur?.lastProcessedClosedCandleTsByPair &&
-                        typeof cur.lastProcessedClosedCandleTsByPair === 'object'
-                          ? cur.lastProcessedClosedCandleTsByPair
+                      [lastProcessedPairKey]: {
+                        ...(cur?.[lastProcessedPairKey] &&
+                        typeof cur[lastProcessedPairKey] === 'object'
+                          ? cur[lastProcessedPairKey]
                           : {}),
                         [targetSymbol]: Math.max(
-                          Number(cur?.lastProcessedClosedCandleTsByPair?.[targetSymbol] || 0),
+                          Number(cur?.[lastProcessedPairKey]?.[targetSymbol] || 0),
                           candleCloseTs
                         ),
                       },
-                      lastProcessedClosedCandleTs: Math.max(
-                        Number(cur?.lastProcessedClosedCandleTs || 0),
+                      [lastProcessedRootKey]: Math.max(
+                        Number(cur?.[lastProcessedRootKey] || 0),
                         candleCloseTs
                       ),
                     }),
-                    'server-aging-candle-rejected'
+                    `server-aging-candle-rejected-${tradingMode.toLowerCase()}`
                   );
-                  serverAutoEngineStatus.lastProcessedClosedCandleTs = candleCloseTs;
+                  if (serverAutoEngineStatus.tradingMode === tradingMode) {
+                    serverAutoEngineStatus.lastProcessedClosedCandleTs = candleCloseTs;
+                  }
                   const agingMsg = `Skipped stale 5m bar (${Math.round(candleAgeMs / 1000)}s old > 90s window). Armed for ${nextClose.utcLabel} close.`;
-                  setAutoDiagnostic(
+                  setModeDiagnostic(
                     'READY',
                     `READY: Fires on ${nextClose.utcLabel} close`,
                     agingMsg,
-                    targetSymbol
+                    targetSymbol,
+                    { reasonCode: 'MARKET_DATA_STALE', strategyMode: preConfiguredMode }
                   );
-                  serverAutoEngineStatus.lastGateEvaluation = {
+                  recordGateEvaluation(targetSymbol, {
                     timestamp: nowMs,
+                    symbol: targetSymbol,
                     candleCloseTs,
                     candleAgeSec: Math.round(candleAgeMs / 1000),
                     triggeredSide: 'REJECTED_AGING_SIGNAL',
-                  };
+                  });
                   maybeLogPreEntryUnifiedSkip('STALE_ENTRY_PRICE', agingMsg);
                   console.log(
-                    `[ServerAutoEngine] Rejected aging candle ${targetSymbol} ${candleCloseTs} (age=${Math.round(candleAgeMs / 1000)}s > 90s limit).`
+                    `[ServerAutoEngine][${tradingMode}] Rejected aging candle ${targetSymbol} ${candleCloseTs} (age=${Math.round(candleAgeMs / 1000)}s > 90s limit).`
                   );
                 } else {
-                  // Mark this newly closed candle as processed per-symbol in control-state.json
                   persistControlPatch(
                     (cur) => ({
-                      lastProcessedClosedCandleTsByPair: {
-                        ...(cur?.lastProcessedClosedCandleTsByPair &&
-                        typeof cur.lastProcessedClosedCandleTsByPair === 'object'
-                          ? cur.lastProcessedClosedCandleTsByPair
+                      [lastProcessedPairKey]: {
+                        ...(cur?.[lastProcessedPairKey] &&
+                        typeof cur[lastProcessedPairKey] === 'object'
+                          ? cur[lastProcessedPairKey]
                           : {}),
                         [targetSymbol]: Math.max(
-                          Number(cur?.lastProcessedClosedCandleTsByPair?.[targetSymbol] || 0),
+                          Number(cur?.[lastProcessedPairKey]?.[targetSymbol] || 0),
                           candleCloseTs
                         ),
                       },
-                      lastProcessedClosedCandleTs: Math.max(
-                        Number(cur?.lastProcessedClosedCandleTs || 0),
+                      [lastProcessedRootKey]: Math.max(
+                        Number(cur?.[lastProcessedRootKey] || 0),
                         candleCloseTs
                       ),
                     }),
-                    'server-candle-evaluated'
+                    `server-candle-evaluated-${tradingMode.toLowerCase()}`
                   );
-                  serverAutoEngineStatus.lastProcessedClosedCandleTs = candleCloseTs;
+                  if (serverAutoEngineStatus.tradingMode === tradingMode) {
+                    serverAutoEngineStatus.lastProcessedClosedCandleTs = candleCloseTs;
+                  }
 
-                  // Requirement 1: STRICT MULTI-TIMEFRAME TREND FILTER (15M + 5M ALIGNMENT)
-                  // - LONG: 15m close > 15m EMA20 AND 15m EMA20 > 15m EMA50 (confirmed uptrend)
-                  // - SHORT: 15m close < 15m EMA20 AND 15m EMA20 < 15m EMA50 (confirmed downtrend)
-                  // - Flat/choppy: ADX(14) < 22 blocks directional perpetual entries completely
                   const mtf15m = computeClosed15mMtfTrend(candles15m);
                   const adx15mEval = computeClosedAdx14(candles15m);
                   const adx5mEval = computeClosedAdx14(candles5m);
                   const adx15m = mtf15m.adx14 > 0 ? mtf15m.adx14 : (adx15mEval.isValid ? adx15mEval.adx14 : compute15mAdx(candles15m));
                   const adx5m = adx5mEval.isValid ? adx5mEval.adx14 : compute15mAdx(candles5m);
                   const configuredStrategyMode = String(
-                    ctrlState?.sniperStrategyMode || cfg?.activeStrategyMode || 'UNIFIED_MTF_PULLBACK'
+                    readModeCtrl(ctrlState, 'sniperStrategyModeByPair')?.[targetSymbol] ||
+                      readModeCtrl(ctrlState, 'sniperStrategyMode') ||
+                      cfg?.activeStrategyMode ||
+                      'UNIFIED_MTF_PULLBACK'
                   );
                   const isConfiguredMicro15 =
                     configuredStrategyMode === 'EMA_9_21_MOMENTUM_5M' ||
@@ -5925,38 +7695,6 @@ export function initServerAutoEngine(
                     configuredStrategyMode.includes('15');
                   const isConfiguredSmcSweep =
                     normalizeStrategyContextId(configuredStrategyMode) === 'SMC_FVG_SWEEP';
-                  const effectiveAdx14 = adx15m > 0 ? adx15m : adx5m;
-                  const deadChopAdxThreshold = Number(
-                    cfg?.deadChopAdxVetoThreshold ??
-                      cfg?.riskSettings?.deadChopAdxVetoThreshold ??
-                      DEAD_CHOP_ADX_VETO_THRESHOLD
-                  );
-                  // SMC_FVG_SWEEP is independently selectable and NOT forced into the ADX router / dead-chop veto.
-                  // $25 Snapback enforces its own ADX(14) < 18 + L3/H3 rejection + RSI + 1H trend + net R:R rules.
-                  const rawDeadChopAdx =
-                    (adx15m > 0 && adx15m < deadChopAdxThreshold) ||
-                    (adx15m <= 0 && effectiveAdx14 > 0 && effectiveAdx14 < deadChopAdxThreshold);
-                  const isDeadChopAdxVeto =
-                    !isConfiguredSmcSweep &&
-                    normalizeStrategyContextId(configuredStrategyMode) !== 'CAMARILLA_SNAPBACK_25' &&
-                    rawDeadChopAdx;
-                  const minAdxThreshold = isConfiguredMicro15 ? deadChopAdxThreshold : 20.0;
-                  const adxPassed =
-                    isConfiguredSmcSweep ||
-                    (!isDeadChopAdxVeto && (isConfiguredMicro15 ? true : effectiveAdx14 >= minAdxThreshold));
-                  // STRICT REGIME ROUTING: Restrict Camarilla Snapback strictly to ADX(14) < 18.0
-                  const adxMeanRevRegime = effectiveAdx14 > 0 && effectiveAdx14 < 18.0;
-                  const camarillaDisabledByTrend = effectiveAdx14 >= 18.0;
-
-                  const is5mBullishTrend = cross.closedEma9 >= cross.closedEma21;
-                  const is5mBearishTrend = cross.closedEma9 <= cross.closedEma21;
-                  const mtf15mLongOk = !isDeadChopAdxVeto && mtf15m.isUptrend && adxPassed;
-                  const mtf15mShortOk = !isDeadChopAdxVeto && mtf15m.isDowntrend && adxPassed;
-                  const is15mMtfAligned = !isDeadChopAdxVeto && (mtf15m.isUptrend || mtf15m.isDowntrend);
-
-                  // 1b. HARD HIGHER-TIMEFRAME BEARISH FILTER (1H EMA-50 + Bearish 1H CRT Sweep)
-                  const ema20_1h = computeClosed1hEma20Slope(candles1h);
-                  const ema50_1h = computeClosed1hEma50Trend(candles1h);
                   const normalizedCandles1h = (Array.isArray(candles1h) ? candles1h : [])
                     .map((c: any) => ({
                       time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
@@ -5973,6 +7711,49 @@ export function initServerAutoEngine(
                       ? normalizedCandles1h.slice(0, -1)
                       : normalizedCandles1h;
                   const crt1h = detectCandleRangeTheorySweeps(closedCandles1h);
+                  const hasActive1hCrtSweep = Boolean(
+                    crt1h?.activeEvent &&
+                      crt1h.activeEvent.status === 'ACTIVE' &&
+                      crt1h.activeEvent.barsRemaining > 0
+                  );
+                  const effectiveAutoRegime = ctrlState?.autoRegimeEnabled !== false;
+                  const isSmcSweepExemptFromAdx =
+                    (isConfiguredSmcSweep && !effectiveAutoRegime) ||
+                    (effectiveAutoRegime && hasActive1hCrtSweep);
+                  const effectiveAdx14 = adx15m > 0 ? adx15m : adx5m;
+                  const deadChopAdxThreshold = Number(
+                    cfg?.deadChopAdxVetoThreshold ??
+                      cfg?.riskSettings?.deadChopAdxVetoThreshold ??
+                      DEAD_CHOP_ADX_VETO_THRESHOLD
+                  );
+                  // Manual SMC_FVG_SWEEP (and AUTO REGIME only when an active 1H CRT sweep exists) is NOT forced into the ADX router / dead-chop veto.
+                  // $25 Snapback enforces its own ADX(14) < 18 + L3/H3 rejection + RSI + 1H trend + net R:R rules.
+                  const rawDeadChopAdx =
+                    (adx15m > 0 && adx15m < deadChopAdxThreshold) ||
+                    (adx15m <= 0 && effectiveAdx14 > 0 && effectiveAdx14 < deadChopAdxThreshold);
+                  const configuredNormId = normalizeStrategyContextId(configuredStrategyMode);
+                  const isDeadChopAdxVeto =
+                    !isSmcSweepExemptFromAdx &&
+                    configuredNormId !== 'PA_SNIPER_25' &&
+                    configuredNormId !== 'CAMARILLA_SNAPBACK_25' &&
+                    rawDeadChopAdx;
+                  const minAdxThreshold = isConfiguredMicro15 ? deadChopAdxThreshold : 20.0;
+                  const adxPassed =
+                    isSmcSweepExemptFromAdx ||
+                    (!isDeadChopAdxVeto && (isConfiguredMicro15 ? true : effectiveAdx14 >= minAdxThreshold));
+                  // STRICT REGIME ROUTING: Restrict Camarilla Snapback strictly to ADX(14) < 18.0
+                  const adxMeanRevRegime = effectiveAdx14 > 0 && effectiveAdx14 < 18.0;
+                  const camarillaDisabledByTrend = effectiveAdx14 >= 18.0;
+
+                  const is5mBullishTrend = cross.closedEma9 >= cross.closedEma21;
+                  const is5mBearishTrend = cross.closedEma9 <= cross.closedEma21;
+                  const mtf15mLongOk = !isDeadChopAdxVeto && mtf15m.isUptrend && adxPassed;
+                  const mtf15mShortOk = !isDeadChopAdxVeto && mtf15m.isDowntrend && adxPassed;
+                  const is15mMtfAligned = !isDeadChopAdxVeto && (mtf15m.isUptrend || mtf15m.isDowntrend);
+
+                  // 1b. HARD HIGHER-TIMEFRAME BEARISH FILTER (1H EMA-50 + Bearish 1H CRT Sweep)
+                  const ema20_1h = computeClosed1hEma20Slope(candles1h);
+                  const ema50_1h = computeClosed1hEma50Trend(candles1h);
                   const isBelow1hEma50 =
                     ema50_1h.isValid && ema50_1h.close1h > 0 && ema50_1h.ema50_1h > 0 && ema50_1h.close1h < ema50_1h.ema50_1h;
                   const hasBearish1hCrt = crt1h.activeBias === 'BEARISH';
@@ -5994,7 +7775,12 @@ export function initServerAutoEngine(
                   const alignedAboveBoth = cross.closedClose > ema50_15m && cross.closedClose > cross.closedVwap;
                   const alignedBelowBoth = cross.closedClose < ema50_15m && cross.closedClose < cross.closedVwap;
                   const priceAlignedBoth = alignedAboveBoth || alignedBelowBoth;
-                  let activeStrategyMode = String(ctrlState?.sniperStrategyMode || 'EMA_9_21_MOMENTUM_5M');
+                  let activeStrategyMode = String(
+                    readModeCtrl(ctrlState, 'sniperStrategyModeByPair')?.[targetSymbol] ||
+                      readModeCtrl(ctrlState, 'sniperStrategyMode') ||
+                      cfg?.activeStrategyMode ||
+                      'EMA_9_21_MOMENTUM_5M'
+                  );
 
                   const clampPct = (v: number) => Math.max(12, Math.min(98, Math.round(v)));
                   let rawMtf50 = 30 + (effectiveAdx14 >= 18 ? 36 + Math.min(20, (effectiveAdx14 - 18) * 1.4) : Math.max(0, (effectiveAdx14 - 12) * 2.0));
@@ -6025,9 +7811,12 @@ export function initServerAutoEngine(
                   const mtf50Score = clampPct(rawMtf50);
                   const camarilla25Score = clampPct(rawCam25);
                   const ema15Score = clampPct(rawEma15);
-                  const suitabilityStripText = `MTF Trend: ${mtf50Score}% · Cam H3/L3: ${camarillaDisabledByTrend ? 'OFF (ADX>=18)' : `${camarilla25Score}%`} · EMA Mom: ${ema15Score}%`;
+                  const suitabilityStripText =
+                    activeStrategyMode === 'PA_SNIPER_25' || effectiveAutoRegime
+                      ? `MTF Trend: ${mtf50Score}% · Pure PA $25: Active · EMA Mom: ${ema15Score}%`
+                      : `MTF Trend: ${mtf50Score}% · Cam H3/L3: ${camarillaDisabledByTrend ? 'OFF (ADX>=18)' : `${camarilla25Score}%`} · EMA Mom: ${ema15Score}%`;
 
-                  // Institutional AUTO REGIME State Machine:
+                  // Institutional AUTO REGIME State Machine (strictly scoped PER PAIR):
                   // - ADX < 18 => $25 Snapback | 18..25 inclusive => $15 Micro | > 25 => $50 Swing
                   // - Requires 2 consecutive confirmed closed-candle readings, hysteresis (±1.0), and min 15m hold
                   // - Directional bias computed separately from EMA alignment & swing structure (never ADX)
@@ -6054,42 +7843,153 @@ export function initServerAutoEngine(
                   );
                   const directionalStructure = computeDirectionalBiasFromStructure(regimeCandles);
                   const existingOwnerForSymbol = Object.values(runnerStateMap || {}).find(
-                    (r) => String(r.symbol || '').toUpperCase() === targetSymbol.toUpperCase()
+                    (r) => normalizePairKey(r.symbol || '') === targetSymbol
                   );
+                  const microCprForRegime = computeDailyCpr(candles5m, cross.closedClose);
+                  const autoRegime5mCprPct =
+                    microCprForRegime.cprWidthPct > 0 ? microCprForRegime.cprWidthPct : cpr.cprWidthPct;
+                  const prevPairRegimeState =
+                    (readModeCtrl(ctrlState, 'autoRegimeStateByPair')?.[targetSymbol] as Partial<AutoRegimeState> | undefined) || null;
+                  const autoRegimeCprThresholdPct = clampAutoRegimeCprThresholdPct(
+                    cfg?.autoRegimeCprThresholdPct
+                  );
+                  const latest1hCrtEvent = crt1h?.sweepEvents?.[0] || null;
+                  const is1hCrtSweepExpired =
+                    !hasActive1hCrtSweep && latest1hCrtEvent?.status === 'EXPIRED';
+                  const is1hCrtSweepInvalidated =
+                    !hasActive1hCrtSweep && latest1hCrtEvent?.status === 'INVALIDATED';
+                  const normalized5mForRegime = candles5m.map((c: any) => ({
+                    time: Number(c.time ?? c.t ?? 0),
+                    open: Number(c.open ?? c.o ?? 0),
+                    high: Number(c.high ?? c.h ?? 0),
+                    low: Number(c.low ?? c.l ?? 0),
+                    close: Number(c.close ?? c.c ?? 0),
+                    volume: Number(c.volume ?? c.v ?? 0),
+                  }));
+                  const normalized15mForRegime = (Array.isArray(candles15m) ? candles15m : [])
+                    .map((c: any) => ({
+                      time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
+                      open: Number(c?.open ?? c?.o ?? 0),
+                      high: Number(c?.high ?? c?.h ?? 0),
+                      low: Number(c?.low ?? c?.l ?? 0),
+                      close: Number(c?.close ?? c?.c ?? 0),
+                      volume: Number(c?.volume ?? c?.v ?? 0),
+                    }))
+                    .filter((c: any) => c.close > 0)
+                    .sort((a: any, b: any) => a.time - b.time);
+                  const normalized4hForRegime = (Array.isArray(candles4h) ? candles4h : [])
+                    .map((c: any) => ({
+                      time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
+                      open: Number(c?.open ?? c?.o ?? 0),
+                      high: Number(c?.high ?? c?.h ?? 0),
+                      low: Number(c?.low ?? c?.l ?? 0),
+                      close: Number(c?.close ?? c?.c ?? 0),
+                      volume: Number(c?.volume ?? c?.v ?? 0),
+                    }))
+                    .filter((c: any) => c.time > 0 && c.close > 0)
+                    .sort((a: any, b: any) => a.time - b.time);
+
+                  const paSniperRegimeEval: PaSniperEvaluation | null =
+                    effectiveAutoRegime || normalizeStrategyContextId(activeStrategyMode) === 'PA_SNIPER_25'
+                      ? evaluatePaSniper25({
+                          symbol: targetSymbol,
+                          candles4h: normalized4hForRegime,
+                          candles1h: normalizedCandles1h,
+                          candles15m: normalized15mForRegime,
+                          candles5m: normalized5mForRegime,
+                          liveMarkPrice: Number(primaryPos?.mark_price || cross.closedClose || 0),
+                          nowMs,
+                        })
+                      : null;
+
+                  // Pure PA eligibility for Priority 3 ($25 PA SNIPER) — zero ADX dependency
+                  const hasValidPaStructureRegime = Boolean(
+                    paSniperRegimeEval &&
+                      paSniperRegimeEval.dataValid &&
+                      (paSniperRegimeEval.pathway === 'RANGE_REVERSAL' ||
+                        paSniperRegimeEval.pathway === 'TREND_EXHAUSTION' ||
+                        paSniperRegimeEval.regime === 'RANGING' ||
+                        paSniperRegimeEval.regime === 'EXHAUSTION_POSSIBLE')
+                  );
+                  const paStructureRegime = paSniperRegimeEval?.regime || null;
+                  const paStructureReason = paSniperRegimeEval
+                    ? `${paSniperRegimeEval.regime}${paSniperRegimeEval.pathway !== 'NONE' ? ` · ${paSniperRegimeEval.pathway}` : ''} · PA ${paSniperRegimeEval.score.total}/100`
+                    : null;
+
+                  const hasValidRegimeMarketData =
+                    (paSniperRegimeEval?.dataValid === true) ||
+                    (Number.isFinite(regimeClosedAdx) &&
+                      regimeClosedAdx > 0 &&
+                      regimeCandles.length >= 15);
+                  const hasValidSnapRegimeForPair = hasValidPaStructureRegime;
                   const regimeDecision = evaluateAutoRegimeStateMachine({
-                    autoRegimeEnabled: ctrlState?.autoRegimeEnabled !== false,
+                    autoRegimeEnabled: effectiveAutoRegime,
                     manualSelectedStrategy: normalizeStrategyContextId(activeStrategyMode),
                     closedCandleAdx: regimeClosedAdx,
                     closedCandleTs: regimeClosedCandleTs,
                     isCandleClosed: true,
+                    hasValidMarketData: hasValidRegimeMarketData,
                     regimeTimeframe: configuredRegimeTf,
                     nowMs: Date.now(),
-                    prevState: (ctrlState?.autoRegimeState as Partial<AutoRegimeState> | undefined) || null,
+                    prevState: prevPairRegimeState,
                     directionalBias: directionalStructure.bias,
+                    cpr5mWidthPct: autoRegime5mCprPct > 0 ? autoRegime5mCprPct : null,
+                    cprThresholdPct: autoRegimeCprThresholdPct,
+                    hasActive1hCrtSweep,
+                    is1hCrtSweepExpired,
+                    is1hCrtSweepInvalidated,
+                    active1hCrtBias: crt1h?.activeBias || null,
+                    hasValidSnapRegime: hasValidSnapRegimeForPair,
+                    hasValidPaStructureRegime,
+                    paStructureRegime,
+                    paStructureReason,
                     openPositionOwnerStrategy: existingOwnerForSymbol?.ownerStrategyId
                       ? normalizeStrategyContextId(existingOwnerForSymbol.ownerStrategyId)
                       : null,
+                    preferPaSniper25: true,
                   });
 
-                  if (
-                    ctrlState?.autoRegimeEnabled !== false &&
-                    normalizeStrategyContextId(activeStrategyMode) !== 'SMC_FVG_SWEEP'
-                  ) {
+                  if (effectiveAutoRegime) {
                     const targetRouteMode = regimeDecision.selectedStrategy;
                     const routeReason = regimeDecision.reason;
+                    const isPrimaryUiPair = targetSymbol === primaryUiPair;
+                    const modeStratByPairKey = ctrlField('sniperStrategyModeByPair');
+                    const modeRegimeByPairKey = ctrlField('autoRegimeStateByPair');
+                    const modeStratRootKey = ctrlField('sniperStrategyMode');
+                    const modeReasonKey = ctrlField('autoRegimeLastRoutedReason');
+                    const modeRegimeRootKey = ctrlField('autoRegimeState');
+
                     if (regimeDecision.switched && targetRouteMode !== activeStrategyMode) {
                       activeStrategyMode = targetRouteMode;
                       const isRoutingToMicro15 = targetRouteMode === 'EMA_9_21_MOMENTUM_5M';
                       persistControlPatch(
-                        () => ({
-                          sniperStrategyMode: targetRouteMode,
-                          ...(isRoutingToMicro15 ? { autoHedgeShieldArmed: MICRO_15_RISK_RULES.defaultAutoHedgeArmed } : {}),
-                          autoRegimeLastRoutedReason: routeReason,
-                          autoRegimeState: regimeDecision.nextState,
+                        (cur) => ({
+                          [modeStratByPairKey]: {
+                            ...(cur?.[modeStratByPairKey] && typeof cur[modeStratByPairKey] === 'object'
+                              ? cur[modeStratByPairKey]
+                              : {}),
+                            [targetSymbol]: targetRouteMode,
+                          },
+                          [modeRegimeByPairKey]: {
+                            ...(cur?.[modeRegimeByPairKey] && typeof cur[modeRegimeByPairKey] === 'object'
+                              ? cur[modeRegimeByPairKey]
+                              : {}),
+                            [targetSymbol]: regimeDecision.nextState,
+                          },
+                          ...(isPrimaryUiPair
+                            ? {
+                                [modeStratRootKey]: targetRouteMode,
+                                [modeReasonKey]: routeReason,
+                                [modeRegimeRootKey]: regimeDecision.nextState,
+                              }
+                            : {}),
+                          ...(isRoutingToMicro15 && tradingMode === 'LIVE'
+                            ? { autoHedgeShieldArmed: MICRO_15_RISK_RULES.defaultAutoHedgeArmed }
+                            : {}),
                         }),
-                        'server-auto-regime-state-machine'
+                        `server-auto-regime-state-machine-${tradingMode.toLowerCase()}`
                       );
-                      if (deps.saveConfig) {
+                      if (deps.saveConfig && isPrimaryUiPair && tradingMode === 'LIVE') {
                         deps.saveConfig({
                           activeStrategyMode: targetRouteMode,
                           sniperStrategyMode: targetRouteMode,
@@ -6105,20 +8005,43 @@ export function initServerAutoEngine(
                             : {}),
                         });
                       }
-                      console.log(`[ServerAutoEngine] ${routeReason} (${suitabilityStripText})`);
-                    } else if (
-                      !ctrlState?.autoRegimeState ||
-                      ctrlState.autoRegimeState.lastClosedCandleTs !== regimeDecision.nextState.lastClosedCandleTs ||
-                      ctrlState.autoRegimeState.regimePhase !== regimeDecision.nextState.regimePhase ||
-                      ctrlState.autoRegimeState.directionalBias !== regimeDecision.nextState.directionalBias
-                    ) {
-                      persistControlPatch(
-                        () => ({
-                          autoRegimeLastRoutedReason: routeReason,
-                          autoRegimeState: regimeDecision.nextState,
-                        }),
-                        'server-auto-regime-state-machine'
-                      );
+                      console.log(`[ServerAutoEngine][${tradingMode}][${targetSymbol}] ${routeReason} (${suitabilityStripText})`);
+                    } else {
+                      activeStrategyMode = targetRouteMode;
+                      if (
+                        !prevPairRegimeState ||
+                        String(readModeCtrl(ctrlState, 'sniperStrategyModeByPair')?.[targetSymbol] || '') !== targetRouteMode ||
+                        prevPairRegimeState.lastClosedCandleTs !== regimeDecision.nextState.lastClosedCandleTs ||
+                        prevPairRegimeState.regimePhase !== regimeDecision.nextState.regimePhase ||
+                        prevPairRegimeState.directionalBias !== regimeDecision.nextState.directionalBias ||
+                        prevPairRegimeState.pendingCandidate !== regimeDecision.nextState.pendingCandidate ||
+                        prevPairRegimeState.consecutiveConfirmations !== regimeDecision.nextState.consecutiveConfirmations
+                      ) {
+                        persistControlPatch(
+                          (cur) => ({
+                            [modeStratByPairKey]: {
+                              ...(cur?.[modeStratByPairKey] && typeof cur[modeStratByPairKey] === 'object'
+                                ? cur[modeStratByPairKey]
+                                : {}),
+                              [targetSymbol]: targetRouteMode,
+                            },
+                            [modeRegimeByPairKey]: {
+                              ...(cur?.[modeRegimeByPairKey] && typeof cur[modeRegimeByPairKey] === 'object'
+                                ? cur[modeRegimeByPairKey]
+                                : {}),
+                              [targetSymbol]: regimeDecision.nextState,
+                            },
+                            ...(isPrimaryUiPair
+                              ? {
+                                  [modeStratRootKey]: targetRouteMode,
+                                  [modeReasonKey]: routeReason,
+                                  [modeRegimeRootKey]: regimeDecision.nextState,
+                                }
+                              : {}),
+                          }),
+                          `server-auto-regime-state-machine-${tradingMode.toLowerCase()}`
+                        );
+                      }
                     }
                   }
 
@@ -6144,25 +8067,56 @@ export function initServerAutoEngine(
                   const shortBarExhausted = candleStreak.direction === 'SHORT' && candleStreak.consecutiveCount >= 8;
 
                   // 6. Directional Trigger + Strategy-Context-Aligned Gate Evaluation
-                  const camSnap = evaluateServerCamarillaSnapback25(
-                    candles5m,
-                    candles15m,
-                    cross.closedClose,
-                    cross.closedVwap,
-                    cross.closedEma21,
-                    cross.atr5m,
-                    {
-                      symbol: targetSymbol,
-                      adx14: effectiveAdx14,
-                      candles1h: closedCandles1h,
-                    }
-                  );
                   const activeStrategyContextId = normalizeStrategyContextId(activeStrategyMode);
                   const activeStrategyProfile = getStrategyContextProfile(activeStrategyContextId);
+                  const isPaSniper25Active = activeStrategyContextId === 'PA_SNIPER_25';
                   const isCamarilla25Active = activeStrategyContextId === 'CAMARILLA_SNAPBACK_25';
+                  const isTier25Active = isPaSniper25Active || isCamarilla25Active;
                   const isMicroSniperTier = activeStrategyContextId === 'EMA_9_21_MOMENTUM_5M';
                   const isSmcFvgSweepActive = activeStrategyContextId === 'SMC_FVG_SWEEP';
                   const requiredGateCount = activeStrategyProfile.requiredGateCount;
+
+                  const camSnap = isPaSniper25Active
+                    ? ({
+                        strategyMode: 'PA_SNIPER_25',
+                        direction: 'NEUTRAL',
+                        filtersPassed: false,
+                        hasRejectionPattern: false,
+                        zoneTested: false,
+                        rsiExtremePassed: false,
+                        zoneHit: 'NONE',
+                        longZone: 'NONE',
+                        shortZone: 'NONE',
+                        rejectionPattern: 'NONE',
+                        longPattern: 'NONE',
+                        shortPattern: 'NONE',
+                        patternTag: 'NONE',
+                        activeZoneLabel: 'PURE_PA',
+                        statusLabel: '$25 PA SNIPER — Pure Price Action',
+                        rsi5m: 50,
+                        rsi14_5m: 50,
+                        ema21_5m: cross.closedClose,
+                        sessionVwap: cross.closedClose,
+                        stopLoss: 0,
+                        slDist: 0,
+                        feeAdjustedBePrice: 0,
+                        l3: 0,
+                        h3: 0,
+                        rejectionReasons: [],
+                      } as any)
+                    : evaluateServerCamarillaSnapback25(
+                        candles5m,
+                        candles15m,
+                        cross.closedClose,
+                        cross.closedVwap,
+                        cross.closedEma21,
+                        cross.atr5m,
+                        {
+                          symbol: targetSymbol,
+                          adx14: effectiveAdx14,
+                          candles1h: closedCandles1h,
+                        }
+                      );
                   const strategyAdxGate = evaluateStrategyAdxGate({
                     strategyMode: activeStrategyContextId,
                     adx14: effectiveAdx14,
@@ -6175,6 +8129,7 @@ export function initServerAutoEngine(
                   const isAutoRegimeOn = ctrlState?.autoRegimeEnabled !== false;
                   const marketRegime: 'TREND' | 'RANGE_THETA' =
                     !isSmcFvgSweepActive &&
+                    !isPaSniper25Active &&
                     (isEffectiveDeadChopAdxVeto || (isAutoRegimeOn && adxMeanRevRegime))
                       ? 'RANGE_THETA'
                       : 'TREND';
@@ -6198,10 +8153,10 @@ export function initServerAutoEngine(
                       cross.closedClose < cross.closedOpen)
                   );
 
-                  // Hard Trend Momentum Veto Gate (only for $50 MTF Trend Swing; $25 Camarilla fades range extremes, $15 Micro uses 5M EMA 9/21):
+                  // Hard Trend Momentum Veto Gate (only for $50 MTF Trend Swing; $25 PA SNIPER uses pure PA structure, $15 Micro uses 5M EMA 9/21):
                   const trendBearishVeto =
                     !isMicroSniperTier &&
-                    !isCamarilla25Active &&
+                    !isTier25Active &&
                     (!mtf15m.isUptrend ||
                       cross.closedClose < cross.closedEma9 ||
                       cross.closedClose < cross.closedEma21 ||
@@ -6209,7 +8164,7 @@ export function initServerAutoEngine(
 
                   const trendBullishVeto =
                     !isMicroSniperTier &&
-                    !isCamarilla25Active &&
+                    !isTier25Active &&
                     (!mtf15m.isDowntrend ||
                       cross.closedClose > cross.closedEma9 ||
                       cross.closedClose > cross.closedEma21 ||
@@ -6282,7 +8237,7 @@ export function initServerAutoEngine(
                   const completed24hLevels =
                     computeCompleted24hLevels(normalizedCandles1h) ||
                     computeCompleted24hLevels(normalized15mForStrategies);
-                  const consumedSmcEvents = loadConsumedSmcEvents(DATA_DIR);
+                  const consumedSmcEvents = loadConsumedSmcEvents(DATA_DIR, tradingMode);
                   const smcSweepEval = evaluateSmcFvgSweep({
                     symbol: targetSymbol,
                     candles:
@@ -6305,7 +8260,32 @@ export function initServerAutoEngine(
                     structureTags: microCrossStructLong.structureTags,
                     hasFreshCross: strictMicroCross.hasFreshBullCross,
                   });
-                  const effectiveLongHtfBlocked = isMicroSniperTier || isSmcFvgSweepActive
+                  const normalized4hForPa = (Array.isArray(candles4h) ? candles4h : [])
+                    .map((c: any) => ({
+                      time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
+                      open: Number(c?.open ?? c?.o ?? 0),
+                      high: Number(c?.high ?? c?.h ?? 0),
+                      low: Number(c?.low ?? c?.l ?? 0),
+                      close: Number(c?.close ?? c?.c ?? 0),
+                      volume: Number(c?.volume ?? c?.v ?? 0),
+                    }))
+                    .filter((c: any) => c.time > 0 && c.close > 0)
+                    .sort((a: any, b: any) => a.time - b.time);
+
+                  const paSniperEval: PaSniperEvaluation | null = isPaSniper25Active
+                    ? paSniperRegimeEval ??
+                      evaluatePaSniper25({
+                        symbol: targetSymbol,
+                        candles4h: normalized4hForPa,
+                        candles1h: normalizedCandles1h,
+                        candles15m: normalized15mForStrategies,
+                        candles5m: normalized5mForFvg,
+                        liveMarkPrice: Number(primaryPos?.mark_price || cross.closedClose || 0),
+                        nowMs,
+                      })
+                    : null;
+
+                  const effectiveLongHtfBlocked = isMicroSniperTier || isSmcFvgSweepActive || isPaSniper25Active
                     ? false
                     : htfBearishLongBlocked;
 
@@ -6336,7 +8316,14 @@ export function initServerAutoEngine(
                   // Unified Single Source of Truth across Trading Desk, Sniper Engine, AI Command, and Server Dispatcher
                   const serverPairSpec = getPairSpec(targetSymbol);
                   const serverRefPrice = Number(cross.closedClose || 0);
-                  const serverWalletBalance = Math.max(0, Number(cfg?.lastKnownWalletEquityUsd || knownEquityForCap || 1000));
+                  const serverWalletBalance = Math.max(
+                    0,
+                    Number(
+                      tradingMode === 'PAPER'
+                        ? paperAccountSnap4?.totalEquityUsd ?? knownEquityForCap
+                        : cfg?.lastKnownWalletEquityUsd || knownEquityForCap || 1000
+                    )
+                  );
                   const serverLeverage = Math.max(
                     1,
                     Math.round(Number(cfg?.globalLeverage || lotConfig.defaultLeverage || 10))
@@ -6347,33 +8334,53 @@ export function initServerAutoEngine(
                   const serverRiskBudgetUsd =
                     isSmcFvgSweepActive || activeStrategyContextId === 'UNIFIED_MTF_PULLBACK'
                       ? 50
-                      : isCamarilla25Active
+                      : isTier25Active
                       ? 25
                       : 15;
+                  const paSniperSlDist =
+                    isPaSniper25Active && paSniperEval && paSniperEval.invalidationPrice > 0 && serverRefPrice > 0
+                      ? Math.max(Math.abs(serverRefPrice - paSniperEval.invalidationPrice), serverPairSpec.tickSize)
+                      : 0;
                   const serverPreviewDyn = computeDynamicAtrSlAndContracts({
                     entryPrice: serverRefPrice,
                     side: 'LONG',
-                    atr5m: atr14_5m > 0 ? atr14_5m : serverRefPrice * 0.004,
+                    atr5m: isPaSniper25Active
+                      ? paSniperSlDist > 0
+                        ? paSniperSlDist / 1.5
+                        : serverRefPrice * 0.004
+                      : atr14_5m > 0
+                      ? atr14_5m
+                      : serverRefPrice * 0.004,
                     symbol: targetSymbol,
                     riskBudgetUsd: serverRiskBudgetUsd,
                   });
-                  const serverConfiguredContracts =
-                    lotConfig.capitalAllocationMode === 'fixed_lots' ||
-                    lotConfig.allocationMode === 'fixed_lots'
-                      ? normalizeContractsInput(
-                          lotConfig.lotSizeByPair?.[targetSymbol] ?? lotConfig.fixedLots ?? 10,
-                          targetSymbol,
-                          10
-                        )
-                      : serverPreviewDyn.contracts;
-                  const serverPreviewLot =
-                    serverLotsRaw > 0 &&
-                    (lotConfig.capitalAllocationMode === 'fixed_lots' ||
-                      lotConfig.allocationMode === 'fixed_lots')
-                      ? +(serverConfiguredContracts * serverPairSpec.contractSize).toFixed(6)
-                      : +(Math.max(1, serverConfiguredContracts) * serverPairSpec.contractSize).toFixed(6);
+                  const serverPreviewCentralized =
+                    serverRefPrice > 0
+                      ? resolveCentralizedServerOrderSize({
+                          symbol: targetSymbol,
+                          strategyMode: activeStrategyContextId,
+                          mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+                          lotConfig,
+                          availableMarginUsd: serverWalletBalance,
+                          availableEquityUsd: serverWalletBalance,
+                          markPrice: serverRefPrice,
+                          slDistanceUsd: serverPreviewDyn.slDistance,
+                          atr14: atr14_5m > 0 ? atr14_5m : undefined,
+                          leverage: serverLeverage,
+                          maxMarginUtilPct: 50,
+                          requireVerifiedMetadata: false,
+                        })
+                      : null;
+                  const serverConfiguredContracts = serverPreviewCentralized
+                    ? serverPreviewCentralized.contracts
+                    : 0;
+                  const serverPreviewLot = serverPreviewCentralized
+                    ? serverPreviewCentralized.coinQty
+                    : 0;
                   const serverPreviewSlDist =
-                    isMicroSniperTier && serverRefPrice > 0
+                    isPaSniper25Active && paSniperSlDist > 0
+                      ? paSniperSlDist
+                      : isMicroSniperTier && serverRefPrice > 0
                       ? Math.max(
                           serverRefPrice * MICRO_15_RISK_RULES.slMinPct,
                           Math.min(serverRefPrice * MICRO_15_RISK_RULES.slMaxPct, serverPreviewDyn.slDistance)
@@ -6383,13 +8390,14 @@ export function initServerAutoEngine(
                   const commonUnifiedInput = {
                     symbol: targetSymbol,
                     strategyMode: activeStrategyContextId,
+                    candles4h: normalized4hForPa,
                     candles5m,
                     candles15m,
                     candles1h: normalizedCandles1h,
-                    cpr5mWidthPct: micro5mCprWidthPct > 0 ? micro5mCprWidthPct : null,
-                    adx14: effectiveAdx14,
-                    rsi14: camSnap.rsi5m,
-                    atr5m: atr14_5m,
+                    cpr5mWidthPct: isPaSniper25Active ? null : micro5mCprWidthPct > 0 ? micro5mCprWidthPct : null,
+                    adx14: isPaSniper25Active ? 0 : effectiveAdx14,
+                    rsi14: isPaSniper25Active ? 50 : camSnap.rsi5m,
+                    atr5m: isPaSniper25Active ? 0 : atr14_5m,
                     markPrice: serverRefPrice,
                     entryPrice: serverRefPrice,
                     walletBalance: serverWalletBalance,
@@ -6404,21 +8412,28 @@ export function initServerAutoEngine(
                       MAX_EQUITY_RISK_PER_TRADE_PCT,
                       Number(lotConfig.maxRiskPerTradePct || DEFAULT_RISK_PER_TRADE_PCT)
                     ),
-                    isAuthReady: creds.hasCredentials,
-                    isFeedHealthy: true,
-                    camarilla: {
-                      l3: camSnap.l3,
-                      l4: Number((camSnap as any).l4 || 0),
-                      h3: camSnap.h3,
-                      h4: Number((camSnap as any).h4 || 0),
-                      pdl: Number((camSnap as any).pdl || 0),
-                      pdh: Number((camSnap as any).pdh || 0),
-                      pivot: cpr.pivot,
-                      cprWidthPct: micro5mCprWidthPct,
-                    },
-                    camSnapbackEval: camSnap,
-                    htfBelow1hEma50: isBelow1hEma50,
-                    hasBearish1hCrt,
+                    isAuthReady: tradingMode === 'PAPER' || creds.hasCredentials,
+                    isFeedHealthy: pairFeedStatusNow?.feedStatus !== 'DISCONNECTED',
+                    autoPilotEnabled: isPairArmedForAutoEntry,
+                    killSwitchActive: Boolean(killSwitch),
+                    hasConflictingPosition: distinctOpenPerpSymbols.has(targetSymbol),
+                    conflictingSymbol: distinctOpenPerpSymbols.has(targetSymbol) ? targetSymbol : null,
+                    camarilla: isPaSniper25Active
+                      ? undefined
+                      : {
+                          l3: camSnap.l3,
+                          l4: Number((camSnap as any).l4 || 0),
+                          h3: camSnap.h3,
+                          h4: Number((camSnap as any).h4 || 0),
+                          pdl: Number((camSnap as any).pdl || 0),
+                          pdh: Number((camSnap as any).pdh || 0),
+                          pivot: cpr.pivot,
+                          cprWidthPct: micro5mCprWidthPct,
+                        },
+                    camSnapbackEval: isPaSniper25Active ? null : camSnap,
+                    precomputedPaEval: paSniperEval,
+                    htfBelow1hEma50: isPaSniper25Active ? false : isBelow1hEma50,
+                    hasBearish1hCrt: isPaSniper25Active ? false : hasBearish1hCrt,
                     crt1hBias: crt1h.activeBias,
                     cooldown: {
                       postSlCooldownRemainingSec: Math.ceil(postSlRemainingMs / 1000),
@@ -6435,18 +8450,25 @@ export function initServerAutoEngine(
                     ...commonUnifiedInput,
                     side: 'LONG',
                     stopLossPrice:
-                      serverRefPrice > 0
+                      isPaSniper25Active && paSniperEval && paSniperEval.invalidationPrice > 0
+                        ? paSniperEval.invalidationPrice
+                        : serverRefPrice > 0
                         ? Math.max(serverPairSpec.tickSize, serverRefPrice - serverPreviewSlDist)
                         : 0,
                   });
                   const shortUnifiedGates = evaluateUnifiedGates(activeStrategyContextId, {
                     ...commonUnifiedInput,
                     side: 'SHORT',
-                    stopLossPrice: serverRefPrice > 0 ? serverRefPrice + serverPreviewSlDist : 0,
+                    stopLossPrice:
+                      isPaSniper25Active && paSniperEval && paSniperEval.invalidationPrice > 0
+                        ? paSniperEval.invalidationPrice
+                        : serverRefPrice > 0
+                        ? serverRefPrice + serverPreviewSlDist
+                        : 0,
                   });
                   const microGate01Dir = resolveUnifiedMicroGate01Direction(candles5m, camSnap.rsi5m);
 
-                  // Engine B ($25 SNAPBACK) score inputs retained for Matrix scoring parity
+                  // Engine B ($25 SNAPBACK) score inputs retained for Matrix scoring parity (legacy only)
                   const camLongZoneOk = camSnap.longZone !== 'NONE';
                   const camShortZoneOk = camSnap.shortZone !== 'NONE';
                   const camLongRsiOk = Number(camSnap.rsi5m || 50) <= CAMARILLA_SNAPBACK_PARAMS.rsiLongMax;
@@ -6470,7 +8492,12 @@ export function initServerAutoEngine(
 
                   // Server-side 180-Point AI Matrix Score (context-aligned per active strategy):
                   // Grade A >= 150/180, Grade A+ >= 165/180
-                  const longServerMatrixScore = isCamarilla25Active
+                  const paScore180 = paSniperEval ? Math.min(180, Math.round(paSniperEval.score.total * 1.8)) : 0;
+                  const longServerMatrixScore = isPaSniper25Active
+                    ? paSniperEval?.direction === 'LONG'
+                      ? paScore180
+                      : Math.min(90, paScore180)
+                    : isCamarilla25Active
                     ? Math.min(
                         180,
                         (camLongZoneOk ? 45 : 20) +
@@ -6488,7 +8515,11 @@ export function initServerAutoEngine(
                           (strategyAdxGate.passed || isMicroSniperTier ? 28 : 16) +
                           (ema1hLongOk ? 10 : 0)
                       );
-                  const shortServerMatrixScore = isCamarilla25Active
+                  const shortServerMatrixScore = isPaSniper25Active
+                    ? paSniperEval?.direction === 'SHORT'
+                      ? paScore180
+                      : Math.min(90, paScore180)
+                    : isCamarilla25Active
                     ? Math.min(
                         180,
                         (camShortZoneOk ? 45 : 20) +
@@ -6545,9 +8576,9 @@ export function initServerAutoEngine(
                       optionalAiCmd?.confidenceScore ??
                       0
                   );
-                  const serverConvictionScore = Math.round(
-                    (Math.max(longServerMatrixScore, shortServerMatrixScore) / 180) * 100
-                  );
+                  const serverConvictionScore = isPaSniper25Active && paSniperEval
+                    ? paSniperEval.score.total
+                    : Math.round((Math.max(longServerMatrixScore, shortServerMatrixScore) / 180) * 100);
                   const effectiveConvictionScore =
                     optionalAiCmd && Number.isFinite(aiCmdConfidence) && aiCmdConfidence > 0
                       ? Math.min(serverConvictionScore, Math.round(aiCmdConfidence))
@@ -6565,6 +8596,8 @@ export function initServerAutoEngine(
                   const isConvictionBelowMin =
                     isMicroSniperTier && !optionalAiCmd
                       ? false
+                      : isPaSniper25Active && !optionalAiCmd
+                      ? (paSniperEval?.score.total ?? 0) < 75
                       : effectiveConvictionScore < minAiConvictionScore ||
                         (Boolean(optionalAiCmd) &&
                           Number.isFinite(aiCmdConfidence) &&
@@ -6581,11 +8614,15 @@ export function initServerAutoEngine(
                     aiCmdAction === 'SELL' ||
                     aiCmdAction === 'BEARISH';
                   const aiCmdLongAligned =
-                    !requireAiCommandConfluence ||
-                    (!isAiCmdExplicitNoTrade && !isConvictionBelowMin && (!optionalAiCmd || isAiCmdLong));
+                    isPaSniper25Active && !optionalAiCmd
+                      ? true
+                      : !requireAiCommandConfluence ||
+                        (!isAiCmdExplicitNoTrade && !isConvictionBelowMin && (!optionalAiCmd || isAiCmdLong));
                   const aiCmdShortAligned =
-                    !requireAiCommandConfluence ||
-                    (!isAiCmdExplicitNoTrade && !isConvictionBelowMin && (!optionalAiCmd || isAiCmdShort));
+                    isPaSniper25Active && !optionalAiCmd
+                      ? true
+                      : !requireAiCommandConfluence ||
+                        (!isAiCmdExplicitNoTrade && !isConvictionBelowMin && (!optionalAiCmd || isAiCmdShort));
                   const hasStrongOppositeAiConflictLong = !aiCmdLongAligned;
                   const hasStrongOppositeAiConflictShort = !aiCmdShortAligned;
 
@@ -6602,8 +8639,106 @@ export function initServerAutoEngine(
                     camarillaEntryAllowed &&
                     shortAllGatesPassed;
 
-                  const isLongTrigger = isLongGradeAQualified;
-                  const isShortTrigger = isShortGradeAQualified;
+                  const serverVerifiedIntel = computeVerifiedMarketIntelligence({
+                    symbol: targetSymbol,
+                    candles5m,
+                    candles15m,
+                    candles1h: normalizedCandles1h,
+                    candles4h: normalized4hForPa,
+                    markPrice: serverRefPrice,
+                    timeframe: '5m',
+                    strategyId: activeStrategyContextId,
+                    paSniperEval,
+                  });
+                  const dominantDir: 'LONG' | 'SHORT' | 'NEUTRAL' = isLongGradeAQualified
+                    ? 'LONG'
+                    : isShortGradeAQualified
+                    ? 'SHORT'
+                    : longAllGatesPassed
+                    ? 'LONG'
+                    : shortAllGatesPassed
+                    ? 'SHORT'
+                    : isPaSniper25Active && paSniperEval && paSniperEval.direction !== 'NEUTRAL'
+                    ? paSniperEval.direction
+                    : isAiCmdLong
+                    ? 'LONG'
+                    : isAiCmdShort
+                    ? 'SHORT'
+                    : 'NEUTRAL';
+                  const dominantGatesRes =
+                    dominantDir === 'SHORT'
+                      ? shortUnifiedGates
+                      : dominantDir === 'LONG'
+                      ? longUnifiedGates
+                      : longPassedCount >= shortPassedCount
+                      ? longUnifiedGates
+                      : shortUnifiedGates;
+                  const serverAiCandidateSignal: AiCandidateSignal = {
+                    signalId: `${targetSymbol}_${dominantDir}_${candleCloseTs}`,
+                    symbol: targetSymbol,
+                    direction: dominantDir,
+                    suggestedStrategy: activeStrategyContextId,
+                    aiMarketCondition: isPaSniper25Active
+                      ? paSniperEval?.pathway === 'TREND_EXHAUSTION'
+                        ? 'TREND_EXHAUSTION'
+                        : 'RANGE'
+                      : marketRegime,
+                    timeframe: '5m',
+                    indicatorObservations: isPaSniper25Active
+                      ? {}
+                      : {
+                          adx14: effectiveAdx14,
+                          rsi14: camSnap.rsi5m,
+                          atr5m: atr14_5m,
+                          ema9: cross.closedEma9,
+                          ema21: cross.closedEma21,
+                          cpr5mWidthPct: micro5mCprWidthPct,
+                        },
+                    entryZone: {
+                      low: paSniperEval?.activeFvg?.lower ?? serverRefPrice,
+                      high: paSniperEval?.activeFvg?.upper ?? serverRefPrice,
+                      target: serverRefPrice,
+                    },
+                    invalidationLevel:
+                      isPaSniper25Active && paSniperEval && paSniperEval.invalidationPrice > 0
+                        ? paSniperEval.invalidationPrice
+                        : serverRefPrice,
+                    supportingStructure:
+                      isPaSniper25Active && paSniperEval
+                        ? paSniperEval.summaryText
+                        : suitabilityStripText,
+                    timestamp: candleCloseTs,
+                    expiresAt:
+                      isPaSniper25Active && paSniperEval
+                        ? paSniperEval.expiresAtMs
+                        : candleCloseTs + 90_000,
+                    confidence: effectiveConvictionScore,
+                    explanation:
+                      dominantGatesRes.statusBannerLabel ||
+                      (isPaSniper25Active && paSniperEval ? paSniperEval.summaryText : suitabilityStripText),
+                  };
+                  const serverGateDecision = evaluateIntelligentGateDecision({
+                    control: {
+                      mode: tradingMode,
+                      symbol: targetSymbol,
+                      assetType: 'perpetual',
+                      autoPilotEnabled: isPairArmedForAutoEntry,
+                      anyPositionOpenInMode: distinctOpenPerpSymbols.has(targetSymbol),
+                      openPositionSymbol: distinctOpenPerpSymbols.has(targetSymbol)
+                        ? targetSymbol
+                        : null,
+                      isModeKillSwitchActive: Boolean(killSwitch),
+                      isThreeSlLocked: Boolean(isDaily3SlHalted || threeSlLocked),
+                    },
+                    aiSignal: serverAiCandidateSignal,
+                    intel: serverVerifiedIntel,
+                    gatesResult: dominantGatesRes,
+                    openPositionsInMode: openPerpPositions,
+                    nowMs,
+                  });
+
+                  const isLongTrigger = isLongGradeAQualified && serverGateDecision.canTriggerExecution;
+                  const isShortTrigger = isShortGradeAQualified && serverGateDecision.canTriggerExecution;
 
                   const entryOrderType: 'maker_limit' | 'market_immediate' =
                     cfg?.entryOrderType === 'maker_limit' ? 'maker_limit' : 'market_immediate';
@@ -6612,16 +8747,22 @@ export function initServerAutoEngine(
                   const serverSignalGrade =
                     dominantMatrixScore >= 165 ? 'A+' : dominantMatrixScore >= 150 ? 'A' : 'B';
 
-                  serverAutoEngineStatus.lastGateEvaluation = {
+                  recordGateEvaluation(targetSymbol, {
                     timestamp: nowMs,
                     symbol: targetSymbol,
                     candleCloseTs,
                     candleAgeSec: Math.round(candleAgeMs / 1000),
                     activeStrategyMode,
+                    intelligentGateDecision: serverGateDecision,
                     strategyContextId: activeStrategyContextId,
                     strategyContextBadge: activeStrategyProfile.shortBadge,
                     isMicroSniperTier,
+                    isPaSniper25Active,
                     isCamarilla25Active,
+                    paSniperVerdict: paSniperEval?.verdict || null,
+                    paSniperScore: paSniperEval?.score?.total ?? null,
+                    paSniperPathway: paSniperEval?.pathway || null,
+                    paSniperRegime: paSniperEval?.regime || null,
                     requiredGateCount: unifiedRequiredGateCount,
                     allGatesPassed: longAllGatesPassed || shortAllGatesPassed,
                     unifiedGatesStatusBanner: (longAllGatesPassed
@@ -6643,7 +8784,7 @@ export function initServerAutoEngine(
                     dailyPerpTradesCount,
                     maxDailyPerpTrades,
                     maxConsecutiveLosses,
-                    breakoutChasingSuppressed: isMicroSniperTier || isCamarilla25Active ? false : breakoutChasingSuppressed,
+                    breakoutChasingSuppressed: isMicroSniperTier || isTier25Active ? false : breakoutChasingSuppressed,
                     entryOrderType,
                     serverAiMatrixScore: dominantMatrixScore,
                     serverConvictionScore,
@@ -6752,7 +8893,7 @@ export function initServerAutoEngine(
                       : isEffectiveDeadChopAdxVeto
                       ? 'DEAD_CHOP_ADX_VETO_OPTIONS_ONLY'
                       : 'NONE',
-                  };
+                  });
 
                   // Log every full-gate evaluation cycle with its exact pass/skip reason into Sniper Audit Log
                   const evalKey = `${targetSymbol}:${candleCloseTs}`;
@@ -6769,14 +8910,96 @@ export function initServerAutoEngine(
                   const bestSideMatrix =
                     bestPassedSide === 'LONG' ? longServerMatrixScore : shortServerMatrixScore;
 
+                  // Flag-gated Shadow-Only Micro Scalper 2.0 telemetry evaluation (never submits orders or overrides baseline)
+                  const microRuntimeFlags = normalizeMicroUpgradeFlags(cfg);
+                  if (isMicroSniperTier && microRuntimeFlags.microUpgradeEnabled) {
+                    const normalized4hForMicro = (Array.isArray(candles4h) ? candles4h : [])
+                      .map((c: any) => ({
+                        time: Number(c?.time ?? c?.timestamp ?? c?.t ?? 0),
+                        open: Number(c?.open ?? c?.o ?? 0),
+                        high: Number(c?.high ?? c?.h ?? 0),
+                        low: Number(c?.low ?? c?.l ?? 0),
+                        close: Number(c?.close ?? c?.c ?? 0),
+                        volume: Number(c?.volume ?? c?.v ?? 0),
+                      }))
+                      .filter((c: any) => c.close > 0)
+                      .sort((a: any, b: any) => a.time - b.time);
+                    const coord = microShadowCoordinators[tradingMode === 'LIVE' ? 'LIVE' : 'PAPER'];
+                    const shadowEval = coord.evaluateCandidate(
+                      {
+                        symbol: targetSymbol,
+                        candles4h: normalized4hForMicro,
+                        candles1h: normalizedCandles1h,
+                        candles15m: normalized15mForStrategies,
+                        candles5m: normalized5mForFvg,
+                        nowMs: Date.now(),
+                        candlesAreClosed: true,
+                        hasConflictingPosition: Boolean(primaryPos && Number(primaryPos.size || 0) !== 0),
+                        existingPositionSide:
+                          primaryPos && Number(primaryPos.size || 0) > 0
+                            ? 'LONG'
+                            : primaryPos && Number(primaryPos.size || 0) < 0
+                            ? 'SHORT'
+                            : null,
+                      },
+                      // Server shadow safety invariant: always run shadowOnly=true until explicit approval
+                      { ...microRuntimeFlags, microShadowMode: true },
+                      {
+                        externalGateOutcome: {
+                          evaluated: true,
+                          passed: bestAllGatesPassed,
+                          reason: bestUnifiedRes?.blockReason || null,
+                        },
+                      }
+                    );
+                    if (serverAutoEngineStatus.tradingMode === tradingMode) {
+                      const prevShadowCandidates = serverAutoEngineStatus.microShadowStatus?.candidates || {};
+                      serverAutoEngineStatus.microShadowStatus = {
+                        enabled: true,
+                        shadowOnly: true,
+                        mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+                        candidates: {
+                          ...prevShadowCandidates,
+                          [targetSymbol]: shadowEval,
+                        },
+                        updatedAt: Date.now(),
+                      };
+                    }
+                  } else if (serverAutoEngineStatus.tradingMode === tradingMode && serverAutoEngineStatus.microShadowStatus?.enabled) {
+                    const nextShadowCandidates = {
+                      ...(serverAutoEngineStatus.microShadowStatus?.candidates || {}),
+                    };
+                    delete nextShadowCandidates[targetSymbol];
+                    serverAutoEngineStatus.microShadowStatus = {
+                      enabled: Object.keys(nextShadowCandidates).length > 0,
+                      shadowOnly: true,
+                      mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+                      candidates: nextShadowCandidates,
+                      updatedAt: Date.now(),
+                    };
+                  }
+
+                  const firstFailedGate = Array.isArray(bestUnifiedRes.gates)
+                    ? bestUnifiedRes.gates.find((g) => !g.passed)
+                    : undefined;
+                  const formatGateBlocker = (g: { index?: string; readout?: string; detail?: string; label?: string } | undefined): string => {
+                    if (!g) return bestUnifiedRes.blockReason || 'WAIT_GATE_ALIGNMENT';
+                    const gateIdx = String(g.index || '01').replace(/^0*/, '').padStart(2, '0');
+                    const reasonText = String(g.readout || g.detail || g.label || 'Condition not met').trim();
+                    return `Gate ${gateIdx} (${reasonText})`;
+                  };
+
                   if (!isLongTrigger && !isShortTrigger) {
+                    let barBlockerSummary = formatGateBlocker(firstFailedGate);
                     if (isEffectiveDeadChopAdxVeto) {
                       const deadChopMsg = `15m ADX(14) ${effectiveAdx14.toFixed(1)} < ${deadChopAdxThreshold.toFixed(1)} (RANGE_THETA) — directional perpetual entries paused; routed to Options Lab.`;
-                      setAutoDiagnostic(
+                      barBlockerSummary = `Gate 02 (RANGE_THETA: ADX ${effectiveAdx14.toFixed(1)} < ${deadChopAdxThreshold.toFixed(1)})`;
+                      setModeDiagnostic(
                         'SKIPPED',
                         `BLOCKED: RANGE_THETA (ADX ${effectiveAdx14.toFixed(1)} < ${deadChopAdxThreshold.toFixed(1)})`,
                         `${targetSymbol}: ${deadChopMsg}`,
-                        targetSymbol
+                        targetSymbol,
+                        { reasonCode: 'STRATEGY_GATE_FAILED', strategyMode: activeStrategyMode }
                       );
                       log7Of7EvaluationAudit({
                         key: evalKey,
@@ -6793,11 +9016,13 @@ export function initServerAutoEngine(
                       });
                     } else if (requireAiCommandConfluence && isAiCmdExplicitNoTrade) {
                       const aiNoTradeMsg = `AI Command Signal = No Trade (Conviction ${effectiveConvictionScore}/100) — automated perpetual entries blocked.`;
-                      setAutoDiagnostic(
+                      barBlockerSummary = `Gate 07 (AI Command Signal = No Trade, Conviction ${effectiveConvictionScore}/100)`;
+                      setModeDiagnostic(
                         'SKIPPED',
                         'SKIPPED: AI Command Signal = No Trade',
                         `${targetSymbol}: ${aiNoTradeMsg} Next check ${nextClose.utcLabel}.`,
-                        targetSymbol
+                        targetSymbol,
+                        { reasonCode: 'STRATEGY_GATE_FAILED', strategyMode: activeStrategyMode }
                       );
                       if (bestAllGatesPassed) {
                         log7Of7EvaluationAudit({
@@ -6820,11 +9045,13 @@ export function initServerAutoEngine(
                       (bestAllGatesPassed || bestPassedCount >= unifiedRequiredGateCount - 1)
                     ) {
                       const lowConvMsg = `Conviction ${effectiveConvictionScore}/100 < ${minAiConvictionScore} minimum threshold — entry blocked.`;
-                      setAutoDiagnostic(
+                      barBlockerSummary = `Gate 07 (Conviction ${effectiveConvictionScore}/100 < ${minAiConvictionScore})`;
+                      setModeDiagnostic(
                         'SKIPPED',
                         `SKIPPED: Conviction ${effectiveConvictionScore} < ${minAiConvictionScore}`,
                         `${targetSymbol}: ${lowConvMsg} Next check ${nextClose.utcLabel}.`,
-                        targetSymbol
+                        targetSymbol,
+                        { reasonCode: 'STRATEGY_GATE_FAILED', strategyMode: activeStrategyMode }
                       );
                       if (bestAllGatesPassed) {
                         log7Of7EvaluationAudit({
@@ -6843,11 +9070,13 @@ export function initServerAutoEngine(
                       }
                     } else if (isCamarilla25Active && camarillaDisabledByTrend) {
                       const camSkip = `Camarilla Snapback disabled (ADX ${effectiveAdx14.toFixed(1)} >= 18 trending regime)`;
-                      setAutoDiagnostic(
+                      barBlockerSummary = `Gate 02 (ADX ${effectiveAdx14.toFixed(1)} >= 18 trending regime)`;
+                      setModeDiagnostic(
                         'SKIPPED',
                         'SKIPPED: Camarilla Disabled (ADX >= 18)',
                         `${targetSymbol}: ${camSkip}. Next check ${nextClose.utcLabel}.`,
-                        targetSymbol
+                        targetSymbol,
+                        { reasonCode: 'STRATEGY_GATE_FAILED', strategyMode: activeStrategyMode }
                       );
                       if (bestAllGatesPassed) {
                         log7Of7EvaluationAudit({
@@ -6866,11 +9095,13 @@ export function initServerAutoEngine(
                       }
                     } else if (!isMicroSniperTier && effectiveLongHtfBlocked && bestPassedSide === 'LONG' && is5mBullishTrend) {
                       const effectiveBlockTitle = htfBearishBlockReason;
-                      setAutoDiagnostic(
+                      barBlockerSummary = `Gate 01 (${effectiveBlockTitle})`;
+                      setModeDiagnostic(
                         'SKIPPED',
                         effectiveBlockTitle,
                         `${targetSymbol} LONG blocked (${isBelow1hEma50 ? `1H $${ema50_1h.close1h.toFixed(1)} < EMA50 $${ema50_1h.ema50_1h.toFixed(1)}` : 'Bearish 1H CRT- active'}). Only SHORT pullbacks allowed until 1H Close reclaims 1H EMA50.`,
-                        targetSymbol
+                        targetSymbol,
+                        { reasonCode: 'STRATEGY_GATE_FAILED', strategyMode: activeStrategyMode }
                       );
                       log7Of7EvaluationAudit({
                         key: evalKey,
@@ -6895,13 +9126,15 @@ export function initServerAutoEngine(
                       const skipReason = isAiBlock
                         ? `AI Command Confluence Block (Action=${aiCmdAction || 'NO_TRADE'}, Conviction=${effectiveConvictionScore}/${minAiConvictionScore})`
                         : bestUnifiedRes.blockReason || 'Confirmation filter did not clear';
-                      setAutoDiagnostic(
+                      barBlockerSummary = `${skipCode} (${skipReason})`;
+                      setModeDiagnostic(
                         'SKIPPED',
                         `SKIPPED: ${skipCode} · ${skipReason}`,
                         `${bestPassedCount}/${unifiedRequiredGateCount} ${isMicroSniperTier ? 'Micro ' : ''}gates passed on ${targetSymbol} ${bestPassedSide} at closed bar, skipped: ${skipReason}. Next check ${nextClose.utcLabel}.`,
                         targetSymbol,
                         {
                           primaryBlocker: skipCode,
+                          reasonCode: 'STRATEGY_GATE_FAILED',
                           passedCount: bestPassedCount,
                           requiredCount: unifiedRequiredGateCount,
                           strategyMode: activeStrategyMode,
@@ -6920,56 +9153,275 @@ export function initServerAutoEngine(
                         strategyMode: activeStrategyMode,
                         mode: tradingMode,
                       });
+                    } else if (!serverGateDecision.canTriggerExecution && (isLongGradeAQualified || isShortGradeAQualified)) {
+                      const gateBlockCode = serverGateDecision.primaryBlocker || serverGateDecision.status;
+                      const gateBlockMsg = serverGateDecision.engineReason || serverGateDecision.auditSummaryLine;
+                      barBlockerSummary = `${gateBlockCode} (${gateBlockMsg})`;
+                      setModeDiagnostic(
+                        'SKIPPED',
+                        serverGateDecision.engineLabel,
+                        gateBlockMsg,
+                        targetSymbol,
+                        {
+                          primaryBlocker: gateBlockCode,
+                          reasonCode: 'STRATEGY_GATE_FAILED',
+                          passedCount: serverGateDecision.passedCount,
+                          requiredCount: serverGateDecision.totalGates,
+                          strategyMode: activeStrategyMode,
+                        }
+                      );
+                      log7Of7EvaluationAudit({
+                        key: `${evalKey}:${gateBlockCode}`,
+                        symbol: targetSymbol,
+                        direction: bestPassedSide,
+                        status: 'SKIPPED',
+                        blockCode: gateBlockCode,
+                        reason: gateBlockMsg,
+                        matrixScore: bestSideMatrix,
+                        passedCount: serverGateDecision.passedCount,
+                        requiredCount: serverGateDecision.totalGates,
+                        strategyMode: activeStrategyMode,
+                        mode: tradingMode,
+                      });
                     } else {
-                      setAutoDiagnostic(
+                      setModeDiagnostic(
                         'READY',
                         `READY: Fires on ${nextClose.utcLabel} close`,
-                        isMicroSniperTier
+                        isPaSniper25Active
+                          ? `$25 PA SNIPER: ${bestPassedCount}/${unifiedRequiredGateCount} PA gates (${paSniperEval?.noTradeReason || bestUnifiedRes.statusBannerLabel}). Armed for ${nextClose.utcLabel} close.`
+                          : isMicroSniperTier
                           ? `${bestUnifiedRes.statusBannerLabel}. Armed for ${nextClose.utcLabel} close.`
                           : `Last 5m close scored ${bestPassedCount}/${unifiedRequiredGateCount} gates (Conviction ${effectiveConvictionScore}/100 · ADX ${effectiveAdx14.toFixed(1)}). Armed for ${nextClose.utcLabel} close.`,
                         targetSymbol,
                         {
                           primaryBlocker: bestUnifiedRes.blockReason ? 'WAIT_GATE_ALIGNMENT' : 'READY',
+                          reasonCode: bestUnifiedRes.blockReason ? 'STRATEGY_GATE_FAILED' : undefined,
                           passedCount: bestPassedCount,
                           requiredCount: unifiedRequiredGateCount,
                           strategyMode: activeStrategyMode,
                         }
                       );
                     }
+
+                    log5mClosedBarSummary({
+                      symbol: targetSymbol,
+                      strategyMode: activeStrategyMode,
+                      candleCloseTs,
+                      direction: bestPassedSide,
+                      passed: false,
+                      passedCount: bestPassedCount,
+                      requiredCount: unifiedRequiredGateCount,
+                      blockerSummary: barBlockerSummary,
+                      mode: tradingMode,
+                    });
+
+                    // Emit $25 SNAPBACK V2 Dual-Regime typed logs (strictly mode-partitioned & deduped per 5m bar)
+                    if (isCamarilla25Active && Array.isArray(camSnap.snapbackV2?.logs) && deps.appendAuditLog) {
+                      for (const ev of camSnap.snapbackV2.logs) {
+                        const evKey = `${tradingMode}:${targetSymbol}:${candleCloseTs}:V2:${ev.type}`;
+                        if (lastLogged5mBarSummaryByKey.has(evKey)) continue;
+                        lastLogged5mBarSummaryByKey.set(evKey, Date.now());
+                        if (lastLogged5mBarSummaryByKey.size > 400) {
+                          const oldestKey = lastLogged5mBarSummaryByKey.keys().next().value;
+                          if (oldestKey) lastLogged5mBarSummaryByKey.delete(oldestKey);
+                        }
+                        deps.appendAuditLog({
+                          type: ev.type,
+                          category: 'SNAPBACK_V2',
+                          title: `[${ev.symbol}] [${tradingMode}] ${ev.type} (${ev.regime})`,
+                          message: `${ev.symbol} · ${ev.timeframe} · ${ev.regime} · ${ev.reason}`,
+                          symbol: ev.symbol,
+                          side: bestPassedSide,
+                          status: ev.type === 'ENTRY_APPROVED' || ev.type.endsWith('_SIGNAL') ? 'PASSED' : 'SKIPPED',
+                          blockCode: ev.type,
+                          reason: ev.reason,
+                          mode: tradingMode,
+                          timestamp: ev.timestamp,
+                        });
+                      }
+                    }
                   }
 
                   if (isLongTrigger || isShortTrigger) {
                     const signalSide: ProfitLadderSide = isLongTrigger ? 'LONG' : 'SHORT';
                     const signalFingerprint = `${targetSymbol}_${signalSide}_${candleCloseTs}`;
+                    const dispatchTraceId = formatDispatchTraceId(targetSymbol, '5m', candleCloseTs);
+                    const dispatchTraceTag = formatTraceTag(dispatchTraceId);
                     const triggerMatrixScore = isLongTrigger ? longServerMatrixScore : shortServerMatrixScore;
                     const triggerPassedCount = isLongTrigger ? longPassedCount : shortPassedCount;
                     const isGradeASetup = isLongTrigger ? isLongGradeAQualified : isShortGradeAQualified;
+                    let dispatchOutcomeLogged = false;
 
-                    // ATOMIC SERVER-SIDE PRE-TRADE LOCK
-                    isExecutingOrder = true;
-                    setAutoDiagnostic(
+                    const emitDispatchSkip = (
+                      blockCode: string,
+                      reason: string,
+                      status: 'SKIPPED' | 'REJECTED' = 'SKIPPED',
+                      reqCountOverride?: number,
+                      stdReasonCode?: StandardizedEngineReasonCode
+                    ) => {
+                      dispatchOutcomeLogged = true;
+                      const reqCnt = reqCountOverride ?? requiredGateCount;
+                      const mappedReasonCode: StandardizedEngineReasonCode | undefined =
+                        stdReasonCode ||
+                        (blockCode === 'DAILY_RISK_CAP' || blockCode === 'THREE_SL_HALT' || blockCode === 'MARGIN_CAP'
+                          ? 'DAILY_RISK_CAP'
+                          : blockCode === 'DUPLICATE_SIGNAL' || blockCode === 'BLOCKED_DUPLICATE'
+                          ? 'DUPLICATE_SIGNAL'
+                          : blockCode === 'EXECUTION_RECONCILIATION_REQUIRED' || blockCode === 'RECONCILIATION_REQUIRED'
+                          ? 'EXECUTION_RECONCILIATION_REQUIRED'
+                          : blockCode === 'STALE_ENTRY_PRICE' || blockCode === 'MARKET_DATA_STALE'
+                          ? 'MARKET_DATA_STALE'
+                          : blockCode === 'AUTO_MODE_DISABLED'
+                          ? 'AUTO_MODE_DISABLED'
+                          : blockCode === 'API_ERROR' || blockCode === 'DISPATCH_ERROR' || blockCode === 'DISPATCH_UNAVAILABLE'
+                          ? 'ORDER_SUBMISSION_FAILED'
+                          : 'STRATEGY_GATE_FAILED');
+                      setModeDiagnostic(
+                        'SKIPPED',
+                        `${status}: ${blockCode} · ${reason.slice(0, 72)}`,
+                        `${targetSymbol}: ${reason} ${dispatchTraceTag}`,
+                        targetSymbol,
+                        {
+                          primaryBlocker: blockCode,
+                          reasonCode: mappedReasonCode,
+                          passedCount: triggerPassedCount,
+                          requiredCount: reqCnt,
+                          strategyMode: activeStrategyMode,
+                        }
+                      );
+                      log7Of7EvaluationAudit({
+                        key: `${evalKey}:${blockCode}:${dispatchTraceId}`,
+                        symbol: targetSymbol,
+                        direction: signalSide,
+                        status,
+                        blockCode,
+                        reason,
+                        matrixScore: triggerMatrixScore,
+                        passedCount: triggerPassedCount,
+                        requiredCount: reqCnt,
+                        strategyMode: activeStrategyMode,
+                        mode: tradingMode,
+                        traceId: dispatchTraceId,
+                      });
+                    };
+
+                    log5mClosedBarSummary({
+                      symbol: targetSymbol,
+                      strategyMode: activeStrategyMode,
+                      candleCloseTs,
+                      direction: signalSide,
+                      passed: true,
+                      passedCount: triggerPassedCount,
+                      requiredCount: unifiedRequiredGateCount,
+                      mode: tradingMode,
+                      traceId: dispatchTraceId,
+                    });
+
+                    // ATOMIC PER-SYMBOL + SERIALIZED PER-MODE ORDER ADMISSION LOCK
+                    setPairExecutingOrder(true);
+                    setModeDiagnostic(
                       'EXECUTING',
-                      'EXECUTING LIVE ORDER...',
-                      `${triggerPassedCount}/${requiredGateCount} ${isMicroSniperTier ? 'Micro-Scalp' : `Grade ${serverSignalGrade}`} ${signalSide} setup on ${targetSymbol} — dispatching immediate marketable order.`,
-                      targetSymbol
+                      `EXECUTING ${tradingMode} ORDER...`,
+                      `${triggerPassedCount}/${requiredGateCount} ${isMicroSniperTier ? 'Micro-Scalp' : `Grade ${serverSignalGrade}`} ${signalSide} setup on ${targetSymbol} — dispatching order ${dispatchTraceTag}.`,
+                      targetSymbol,
+                      {
+                        passedCount: triggerPassedCount,
+                        requiredCount: requiredGateCount,
+                        strategyMode: activeStrategyMode,
+                      }
                     );
+                    await enqueueModeOrderAdmission(tradingMode, async () => {
                     try {
-                      // Step 1: Read positions and open orders from the unified 8s server-side deltaCache
-                      // (automatically invalidated on every order placement, cancel, or close)
-                      if (deps.fetchSignedGet && deps.dispatchOrder) {
-                        const [posRes, ordRes] = await Promise.all([
-                          deps.fetchSignedGet(creds.apiKey, creds.apiSecret, '/v2/positions/margined'),
-                          deps.fetchSignedGet(creds.apiKey, creds.apiSecret, '/v2/orders?state=open'),
-                        ]);
+                      if (isCycleStale() || pairAbortSignal?.aborted) {
+                        dispatchOutcomeLogged = true;
+                        emitDispatchSkip(
+                          'WORKER_NOT_RUNNING',
+                          'Worker cycle aborted or timed out before order admission.',
+                          'SKIPPED',
+                          unifiedRequiredGateCount,
+                          'WORKER_NOT_RUNNING'
+                        );
+                        return;
+                      }
+                      if (inCycleOpenedPerpSymbols.has(targetSymbol)) {
+                        emitDispatchSkip(
+                          'SYMBOL_OPEN',
+                          formatPerSymbolLockConflictMessage({
+                            symbol: targetSymbol,
+                            assetType: 'perpetual',
+                            mode: tradingMode,
+                          })
+                        );
+                        return;
+                      }
+                      const freshCtrlCap = loadControlState();
+                      const freshPaperGuardCap = tradingMode === 'PAPER' ? deps.getPaperDailyGuardSnapshot?.() || null : null;
+                      const freshDailyPerpCount = tradingMode === 'PAPER'
+                        ? Math.max(Number(freshPaperGuardCap?.tradesToday ?? 0), dailyPerpTradesCount + inCycleDailyTradesCount)
+                        : Math.max(
+                            String(freshCtrlCap?.dailyPerpTradesUtcDate || '') === todayUtcDate
+                              ? Number(freshCtrlCap?.dailyPerpTradesCount || 0)
+                              : 0,
+                            dailyPerpTradesCount + inCycleDailyTradesCount
+                          );
+                      if (
+                        freshDailyPerpCount >= maxDailyPerpTrades ||
+                        (tradingMode === 'PAPER' && Boolean(freshPaperGuardCap?.isLocked))
+                      ) {
+                        emitDispatchSkip(
+                          'DAILY_RISK_CAP',
+                          `Max ${maxDailyPerpTrades} perpetual trades per UTC day reached (${freshDailyPerpCount}/${maxDailyPerpTrades}).`,
+                          'SKIPPED',
+                          unifiedRequiredGateCount,
+                          'DAILY_RISK_CAP'
+                        );
+                        return;
+                      }
+                      // Monotonic fencing lease check before order submission
+                      const leaseCheck = heartbeatRegistry.verifyExecutionLease(
+                        tradingMode,
+                        workerId,
+                        cycleBegin.fenceToken
+                      );
+                      if (!leaseCheck.valid) {
+                        emitDispatchSkip(
+                          'EXECUTION_RECONCILIATION_REQUIRED',
+                          leaseCheck.reason || 'Worker fencing lease blocked order submission (EXECUTION_RECONCILIATION_REQUIRED).',
+                          'SKIPPED',
+                          unifiedRequiredGateCount,
+                          'EXECUTION_RECONCILIATION_REQUIRED'
+                        );
+                        return;
+                      }
+                      // Step 1: Read positions and open orders for the active worker mode (LIVE exchange vs isolated PAPER store)
+                      if (
+                        (tradingMode === 'LIVE' && deps.fetchSignedGet && deps.dispatchOrder) ||
+                        (tradingMode === 'PAPER' && deps.executePaperPerpOrder)
+                      ) {
+                        let livePosList: any[] = [];
+                        let liveOrdList: any[] = [];
+                        if (tradingMode === 'LIVE' && deps.fetchSignedGet) {
+                          const [posRes, ordRes] = await Promise.all([
+                            deps.fetchSignedGet(creds.apiKey, creds.apiSecret, '/v2/positions/margined'),
+                            deps.fetchSignedGet(creds.apiKey, creds.apiSecret, '/v2/orders?state=open'),
+                          ]);
+                          livePosList = posRes?.ok && Array.isArray(posRes.json?.result) ? posRes.json.result : [];
+                          liveOrdList = ordRes?.ok && Array.isArray(ordRes.json?.result) ? ordRes.json.result : [];
+                        } else {
+                          livePosList = Array.isArray(openPerpPositions) ? openPerpPositions : [];
+                          const paperPendingMap = loadPendingMakerEntries(DATA_DIR, 'PAPER');
+                          liveOrdList = Object.values(paperPendingMap).map((o) => ({
+                            product_symbol: o.productSymbol || o.symbol,
+                            symbol: o.symbol,
+                          }));
+                        }
 
-                        const livePosList = posRes?.ok && Array.isArray(posRes.json?.result) ? posRes.json.result : [];
                         const hasLivePosition = livePosList.some((p: any) => {
                           const sz = Math.abs(Number(p?.size || 0));
                           const sym = String(p?.product_symbol || p?.symbol || '').toUpperCase();
                           return sz > 0 && !isOptionContractSymbol(sym) && normalizePairKey(sym) === targetSymbol;
                         });
 
-                        const liveOrdList = ordRes?.ok && Array.isArray(ordRes.json?.result) ? ordRes.json.result : [];
                         const hasOpenTargetOrder = liveOrdList.some((o: any) => {
                           const sym = String(o?.product_symbol || o?.symbol || '').toUpperCase();
                           return !isOptionContractSymbol(sym) && normalizePairKey(sym) === targetSymbol;
@@ -6977,59 +9429,91 @@ export function initServerAutoEngine(
 
                         if (hasLivePosition || hasOpenTargetOrder) {
                           const skipReason = hasLivePosition
-                            ? `Open position already exists on ${targetSymbol}`
+                            ? formatPerSymbolLockConflictMessage({
+                                symbol: targetSymbol,
+                                assetType: 'perpetual',
+                                mode: tradingMode,
+                              })
                             : `Open resting order already exists on ${targetSymbol}`;
-                          setAutoDiagnostic('SKIPPED', `SKIPPED: SYMBOL_OPEN · ${skipReason}`, `${targetSymbol}: ${skipReason}.`, targetSymbol);
-                          log7Of7EvaluationAudit({
-                            key: `${evalKey}:SYMBOL_OPEN`,
-                            symbol: targetSymbol,
-                            direction: signalSide,
-                            status: 'SKIPPED',
-                            blockCode: 'SYMBOL_OPEN',
-                            reason: skipReason,
-                            matrixScore: triggerMatrixScore,
-                            passedCount: triggerPassedCount,
-                            requiredCount: requiredGateCount,
-                            strategyMode: activeStrategyMode,
-                            mode: tradingMode,
-                          });
-                          console.log(`[ServerAutoEngine] Pre-trade lock: Aborting ${targetSymbol}, position or open order already exists on exchange.`);
+                          emitDispatchSkip('SYMBOL_OPEN', skipReason);
+                          console.log(`[ServerAutoEngine][${tradingMode}] Pre-trade lock: Aborting ${targetSymbol}, position or open order already exists ${dispatchTraceTag}.`);
                         } else {
-                          // Re-verify per-symbol candle timestamp, 90s freshness, and fingerprint against latest control-state.json
+                          // Re-verify per-symbol candle timestamp, 90s freshness, fingerprint, and Intelligent Gate against latest mode-isolated control-state.json & positions
                           const latestCtrl = loadControlState();
-                          const existingFingerprints: string[] = Array.isArray(latestCtrl?.executedSignalFingerprints)
-                            ? latestCtrl.executedSignalFingerprints
-                            : [];
+                          const existingFingerprints = readModeCtrl<string[]>(latestCtrl, 'executedSignalFingerprints', []);
                           const elapsedBeforeDispatchMs = Date.now() - candleCloseTs;
-                          const prevSymbolEntryCandleTs = Number(latestCtrl?.lastEntryCandleTsByPair?.[targetSymbol] || 0);
+                          const prevSymbolEntryCandleTs = Number(
+                            readModeCtrl<Record<string, number>>(latestCtrl, 'lastEntryCandleTsByPair', {})?.[targetSymbol] || 0
+                          );
+                          const latestLivePerps = livePosList.filter((p: any) => {
+                            const sz = Math.abs(Number(p?.size || 0));
+                            const sym = String(p?.product_symbol || p?.symbol || '').toUpperCase();
+                            return sz > 0 && !isOptionContractSymbol(sym);
+                          });
+                          const hasLatestTargetPerp = latestLivePerps.some(
+                            (p: any) => normalizePairKey(p?.product_symbol || p?.symbol || '') === targetSymbol
+                          );
+                          const latestModeKillSwitch = Boolean(
+                            latestCtrl?.[ctrlField('killSwitchActive')] ??
+                              (tradingMode === 'LIVE' ? latestCtrl?.killSwitchActive : false)
+                          );
+                          const latestModeThreeSlLocked = Boolean(
+                            isDaily3SlHalted || readModeCtrl(latestCtrl, 'threeSlLocked', false)
+                          );
+                          const recheckGateDecision = evaluateIntelligentGateDecision({
+                            control: {
+                              mode: tradingMode,
+                              symbol: targetSymbol,
+                              assetType: 'perpetual',
+                              autoPilotEnabled: Boolean(isPairArmedForAutoEntry),
+                              anyPositionOpenInMode: hasLivePosition || hasLatestTargetPerp,
+                              openPositionSymbol:
+                                hasLivePosition || hasLatestTargetPerp ? targetSymbol : null,
+                              isModeKillSwitchActive: latestModeKillSwitch,
+                              isThreeSlLocked: latestModeThreeSlLocked,
+                            },
+                            aiSignal: {
+                              ...serverAiCandidateSignal,
+                              direction: signalSide,
+                            },
+                            intel: serverVerifiedIntel,
+                            gatesResult: isLongTrigger ? longUnifiedGates : shortUnifiedGates,
+                            openPositionsInMode: latestLivePerps,
+                            nowMs: Date.now(),
+                          });
 
+                          const effectiveLatestBaseline = Number(
+                            readModeCtrl<Record<string, number>>(latestCtrl, 'initialBaselineCandleTsByPair', {})?.[targetSymbol] ??
+                              readModeCtrl<number>(latestCtrl, 'initialBaselineCandleTs', 0) ??
+                              0
+                          );
                           if (
                             candleCloseTs <= prevSymbolEntryCandleTs ||
-                            candleCloseTs <= Number(latestCtrl?.initialBaselineCandleTs || 0) ||
+                            candleCloseTs <= effectiveLatestBaseline ||
                             existingFingerprints.includes(signalFingerprint) ||
-                            elapsedBeforeDispatchMs > 90_000
+                            elapsedBeforeDispatchMs > 90_000 ||
+                            !recheckGateDecision.canTriggerExecution
                           ) {
+                            const isGateRecheckBlock =
+                              candleCloseTs > prevSymbolEntryCandleTs &&
+                              candleCloseTs > effectiveLatestBaseline &&
+                              !existingFingerprints.includes(signalFingerprint) &&
+                              elapsedBeforeDispatchMs <= 90_000 &&
+                              !recheckGateDecision.canTriggerExecution;
                             const isAging = elapsedBeforeDispatchMs > 90_000;
-                            const skipCode = isAging ? 'STALE_ENTRY_PRICE' : 'DUPLICATE_SIGNAL';
-                            const skipReason = isAging
+                            const skipCode = isGateRecheckBlock
+                              ? String(recheckGateDecision.primaryBlocker || recheckGateDecision.status)
+                              : isAging
+                              ? 'STALE_ENTRY_PRICE'
+                              : 'DUPLICATE_SIGNAL';
+                            const skipReason = isGateRecheckBlock
+                              ? recheckGateDecision.engineReason
+                              : isAging
                               ? `Aging Signal (${Math.round(elapsedBeforeDispatchMs / 1000)}s > 90s)`
                               : 'Duplicate Candle Fingerprint';
-                            setAutoDiagnostic('SKIPPED', `SKIPPED: ${skipCode} · ${skipReason}`, `${targetSymbol}: ${skipReason}.`, targetSymbol);
-                            log7Of7EvaluationAudit({
-                              key: `${evalKey}:${skipCode}`,
-                              symbol: targetSymbol,
-                              direction: signalSide,
-                              status: 'SKIPPED',
-                              blockCode: skipCode,
-                              reason: skipReason,
-                              matrixScore: triggerMatrixScore,
-                              passedCount: triggerPassedCount,
-                              requiredCount: requiredGateCount,
-                              strategyMode: activeStrategyMode,
-                              mode: tradingMode,
-                            });
+                            emitDispatchSkip(skipCode, skipReason);
                             console.log(
-                              `[ServerAutoEngine] Pre-trade lock: Aborting duplicate/aging signal (${signalFingerprint}, age=${Math.round(elapsedBeforeDispatchMs / 1000)}s).`
+                              `[ServerAutoEngine][${tradingMode}] Pre-trade lock: Aborting signal (${signalFingerprint}, code=${skipCode}, age=${Math.round(elapsedBeforeDispatchMs / 1000)}s) ${dispatchTraceTag}.`
                             );
                           } else {
                             // Resolve exact Delta Exchange India product_id, tick size, and contract multiplier for targetSymbol
@@ -7052,8 +9536,9 @@ export function initServerAutoEngine(
                             let tickerFetchedOk = false;
                             let liveTickTimestampMs = 0;
                             try {
-                              const tickerRes = await deltaFetch(
-                                `${baseUrl}/v2/tickers/${encodeURIComponent(productMeta.symbol)}`
+                              const tickerRes = await boundedDeltaFetch(
+                                `${baseUrl}/v2/tickers/${encodeURIComponent(productMeta.symbol)}`,
+                                { executionMode: tradingMode }
                               ).catch(() => null);
                               if (tickerRes && (tickerRes.ok || tickerRes.status === 200)) {
                                 const tkJson: any = await tickerRes.json();
@@ -7080,13 +9565,8 @@ export function initServerAutoEngine(
                             const liveSpreadPct = computeLiveBidAskSpreadPct(liveBestBid, liveBestAsk, liveMarkNow);
                             if (liveSpreadPct !== null && liveSpreadPct > maxBidAskSpreadPct) {
                               const spreadMsg = `Live bid-ask spread ${liveSpreadPct.toFixed(3)}% exceeds ${maxBidAskSpreadPct.toFixed(2)}% guard (bid=${liveBestBid}, ask=${liveBestAsk}).`;
-                              setAutoDiagnostic(
-                                'SKIPPED',
-                                `SKIPPED: Spread ${liveSpreadPct.toFixed(3)}% > ${maxBidAskSpreadPct.toFixed(2)}%`,
-                                `${targetSymbol}: ${spreadMsg}`,
-                                targetSymbol
-                              );
-                              serverAutoEngineStatus.lastGateEvaluation = {
+                              emitDispatchSkip('SPREAD_GUARD', spreadMsg);
+                              recordGateEvaluation(targetSymbol, {
                                 timestamp: Date.now(),
                                 symbol: targetSymbol,
                                 triggeredSide: 'SPREAD_GUARD_BLOCKED',
@@ -7095,21 +9575,8 @@ export function initServerAutoEngine(
                                 liveBestBid,
                                 liveBestAsk,
                                 reason: spreadMsg,
-                              };
-                              log7Of7EvaluationAudit({
-                                key: `${evalKey}:SPREAD`,
-                                symbol: targetSymbol,
-                                direction: signalSide,
-                                status: 'SKIPPED',
-                                blockCode: 'SPREAD_GUARD',
-                                reason: spreadMsg,
-                                matrixScore: triggerMatrixScore,
-                                passedCount: triggerPassedCount,
-                                requiredCount: requiredGateCount,
-                                strategyMode: activeStrategyMode,
-                                mode: tradingMode,
                               });
-                              console.log(`[ServerAutoEngine] Spread Guard blocked ${targetSymbol}: ${spreadMsg}`);
+                              console.log(`[ServerAutoEngine] Spread Guard blocked ${targetSymbol}: ${spreadMsg} ${dispatchTraceTag}`);
                               return;
                             }
 
@@ -7130,49 +9597,27 @@ export function initServerAutoEngine(
                                 : candleMarkDivergencePct > 2.0
                                 ? `Live mark ($${liveMarkNow.toFixed(2)}) diverged ${candleMarkDivergencePct.toFixed(2)}% (> 2%) from evaluated bar ($${cross.closedClose.toFixed(2)})`
                                 : `Live ticker quote stale (${Math.round(tickerAgeMs / 1000)}s > 90s)`;
-                              setAutoDiagnostic('SKIPPED', 'SKIPPED: STALE_ENTRY_PRICE', `${targetSymbol}: ${staleMsg}`, targetSymbol);
-                              log7Of7EvaluationAudit({
-                                key: `${evalKey}:STALE_ENTRY_PRICE`,
-                                symbol: targetSymbol,
-                                direction: signalSide,
-                                status: 'SKIPPED',
-                                blockCode: 'STALE_ENTRY_PRICE',
-                                reason: staleMsg,
-                                matrixScore: triggerMatrixScore,
-                                passedCount: triggerPassedCount,
-                                requiredCount: unifiedRequiredGateCount,
-                                strategyMode: activeStrategyMode,
-                                mode: tradingMode,
-                              });
+                              emitDispatchSkip('STALE_ENTRY_PRICE', staleMsg, 'SKIPPED', unifiedRequiredGateCount);
                               return;
                             }
 
                             // RELIABILITY PRE-ENTRY HARD GATES:
-                            // 1) Disaster Recovery + Exchange Reconciliation + Watchdog pause guard
-                            const reliabilityNow = reliabilityHub.getPublicStatus();
-                            if (reliabilityNow.newEntriesPaused) {
-                              const pauseMsg = reliabilityNow.pauseReasons[0] || 'Reliability/Reconciliation pause active';
-                              setAutoDiagnostic('SKIPPED', 'SKIPPED: RELIABILITY_PAUSE', `${targetSymbol}: ${pauseMsg}`, targetSymbol);
-                              log7Of7EvaluationAudit({
-                                key: `${evalKey}:RELIABILITY`,
-                                symbol: targetSymbol,
-                                direction: signalSide,
-                                status: 'SKIPPED',
-                                blockCode: 'RELIABILITY_PAUSE',
-                                reason: pauseMsg,
-                                matrixScore: triggerMatrixScore,
-                                passedCount: triggerPassedCount,
-                                requiredCount: unifiedRequiredGateCount,
-                                strategyMode: activeStrategyMode,
-                                mode: tradingMode,
-                              });
+                            // 1) Isolated Engine Heartbeat + Safe Recovery + Reconciliation + Watchdog fail-closed guard
+                            const reliabilityNow = reliabilityHub.getPublicStatus(tradingMode);
+                            const hbEntryAuth = heartbeatRegistry.canAuthorizeAutomatedEntries(tradingMode);
+                            if (reliabilityNow.newEntriesPaused || !hbEntryAuth.authorized) {
+                              const pauseMsg =
+                                hbEntryAuth.blockers[0] ||
+                                reliabilityNow.pauseReasons[0] ||
+                                'Reliability/Reconciliation/Heartbeat recovery pause active';
+                              emitDispatchSkip('RELIABILITY_PAUSE', pauseMsg, 'SKIPPED', unifiedRequiredGateCount);
                               reliabilityHub.journal.record({
                                 eventType: 'RECONCILIATION_EVENT',
                                 symbol: targetSymbol,
                                 strategyId: activeStrategyMode,
                                 side: signalSide,
                                 mode: tradingMode,
-                                summary: `Entry blocked by Reliability Pause: ${pauseMsg}`,
+                                summary: `Entry blocked by Reliability/Recovery Pause: ${pauseMsg} ${dispatchTraceTag}`,
                               });
                               return;
                             }
@@ -7200,27 +9645,19 @@ export function initServerAutoEngine(
                             });
                             reliabilityHub.lastMarketDataValidationBySymbol[targetSymbol] = mdCheck;
                             if (!mdCheck.valid) {
-                              setAutoDiagnostic('SKIPPED', 'SKIPPED: STALE_ENTRY_PRICE', mdCheck.summary, targetSymbol);
-                              log7Of7EvaluationAudit({
-                                key: `${evalKey}:MARKET_DATA`,
-                                symbol: targetSymbol,
-                                direction: signalSide,
-                                status: 'SKIPPED',
-                                blockCode: 'STALE_ENTRY_PRICE',
-                                reason: `Market Data Validation failed: ${mdCheck.summary}`,
-                                matrixScore: triggerMatrixScore,
-                                passedCount: triggerPassedCount,
-                                requiredCount: unifiedRequiredGateCount,
-                                strategyMode: activeStrategyMode,
-                                mode: tradingMode,
-                              });
+                              emitDispatchSkip(
+                                'STALE_ENTRY_PRICE',
+                                `Market Data Validation failed: ${mdCheck.summary}`,
+                                'SKIPPED',
+                                unifiedRequiredGateCount
+                              );
                               reliabilityHub.journal.record({
                                 eventType: 'SIGNAL',
                                 symbol: targetSymbol,
                                 strategyId: activeStrategyMode,
                                 side: signalSide,
                                 mode: tradingMode,
-                                summary: `NO TRADE (Market Data Validation): ${mdCheck.summary}`,
+                                summary: `NO TRADE (Market Data Validation): ${mdCheck.summary} ${dispatchTraceTag}`,
                                 metadata: {
                                   violations: mdCheck.violations,
                                   confidenceScore: mdCheck.confidenceScore,
@@ -7230,35 +9667,66 @@ export function initServerAutoEngine(
                               return;
                             }
 
-                            // Persist per-symbol lastEntryCandleTsByPair, lastProcessedClosedCandleTsByPair, and executedSignalFingerprints (last 50) atomically BEFORE dispatch
-                            persistControlPatch(
-                              (cur) => {
-                                const prevFp: string[] = Array.isArray(cur?.executedSignalFingerprints)
-                                  ? cur.executedSignalFingerprints
-                                  : [];
-                                const nextFp = [...prevFp.filter((f) => f !== signalFingerprint), signalFingerprint].slice(-50);
-                                return {
-                                  lastEntryCandleTs: candleCloseTs,
-                                  lastEntryCandleTsByPair: {
-                                    ...(cur?.lastEntryCandleTsByPair || {}),
-                                    [targetSymbol]: candleCloseTs,
-                                  },
-                                  lastProcessedClosedCandleTs: Math.max(
-                                    Number(cur?.lastProcessedClosedCandleTs || 0),
-                                    candleCloseTs
-                                  ),
-                                  lastProcessedClosedCandleTsByPair: {
-                                    ...(cur?.lastProcessedClosedCandleTsByPair || {}),
-                                    [targetSymbol]: Math.max(
-                                      Number(cur?.lastProcessedClosedCandleTsByPair?.[targetSymbol] || 0),
+                            // Defer duplicate signal lock persistence until AFTER final authorization passes
+                            // (prevents downstream blocks or rejected submissions from permanently locking a valid signal)
+                            let signalLockPersisted = false;
+                            const kLastEntryTs = ctrlField('lastEntryCandleTs');
+                            const kLastEntryByPair = ctrlField('lastEntryCandleTsByPair');
+                            const kLastProcessedTs = ctrlField('lastProcessedClosedCandleTs');
+                            const kLastProcessedByPair = ctrlField('lastProcessedClosedCandleTsByPair');
+                            const kExecFingerprints = ctrlField('executedSignalFingerprints');
+                            const persistExecutedSignalLock = () => {
+                              if (signalLockPersisted) return;
+                              signalLockPersisted = true;
+                              persistControlPatch(
+                                (cur) => {
+                                  const prevFp = readModeCtrl<string[]>(cur, 'executedSignalFingerprints', []);
+                                  const nextFp = [...prevFp.filter((f) => f !== signalFingerprint), signalFingerprint].slice(-50);
+                                  const prevEntryMap = readModeCtrl<Record<string, number>>(cur, 'lastEntryCandleTsByPair', {});
+                                  const prevProcMap = readModeCtrl<Record<string, number>>(cur, 'lastProcessedClosedCandleTsByPair', {});
+                                  return {
+                                    [kLastEntryTs]: candleCloseTs,
+                                    [kLastEntryByPair]: {
+                                      ...prevEntryMap,
+                                      [targetSymbol]: candleCloseTs,
+                                    },
+                                    [kLastProcessedTs]: Math.max(
+                                      Number(readModeCtrl(cur, 'lastProcessedClosedCandleTs', 0) || 0),
                                       candleCloseTs
                                     ),
-                                  },
-                                  executedSignalFingerprints: nextFp,
-                                };
-                              },
-                              'server-auto-engine'
-                            );
+                                    [kLastProcessedByPair]: {
+                                      ...prevProcMap,
+                                      [targetSymbol]: Math.max(
+                                        Number(prevProcMap?.[targetSymbol] || 0),
+                                        candleCloseTs
+                                      ),
+                                    },
+                                    [kExecFingerprints]: nextFp,
+                                  };
+                                },
+                                `server-auto-engine-${tradingMode.toLowerCase()}`
+                              );
+                            };
+                            const releaseUnplacedSignalLock = () => {
+                              if (!signalLockPersisted) return;
+                              signalLockPersisted = false;
+                              persistControlPatch(
+                                (cur) => {
+                                  const prevFp = readModeCtrl<string[]>(cur, 'executedSignalFingerprints', []);
+                                  const nextLastEntryByPair = {
+                                    ...readModeCtrl<Record<string, number>>(cur, 'lastEntryCandleTsByPair', {}),
+                                  };
+                                  if (Number(nextLastEntryByPair[targetSymbol] || 0) === candleCloseTs) {
+                                    delete nextLastEntryByPair[targetSymbol];
+                                  }
+                                  return {
+                                    [kLastEntryByPair]: nextLastEntryByPair,
+                                    [kExecFingerprints]: prevFp.filter((f) => f !== signalFingerprint),
+                                  };
+                                },
+                                `server-auto-engine-release-${tradingMode.toLowerCase()}`
+                              );
+                            };
 
                             const orderSide = isLongTrigger ? 'buy' : 'sell';
                             const side: ProfitLadderSide = signalSide;
@@ -7278,7 +9746,7 @@ export function initServerAutoEngine(
                               activeStrategyMode === 'UNIFIED_MTF_PULLBACK' ||
                               activeTier === 'STANDARD_50'
                                 ? 50
-                                : isCamarilla25Active || activeTier === 'TIER_25'
+                                : isTier25Active || activeTier === 'TIER_25'
                                 ? 25
                                 : 15;
                             const antiWhipsawPreFloor = computeAntiWhipsawMinSlDistance({
@@ -7289,9 +9757,14 @@ export function initServerAutoEngine(
                             const dynamicRisk = computeDynamicAtrSlAndContracts({
                               entryPrice: estEntryPrice,
                               side,
-                              atr5m: safeAtr,
+                              atr5m: isPaSniper25Active
+                                ? paSniperSlDist > 0
+                                  ? paSniperSlDist / 1.5
+                                  : safeAtr
+                                : safeAtr,
                               symbol: targetSymbol,
                               riskBudgetUsd,
+                              strategyMode: activeStrategyContextId,
                             });
                             const activeMicroFvgCe = isLongTrigger ? activeBullFvgCe : activeBearFvgCe;
                             const preFillStructSl = isMicroSniperTier
@@ -7312,13 +9785,18 @@ export function initServerAutoEngine(
                             // - $15 Micro: validated strictly inside configured 0.25%–0.45% SL range + account risk cap.
                             // - $50 Swing: structural SL + 15m ATR validation (NEVER impose Micro's 0.25%–0.45% stop).
                             // - SMC FVG Sweep: structural SL beyond sweep extreme + ATR buffer.
-                            // - $25 Snapback: Camarilla structural rejection SL.
+                            // - $25 PA SNIPER: pure price-action structural invalidation SL beyond swept swing/FVG extreme.
                             const preFillSlDist = isSmcFvgSweepActive && smcSweepEval.valid
                               ? roundPriceToPairTick(
                                   Math.max(smcSweepEval.riskDistance, pairSpec.tickSize),
                                   targetSymbol
                                 )
-                              : !isMicroSniperTier && !isCamarilla25Active && swing50Eval.isValid
+                              : isPaSniper25Active && paSniperEval && paSniperEval.invalidationPrice > 0
+                              ? roundPriceToPairTick(
+                                  Math.max(Math.abs(estEntryPrice - paSniperEval.invalidationPrice), pairSpec.tickSize),
+                                  targetSymbol
+                                )
+                              : !isMicroSniperTier && !isTier25Active && swing50Eval.isValid
                               ? roundPriceToPairTick(
                                   Math.max(swing50Eval.slDistance, antiWhipsawPreFloor, pairSpec.tickSize),
                                   targetSymbol
@@ -7343,9 +9821,24 @@ export function initServerAutoEngine(
                                   targetSymbol
                                 );
 
-                            // Strategy 1 ($15 MICRO): Validate SL distance against 0.25%–0.45% range, structural invalidation, and account risk
+                            // Strategy 1 ($15 MICRO): Per-symbol Anti-Chop (3 trades/hr per symbol + 10m post-SL cooldown) & Stop/Risk Validation
                             if (isMicroSniperTier) {
-                              const microEquityEstimate = Number(cfg?.lastKnownWalletEquityUsd || 1000);
+                              const microAntiChop = deps.getMicroAntiChopStatus?.(tradingMode, targetSymbol);
+                              if (microAntiChop && !microAntiChop.antiChopPassed) {
+                                const blockCode = microAntiChop.slCooldownRemainingSec > 0
+                                  ? 'MICRO_SL_COOLDOWN_ACTIVE'
+                                  : 'MICRO_HOURLY_CAP_REACHED';
+                                const chopMsg = microAntiChop.slCooldownRemainingSec > 0
+                                  ? `Anti-Chop: 10m SL cooldown active on ${microAntiChop.symbol} (${microAntiChop.slCooldownRemainingSec}s left).`
+                                  : `Anti-Chop: Max ${microAntiChop.maxMicroTradesPerHour} Micro trades/hr reached on ${microAntiChop.symbol} (${microAntiChop.microTradesLastHour}/3).`;
+                                emitDispatchSkip(blockCode, chopMsg);
+                                return;
+                              }
+                              const paperEquityEstimate =
+                                tradingMode === 'PAPER' && deps.getPaperAccountSnapshot
+                                  ? Number(deps.getPaperAccountSnapshot().totalEquityUsd || 1000)
+                                  : Number(cfg?.lastKnownWalletEquityUsd || 1000);
+                              const microEquityEstimate = paperEquityEstimate;
                               const microMaxRiskPct = Number(
                                 lotConfig.maxRiskPerTradePct || DEFAULT_RISK_PER_TRADE_PCT
                               );
@@ -7368,32 +9861,20 @@ export function initServerAutoEngine(
                               });
                               if (!microRiskCheck.valid) {
                                 const rejMsg = microRiskCheck.rejectionReason || 'Micro SL/Risk limit exceeded';
-                                setAutoDiagnostic(
-                                  'SKIPPED',
-                                  'SKIPPED: $15 Micro SL/Risk Guard',
-                                  `${targetSymbol}: ${rejMsg}`,
-                                  targetSymbol
-                                );
-                                log7Of7EvaluationAudit({
-                                  key: `${evalKey}:MICRO_RISK`,
-                                  symbol: targetSymbol,
-                                  direction: signalSide,
-                                  status: 'SKIPPED',
-                                  blockCode: 'MARGIN_CAP',
-                                  reason: rejMsg,
-                                  matrixScore: triggerMatrixScore,
-                                  passedCount: triggerPassedCount,
-                                  requiredCount: requiredGateCount,
-                                  strategyMode: activeStrategyMode,
-                                  mode: tradingMode,
-                                });
+                                emitDispatchSkip('MARGIN_CAP', rejMsg);
                                 return;
                               }
                             }
 
                             let liveAvailMarginUsd = Number(cfg?.lastKnownWalletEquityUsd || 1000);
                             let liveTotalEquityUsd = Number(cfg?.lastKnownWalletEquityUsd || 1000);
-                            if (tradingMode === 'LIVE') {
+                            if (tradingMode === 'PAPER' && deps.getPaperAccountSnapshot) {
+                              const paperSnap = deps.getPaperAccountSnapshot();
+                              const pAvail = Number(paperSnap?.availableMarginUsd ?? paperSnap?.totalEquityUsd ?? 1000);
+                              const pEq = Number(paperSnap?.totalEquityUsd ?? 1000);
+                              if (Number.isFinite(pAvail) && pAvail > 0) liveAvailMarginUsd = pAvail;
+                              if (Number.isFinite(pEq) && pEq > 0) liveTotalEquityUsd = Math.max(pEq, liveAvailMarginUsd);
+                            } else if (tradingMode === 'LIVE' && deps.fetchSignedGet) {
                               try {
                                 const balRes = await deps.fetchSignedGet(
                                   creds.apiKey,
@@ -7417,6 +9898,9 @@ export function initServerAutoEngine(
                                 }
                               } catch {}
                             }
+                            if (inCycleReservedMarginUsd > 0) {
+                              liveAvailMarginUsd = Math.max(0, liveAvailMarginUsd - inCycleReservedMarginUsd);
+                            }
                             if (deps.saveConfig && liveTotalEquityUsd > 0 && tradingMode === 'LIVE') {
                               deps.saveConfig({ lastKnownWalletEquityUsd: +liveTotalEquityUsd.toFixed(2) });
                             }
@@ -7433,45 +9917,49 @@ export function initServerAutoEngine(
                                 Object.keys(autoPilotByPair).map((k) => [k, false])
                               );
                               if (deps.saveConfig) {
-                                deps.saveConfig({
-                                  autoPilotByPair: disarmedMap,
-                                  isKillSwitchActive: true,
-                                  circuitBreakerTripped: true,
-                                  circuitBreakerReason: liveDailyRiskCap.breakerReason,
-                                });
+                                if (tradingMode === 'LIVE') {
+                                  deps.saveConfig({
+                                    [sniperAutoMapKey]: disarmedMap,
+                                    autoPilotByPair: disarmedMap,
+                                    isKillSwitchActive: true,
+                                    circuitBreakerTripped: true,
+                                    circuitBreakerReason: liveDailyRiskCap.breakerReason,
+                                  });
+                                } else {
+                                  deps.saveConfig({
+                                    [sniperAutoMapKey]: disarmedMap,
+                                  });
+                                }
                               }
-                              saveEngineState(
-                                DATA_DIR,
-                                {
-                                  autoPilotArmed: false,
-                                  armedPairs: [],
-                                  killSwitchActive: true,
-                                  disarmReason: 'DAILY_DRAWDOWN_LIMIT',
-                                  disarmedAt: Date.now(),
-                                  nextRearmUtcMs: null,
-                                  dailyLossPct: liveTotalEquityUsd > 0 ? +((sessionDailyRealizedPnlUsd / liveTotalEquityUsd) * 100).toFixed(3) : HARD_DAILY_DRAWDOWN_CAP_PCT,
-                                },
-                                Date.now()
+                              persistControlPatch(
+                                () => ({
+                                  [ctrlField('killSwitchActive')]: true,
+                                  [ctrlField('autoPilotByPair')]: disarmedMap,
+                                }),
+                                `daily-loss-breaker-${tradingMode.toLowerCase()}`
                               );
-                              setAutoDiagnostic(
+                              if (tradingMode === 'LIVE') {
+                                saveEngineState(
+                                  DATA_DIR,
+                                  {
+                                    autoPilotArmed: false,
+                                    armedPairs: [],
+                                    killSwitchActive: true,
+                                    disarmReason: 'DAILY_DRAWDOWN_LIMIT',
+                                    disarmedAt: Date.now(),
+                                    nextRearmUtcMs: null,
+                                    dailyLossPct: liveTotalEquityUsd > 0 ? +((sessionDailyRealizedPnlUsd / liveTotalEquityUsd) * 100).toFixed(3) : HARD_DAILY_DRAWDOWN_CAP_PCT,
+                                  },
+                                  Date.now()
+                                );
+                              }
+                              emitDispatchSkip(
+                                'DAILY_RISK_CAP',
+                                liveDailyRiskCap.breakerReason || 'Hard -2.5% Daily Loss Circuit Breaker active',
                                 'SKIPPED',
-                                `SKIPPED: Daily -${liveDailyRiskCap.dailyLossCircuitBreakerPct.toFixed(1)}% Breaker`,
-                                liveDailyRiskCap.breakerReason || 'Hard daily loss circuit breaker tripped.',
-                                targetSymbol
+                                unifiedRequiredGateCount,
+                                'DAILY_RISK_CAP'
                               );
-                              log7Of7EvaluationAudit({
-                                key: evalKey,
-                                symbol: targetSymbol,
-                                direction: signalSide,
-                                status: 'SKIPPED',
-                                blockCode: 'DAILY_RISK_CAP',
-                                reason: liveDailyRiskCap.breakerReason || 'Hard -2.5% Daily Loss Circuit Breaker active',
-                                matrixScore: triggerMatrixScore,
-                                passedCount: triggerPassedCount,
-                                requiredCount: requiredGateCount,
-                                strategyMode: activeStrategyMode,
-                                mode: tradingMode,
-                              });
                               return;
                             }
 
@@ -7501,47 +9989,85 @@ export function initServerAutoEngine(
                               )
                             );
 
-                            let orderContracts = dynamicRisk.contracts;
-                            if (
-                              lotConfig.capitalAllocationMode === 'fixed_lots' ||
-                              lotConfig.allocationMode === 'fixed_lots'
-                            ) {
-                              orderContracts = normalizeContractsInput(
-                                lotConfig.lotSizeByPair?.[targetSymbol] ?? lotConfig.fixedLots ?? 10,
-                                targetSymbol,
-                                10
-                              );
-                            } else {
-                              const autoSized = computeAutoRiskMarginContracts({
-                                pair: targetSymbol,
-                                availableMarginUsd: liveAvailMarginUsd,
-                                availableEquityUsd: liveTotalEquityUsd,
-                                markPrice: estEntryPrice,
-                                slDistanceUsd: preFillSlDist,
-                                atr14: safeAtr,
-                                leverage: enforcedEntryLeverage,
-                                maxRiskPerTradePct: cappedRiskPct,
-                                maxMarginUtilPct: 50,
+                            const activeRunnerPositions = Object.values(runnerStateMap || {}).map((r) => ({
+                              symbol: r.symbol,
+                              contracts: Number(r.protectedStopContracts ?? r.initialLots ?? 1),
+                              entryPrice: Number(r.entryPrice || 0),
+                              leverage: enforcedEntryLeverage,
+                            }));
+                            const centralizedSized = resolveCentralizedServerOrderSize({
+                              symbol: targetSymbol,
+                              strategyMode: activeStrategyContextId,
+                              mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+                              lotConfig,
+                              availableMarginUsd: liveAvailMarginUsd,
+                              availableEquityUsd: liveTotalEquityUsd,
+                              markPrice: estEntryPrice,
+                              slDistanceUsd: preFillSlDist,
+                              atr14: safeAtr,
+                              leverage: enforcedEntryLeverage,
+                              maxRiskPerTradePct: cappedRiskPct,
+                              maxMarginUtilPct: 50,
+                              openPositions: activeRunnerPositions,
+                              marketDataTimestampMs:
+                                mdCheck.tickAgeMs >= 0 ? Date.now() - mdCheck.tickAgeMs : undefined,
+                              requireVerifiedMetadata: tradingMode === 'LIVE',
+                            });
+                            if (deps.appendAuditLog) {
+                              deps.appendAuditLog({
+                                ...centralizedSized.auditEntry,
+                                side: signalSide,
                               });
-                              if (autoSized.minQtyViolatesRiskLimit || autoSized.minQtyViolatesMarginLimit) {
-                                const rejectMsg = autoSized.rejectionReason || 'Minimum quantity exceeds configured risk/margin limits.';
-                                setAutoDiagnostic('SKIPPED', 'SKIPPED: MARGIN_CAP', rejectMsg, targetSymbol);
-                                log7Of7EvaluationAudit({
-                                  key: `${evalKey}:MARGIN_CAP`,
-                                  symbol: targetSymbol,
-                                  direction: signalSide,
-                                  status: 'SKIPPED',
-                                  blockCode: 'MARGIN_CAP',
-                                  reason: rejectMsg,
-                                  matrixScore: triggerMatrixScore,
-                                  passedCount: triggerPassedCount,
-                                  requiredCount: requiredGateCount,
-                                  strategyMode: activeStrategyMode,
-                                  mode: tradingMode,
-                                });
-                                return;
-                              }
-                              orderContracts = autoSized.effectiveContracts;
+                            }
+                            if (!centralizedSized.approved) {
+                              const rejectMsg =
+                                centralizedSized.rejectionReason ||
+                                'Order rejected by centralized instrument-aware sizing validation.';
+                              emitDispatchSkip(centralizedSized.rejectionCode || 'MARGIN_CAP', rejectMsg);
+                              return;
+                            }
+                            let orderContracts = centralizedSized.contracts;
+
+                            if (!Number.isFinite(orderContracts) || orderContracts < 1) {
+                              emitDispatchSkip(
+                                'LOT_SIZE_ROUNDED_TO_ZERO',
+                                `Computed contract size rounded to ${Number.isFinite(orderContracts) ? orderContracts : 0} under risk/margin sizing (equity=$${liveTotalEquityUsd.toFixed(2)}, avail=$${liveAvailMarginUsd.toFixed(2)}).`
+                              );
+                              return;
+                            }
+
+                            const preExecSlPrice = isSmcFvgSweepActive && smcSweepEval.valid
+                              ? roundPriceToPairTick(smcSweepEval.stopLoss, targetSymbol)
+                              : isPaSniper25Active && paSniperEval && paSniperEval.invalidationPrice > 0
+                              ? roundPriceToPairTick(paSniperEval.invalidationPrice, targetSymbol)
+                              : !isMicroSniperTier && !isTier25Active && swing50Eval.isValid
+                              ? roundPriceToPairTick(swing50Eval.stopLoss, targetSymbol)
+                              : roundPriceToPairTick(
+                                  isLongTrigger ? estEntryPrice - preFillSlDist : estEntryPrice + preFillSlDist,
+                                  targetSymbol
+                                );
+                            const preExecCoinQty = computePairCoinQty(orderContracts, targetSymbol);
+                            const targetRulePreExec = evaluateStrategyTargetRule({
+                              strategyMode: activeStrategyContextId,
+                              side: signalSide,
+                              entryPrice: estEntryPrice,
+                              stopLossPrice: preExecSlPrice,
+                              coinQty: preExecCoinQty,
+                              takeProfitPrice:
+                                isSmcFvgSweepActive && smcSweepEval.valid && smcSweepEval.tp1 > 0
+                                  ? smcSweepEval.tp1
+                                  : !isMicroSniperTier && !isTier25Active && swing50Eval.isValid && swing50Eval.tp1Structure > 0
+                                  ? swing50Eval.tp1Structure
+                                  : undefined,
+                            });
+                            if (!targetRulePreExec.passed) {
+                              emitDispatchSkip(
+                                targetRulePreExec.blockCode || 'RR_TARGET_BELOW_MIN',
+                                targetRulePreExec.reason,
+                                'SKIPPED',
+                                unifiedRequiredGateCount
+                              );
+                              return;
                             }
 
                             const signalId = buildDeterministicSignalId({
@@ -7562,7 +10088,7 @@ export function initServerAutoEngine(
                               openedAt: Number(r.openedAt || r.updatedAt || Date.now()),
                               stopOrderIds: r.activeStopOrderId ? [String(r.activeStopOrderId)] : [],
                             }));
-                            const pendingMakerMap = loadPendingMakerEntries(DATA_DIR);
+                            const pendingMakerMap = loadPendingMakerEntries(DATA_DIR, tradingMode);
                             const pendingConflictRecords = Object.values(pendingMakerMap).map((p: PendingMakerEntryRecord) => ({
                               symbol: p.symbol,
                               side: p.side,
@@ -7571,9 +10097,7 @@ export function initServerAutoEngine(
                               orderId: p.orderId != null ? String(p.orderId) : null,
                               createdAt: p.placedAt,
                             }));
-                            const recentSignalsList: string[] = Array.isArray(latestCtrl?.executedSignalFingerprints)
-                              ? latestCtrl.executedSignalFingerprints
-                              : [];
+                            const recentSignalsList = readModeCtrl<string[]>(latestCtrl, 'executedSignalFingerprints', []);
 
                             const entryTradeId = `trade-${signalId}`;
                             const orchestratorDecision = authorizeCentralTradeExecution({
@@ -7588,6 +10112,8 @@ export function initServerAutoEngine(
                               maxSignalAgeMs: 90_000,
                               mode: tradingMode,
                               callerModule: 'SERVER_AUTO_ENGINE',
+                              requestedContracts: orderContracts,
+                              preserveRequestedContracts: true,
                               marketData: mdCheck,
                               conflictGuard: {
                                 symbol: targetSymbol,
@@ -7619,10 +10145,10 @@ export function initServerAutoEngine(
                                 maxRiskPerTradePct: cappedRiskPct,
                                 maxMarginUtilPct: 50,
                                 atr14: safeAtr,
-                                killSwitchActive: Boolean(ctrlState?.killSwitchActive),
+                                killSwitchActive: Boolean(killSwitch),
                                 autoTradeEnabled: true,
                                 dailyNetPnlUsd: sessionDailyRealizedPnlUsd,
-                                consecutiveLosses: Number(ctrlState?.consecutiveSlCount || 0),
+                                consecutiveLosses: Number(readModeCtrl(ctrlState, 'consecutiveSlCount', 0)),
                                 maxConsecutiveLosses: Number(cfg?.maxConsecutiveLosses || DEFAULT_MAX_CONSECUTIVE_LOSSES),
                                 exchangeConnected: tickerFetchedOk,
                                 marketDataAgeMs: mdCheck.tickAgeMs,
@@ -7652,29 +10178,19 @@ export function initServerAutoEngine(
 
                             if (!orchestratorDecision.authorized) {
                               const orchCode = String(orchestratorDecision.code || 'ORCHESTRATOR_BLOCK').toUpperCase();
-                              setAutoDiagnostic(
-                                'SKIPPED',
-                                `ORCHESTRATOR BLOCKED: ${orchCode}`,
-                                orchestratorDecision.reason,
-                                targetSymbol
-                              );
-                              log7Of7EvaluationAudit({
-                                key: `${evalKey}:${orchCode}`,
-                                symbol: targetSymbol,
-                                direction: signalSide,
-                                status: 'SKIPPED',
-                                blockCode: orchCode,
-                                reason: orchestratorDecision.reason,
-                                matrixScore: triggerMatrixScore,
-                                passedCount: triggerPassedCount,
-                                requiredCount: requiredGateCount,
-                                strategyMode: activeStrategyMode,
-                                mode: tradingMode,
-                              });
+                              emitDispatchSkip(orchCode, orchestratorDecision.reason);
                               return;
                             }
 
-                            orderContracts = Math.min(orderContracts, orchestratorDecision.approvedContracts);
+                            // Preserve exact centralized instrument-aware contract size authorized by orchestrator
+                            orderContracts = orchestratorDecision.approvedContracts;
+                            if (!Number.isFinite(orderContracts) || orderContracts < 1) {
+                              emitDispatchSkip(
+                                'LOT_SIZE_ROUNDED_TO_ZERO',
+                                `Approved contract size rounded to ${Number.isFinite(orderContracts) ? orderContracts : 0} after orchestrator validation.`
+                              );
+                              return;
+                            }
 
                             const taggedClientOrderId = encodeOrderClientTag({
                               strategyId: activeStrategyContextId,
@@ -7686,6 +10202,8 @@ export function initServerAutoEngine(
                                 ? 'SMC'
                                 : activeStrategyMode === 'UNIFIED_MTF_PULLBACK'
                                 ? 'MTF'
+                                : isPaSniper25Active
+                                ? 'P25'
                                 : isCamarilla25Active
                                 ? 'CAM'
                                 : 'EMA';
@@ -7784,11 +10302,12 @@ export function initServerAutoEngine(
                               requiredCount: requiredGateCount,
                               strategyMode: activeStrategyMode,
                               mode: tradingMode,
+                              traceId: dispatchTraceId,
                             });
 
-                            // Auto-enforce product leverage on Delta Exchange India (POST /v2/products/{product_id}/orders/leverage)
+                            // Auto-enforce product leverage on Delta Exchange India (LIVE only)
                             // clamped strictly to Max Leverage Cap from Risk Settings before submitting any perpetual entry order
-                            if (deps.setProductLeverage && productId > 0) {
+                            if (tradingMode === 'LIVE' && deps.setProductLeverage && productId > 0) {
                               const levCfgNow = deps.getGlobalLeverageConfig
                                 ? deps.getGlobalLeverageConfig()
                                 : {
@@ -7832,25 +10351,7 @@ export function initServerAutoEngine(
                               reliabilityHub.recovery.isDuplicateOrderDuringRecovery(String(orderPayload.client_order_id))
                             ) {
                               const dupMsg = `Blocked duplicate order client_order_id=${orderPayload.client_order_id} during recovery.`;
-                              setAutoDiagnostic(
-                                'SKIPPED',
-                                'SKIPPED: Recovery Duplicate Guard',
-                                dupMsg,
-                                targetSymbol
-                              );
-                              log7Of7EvaluationAudit({
-                                key: `${evalKey}:RECOVERY_DUP`,
-                                symbol: targetSymbol,
-                                direction: signalSide,
-                                status: 'SKIPPED',
-                                blockCode: 'DUPLICATE_SIGNAL',
-                                reason: dupMsg,
-                                matrixScore: triggerMatrixScore,
-                                passedCount: triggerPassedCount,
-                                requiredCount: unifiedRequiredGateCount,
-                                strategyMode: activeStrategyMode,
-                                mode: tradingMode,
-                              });
+                              emitDispatchSkip('DUPLICATE_SIGNAL', dupMsg, 'SKIPPED', unifiedRequiredGateCount);
                               return;
                             }
                             if (orderPayload?.client_order_id) {
@@ -7874,14 +10375,18 @@ export function initServerAutoEngine(
                             let orderRes: any = null;
                             let dispatchBlockedBySafety = false;
                             let effectiveOrderContracts = orderContracts;
+                            let activeFinalAuth: FinalExecutionDiagnostic | null = null;
+                            let activeTriggerExecutionId: string | null = null;
 
                             try {
                               const dedupRes = orderSafetyEngine.registerOrDeduplicateOrder({
                                 idempotencyKey: safetyIdemKey,
                                 clientOrderId: safetyIdemKey,
-                                accountScope: 'SERVER_AUTO_ENGINE',
+                                accountScope: `SERVER_AUTO_ENGINE_${tradingMode === 'LIVE' ? 'LIVE' : 'PAPER'}`,
                                 symbol: targetSymbol,
+                                tradingMode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
                                 strategyId: activeStrategyContextId,
+                                signalId: String(signalId),
                                 side: signalSide,
                                 requestedContracts: orderContracts,
                                 orderType: String(orderPayload.order_type || 'limit_order'),
@@ -7894,189 +10399,470 @@ export function initServerAutoEngine(
                                   lastError: dedupRes.reason,
                                   note: 'OrderSafetyEngine idempotency guard blocked duplicate submission',
                                 });
-                                setAutoDiagnostic('SKIPPED', 'SKIPPED: DUPLICATE_SIGNAL', dedupRes.reason, targetSymbol);
-                                log7Of7EvaluationAudit({
-                                  key: `${evalKey}:IDEM_DEDUP`,
-                                  symbol: targetSymbol,
-                                  direction: signalSide,
-                                  status: 'SKIPPED',
-                                  blockCode: 'DUPLICATE_SIGNAL',
-                                  reason: dedupRes.reason,
-                                  matrixScore: triggerMatrixScore,
-                                  passedCount: triggerPassedCount,
-                                  requiredCount: unifiedRequiredGateCount,
-                                  strategyMode: activeStrategyMode,
-                                  mode: tradingMode,
-                                });
+                                emitDispatchSkip('DUPLICATE_SIGNAL', dedupRes.reason, 'SKIPPED', unifiedRequiredGateCount);
                               } else {
-                                reliabilityHub.positionStates.transition(entryTradeId, 'ORDER_PENDING', {
-                                  requestedContracts: orderContracts,
-                                  note: `Submitting ${executionMethodLabel} (${orderContracts} cts)`,
-                                  idempotencyKey: `pending:${signalId}`,
-                                });
-                                orderSafetyEngine.transitionState(safetyIdemKey, 'SUBMITTED', {
-                                  note: `Dispatching ${executionMethodLabel}`,
-                                });
+                                const orderMode: 'PAPER' | 'LIVE' = tradingMode === 'LIVE' ? 'LIVE' : 'PAPER';
+                                const requiredOrderMarginUsd =
+                                  (computePairCoinQty(orderContracts, targetSymbol) * Math.max(0, Number(chosenEntryPrice || 0))) /
+                                  Math.max(1, Number(enforcedEntryLeverage || 1));
+                                const proposedNotionalUsd =
+                                  computePairCoinQty(orderContracts, targetSymbol) * Math.max(0, Number(chosenEntryPrice || 0));
 
-                                orderRes = await deps.dispatchOrder({
-                                  apiKey: creds.apiKey,
-                                  apiSecret: creds.apiSecret,
-                                  environment: creds.environment,
-                                  orderPayload,
-                                });
-
-                                const isUncertainResponse = Boolean(
-                                  !orderRes?.ok &&
-                                    (orderRes?.isTimeout ||
-                                      Number(orderRes?.httpStatus || 0) >= 500 ||
-                                      ['timeout', 'network_error', 'uncertain'].includes(String(orderRes?.errorCode || '').toLowerCase()))
+                                // Compute real runtime safety flags (never hardcoded!)
+                                const hasPendingOrderNow = Boolean(
+                                  deps.hasPendingOrderForSymbol?.(orderMode, targetSymbol) ||
+                                    orderSafetyEngine
+                                      .getOrdersByMode(orderMode)
+                                      .some(
+                                        (r) =>
+                                          normalizePairKey(r.symbol) === normalizePairKey(targetSymbol) &&
+                                          r.idempotencyKey !== safetyIdemKey &&
+                                          (r.state === 'SUBMITTED' ||
+                                            r.state === 'OPEN' ||
+                                            r.state === 'PARTIALLY_FILLED' ||
+                                            r.state === 'RECONCILING_UNCERTAIN')
+                                      )
                                 );
+                                const hasOpenPositionNow = openPerpPositions.some(
+                                  (p: any) =>
+                                    normalizePairKey(p?.product_symbol || p?.symbol || '') === normalizePairKey(targetSymbol) &&
+                                    Math.abs(Number(p?.size || 0)) > 0
+                                );
+                                const tiApprovedNow = !reliabilityNow.newEntriesPaused && hbEntryAuth.authorized;
+                                const exchangeConnectedNow = orderMode === 'LIVE' ? Boolean(creds.hasCredentials && tickerFetchedOk) : true;
+                                const marketDataFreshNow = Boolean(tickerFetchedOk && liveMarkNow > 0 && tickerAgeMs <= 90_000);
+                                const paperGuardNow = orderMode === 'PAPER' ? deps.getPaperDailyGuardSnapshot?.() || null : null;
+                                const liveDailyCounterNow = {
+                                  label: 'LIVE Daily Trades',
+                                  current: Number(dailyPerpTradesCount || 0),
+                                  limit: Number(maxDailyPerpTrades || DEFAULT_MAX_DAILY_PERP_TRADES),
+                                };
+                                const activeDailyCounter =
+                                  orderMode === 'PAPER' && paperGuardNow
+                                    ? {
+                                        label: 'PAPER Daily Trades',
+                                        current: Number(paperGuardNow.tradesToday || 0),
+                                        limit: Number(paperGuardNow.maxDailyTrades || 3),
+                                      }
+                                    : liveDailyCounterNow;
+                                const activeDailyGuardBlocked =
+                                  orderMode === 'PAPER'
+                                    ? Boolean(paperGuardNow?.isLocked)
+                                    : Boolean(isMaxDailyPerpTradesReached || isDaily3SlHalted);
+                                const activeDailyGuardResetting =
+                                  orderMode === 'PAPER' ? Boolean(paperGuardNow?.isResetting) : false;
 
-                                if (isUncertainResponse) {
-                                  // Mandatory Execution Recovery (Addendum §8): never blindly resubmit on timeout/5xx
-                                  reliabilityHub.positionStates.transition(entryTradeId, 'RECOVERY_REQUIRED', {
-                                    lastError: String(orderRes?.errorMessage || orderRes?.errorCode || 'Uncertain exchange response'),
-                                    note: 'Uncertain dispatch response triggered mandatory exchange reconciliation',
+                                // Development 4: Backend Per-Pair Safety Control check (never cancels protective orders)
+                                const pairSafetyAuth = pairSafetyService.authorizePairEntry({
+                                  mode: orderMode,
+                                  requestedMode: orderMode,
+                                  symbol: targetSymbol,
+                                  proposedNotionalUsd,
+                                  enforceAutoModeFlag: false, // Authoritative autoPilotByPair enforced in evaluateFinalExecutionAuthorization below
+                                });
+                                // Development 3: Centralized Signal Conflict Resolver (no auto-reversal on regime switch)
+                                const conflictRes = resolveSignalConflict({
+                                  mode: orderMode,
+                                  symbol: targetSymbol,
+                                  autoRegimeEnabled: Boolean(ctrlState?.autoRegimeEnabled ?? true),
+                                  selectedStrategy: activeStrategyContextId,
+                                  signalStrategy: activeStrategyContextId,
+                                  signalId: String(signalId),
+                                  signalDirection: signalSide === 'SHORT' ? 'SHORT' : 'LONG',
+                                  hasPendingOrder: hasPendingOrderNow,
+                                  tiApproved: tiApprovedNow,
+                                  riskApproved: !killSwitch && !activeDailyGuardBlocked,
+                                  proposedNotionalUsd,
+                                });
+                                if (!pairSafetyAuth.allowed) {
+                                  dispatchBlockedBySafety = true;
+                                  orderSafetyEngine.transitionState(safetyIdemKey, 'CANCELLED', {
+                                    lastError: pairSafetyAuth.reason,
+                                    note: `PairSafetyService blocked: ${pairSafetyAuth.reasonCode}`,
                                   });
-                                  const recOut = await orderSafetyEngine.reconcileUncertainOrderTimeout({
-                                    idempotencyKey: safetyIdemKey,
-                                    fetchOpenOrders: async () => {
-                                      const oRes = await deps.fetchSignedGet!(creds.apiKey, creds.apiSecret, '/v2/orders?state=open');
-                                      return Array.isArray(oRes?.json?.result) ? oRes.json.result : [];
-                                    },
-                                    fetchOrderHistory: async () => {
-                                      const hRes = await deps.fetchSignedGet!(creds.apiKey, creds.apiSecret, '/v2/orders?state=closed');
-                                      return Array.isArray(hRes?.json?.result) ? hRes.json.result : [];
-                                    },
+                                  recordFinalExecutionDiagnostic(
+                                    evaluateFinalExecutionAuthorization({
+                                      signalId: String(signalId),
+                                      pair: targetSymbol,
+                                      mode: orderMode,
+                                      strategy: activeStrategyContextId,
+                                      selectedStrategy: activeStrategyContextId,
+                                      signalStrategy: activeStrategyContextId,
+                                      visibleGatesPassed: true,
+                                      tiApproved: tiApprovedNow,
+                                      autoModeEnabled: Boolean(isPairArmedForAutoEntry && pairSafetyAuth.reasonCode !== 'AUTO_MODE_DISABLED'),
+                                      killSwitchActive: Boolean(killSwitch || pairSafetyAuth.reasonCode === 'EMERGENCY_STOP_NEW_ENTRIES'),
+                                      dailyGuardBlocked: activeDailyGuardBlocked,
+                                      dailyGuardResetInProgress: activeDailyGuardResetting,
+                                      dailyGuardCounter: activeDailyCounter,
+                                      riskApproved: false,
+                                      riskReasonCode: pairSafetyAuth.reasonCode,
+                                      riskReason: pairSafetyAuth.reason,
+                                      marketDataFresh: marketDataFreshNow,
+                                      marketDataAgeMs: Math.max(0, tickerAgeMs),
+                                      maxMarketDataAgeMs: 90_000,
+                                      exchangeConnected: exchangeConnectedNow,
+                                      hasOpenPosition: hasOpenPositionNow,
+                                      hasPendingOrder: hasPendingOrderNow,
+                                    })
+                                  );
+                                  emitDispatchSkip(pairSafetyAuth.reasonCode, pairSafetyAuth.reason, 'SKIPPED', unifiedRequiredGateCount);
+                                } else if (!conflictRes.allowed) {
+                                  dispatchBlockedBySafety = true;
+                                  orderSafetyEngine.transitionState(safetyIdemKey, 'CANCELLED', {
+                                    lastError: conflictRes.reason,
+                                    note: `SignalConflictResolver blocked: ${conflictRes.code}`,
                                   });
-                                  reliabilityHub.journal.record({
-                                    eventType: 'RECONCILIATION_EVENT',
+                                  recordFinalExecutionDiagnostic(
+                                    evaluateFinalExecutionAuthorization({
+                                      signalId: String(signalId),
+                                      pair: targetSymbol,
+                                      mode: orderMode,
+                                      strategy: activeStrategyContextId,
+                                      selectedStrategy: activeStrategyContextId,
+                                      signalStrategy: activeStrategyContextId,
+                                      visibleGatesPassed: true,
+                                      tiApproved: tiApprovedNow,
+                                      autoModeEnabled: Boolean(isPairArmedForAutoEntry),
+                                      killSwitchActive: Boolean(killSwitch),
+                                      dailyGuardBlocked: activeDailyGuardBlocked,
+                                      dailyGuardResetInProgress: activeDailyGuardResetting,
+                                      dailyGuardCounter: activeDailyCounter,
+                                      riskApproved: !killSwitch && !activeDailyGuardBlocked,
+                                      marketDataFresh: marketDataFreshNow,
+                                      marketDataAgeMs: Math.max(0, tickerAgeMs),
+                                      maxMarketDataAgeMs: 90_000,
+                                      exchangeConnected: exchangeConnectedNow,
+                                      hasOpenPosition: hasOpenPositionNow,
+                                      hasPendingOrder: hasPendingOrderNow,
+                                      conflictBlocked: true,
+                                      conflictReasonCode: conflictRes.code,
+                                      conflictReason: conflictRes.reason,
+                                    })
+                                  );
+                                  emitDispatchSkip(conflictRes.code, conflictRes.reason, 'SKIPPED', unifiedRequiredGateCount);
+                                } else {
+                                const triggerVal = triggerSafetyService.validateAndPersist({
+                                  mode: orderMode,
+                                  symbol: targetSymbol,
+                                  selectedStrategy: activeStrategyContextId,
+                                  signalStrategy: activeStrategyContextId,
+                                  signalId: String(signalId),
+                                  setupId: safetyIdemKey,
+                                  direction: signalSide === 'SHORT' ? 'SHORT' : 'LONG',
+                                  signalTimestampMs: Number(candleCloseTs || Date.now()),
+                                  signalExpiresAtMs: Number(candleCloseTs || Date.now()) + 120_000,
+                                  setupValid: true,
+                                  confirmationStatus: 'CONFIRMED',
+                                  tiApproved: tiApprovedNow,
+                                  confidence: Number(effectiveConvictionScore || 75),
+                                  hasOpenPositionOnSymbol: hasOpenPositionNow,
+                                  openPositionOwnerStrategy: null,
+                                  safety: {
+                                    marketDataAgeMs: Math.max(0, tickerAgeMs),
+                                    maxMarketDataAgeMs: 90_000,
+                                    exchangeConnected: exchangeConnectedNow,
+                                    availableMarginUsd: Math.max(0, Number(liveAvailMarginUsd || 0)),
+                                    requiredMarginUsd: Math.max(0, Number(requiredOrderMarginUsd || 0)),
+                                    tiRiskApproved: tiApprovedNow && !activeDailyGuardBlocked,
+                                    approvedSizeContracts: orderContracts,
+                                    killSwitchActive: Boolean(killSwitch),
+                                    dailyLossLimitHit: Boolean(activeDailyGuardBlocked),
+                                    liveAuthorized: orderMode === 'LIVE' ? Boolean(creds.hasCredentials && !killSwitch && pairSafetyAuth.allowed && isPairArmedForAutoEntry) : false,
+                                    targetEndpointMode: orderMode,
+                                  },
+                                });
+                                activeTriggerExecutionId = triggerVal.executionId || null;
+                                // Single authoritative Final Execution Authorization gate right before order submission
+                                const finalAuth = recordFinalExecutionDiagnostic(
+                                  evaluateFinalExecutionAuthorization({
+                                    signalId: String(signalId),
+                                    pair: targetSymbol,
+                                    mode: orderMode,
+                                    strategy: activeStrategyContextId,
+                                    selectedStrategy: activeStrategyContextId,
+                                    signalStrategy: activeStrategyContextId,
+                                    visibleGatesPassed: true,
+                                    tiApproved: tiApprovedNow,
+                                    autoModeEnabled: Boolean(isPairArmedForAutoEntry),
+                                    killSwitchActive: Boolean(killSwitch),
+                                    dailyGuardBlocked: activeDailyGuardBlocked,
+                                    dailyGuardResetInProgress: activeDailyGuardResetting,
+                                    dailyGuardReasonCode:
+                                      orderMode === 'PAPER'
+                                        ? paperGuardNow?.isLocked
+                                          ? 'DAILY_RISK_CAP'
+                                          : null
+                                        : isDaily3SlHalted
+                                        ? 'THREE_SL_HALT'
+                                        : isMaxDailyPerpTradesReached
+                                        ? 'DAILY_RISK_CAP'
+                                        : null,
+                                    dailyGuardReason:
+                                      orderMode === 'PAPER'
+                                        ? paperGuardNow?.blockingReason || paperGuardNow?.lockReason || null
+                                        : null,
+                                    dailyGuardCounter: activeDailyCounter,
+                                    riskApproved: triggerVal.decision === 'APPROVED',
+                                    riskReasonCode: triggerVal.decision !== 'APPROVED' ? triggerVal.reasonCode : null,
+                                    riskReason: triggerVal.decision !== 'APPROVED' ? triggerVal.reason : null,
+                                    signalTimestampMs: Number(candleCloseTs || Date.now()),
+                                    signalExpiresAtMs: Number(candleCloseTs || Date.now()) + 120_000,
+                                    marketDataFresh: marketDataFreshNow,
+                                    marketDataAgeMs: Math.max(0, tickerAgeMs),
+                                    maxMarketDataAgeMs: 90_000,
+                                    exchangeConnected: exchangeConnectedNow,
+                                    hasOpenPosition: hasOpenPositionNow,
+                                    hasPendingOrder: hasPendingOrderNow,
+                                    reconciliationRequired: triggerVal.reasonCode === 'RECONCILIATION_REQUIRED',
+                                    reconciliationReason: triggerVal.reasonCode === 'RECONCILIATION_REQUIRED' ? triggerVal.reason : null,
+                                    cooldownActive: Boolean(isPostSlCooldown && postSlRemainingMs > 0),
+                                    cooldownUntilMs: postSlRemainingMs > 0 ? Date.now() + postSlRemainingMs : 0,
+                                    duplicateLocked: String(triggerVal.reasonCode) === 'BLOCKED_DUPLICATE' || String(triggerVal.reasonCode) === 'DUPLICATE_SIGNAL',
+                                    duplicateReason:
+                                      String(triggerVal.reasonCode) === 'BLOCKED_DUPLICATE' || String(triggerVal.reasonCode) === 'DUPLICATE_SIGNAL'
+                                        ? triggerVal.reason
+                                        : null,
+                                  })
+                                );
+                                activeFinalAuth = finalAuth;
+                                if (triggerVal.decision !== 'APPROVED' || !finalAuth.authorizedForSubmission) {
+                                  dispatchBlockedBySafety = true;
+                                  orderSafetyEngine.transitionState(safetyIdemKey, 'CANCELLED', {
+                                    lastError: finalAuth.reason,
+                                    note: `FinalExecutionAuth blocked [${finalAuth.blockingStage}]: ${finalAuth.reasonCode}`,
+                                  });
+                                  emitDispatchSkip(finalAuth.reasonCode, finalAuth.reason, 'SKIPPED', unifiedRequiredGateCount);
+                                } else {
+                                  // Lock duplicate signal ONLY once final authorization has strictly approved submission
+                                  persistExecutedSignalLock();
+                                  reliabilityHub.positionStates.transition(entryTradeId, 'ORDER_PENDING', {
+                                    requestedContracts: orderContracts,
+                                    note: `Submitting ${executionMethodLabel} (${orderContracts} cts)`,
+                                    idempotencyKey: `pending:${signalId}`,
+                                  });
+                                  orderSafetyEngine.transitionState(safetyIdemKey, 'SUBMITTED', {
+                                    note: `Dispatching ${executionMethodLabel}`,
+                                  });
+                                  triggerSafetyService.recordOutcomeAndPersist({
+                                    mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
                                     symbol: targetSymbol,
                                     strategyId: activeStrategyContextId,
-                                    side: signalSide,
-                                    mode: tradingMode,
-                                    signalId,
-                                    clientOrderId: safetyIdemKey,
-                                    summary: `Uncertain response reconciliation: ${recOut.summary}`,
+                                    executionId: activeTriggerExecutionId || triggerVal.executionId,
+                                    signalId: String(signalId),
+                                    setupId: safetyIdemKey,
+                                    outcome: 'SUBMITTED',
+                                    reason: `Dispatching ${executionMethodLabel}`,
                                   });
 
-                                  if (recOut.foundOnExchange && recOut.resolvedState === 'FILLED') {
-                                    orderRes = {
-                                      ok: true,
-                                      orderId: recOut.record?.exchangeOrderId ?? null,
-                                      orderResult: {
-                                        average_fill_price: recOut.record?.avgFillPrice ?? chosenEntryPrice,
-                                        state: 'closed',
-                                        unfilled_size: 0,
-                                      },
-                                    };
-                                    effectiveOrderContracts = recOut.record?.filledContracts || orderContracts;
-                                  } else if (recOut.foundOnExchange && recOut.resolvedState === 'OPEN') {
-                                    // Order is active on exchange — never resubmit!
-                                    reliabilityHub.positionStates.transition(entryTradeId, 'ORDER_PENDING', {
-                                      orderId: recOut.record?.exchangeOrderId ?? undefined,
-                                      note: 'Verified open on exchange via recovery reconciliation',
+                                  if (tradingMode === 'PAPER') {
+                                    if (isMakerLimitOrder) {
+                                      // Simulate resting limit order in isolated PAPER mode (monitored by maker limit sweep)
+                                      orderRes = {
+                                        ok: true,
+                                        orderId: safetyIdemKey,
+                                        orderResult: {
+                                          state: 'open',
+                                        },
+                                      };
+                                    } else {
+                                      const paperPreInitialSl = isSmcFvgSweepActive && smcSweepEval.valid
+                                        ? roundPriceToPairTick(smcSweepEval.stopLoss, targetSymbol)
+                                        : isPaSniper25Active && paSniperEval && paSniperEval.invalidationPrice > 0
+                                        ? roundPriceToPairTick(paSniperEval.invalidationPrice, targetSymbol)
+                                        : !isMicroSniperTier && !isTier25Active && swing50Eval.isValid
+                                        ? roundPriceToPairTick(swing50Eval.stopLoss, targetSymbol)
+                                        : roundPriceToPairTick(
+                                            isLongTrigger ? chosenEntryPrice - preFillSlDist : chosenEntryPrice + preFillSlDist,
+                                            targetSymbol
+                                          );
+                                      const paperExecRes = await deps.executePaperPerpOrder!({
+                                        symbol: targetSymbol,
+                                        side: signalSide,
+                                        contracts: orderContracts,
+                                        entryPrice: chosenEntryPrice,
+                                        stopLoss: paperPreInitialSl,
+                                        takeProfit1: roundPriceToPairTick(targetRulePreExec.tp1Price, targetSymbol),
+                                        takeProfit2: roundPriceToPairTick(targetRulePreExec.tp2Price, targetSymbol),
+                                        takeProfit3: roundPriceToPairTick(targetRulePreExec.tp3Price, targetSymbol),
+                                        leverage: enforcedEntryLeverage,
+                                        strategyMode: activeStrategyMode,
+                                        executionMethod: executionMethodLabel,
+                                        signalId: String(signalId),
+                                        clientOrderId: taggedClientOrderId,
+                                      });
+                                      orderRes = {
+                                        ok: Boolean(paperExecRes?.ok),
+                                        orderId: paperExecRes?.orderId || taggedClientOrderId,
+                                        errorMessage: paperExecRes?.error,
+                                        errorCode: paperExecRes?.ok ? undefined : 'PAPER_ORDER_REJECTED',
+                                        orderResult: {
+                                          average_fill_price: Number(paperExecRes?.fillPrice || chosenEntryPrice),
+                                          state: 'closed',
+                                          unfilled_size: 0,
+                                        },
+                                      };
+                                    }
+                                  } else {
+                                    orderRes = await deps.dispatchOrder!({
+                                      apiKey: creds.apiKey,
+                                      apiSecret: creds.apiSecret,
+                                      environment: creds.environment,
+                                      orderPayload,
                                     });
-                                    dispatchBlockedBySafety = true;
-                                    setAutoDiagnostic('SKIPPED', 'SKIPPED: SYMBOL_OPEN', 'Order already resting on exchange after reconciliation.', targetSymbol);
-                                    log7Of7EvaluationAudit({
-                                      key: `${evalKey}:RECOVERY_OPEN`,
-                                      symbol: targetSymbol,
-                                      direction: signalSide,
-                                      status: 'SKIPPED',
-                                      blockCode: 'SYMBOL_OPEN',
-                                      reason: 'Order verified already open on exchange via recovery reconciliation.',
-                                      matrixScore: triggerMatrixScore,
-                                      passedCount: triggerPassedCount,
-                                      requiredCount: unifiedRequiredGateCount,
-                                      strategyMode: activeStrategyMode,
-                                      mode: tradingMode,
-                                    });
-                                  } else if (recOut.foundOnExchange && recOut.resolvedState === 'PARTIALLY_FILLED') {
-                                    const filledSoFar = Number(recOut.record?.filledContracts || 0);
-                                    effectiveOrderContracts = Math.max(1, filledSoFar);
-                                    reliabilityHub.positionStates.transition(entryTradeId, 'PARTIALLY_FILLED', {
-                                      filledContracts: filledSoFar,
-                                      orderId: recOut.record?.exchangeOrderId ?? undefined,
-                                      note: `Recovery verified partial fill ${filledSoFar}/${orderContracts} cts`,
-                                    });
-                                    orderRes = {
-                                      ok: true,
-                                      orderId: recOut.record?.exchangeOrderId ?? null,
-                                      orderResult: {
-                                        average_fill_price: recOut.record?.avgFillPrice ?? chosenEntryPrice,
-                                        state: 'partially_filled',
-                                        unfilled_size: Math.max(0, orderContracts - filledSoFar),
-                                      },
-                                    };
-                                  } else if (!recOut.allowRetry) {
-                                    reliabilityHub.positionStates.transition(entryTradeId, 'FAILED', {
-                                      lastError: recOut.summary,
-                                      note: 'Recovery prevented blind retry after uncertain exchange response',
-                                    });
-                                    dispatchBlockedBySafety = true;
-                                    setAutoDiagnostic('SKIPPED', 'REJECTED: API_ERROR', recOut.summary, targetSymbol);
-                                    log7Of7EvaluationAudit({
-                                      key: `${evalKey}:API_ERROR_RECOVERY`,
-                                      symbol: targetSymbol,
-                                      direction: signalSide,
-                                      status: 'REJECTED',
-                                      blockCode: 'API_ERROR',
-                                      reason: recOut.summary,
-                                      matrixScore: triggerMatrixScore,
-                                      passedCount: triggerPassedCount,
-                                      requiredCount: unifiedRequiredGateCount,
-                                      strategyMode: activeStrategyMode,
-                                      mode: tradingMode,
-                                    });
-                                  }
-                                }
 
-                                // Controlled IOC Market Fallback ONLY when response was NOT uncertain, remaining qty > 0, and strategy/spread conditions permit
-                                const iocResultObj = orderRes?.orderResult || orderRes?.order || orderRes?.data?.result || {};
-                                const iocState = String(iocResultObj?.state || '').toLowerCase();
-                                const iocUnfilled = Number(iocResultObj?.unfilled_size ?? 0);
-                                const iocFilledQty =
-                                  orderRes?.ok && Number.isFinite(iocUnfilled)
-                                    ? Math.max(0, effectiveOrderContracts - Math.max(0, iocUnfilled))
-                                    : 0;
-                                const remainingQtyAfterIoc = Math.max(0, effectiveOrderContracts - iocFilledQty);
-                                const iocNeedsMarketFallback =
-                                  !dispatchBlockedBySafety &&
-                                  !isUncertainResponse &&
-                                  !isMakerLimitOrder &&
-                                  orderPayload.time_in_force === 'ioc' &&
-                                  remainingQtyAfterIoc > 0 &&
-                                  (!orderRes?.ok || iocState === 'cancelled' || iocUnfilled > 0);
+                                    const isUncertainResponse = Boolean(
+                                      !orderRes?.ok &&
+                                        (orderRes?.isTimeout ||
+                                          Number(orderRes?.httpStatus || 0) >= 500 ||
+                                          ['timeout', 'network_error', 'uncertain'].includes(String(orderRes?.errorCode || '').toLowerCase()))
+                                    );
 
-                                if (iocNeedsMarketFallback) {
-                                  if (iocFilledQty > 0) {
-                                    reliabilityHub.positionStates.transition(entryTradeId, 'PARTIALLY_FILLED', {
-                                      filledContracts: iocFilledQty,
-                                      orderId: orderRes?.orderId ?? undefined,
-                                      note: `IOC partially filled ${iocFilledQty}/${effectiveOrderContracts} cts; falling back on remaining ${remainingQtyAfterIoc} cts`,
-                                    });
+                                    if (isUncertainResponse) {
+                                      triggerSafetyService.recordOutcomeAndPersist({
+                                        mode: 'LIVE',
+                                        symbol: targetSymbol,
+                                        strategyId: activeStrategyContextId,
+                                        executionId: triggerVal.executionId,
+                                        signalId: String(signalId),
+                                        setupId: safetyIdemKey,
+                                        outcome: 'UNCERTAIN',
+                                        error: String(orderRes?.errorMessage || orderRes?.errorCode || 'Uncertain exchange response'),
+                                      });
+                                      // Mandatory Execution Recovery (Addendum §8): never blindly resubmit on timeout/5xx
+                                      reliabilityHub.positionStates.transition(entryTradeId, 'RECOVERY_REQUIRED', {
+                                        lastError: String(orderRes?.errorMessage || orderRes?.errorCode || 'Uncertain exchange response'),
+                                        note: 'Uncertain dispatch response triggered mandatory exchange reconciliation',
+                                      });
+                                      const recOut = await orderSafetyEngine.reconcileUncertainOrderTimeout({
+                                        idempotencyKey: safetyIdemKey,
+                                        fetchOpenOrders: async () => {
+                                          const oRes = await deps.fetchSignedGet!(creds.apiKey, creds.apiSecret, '/v2/orders?state=open');
+                                          return Array.isArray(oRes?.json?.result) ? oRes.json.result : [];
+                                        },
+                                        fetchOrderHistory: async () => {
+                                          const hRes = await deps.fetchSignedGet!(creds.apiKey, creds.apiSecret, '/v2/orders?state=closed');
+                                          return Array.isArray(hRes?.json?.result) ? hRes.json.result : [];
+                                        },
+                                      });
+                                      triggerSafetyService.reconcileAndPersist({
+                                        mode: 'LIVE',
+                                        symbol: targetSymbol,
+                                        strategyId: activeStrategyContextId,
+                                        resolvedStatus: recOut.foundOnExchange ? 'ACCEPTED_OPEN' : 'NOT_ACCEPTED',
+                                        exchangeOrderId: (recOut as any)?.exchangeOrderId ?? null,
+                                        note: recOut.summary,
+                                      });
+                                      reliabilityHub.journal.record({
+                                        eventType: 'RECONCILIATION_EVENT',
+                                        symbol: targetSymbol,
+                                        strategyId: activeStrategyContextId,
+                                        side: signalSide,
+                                        mode: tradingMode,
+                                        signalId,
+                                        clientOrderId: safetyIdemKey,
+                                        summary: `Uncertain response reconciliation: ${recOut.summary}`,
+                                      });
+
+                                      if (recOut.foundOnExchange && recOut.resolvedState === 'FILLED') {
+                                        orderRes = {
+                                          ok: true,
+                                          orderId: recOut.record?.exchangeOrderId ?? null,
+                                          orderResult: {
+                                            average_fill_price: recOut.record?.avgFillPrice ?? chosenEntryPrice,
+                                            state: 'closed',
+                                            unfilled_size: 0,
+                                          },
+                                        };
+                                        effectiveOrderContracts = recOut.record?.filledContracts || orderContracts;
+                                      } else if (recOut.foundOnExchange && recOut.resolvedState === 'OPEN') {
+                                        // Order is active on exchange — never resubmit!
+                                        reliabilityHub.positionStates.transition(entryTradeId, 'ORDER_PENDING', {
+                                          orderId: recOut.record?.exchangeOrderId ?? undefined,
+                                          note: 'Verified open on exchange via recovery reconciliation',
+                                        });
+                                        dispatchBlockedBySafety = true;
+                                        emitDispatchSkip(
+                                          'SYMBOL_OPEN',
+                                          'Order verified already open on exchange via recovery reconciliation.',
+                                          'SKIPPED',
+                                          unifiedRequiredGateCount
+                                        );
+                                      } else if (recOut.foundOnExchange && recOut.resolvedState === 'PARTIALLY_FILLED') {
+                                        const filledSoFar = Number(recOut.record?.filledContracts || 0);
+                                        effectiveOrderContracts = Math.max(1, filledSoFar);
+                                        reliabilityHub.positionStates.transition(entryTradeId, 'PARTIALLY_FILLED', {
+                                          filledContracts: filledSoFar,
+                                          orderId: recOut.record?.exchangeOrderId ?? undefined,
+                                          note: `Recovery verified partial fill ${filledSoFar}/${orderContracts} cts`,
+                                        });
+                                        orderRes = {
+                                          ok: true,
+                                          orderId: recOut.record?.exchangeOrderId ?? null,
+                                          orderResult: {
+                                            average_fill_price: recOut.record?.avgFillPrice ?? chosenEntryPrice,
+                                            state: 'partially_filled',
+                                            unfilled_size: Math.max(0, orderContracts - filledSoFar),
+                                          },
+                                        };
+                                      } else if (!recOut.allowRetry) {
+                                        reliabilityHub.positionStates.transition(entryTradeId, 'FAILED', {
+                                          lastError: recOut.summary,
+                                          note: 'Recovery prevented blind retry after uncertain exchange response',
+                                        });
+                                        dispatchBlockedBySafety = true;
+                                        emitDispatchSkip('API_ERROR', recOut.summary, 'REJECTED', unifiedRequiredGateCount);
+                                      }
+                                    }
+
+                                    // Controlled IOC Market Fallback ONLY when response was NOT uncertain, remaining qty > 0, and strategy/spread conditions permit
+                                    const iocResultObj = orderRes?.orderResult || orderRes?.order || orderRes?.data?.result || {};
+                                    const iocState = String(iocResultObj?.state || '').toLowerCase();
+                                    const iocUnfilled = Number(iocResultObj?.unfilled_size ?? 0);
+                                    const iocFilledQty =
+                                      orderRes?.ok && Number.isFinite(iocUnfilled)
+                                        ? Math.max(0, effectiveOrderContracts - Math.max(0, iocUnfilled))
+                                        : 0;
+                                    const remainingQtyAfterIoc = Math.max(0, effectiveOrderContracts - iocFilledQty);
+                                    const iocNeedsMarketFallback =
+                                      !dispatchBlockedBySafety &&
+                                      !isUncertainResponse &&
+                                      !isMakerLimitOrder &&
+                                      orderPayload.time_in_force === 'ioc' &&
+                                      remainingQtyAfterIoc > 0 &&
+                                      (!orderRes?.ok || iocState === 'cancelled' || iocUnfilled > 0);
+
+                                    if (iocNeedsMarketFallback) {
+                                      if (iocFilledQty > 0) {
+                                        reliabilityHub.positionStates.transition(entryTradeId, 'PARTIALLY_FILLED', {
+                                          filledContracts: iocFilledQty,
+                                          orderId: orderRes?.orderId ?? undefined,
+                                          note: `IOC partially filled ${iocFilledQty}/${effectiveOrderContracts} cts; falling back on remaining ${remainingQtyAfterIoc} cts`,
+                                        });
+                                      }
+                                      console.log(
+                                        `[ServerAutoEngine] Marketable IOC left ${remainingQtyAfterIoc}/${effectiveOrderContracts} cts (${iocState || 'rejected'}) — executing controlled MARKET_ORDER fallback for remaining qty.`
+                                      );
+                                      executionMethodLabel = 'MARKET_ORDER_FALLBACK';
+                                      const fallbackRes = await deps.dispatchOrder!({
+                                        apiKey: creds.apiKey,
+                                        apiSecret: creds.apiSecret,
+                                        environment: creds.environment,
+                                        orderPayload: {
+                                          product_id: productId,
+                                          product_symbol: productMeta.symbol,
+                                          size: remainingQtyAfterIoc,
+                                          side: orderSide,
+                                          order_type: 'market_order',
+                                          client_order_id: `srv-MKT-${stratClientTag}-${Date.now()}`,
+                                        },
+                                      });
+                                      orderRes = fallbackRes;
+                                    }
                                   }
-                                  console.log(
-                                    `[ServerAutoEngine] Marketable IOC left ${remainingQtyAfterIoc}/${effectiveOrderContracts} cts (${iocState || 'rejected'}) — executing controlled MARKET_ORDER fallback for remaining qty.`
-                                  );
-                                  executionMethodLabel = 'MARKET_ORDER_FALLBACK';
-                                  const fallbackRes = await deps.dispatchOrder({
-                                    apiKey: creds.apiKey,
-                                    apiSecret: creds.apiSecret,
-                                    environment: creds.environment,
-                                    orderPayload: {
-                                      product_id: productId,
-                                      product_symbol: productMeta.symbol,
-                                      size: remainingQtyAfterIoc,
-                                      side: orderSide,
-                                      order_type: 'market_order',
-                                      client_order_id: `srv-MKT-${stratClientTag}-${Date.now()}`,
-                                    },
-                                  });
-                                  orderRes = fallbackRes;
                                 }
                               }
+                            }
                             } finally {
                               releaseOrderLock();
                             }
@@ -8088,16 +10874,31 @@ export function initServerAutoEngine(
                             orderContracts = effectiveOrderContracts;
 
                             if (orderRes?.ok) {
-                              deltaCache.invalidateAccountTradingState(creds.apiKey);
-                              const nextDailyPerpCount = dailyPerpTradesCount + 1;
+                              if (tradingMode === 'LIVE') {
+                                deltaCache.invalidateAccountTradingState(creds.apiKey);
+                              }
+                              inCycleDailyTradesCount += 1;
+                              const committedOrderMarginUsd =
+                                (computePairCoinQty(orderContracts, targetSymbol) * Math.max(0, Number(chosenEntryPrice || 0))) /
+                                Math.max(1, Number(enforcedEntryLeverage || 1));
+                              inCycleReservedMarginUsd += Math.max(0, committedOrderMarginUsd);
+                              let nextDailyPerpCount = dailyPerpTradesCount + 1;
                               persistControlPatch(
-                                () => ({
-                                  dailyPerpTradesUtcDate: todayUtcDate,
-                                  dailyPerpTradesCount: nextDailyPerpCount,
-                                }),
-                                'server-daily-perp-trade-count'
+                                (cur) => {
+                                  const curDate = String(readModeCtrl(cur, 'dailyPerpTradesUtcDate', '') || '');
+                                  const prevCount =
+                                    curDate === todayUtcDate
+                                      ? Math.max(0, Number(readModeCtrl(cur, 'dailyPerpTradesCount', 0) || 0))
+                                      : 0;
+                                  nextDailyPerpCount = prevCount + 1;
+                                  return {
+                                    [ctrlField('dailyPerpTradesUtcDate')]: todayUtcDate,
+                                    [ctrlField('dailyPerpTradesCount')]: nextDailyPerpCount,
+                                  };
+                                },
+                                `server-daily-perp-trade-count-${tradingMode.toLowerCase()}`
                               );
-                              if (deps.saveConfig) {
+                              if (deps.saveConfig && tradingMode === 'LIVE') {
                                 deps.saveConfig({
                                   dailyPerpTradesUtcDate: todayUtcDate,
                                   dailyPerpTradesCount: nextDailyPerpCount,
@@ -8143,7 +10944,12 @@ export function initServerAutoEngine(
                                     Math.max(Math.abs(entryPrice - smcSweepEval.stopLoss), pairSpec.tickSize),
                                     targetSymbol
                                   )
-                                : !isMicroSniperTier && !isCamarilla25Active && swing50Eval.isValid
+                                : isPaSniper25Active && paSniperEval && paSniperEval.invalidationPrice > 0
+                                ? roundPriceToPairTick(
+                                    Math.max(Math.abs(entryPrice - paSniperEval.invalidationPrice), pairSpec.tickSize),
+                                    targetSymbol
+                                  )
+                                : !isMicroSniperTier && !isTier25Active && swing50Eval.isValid
                                 ? roundPriceToPairTick(
                                     Math.max(swing50Eval.slDistance, antiWhipsawPostFloor, pairSpec.tickSize),
                                     targetSymbol
@@ -8169,46 +10975,57 @@ export function initServerAutoEngine(
                                   );
                               const initialSl = isSmcFvgSweepActive && smcSweepEval.valid
                                 ? roundPriceToPairTick(smcSweepEval.stopLoss, targetSymbol)
-                                : !isMicroSniperTier && !isCamarilla25Active && swing50Eval.isValid
+                                : isPaSniper25Active && paSniperEval && paSniperEval.invalidationPrice > 0
+                                ? roundPriceToPairTick(paSniperEval.invalidationPrice, targetSymbol)
+                                : !isMicroSniperTier && !isTier25Active && swing50Eval.isValid
                                 ? roundPriceToPairTick(swing50Eval.stopLoss, targetSymbol)
                                 : roundPriceToPairTick(
                                     isLongTrigger ? entryPrice - slDist : entryPrice + slDist,
                                     targetSymbol
                                   );
+                              const postFillTargetRule = evaluateStrategyTargetRule({
+                                strategyMode: activeStrategyContextId,
+                                side,
+                                entryPrice,
+                                stopLossPrice: initialSl,
+                                coinQty: computePairCoinQty(orderContracts, targetSymbol),
+                              });
                               const tp1 = isSmcFvgSweepActive && smcSweepEval.valid
                                 ? roundPriceToPairTick(smcSweepEval.tp1, targetSymbol)
-                                : !isMicroSniperTier && !isCamarilla25Active && swing50Eval.isValid
+                                : !isMicroSniperTier && !isTier25Active && swing50Eval.isValid
                                 ? roundPriceToPairTick(swing50Eval.tp1Structure, targetSymbol)
-                                : roundPriceToPairTick(
-                                    isLongTrigger ? entryPrice + slDist * 1.5 : entryPrice - slDist * 1.5,
-                                    targetSymbol
-                                  );
+                                : roundPriceToPairTick(postFillTargetRule.tp1Price, targetSymbol);
                               const tp2 = isSmcFvgSweepActive && smcSweepEval.valid
                                 ? roundPriceToPairTick(smcSweepEval.tp2, targetSymbol)
-                                : !isMicroSniperTier && !isCamarilla25Active && swing50Eval.isValid
+                                : !isMicroSniperTier && !isTier25Active && swing50Eval.isValid
                                 ? roundPriceToPairTick(swing50Eval.tp2Liquidity, targetSymbol)
-                                : roundPriceToPairTick(
-                                    isLongTrigger ? entryPrice + slDist * 2.5 : entryPrice - slDist * 2.5,
-                                    targetSymbol
-                                  );
+                                : roundPriceToPairTick(postFillTargetRule.tp2Price, targetSymbol);
                               const tp3 = isSmcFvgSweepActive && smcSweepEval.valid
                                 ? roundPriceToPairTick(smcSweepEval.tp3, targetSymbol)
-                                : !isMicroSniperTier && !isCamarilla25Active && swing50Eval.isValid
+                                : !isMicroSniperTier && !isTier25Active && swing50Eval.isValid
                                 ? roundPriceToPairTick(swing50Eval.tp3ExtendedRunner, targetSymbol)
-                                : roundPriceToPairTick(
-                                    isLongTrigger ? entryPrice + slDist * 3.5 : entryPrice - slDist * 3.5,
-                                    targetSymbol
-                                  );
+                                : roundPriceToPairTick(postFillTargetRule.tp3Price, targetSymbol);
                               const coinQty = computePairCoinQty(orderContracts, targetSymbol);
 
-                              // Prevent repeated entries from the same SMC liquidity event
+                              // Prevent repeated entries from the same SMC liquidity event (atomic read-merge-write)
                               if (isSmcFvgSweepActive && smcSweepEval.liquidityEventId) {
-                                consumedSmcEvents.add(smcSweepEval.liquidityEventId);
-                                saveConsumedSmcEventsAtomic(DATA_DIR, consumedSmcEvents);
+                                addConsumedSmcEventAtomic(DATA_DIR, smcSweepEval.liquidityEventId, tradingMode);
+                              }
+                              if (!isMakerLimitOrder) {
+                                inCycleOpenedPositionsCount += 1;
+                                inCycleOpenedPerpSymbols.add(targetSymbol);
+                                openPerpPositions.push({
+                                  product_symbol: targetSymbol,
+                                  symbol: targetSymbol,
+                                  size: signalSide === 'SHORT' ? -orderContracts : orderContracts,
+                                  entry_price: actualFillPrice || chosenEntryPrice,
+                                  mark_price: liveMarkNow || chosenEntryPrice,
+                                  product_id: productId,
+                                });
                               }
 
                               if (isMakerLimitOrder) {
-                                const pendingMap = loadPendingMakerEntries(DATA_DIR);
+                                const pendingMap = loadPendingMakerEntries(DATA_DIR, tradingMode);
                                 pendingMap[targetSymbol] = {
                                   orderId: orderRes.orderId ?? `mkr-${Date.now()}`,
                                   productId,
@@ -8241,33 +11058,53 @@ export function initServerAutoEngine(
                                       }
                                     : {}),
                                 };
-                                savePendingMakerEntriesAtomic(DATA_DIR, pendingMap);
+                                savePendingMakerEntriesAtomic(DATA_DIR, pendingMap, tradingMode);
                                 orderSafetyEngine.transitionState(safetyIdemKey, 'OPEN', {
                                   exchangeOrderId: orderRes.orderId ?? null,
-                                  note: 'Maker limit resting on exchange order book',
+                                  note: `Maker limit resting (${tradingMode})`,
+                                });
+                                triggerSafetyService.recordOutcomeAndPersist({
+                                  mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+                                  symbol: targetSymbol,
+                                  strategyId: activeStrategyContextId,
+                                  executionId: `${tradingMode === 'LIVE' ? 'LIVE' : 'PAPER'}::${targetSymbol}::${activeStrategyContextId}::${String(signalId)}::${safetyIdemKey}`,
+                                  signalId: String(signalId),
+                                  setupId: safetyIdemKey,
+                                  outcome: 'MANAGING',
+                                  exchangeOrderId: orderRes.orderId ? String(orderRes.orderId) : null,
+                                  reason: `Maker limit resting (${tradingMode})`,
                                 });
                                 reliabilityHub.positionStates.transition(entryTradeId, 'ORDER_PENDING', {
                                   orderId: orderRes.orderId ?? undefined,
-                                  note: 'Maker limit resting on exchange',
+                                  note: `Maker limit resting (${tradingMode})`,
                                 });
 
+                                dispatchOutcomeLogged = true;
                                 if (deps.appendAuditLog) {
                                   deps.appendAuditLog({
                                     type: 'TRADE_ENTRY_MAKER_PENDING',
                                     category: 'AUTO_PILOT',
-                                    title: `MAKER LIMIT PULLBACK PLACED: ${targetSymbol} ${side} ${orderContracts} CTS`,
-                                    message: `Post-only limit order placed @ $${entryPrice.toFixed(2)} (${orderContracts} cts / ${coinQty.toFixed(4)} ${pairSpec.baseAsset}). Planned SL: $${initialSl.toFixed(2)} | TP1: $${tp1.toFixed(2)} | TP2: $${tp2.toFixed(2)} | TP3: $${tp3.toFixed(2)}.`,
+                                    title: formatDispatchOutcomeTitle({
+                                      outcome: 'EXECUTED',
+                                      mode: tradingMode,
+                                      symbol: targetSymbol,
+                                      detail: `MAKER LIMIT ${side} ${orderContracts} CTS @ $${entryPrice.toFixed(2)}`,
+                                      traceId: dispatchTraceId,
+                                    }),
+                                    message: `Post-only limit order placed @ $${entryPrice.toFixed(2)} (${orderContracts} cts / ${coinQty.toFixed(4)} ${pairSpec.baseAsset}). Planned SL: $${initialSl.toFixed(2)} | TP1: $${tp1.toFixed(2)} | TP2: $${tp2.toFixed(2)} | TP3: $${tp3.toFixed(2)} | ${dispatchTraceTag}`,
                                     symbol: targetSymbol,
                                     side,
+                                    status: 'EXECUTED',
                                     contracts: orderContracts,
                                     price: entryPrice,
                                     stopLoss: initialSl,
-                                    mode: 'LIVE',
+                                    mode: tradingMode,
+                                    traceId: dispatchTraceId,
                                     timestamp: Date.now(),
                                   });
                                 }
 
-                                serverAutoEngineStatus.lastExecution = {
+                                setLastExecutionForMode({
                                   stage: 'MAKER_LIMIT_PLACED',
                                   symbol: targetSymbol,
                                   side,
@@ -8284,11 +11121,16 @@ export function initServerAutoEngine(
                                   candleTs: candleCloseTs,
                                   fingerprint: signalFingerprint,
                                   timestamp: Date.now(),
-                                };
+                                });
+                                if (isMicroSniperTier) {
+                                  deps.recordMicroTradeExecution?.(tradingMode, targetSymbol);
+                                }
                                 if (deps.pushNotification) {
                                   const strategyLabel =
                                     activeStrategyMode === 'EMA_9_21_MOMENTUM_5M'
                                       ? '$15 Micro'
+                                      : activeStrategyMode === 'PA_SNIPER_25'
+                                      ? '$25 PA SNIPER'
                                       : activeStrategyMode === 'CAMARILLA_SNAPBACK_25'
                                       ? '$25 Target'
                                       : '$50 Swing';
@@ -8305,8 +11147,15 @@ export function initServerAutoEngine(
                                   });
                                 }
                               } else {
-                                // Immediate Fill: Sync native exchange Stop-Loss anchored to actualFillPrice immediately
-                                if (deps.syncStopLoss && deps.stopLossStore && deps.cancelOrder && deps.fetchSignedGet) {
+                                // Immediate Fill: Sync Stop-Loss anchored to actualFillPrice immediately
+                                if (
+                                  tradingMode === 'LIVE' &&
+                                  deps.syncStopLoss &&
+                                  deps.stopLossStore &&
+                                  deps.cancelOrder &&
+                                  deps.fetchSignedGet &&
+                                  deps.dispatchOrder
+                                ) {
                                   await deps.syncStopLoss({
                                     apiKey: creds.apiKey,
                                     apiSecret: creds.apiSecret,
@@ -8322,6 +11171,12 @@ export function initServerAutoEngine(
                                     fetchSignedGet: deps.fetchSignedGet,
                                     cancelOrder: deps.cancelOrder,
                                     dispatchOrder: deps.dispatchOrder,
+                                  });
+                                } else if (tradingMode === 'PAPER' && deps.updatePaperPerpStopLoss) {
+                                  deps.updatePaperPerpStopLoss({
+                                    symbol: targetSymbol,
+                                    stopLoss: initialSl,
+                                    stageLabel: 'INITIAL_SL',
                                   });
                                 }
 
@@ -8358,7 +11213,10 @@ export function initServerAutoEngine(
                                   openedAt: Date.now(),
                                   updatedAt: Date.now(),
                                 };
-                                saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap);
+                                saveRunnerStateMapAtomic(DATA_DIR, runnerStateMap, tradingMode);
+                                if (isMicroSniperTier) {
+                                  deps.recordMicroTradeExecution?.(tradingMode, targetSymbol);
+                                }
                                 const adaptiveVer = loadAdaptiveConfig(DATA_DIR).governance.configVersionTag;
                                 const entryTradeSnapshot: TradeConfigurationSnapshot = {
                                   strategyId: activeStrategyContextId,
@@ -8406,6 +11264,17 @@ export function initServerAutoEngine(
                                   avgFillPrice: entryPrice,
                                   note: `Immediate entry confirmed (${executionMethodLabel})`,
                                 });
+                                triggerSafetyService.recordOutcomeAndPersist({
+                                  mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+                                  symbol: targetSymbol,
+                                  strategyId: activeStrategyContextId,
+                                  executionId: `${tradingMode === 'LIVE' ? 'LIVE' : 'PAPER'}::${targetSymbol}::${activeStrategyContextId}::${String(signalId)}::${safetyIdemKey}`,
+                                  signalId: String(signalId),
+                                  setupId: safetyIdemKey,
+                                  outcome: 'MANAGING',
+                                  exchangeOrderId: orderRes.orderId ? String(orderRes.orderId) : null,
+                                  reason: `Immediate fill confirmed @ $${entryPrice.toFixed(2)} (${executionMethodLabel})`,
+                                });
                                 reliabilityHub.positionStates.transition(entryTradeId, 'POSITION_ACTIVE', {
                                   positionKey: posKey,
                                   filledContracts: orderContracts,
@@ -8413,7 +11282,7 @@ export function initServerAutoEngine(
                                   note: `Confirmed fill @ $${entryPrice} (${executionMethodLabel})`,
                                 });
 
-                                if (deps.saveConfig) {
+                                if (deps.saveConfig && tradingMode === 'LIVE') {
                                   deps.saveConfig({
                                     lockedLadderState: {
                                       positionKey: posKey,
@@ -8423,23 +11292,32 @@ export function initServerAutoEngine(
                                   });
                                 }
 
+                                dispatchOutcomeLogged = true;
                                 if (deps.appendAuditLog) {
                                   deps.appendAuditLog({
                                     type: 'TRADE_ENTRY',
                                     category: 'AUTO_PILOT',
-                                    title: `LIVE AUTO-PILOT FILLED (${executionMethodLabel}): ${targetSymbol} ${side} ${orderContracts} CTS`,
-                                    message: `Filled @ $${entryPrice.toFixed(2)} (${orderContracts} cts / ${coinQty.toFixed(4)} ${pairSpec.baseAsset}). Re-anchored SL(1.5x ATR): $${initialSl.toFixed(2)} | TP1(1.5R): $${tp1.toFixed(2)} | TP2(2.5R): $${tp2.toFixed(2)} | TP3(3.5R): $${tp3.toFixed(2)} [${activeStrategyMode}]`,
+                                    title: formatDispatchOutcomeTitle({
+                                      outcome: 'EXECUTED',
+                                      mode: tradingMode,
+                                      symbol: targetSymbol,
+                                      detail: `${executionMethodLabel} ${side} ${orderContracts} CTS @ $${entryPrice.toFixed(2)}`,
+                                      traceId: dispatchTraceId,
+                                    }),
+                                    message: `Filled @ $${entryPrice.toFixed(2)} (${orderContracts} cts / ${coinQty.toFixed(4)} ${pairSpec.baseAsset}). Re-anchored SL(1.5x ATR): $${initialSl.toFixed(2)} | TP1(1.5R): $${tp1.toFixed(2)} | TP2(2.0R): $${tp2.toFixed(2)} | TP3(3.0R): $${tp3.toFixed(2)} [${activeStrategyMode}] | ${dispatchTraceTag}`,
                                     symbol: targetSymbol,
                                     side,
+                                    status: 'EXECUTED',
                                     contracts: orderContracts,
                                     price: entryPrice,
                                     stopLoss: initialSl,
-                                    mode: 'LIVE',
+                                    mode: tradingMode,
+                                    traceId: dispatchTraceId,
                                     timestamp: Date.now(),
                                   });
                                 }
 
-                                serverAutoEngineStatus.lastExecution = {
+                                setLastExecutionForMode({
                                   stage: 'ENTRY_EXECUTED',
                                   symbol: targetSymbol,
                                   side,
@@ -8457,11 +11335,13 @@ export function initServerAutoEngine(
                                   candleTs: candleCloseTs,
                                   fingerprint: signalFingerprint,
                                   timestamp: Date.now(),
-                                };
+                                });
                                 if (deps.pushNotification) {
                                   const strategyLabel =
                                     activeStrategyMode === 'EMA_9_21_MOMENTUM_5M'
                                       ? '$15 Micro'
+                                      : activeStrategyMode === 'PA_SNIPER_25'
+                                      ? '$25 PA SNIPER'
                                       : activeStrategyMode === 'CAMARILLA_SNAPBACK_25'
                                       ? '$25 Target'
                                       : '$50 Swing';
@@ -8477,70 +11357,129 @@ export function initServerAutoEngine(
                                     permanentDedup: true,
                                   });
                                 }
-                                setAutoDiagnostic(
+                                setModeDiagnostic(
                                   'MANAGING',
                                   `FILLED ${side} @ $${entryPrice.toFixed(2)}`,
                                   `Re-anchored SL $${initialSl.toFixed(2)} · TP1 $${tp1.toFixed(2)} · TP2 $${tp2.toFixed(2)} · TP3 $${tp3.toFixed(2)}.`,
-                                  targetSymbol
+                                  targetSymbol,
+                                  {
+                                    strategyMode: activeStrategyMode,
+                                  }
                                 );
+                                if (activeFinalAuth) {
+                                  recordFinalExecutionDiagnostic({
+                                    ...activeFinalAuth,
+                                    orderSubmitted: true,
+                                    timestamp: Date.now(),
+                                  });
+                                }
                                 console.log(
-                                  `[ServerAutoEngine] Live Automated Entry Executed (${executionMethodLabel}, ${signalFingerprint}): ${side} ${orderContracts} cts ${targetSymbol} @ $${entryPrice}, Re-anchored SL: $${initialSl} | TP1: $${tp1} | TP2: $${tp2} | TP3: $${tp3}`
+                                  `[ServerAutoEngine][${tradingMode}] Automated Entry Executed (${executionMethodLabel}, ${signalFingerprint}): ${side} ${orderContracts} cts ${targetSymbol} @ $${entryPrice}, Re-anchored SL: $${initialSl} | TP1: $${tp1} | TP2: $${tp2} | TP3: $${tp3}`
                                 );
                               }
                             } else {
                               const errReason = String(
                                 orderRes?.errorMessage || orderRes?.error || orderRes?.message || 'Exchange order rejected'
-                              ).slice(0, 80);
+                              ).slice(0, 120);
                               orderSafetyEngine.transitionState(safetyIdemKey, 'FAILED', {
                                 lastError: errReason,
                               });
+                              triggerSafetyService.recordOutcomeAndPersist({
+                                mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+                                symbol: targetSymbol,
+                                strategyId: activeStrategyContextId,
+                                executionId: activeTriggerExecutionId || `${tradingMode === 'LIVE' ? 'LIVE' : 'PAPER'}::${targetSymbol}::${activeStrategyContextId}::${String(signalId)}::${safetyIdemKey}`,
+                                signalId: String(signalId),
+                                setupId: safetyIdemKey,
+                                outcome: 'FAILED',
+                                error: errReason,
+                              });
+                              // Definitive exchange rejection (non-uncertain): release duplicate signal lock cleanly
+                              releaseUnplacedSignalLock();
+                              if (activeFinalAuth) {
+                                recordFinalExecutionDiagnostic(
+                                  buildExecutionFailureDiagnostic(activeFinalAuth, {
+                                    stage: 'EXCHANGE',
+                                    reasonCode: String(orderRes?.errorCode || 'API_ERROR'),
+                                    reason: errReason,
+                                    orderSubmitted: true,
+                                  })
+                                );
+                              }
                               reliabilityHub.positionStates.transition(entryTradeId, 'FAILED', {
                                 lastError: errReason,
                                 note: `Order rejected by exchange: ${errReason}`,
                               });
-                              setAutoDiagnostic('SKIPPED', `REJECTED: API_ERROR · ${errReason}`, `Live order rejected: ${errReason}`, targetSymbol);
-                              log7Of7EvaluationAudit({
-                                key: `${evalKey}:API_ERROR`,
-                                symbol: targetSymbol,
-                                direction: signalSide,
-                                status: 'REJECTED',
-                                blockCode: 'API_ERROR',
-                                reason: errReason,
-                                matrixScore: triggerMatrixScore,
-                                passedCount: triggerPassedCount,
-                                requiredCount: requiredGateCount,
-                                strategyMode: activeStrategyMode,
-                                mode: tradingMode,
-                              });
+                              emitDispatchSkip('API_ERROR', errReason, 'REJECTED');
                             }
                           }
                         }
+                      } else {
+                        const unavailMsg = 'Exchange order dispatch or account sync handler unavailable on server worker.';
+                        recordFinalExecutionDiagnostic(
+                          buildExecutionFailureDiagnostic(
+                            evaluateFinalExecutionAuthorization({
+                              signalId: String(signalFingerprint),
+                              pair: targetSymbol,
+                              mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+                              strategy: activeStrategyContextId,
+                              visibleGatesPassed: true,
+                              tiApproved: true,
+                              autoModeEnabled: Boolean(isPairArmedForAutoEntry),
+                              riskApproved: !killSwitch && !isDaily3SlHalted,
+                              marketDataFresh: true,
+                              exchangeConnected: false,
+                            }),
+                            {
+                              stage: 'ORDER_ENGINE',
+                              reasonCode: 'DISPATCH_UNAVAILABLE',
+                              reason: unavailMsg,
+                              orderSubmitted: false,
+                            }
+                          )
+                        );
+                        emitDispatchSkip('DISPATCH_UNAVAILABLE', unavailMsg, 'SKIPPED', unifiedRequiredGateCount);
                       }
                     } catch (err: any) {
-                      const errMsg = String(err?.message || 'Execution error');
-                      setAutoDiagnostic(
-                        'SKIPPED',
-                        `REJECTED: API_ERROR · ${errMsg.slice(0, 48)}`,
-                        `Automated entry execution error: ${errMsg}`,
-                        targetSymbol
+                      const errMsg = String(err?.message || err || 'Execution error');
+                      recordFinalExecutionDiagnostic(
+                        buildExecutionFailureDiagnostic(
+                          evaluateFinalExecutionAuthorization({
+                            signalId: String(signalFingerprint),
+                            pair: targetSymbol,
+                            mode: tradingMode === 'LIVE' ? 'LIVE' : 'PAPER',
+                            strategy: activeStrategyContextId,
+                            visibleGatesPassed: true,
+                            tiApproved: true,
+                            autoModeEnabled: Boolean(isPairArmedForAutoEntry),
+                            riskApproved: !killSwitch && !isDaily3SlHalted,
+                            marketDataFresh: true,
+                            exchangeConnected: true,
+                          }),
+                          {
+                            stage: 'ORDER_ENGINE',
+                            reasonCode: 'DISPATCH_ERROR',
+                            reason: errMsg,
+                            orderSubmitted: false,
+                          }
+                        )
                       );
-                      log7Of7EvaluationAudit({
-                        key: `${evalKey}:EXEC_ERR`,
-                        symbol: targetSymbol,
-                        direction: signalSide,
-                        status: 'REJECTED',
-                        blockCode: 'API_ERROR',
-                        reason: `Execution error: ${errMsg}`,
-                        matrixScore: triggerMatrixScore,
-                        passedCount: triggerPassedCount,
-                        requiredCount: unifiedRequiredGateCount,
-                        strategyMode: activeStrategyMode,
-                        mode: tradingMode,
-                      });
-                      console.warn('[ServerAutoEngine] Automated entry execution error:', err?.message || err);
+                      emitDispatchSkip(
+                        'DISPATCH_ERROR',
+                        errMsg,
+                        'REJECTED',
+                        unifiedRequiredGateCount
+                      );
+                      console.error(`[ServerAutoEngine][${tradingMode}][${targetSymbol}] BLOCKED [DISPATCH_ERROR] ${errMsg} ${dispatchTraceTag}:`, err);
                     } finally {
-                      isExecutingOrder = false;
+                      if (!dispatchOutcomeLogged) {
+                        const fallbackMsg = `Authorized signal exited dispatch handler without explicit EXECUTED/BLOCKED outcome ${dispatchTraceTag}.`;
+                        emitDispatchSkip('UNHANDLED_NO_OUTCOME', fallbackMsg, 'SKIPPED', unifiedRequiredGateCount);
+                        console.error(`[ServerAutoEngine][${tradingMode}][${targetSymbol}] ${fallbackMsg}`);
+                      }
+                      setPairExecutingOrder(false);
                     }
+                    });
                   }
                 }
               }
@@ -8549,14 +11488,18 @@ export function initServerAutoEngine(
             const cooldownLabel = isDaily3SlHalted
               ? 'SKIPPED: 3-SL Daily Halt'
               : `SKIPPED: ${Math.round(perpSymbolCooldownMs / 60000)}m Per-Symbol Cooldown (${Math.max(1, Math.ceil(postSlRemainingMs / 60000))}m)`;
-            setAutoDiagnostic(
+            setModeDiagnostic(
               'SKIPPED',
               cooldownLabel,
               `Per-symbol cooldown active on ${targetSymbol} after last closed perpetual trade.`,
-              targetSymbol
+              targetSymbol,
+              {
+                reasonCode: isDaily3SlHalted ? 'DAILY_RISK_CAP' : 'STRATEGY_GATE_FAILED',
+                strategyMode: activeStrategyMode,
+              }
             );
             maybeLogPreEntryUnifiedSkip('COOLDOWN_OR_3SL_HALT', cooldownLabel);
-            serverAutoEngineStatus.lastGateEvaluation = {
+            recordGateEvaluation(targetSymbol, {
               timestamp: nowMs,
               symbol: targetSymbol,
               postSlCooldownPair: targetSymbol,
@@ -8565,38 +11508,183 @@ export function initServerAutoEngine(
               daily3SlHalted: isDaily3SlHalted,
               sl24hCount: slTimestamps24h.length,
               triggeredSide: 'COOLDOWN_BLOCKED',
-            };
+            });
           }
         }
       }
+      };
 
-      const cycleElapsedMs = Date.now() - startMs;
-      reliabilityHub.watchdog.recordEngineTick(cycleElapsedMs);
+      // Bounded concurrency worker pool (4 concurrent workers max) with strict per-pair timeout & error isolation
+      const runPairWithTimeout = async (pairSym: string): Promise<void> => {
+        if (isCycleStale()) return;
+        const pairAbort = new AbortController();
+        const onCycleAbort = () => {
+          pairAbort.abort(cycleAbortController.signal.reason ?? new Error('Cycle aborted'));
+        };
+        if (cycleAbortController.signal.aborted) {
+          onCycleAbort();
+        } else {
+          cycleAbortController.signal.addEventListener('abort', onCycleAbort, { once: true });
+        }
+        const pairPromise = evaluateSinglePerpPair(pairSym, pairAbort.signal);
+        pairPromise.catch(() => {});
+        try {
+          await withOperationTimeout(
+            pairPromise,
+            PAIR_EVAL_TIMEOUT_MS,
+            `PairEval(${tradingMode}:${pairSym})`
+          );
+        } catch (pairErr: any) {
+          pairAbort.abort(pairErr);
+          throw pairErr;
+        } finally {
+          cycleAbortController.signal.removeEventListener('abort', onCycleAbort);
+          executingOrderByPair.set(pairSym, false);
+        }
+      };
+
+      const workerCount = Math.min(PAIR_EVAL_CONCURRENCY, Math.max(1, pairsToEvaluate.length));
+      let nextPairIdx = 0;
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (nextPairIdx < pairsToEvaluate.length && !isCycleStale()) {
+            const idx = nextPairIdx++;
+            const pairSym = pairsToEvaluate[idx];
+            if (!pairSym) continue;
+            try {
+              await runPairWithTimeout(pairSym);
+            } catch (err: any) {
+              const errText = String(err?.message || err || 'Pair evaluation error');
+              if (!isCycleStale()) {
+                setModeDiagnostic(
+                  'SKIPPED',
+                  `PAIR_ERROR (${pairSym})`,
+                  errText,
+                  pairSym,
+                  {
+                    primaryBlocker: errText.toLowerCase().includes('timed out')
+                      ? 'PAIR_EVAL_TIMEOUT'
+                      : 'PAIR_EVAL_ERROR',
+                    reasonCode: 'MARKET_DATA_STALE',
+                  }
+                );
+              }
+              console.error(`[ServerAutoEngine][${tradingMode}][${pairSym}] Pair evaluation error:`, errText);
+            }
+          }
+        })
+      );
+
+      if (isCycleStale()) return;
+
       if (tradingMode === 'PAPER') {
         reliabilityHub.watchdog.recordMarketDataHeartbeat(true);
         reliabilityHub.watchdog.recordPositionUpdate();
+        reliabilityHub.getWatchdogForMode('PAPER').recordMarketDataHeartbeat(true);
+        reliabilityHub.getWatchdogForMode('PAPER').recordPositionUpdate();
+        heartbeatRegistry.updateRecoveryChecklist('PAPER', {
+          validMarketData: true,
+          healthyExchangeConnection: true,
+          reconciliationClean: true,
+          validRiskEngineState: !killSwitch,
+          autoPilotStateValid: true,
+        });
       }
-      serverAutoEngineStatus.reliability = reliabilityHub.getPublicStatus();
-      serverAutoEngineStatus.lastEngineTickAt = Date.now();
-      serverAutoEngineStatus.lastCheckMs = startMs;
-      serverAutoEngineStatus.lastCycleDurationMs = cycleElapsedMs;
+      finalizeModeCycle({
+        isArmedOrActive: hasAnyArmedPair || openPerpPositions.length > 0 || optionsLabIsolatedArmed,
+      });
+    };
+
+      const innerCyclePromise = executeCycleInner();
+      // Attach rejection shield so a late rejection after CYCLE_TIMEOUT_MS never causes an unhandledRejection crash
+      innerCyclePromise.catch(() => {});
+      await withOperationTimeout(innerCyclePromise, CYCLE_TIMEOUT_MS, `ExecutionCycle(${tradingMode})`);
+      if (!cycleFinalized && !isCycleStale()) {
+        // Reached a legitimate guarded exit (e.g. Spread Guard, Margin Cap, Orchestrator Skip) without throwing
+        finalizeModeCycle({
+          isArmedOrActive:
+            serverAutoEngineStatus.tradingMode === tradingMode
+              ? Boolean(serverAutoEngineStatus.enabled)
+              : Boolean(modeLoopState[tradingMode].prevArmedPairsSet.size > 0),
+        });
+      }
     } catch (err: any) {
-      reliabilityHub.watchdog.recordApiCall(Date.now() - startMs, false);
-      serverAutoEngineStatus.reliability = reliabilityHub.getPublicStatus();
-      serverAutoEngineStatus.lastError = err?.message || 'Worker cycle error';
-      serverAutoEngineStatus.running = false;
-      serverAutoEngineStatus.lastEngineTickAt = Date.now();
+      cycleFailed = true;
+      cycleAbortController.abort(err);
+      if (activeCycleTokenByMode[tradingMode] === myCycleToken) {
+        activeCycleTokenByMode[tradingMode] += 1;
+      }
+      const errMsg = String(err?.message || 'Worker cycle error');
+      const failElapsedMs = Math.max(1, Date.now() - startMs);
+      const failSnap = heartbeatRegistry.recordFailedCycle({
+        mode: tradingMode,
+        workerId,
+        cycleDurationMs: failElapsedMs,
+        error: errMsg,
+      });
+      if (serverAutoEngineStatus.tradingMode === tradingMode) {
+        serverAutoEngineStatus.reliability = reliabilityHub.getPublicStatus(tradingMode);
+        serverAutoEngineStatus.lastError = errMsg;
+        serverAutoEngineStatus.running = false;
+        serverAutoEngineStatus.cycleSequence = failSnap.cycleSequence;
+        serverAutoEngineStatus.engineStatus = failSnap.engineStatus;
+      }
+      serverAutoEngineStatus.isolatedHeartbeats = heartbeatRegistry.getPublicSummary().modes;
+      // Note: Do NOT advance lastEngineTickAt / lastHeartbeatAt on failed/stalled cycle!
+      console.error(`[ServerAutoEngine][${tradingMode}] Cycle #${failSnap.cycleSequence} failed:`, err);
     } finally {
-      isWorkerBusy = false;
+      if (activeCycleAbortByMode[tradingMode] === cycleAbortController) {
+        activeCycleAbortByMode[tradingMode] = null;
+      }
+      isBusyByMode[tradingMode] = false;
     }
   };
 
-  // Start headless 24/7 5-second worker immediately on server/PM2 boot (no browser client required)
-  console.log(`[ServerAutoEngine] 24/7 Headless Engine hydrated from ~/.deltaai-data/config.json — starting ${HEADLESS_WORKER_INTERVAL_MS / 1000}s background loop.`);
-  setTimeout(() => {
-    void runHeadlessEngineCycle();
-  }, 1500);
-  setInterval(() => {
-    void runHeadlessEngineCycle();
-  }, HEADLESS_WORKER_INTERVAL_MS);
+  const runModeEngineCycle = async (tradingMode: 'LIVE' | 'PAPER') =>
+    cycleModeStorage.run(tradingMode, () => runModeEngineCycleScoped(tradingMode));
+
+  const effectiveWorkerIntervalMs = Math.max(
+    100,
+    Number(deps.workerIntervalMs || HEADLESS_WORKER_INTERVAL_MS)
+  );
+  const autoStartEnabled = deps.autoStart !== false;
+
+  // Start independent 24/7 cloud workers for BOTH PAPER and LIVE immediately on boot (0 browsers required)
+  let workerIntervalId: ReturnType<typeof setInterval> | null = null;
+  if (autoStartEnabled) {
+    console.log(
+      `[ServerAutoEngine] 24/7 Independent Cloud Workers booted (PAPER + LIVE) — starting immediate initial cycles & ${effectiveWorkerIntervalMs / 1000}s background loops.`
+    );
+    void runModeEngineCycle('PAPER').catch((err) => {
+      console.error('[ServerAutoEngine][PAPER] Unhandled boot cycle error:', err);
+    });
+    void runModeEngineCycle('LIVE').catch((err) => {
+      console.error('[ServerAutoEngine][LIVE] Unhandled boot cycle error:', err);
+    });
+    workerIntervalId = setInterval(() => {
+      if (isEngineStopped) return;
+      void runModeEngineCycle('PAPER').catch((err) => {
+        console.error('[ServerAutoEngine][PAPER] Unhandled interval cycle error:', err);
+      });
+      void runModeEngineCycle('LIVE').catch((err) => {
+        console.error('[ServerAutoEngine][LIVE] Unhandled interval cycle error:', err);
+      });
+    }, effectiveWorkerIntervalMs);
+  }
+
+  return {
+    runModeEngineCycle,
+    stop: () => {
+      isEngineStopped = true;
+      if (workerIntervalId) {
+        clearInterval(workerIntervalId);
+        workerIntervalId = null;
+      }
+      activeCycleTokenByMode.PAPER += 1;
+      activeCycleTokenByMode.LIVE += 1;
+      activeCycleAbortByMode.PAPER?.abort(new Error('ServerAutoEngine stopped'));
+      activeCycleAbortByMode.LIVE?.abort(new Error('ServerAutoEngine stopped'));
+      heartbeatRegistry.dispose();
+    },
+  };
 }

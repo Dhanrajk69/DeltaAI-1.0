@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { Candle, MarketTicker, NewsSentimentRadarData, NewsHeadlineItem, BacktestTradeOverlay, VirginCprZone, Position } from '../types';
+import { Candle, MarketTicker, NewsSentimentRadarData, NewsHeadlineItem, BacktestTradeOverlay, VirginCprZone, Position, SniperStrategyMode } from '../types';
 import { computeDailyFibonacciLevels, detectFibCamarillaConfluence } from '../utils/fibonacciUtils';
 import { computeVirginCprZones, findNearestVirginCprMagnet } from '../utils/camarillaUtils';
 import { getCachedDailyCandles, subscribeDailyAnchorUpdates } from '../utils/dailyAnchorUtils';
@@ -17,6 +17,10 @@ import {
   DEFAULT_EMA7D_BEAR_COLOR,
   type Ema7dRegime,
 } from '../utils/ema7dOverlay';
+import {
+  computeSqueezeMomentum,
+  type SqueezeBarColor,
+} from '../utils/swingChartIndicators';
 import { useGlobalTrading } from '../context/GlobalTradingContext';
 import { useControlState } from '../context/ControlStateContext';
 import { usePortfolio } from '../context/PortfolioContext';
@@ -24,6 +28,7 @@ import { PortalPopover } from './PortalPopover';
 import { PerpetualPairSelector } from './PerpetualPairSelector';
 import { getPairSpec, toDeltaExchangeSymbol } from '../utils/pairSpecs';
 import { normalizeStrategyContextId } from '../utils/strategyContext';
+import type { PaSniperEvaluation } from '../utils/paSniperEngine';
 import { normalizeContractSymbol } from '../utils/positionMatcher';
 import {
   analyzeMarketStructure,
@@ -34,6 +39,7 @@ import {
 } from '../utils/priceActionEngine';
 import {
   STRATEGY_CHART_PRESETS,
+  resolveChartPresetForStrategy,
   type ChartPresetId,
   type ChartOverlayPreferences,
   type StrategyChartPresetDefinition,
@@ -41,7 +47,17 @@ import {
   saveChartOverlayPrefs,
   loadSavedChartPreset,
   saveChartPreset,
+  loadSavedChartPresetForSymbol,
+  saveChartPresetForSymbol,
+  loadSavedChartOverlayPrefsForSymbol,
+  saveChartOverlayPrefsForSymbol,
 } from '../utils/chartPresets';
+import {
+  computeWeeklyOutlookAnalysis,
+  type WeeklyOutlookSnapshot,
+  type OutlookCandle,
+} from '../utils/weeklyOutlookPresetEngine';
+import { WeeklyOutlookPanel } from './WeeklyOutlookPanel';
 export { resolveVerticalLabelCollisions, type VerticalLabelItem };
 import {
   Eye,
@@ -72,6 +88,7 @@ import {
   Pencil,
   Play,
   LayoutGrid,
+  Info,
 } from 'lucide-react';
 import {
   type AnnotationDensity,
@@ -210,11 +227,13 @@ export interface InteractiveChartProps {
     status?: 'PASSED' | 'WAITING' | 'BLOCKED';
   } | null;
   positions?: Position[];
-  onClosePosition?: (idOrSymbol: string) => Promise<void> | void;
+  onClosePosition?: (idOrSymbol: string, reason?: string, overrides?: { symbol?: string }) => Promise<void> | void;
   isExpandedPane?: boolean;
   onToggleExpandPane?: () => void;
   compactProDesk?: boolean;
   onOpenBacktest?: () => void;
+  sniperStrategyMode?: SniperStrategyMode;
+  paSniperOverlay?: PaSniperEvaluation | null;
 }
 
 export type ChartType = 'CANDLES' | 'HOLLOW' | 'HEIKIN_ASHI' | 'LINE' | 'AREA';
@@ -233,6 +252,9 @@ interface CalculatedIndicators {
   bbLower?: number;
   bbMiddle?: number;
   rsi?: number;
+  sqzValue?: number;
+  sqzColor?: SqueezeBarColor;
+  sqzState?: 'ON' | 'OFF' | 'NONE';
 }
 
 export type EnhancedCandle = Candle & CalculatedIndicators & {
@@ -445,6 +467,19 @@ function computeIndicators(rawCandles: Candle[]): EnhancedCandle[] {
     list[i].haLow = +haLow.toFixed(4);
   }
 
+  // 6. Visual-only LazyBear Squeeze Momentum Indicator (20, 2.0, 20, 1.5)
+  const sqzSeries = computeSqueezeMomentum(list, {
+    bbLength: 20,
+    bbMult: 2.0,
+    kcLength: 20,
+    kcMult: 1.5,
+  });
+  for (let i = 0; i < list.length; i++) {
+    list[i].sqzValue = sqzSeries[i]?.value;
+    list[i].sqzColor = sqzSeries[i]?.color;
+    list[i].sqzState = sqzSeries[i]?.state;
+  }
+
   return list;
 }
 
@@ -568,7 +603,12 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   onToggleExpandPane,
   compactProDesk = false,
   onOpenBacktest,
+  sniperStrategyMode: propSniperStrategyMode,
+  paSniperOverlay = null,
 }) => {
+  const [showPaFvgOverlay, setShowPaFvgOverlay] = useState<boolean>(true);
+  const [showPaSweepOverlay, setShowPaSweepOverlay] = useState<boolean>(true);
+  const [showPaBosChochOverlay, setShowPaBosChochOverlay] = useState<boolean>(true);
   const { lockedActiveSignal, signalValidity, aiMatrixScore, directionalBias } = useAiMatrixCorrelation();
   const { autoPilotByPair } = useGlobalTrading();
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
@@ -689,21 +729,27 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
     };
   }, [symbol]);
   const { getConfirmedStopLossForSymbol, getLockedStopLossForSymbol } = useGlobalTrading();
-  const { sniperStrategyMode } = useControlState();
+  const { sniperStrategyMode: ctrlSniperStrategyMode } = useControlState();
+  const sniperStrategyMode = propSniperStrategyMode || ctrlSniperStrategyMode;
   const portfolioCtx = usePortfolio();
   const effectivePositions: Position[] = propPositions ?? portfolioCtx.positions ?? [];
   const activeChartStrategyType =
     sniperStrategyMode === 'EMA_9_21_MOMENTUM_5M'
       ? 'PERP_MICRO_15'
+      : sniperStrategyMode === 'PA_SNIPER_25'
+      ? 'PERP_PA_SNIPER_25'
       : sniperStrategyMode === 'CAMARILLA_SNAPBACK_25'
       ? 'PERP_CAMARILLA_25'
       : sniperStrategyMode === 'SMC_FVG_SWEEP'
       ? 'PERP_SMC_FVG_SWEEP'
       : 'PERP_STANDARD_50';
   const handleCloseChartPosition = useCallback(
-    (idOrSymbol: string) => {
-      if (propOnClosePosition) {
-        propOnClosePosition(idOrSymbol);
+    async (idOrSymbol: string, posSymbol?: string) => {
+      if (!propOnClosePosition) return;
+      try {
+        await propOnClosePosition(idOrSymbol, undefined, posSymbol ? { symbol: posSymbol } : undefined);
+      } catch {
+        // Unified closePositionById already keeps the LIVE position visible and shows the exact error toast
       }
     },
     [propOnClosePosition]
@@ -894,9 +940,15 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
     activeChartStrategyType,
   ]);
 
-  // Chart Display Options (Clean TradingView defaults: Candles + 7D EMA Regime + EMA 9/21 + VWAP + CPR + Volume; heavy overlays toggleable)
-  const savedOverlayPrefs = useMemo(() => loadSavedChartOverlayPrefs(), []);
-  const [activeChartPreset, setActiveChartPreset] = useState<ChartPresetId>(() => loadSavedChartPreset());
+  // Chart Display Options (Clean TradingView defaults; per-pair preset & overlay persistence)
+  const savedOverlayPrefs = useMemo(
+    () => loadSavedChartOverlayPrefsForSymbol(symbol) || loadSavedChartOverlayPrefs(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+  const [activeChartPreset, setActiveChartPreset] = useState<ChartPresetId>(() =>
+    loadSavedChartPresetForSymbol(symbol)
+  );
   const [chartType, setChartType] = useState<ChartType>('CANDLES');
   const [showEma7d, setShowEma7d] = useState<boolean>(savedOverlayPrefs?.showEma7d ?? true);
   const [showEma9, setShowEma9] = useState<boolean>(savedOverlayPrefs?.showEma9 ?? true);
@@ -916,6 +968,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   const [showFibSentiment, setShowFibSentiment] = useState<boolean>(chartRole === 'MACRO_4H');
   const [showVolume, setShowVolume] = useState<boolean>(savedOverlayPrefs?.showVolume ?? true);
   const [showRsi, setShowRsi] = useState<boolean>(savedOverlayPrefs?.showRsi ?? false);
+  const [showSqueezeMomentum, setShowSqueezeMomentum] = useState<boolean>(savedOverlayPrefs?.showSqueezeMomentum ?? false);
   const [showSentimentTrend, setShowSentimentTrend] = useState<boolean>(savedOverlayPrefs?.showSentimentTrend ?? false);
   const [showFvg, setShowFvg] = useState<boolean>(savedOverlayPrefs?.showFvg ?? true);
   const [showCrtSweeps, setShowCrtSweeps] = useState<boolean>(savedOverlayPrefs?.showCrtSweeps ?? true);
@@ -925,8 +978,26 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   const [showLiquidityCritical, setShowLiquidityCritical] = useState<boolean>(savedOverlayPrefs?.showLiquidityCritical ?? true);
   const [showOrderBlocks, setShowOrderBlocks] = useState<boolean>(savedOverlayPrefs?.showOrderBlocks ?? true);
   const [showDisplacement, setShowDisplacement] = useState<boolean>(savedOverlayPrefs?.showDisplacement ?? true);
+  // Independent toggles for Trend & S/R | Next Week Outlook preset
+  const [showAutoTrendlines, setShowAutoTrendlines] = useState<boolean>(savedOverlayPrefs?.showAutoTrendlines ?? true);
+  const [showSrZones, setShowSrZones] = useState<boolean>(savedOverlayPrefs?.showSrZones ?? true);
+  const [showSupplyDemandZones, setShowSupplyDemandZones] = useState<boolean>(savedOverlayPrefs?.showSupplyDemandZones ?? true);
+  const [showWeeklyPivots, setShowWeeklyPivots] = useState<boolean>(savedOverlayPrefs?.showWeeklyPivots ?? true);
+  const [showPrevWeekExtremes, setShowPrevWeekExtremes] = useState<boolean>(savedOverlayPrefs?.showPrevWeekExtremes ?? true);
+  const [showWeeklyOutlook, setShowWeeklyOutlook] = useState<boolean>(savedOverlayPrefs?.showWeeklyOutlook ?? true);
+  const [showBreakoutRetest, setShowBreakoutRetest] = useState<boolean>(savedOverlayPrefs?.showBreakoutRetest ?? true);
+  const [showWeeklyPriceAlerts, setShowWeeklyPriceAlerts] = useState<boolean>(savedOverlayPrefs?.showWeeklyPriceAlerts ?? true);
+  const [weeklyOutlookLoading, setWeeklyOutlookLoading] = useState<boolean>(false);
+  const [weeklyOutlookRefreshNonce, setWeeklyOutlookRefreshNonce] = useState<number>(0);
+  const [outlookRevealNonce, setOutlookRevealNonce] = useState<number>(0);
+  const [weeklyOutlookCandles, setWeeklyOutlookCandles] = useState<{
+    symbol: string;
+    c1d: OutlookCandle[];
+    c4h: OutlookCandle[];
+    c1h: OutlookCandle[];
+  }>({ symbol: '', c1d: [], c4h: [], c1h: [] });
 
-  // Persist presentation-only overlay settings & active chart preset locally
+  // Persist presentation-only overlay settings & active chart preset locally (scoped per pair)
   useEffect(() => {
     const prefs: ChartOverlayPreferences = {
       showEma7d,
@@ -944,6 +1015,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       showFib,
       showVolume,
       showRsi,
+      showSqueezeMomentum,
       showSentimentTrend,
       showFvg,
       showCrtSweeps,
@@ -953,9 +1025,18 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       showLiquidityCritical,
       showOrderBlocks,
       showDisplacement,
+      showAutoTrendlines,
+      showSrZones,
+      showSupplyDemandZones,
+      showWeeklyPivots,
+      showPrevWeekExtremes,
+      showWeeklyOutlook,
+      showBreakoutRetest,
+      showWeeklyPriceAlerts,
     };
-    saveChartOverlayPrefs(prefs);
+    saveChartOverlayPrefsForSymbol(symbol, prefs);
   }, [
+    symbol,
     showEma7d,
     showEma9,
     showEma21,
@@ -971,6 +1052,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
     showFib,
     showVolume,
     showRsi,
+    showSqueezeMomentum,
     showSentimentTrend,
     showFvg,
     showCrtSweeps,
@@ -980,11 +1062,39 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
     showLiquidityCritical,
     showOrderBlocks,
     showDisplacement,
+    showAutoTrendlines,
+    showSrZones,
+    showSupplyDemandZones,
+    showWeeklyPivots,
+    showPrevWeekExtremes,
+    showWeeklyOutlook,
+    showBreakoutRetest,
+    showWeeklyPriceAlerts,
   ]);
 
   useEffect(() => {
-    saveChartPreset(activeChartPreset);
-  }, [activeChartPreset]);
+    saveChartPresetForSymbol(symbol, activeChartPreset);
+  }, [symbol, activeChartPreset]);
+
+  // Restore independent preset preference when user switches trading pair
+  const prevPresetSymbolRef = useRef<string>(symbol);
+  useEffect(() => {
+    if (prevPresetSymbolRef.current === symbol) return;
+    prevPresetSymbolRef.current = symbol;
+    const savedPreset = loadSavedChartPresetForSymbol(symbol);
+    setActiveChartPreset(savedPreset);
+    const savedPrefs = loadSavedChartOverlayPrefsForSymbol(symbol);
+    if (savedPrefs) {
+      if (savedPrefs.showAutoTrendlines !== undefined) setShowAutoTrendlines(savedPrefs.showAutoTrendlines);
+      if (savedPrefs.showSrZones !== undefined) setShowSrZones(savedPrefs.showSrZones);
+      if (savedPrefs.showSupplyDemandZones !== undefined) setShowSupplyDemandZones(savedPrefs.showSupplyDemandZones);
+      if (savedPrefs.showWeeklyPivots !== undefined) setShowWeeklyPivots(savedPrefs.showWeeklyPivots);
+      if (savedPrefs.showPrevWeekExtremes !== undefined) setShowPrevWeekExtremes(savedPrefs.showPrevWeekExtremes);
+      if (savedPrefs.showWeeklyOutlook !== undefined) setShowWeeklyOutlook(savedPrefs.showWeeklyOutlook);
+      if (savedPrefs.showBreakoutRetest !== undefined) setShowBreakoutRetest(savedPrefs.showBreakoutRetest);
+      if (savedPrefs.showWeeklyPriceAlerts !== undefined) setShowWeeklyPriceAlerts(savedPrefs.showWeeklyPriceAlerts);
+    }
+  }, [symbol]);
 
   const [diagnostics, setDiagnostics] = useState<ChartDiagnosticEvent[]>(() => loadChartDiagnostics());
   const logChartDiagnostic = useCallback(
@@ -999,7 +1109,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   );
 
   const applyStrategyChartPreset = useCallback(
-    (preset: StrategyChartPresetDefinition) => {
+    (preset: StrategyChartPresetDefinition, opts?: { silent?: boolean }) => {
       const o = preset.overlays;
       if (o.showEma7d !== undefined) setShowEma7d(o.showEma7d);
       if (o.showEma9 !== undefined) setShowEma9(o.showEma9);
@@ -1013,9 +1123,13 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       if (o.showCamarilla !== undefined) setShowCamarilla(o.showCamarilla);
       if (o.showVpvr !== undefined) setShowVpvr(o.showVpvr);
       if (o.showPatterns !== undefined) setShowPatterns(o.showPatterns);
-      if (o.showFib !== undefined) setShowFib(o.showFib);
+      if (o.showFib !== undefined) {
+        setShowFib(o.showFib);
+        if (!o.showFib) setShowFibSentiment(false);
+      }
       if (o.showVolume !== undefined) setShowVolume(o.showVolume);
       if (o.showRsi !== undefined) setShowRsi(o.showRsi);
+      if (o.showSqueezeMomentum !== undefined) setShowSqueezeMomentum(o.showSqueezeMomentum);
       if (o.showSentimentTrend !== undefined) setShowSentimentTrend(o.showSentimentTrend);
       if (o.showFvg !== undefined) setShowFvg(o.showFvg);
       if (o.showCrtSweeps !== undefined) setShowCrtSweeps(o.showCrtSweeps);
@@ -1025,14 +1139,94 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       if (o.showLiquidityCritical !== undefined) setShowLiquidityCritical(o.showLiquidityCritical);
       if (o.showOrderBlocks !== undefined) setShowOrderBlocks(o.showOrderBlocks);
       if (o.showDisplacement !== undefined) setShowDisplacement(o.showDisplacement);
+      if (o.showAutoTrendlines !== undefined) setShowAutoTrendlines(o.showAutoTrendlines);
+      if (o.showSrZones !== undefined) setShowSrZones(o.showSrZones);
+      if (o.showSupplyDemandZones !== undefined) setShowSupplyDemandZones(o.showSupplyDemandZones);
+      if (o.showWeeklyPivots !== undefined) setShowWeeklyPivots(o.showWeeklyPivots);
+      if (o.showPrevWeekExtremes !== undefined) setShowPrevWeekExtremes(o.showPrevWeekExtremes);
+      if (o.showWeeklyOutlook !== undefined) setShowWeeklyOutlook(o.showWeeklyOutlook);
+      if (o.showBreakoutRetest !== undefined) setShowBreakoutRetest(o.showBreakoutRetest);
+      if (o.showWeeklyPriceAlerts !== undefined) setShowWeeklyPriceAlerts(o.showWeeklyPriceAlerts);
       setActiveChartPreset(preset.id);
-      logChartDiagnostic('PRESET', `Applied strategy preset: ${preset.label}`);
-      if (preset.timeframe && preset.timeframe !== timeframe) {
-        setTimeframe(preset.timeframe);
+      if (!opts?.silent) {
+        logChartDiagnostic('PRESET', `Applied chart preset: ${preset.label}`);
+        if (preset.id === 'TREND_SR_WEEKLY_OUTLOOK') {
+          setOutlookRevealNonce((n) => n + 1);
+        }
+        if (preset.timeframe && preset.timeframe !== timeframe) {
+          setTimeframe(preset.timeframe);
+        }
       }
     },
     [timeframe, setTimeframe, logChartDiagnostic]
   );
+
+  // Fetch completed 1D, 4H, and 1H candles independently per pair whenever Weekly Outlook preset is active.
+  useEffect(() => {
+    if (activeChartPreset !== 'TREND_SR_WEEKLY_OUTLOOK') return;
+    let cancelled = false;
+    const deltaSym = toDeltaExchangeSymbol(symbol);
+    const loadOutlookData = async () => {
+      setWeeklyOutlookLoading(true);
+      try {
+        const ts = Date.now();
+        const [r1d, r4h, r1h] = await Promise.all([
+          fetch(`/api/delta/candles?symbol=${encodeURIComponent(deltaSym)}&resolution=1d&days=180&_ts=${ts}`, { cache: 'no-store' }),
+          fetch(`/api/delta/candles?symbol=${encodeURIComponent(deltaSym)}&resolution=4h&days=45&_ts=${ts}`, { cache: 'no-store' }),
+          fetch(`/api/delta/candles?symbol=${encodeURIComponent(deltaSym)}&resolution=1h&days=14&_ts=${ts}`, { cache: 'no-store' }),
+        ]);
+        const [j1d, j4h, j1h] = await Promise.all([
+          r1d.ok ? r1d.json() : { candles: [] },
+          r4h.ok ? r4h.json() : { candles: [] },
+          r1h.ok ? r1h.json() : { candles: [] },
+        ]);
+        if (!cancelled) {
+          setWeeklyOutlookCandles({
+            symbol,
+            c1d: Array.isArray(j1d?.candles) ? j1d.candles : [],
+            c4h: Array.isArray(j4h?.candles) ? j4h.candles : [],
+            c1h: Array.isArray(j1h?.candles) ? j1h.candles : [],
+          });
+        }
+      } catch {
+        // Non-fatal visual-only preset fetch
+      } finally {
+        if (!cancelled) setWeeklyOutlookLoading(false);
+      }
+    };
+    loadOutlookData();
+    const timer = window.setInterval(loadOutlookData, 5 * 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeChartPreset, symbol, weeklyOutlookRefreshNonce]);
+
+  const weeklyOutlookSnapshot: WeeklyOutlookSnapshot | null = useMemo(() => {
+    if (activeChartPreset !== 'TREND_SR_WEEKLY_OUTLOOK') return null;
+    if (weeklyOutlookCandles.symbol !== symbol) return null;
+    return computeWeeklyOutlookAnalysis({
+      symbol,
+      candles1d: weeklyOutlookCandles.c1d,
+      candles4h: weeklyOutlookCandles.c4h,
+      candles1h: weeklyOutlookCandles.c1h,
+      livePrice: markPrice > 0 ? markPrice : null,
+      excludeForming: true,
+    });
+  }, [activeChartPreset, weeklyOutlookCandles, symbol, markPrice]);
+
+  // Auto-apply chart preset studies silently whenever the active running strategy changes (manual or AUTO REGIME).
+  // Preserves user-selected TREND_SR_WEEKLY_OUTLOOK preset so visual analysis never gets unexpectedly wiped.
+  const lastSyncedStrategyModeRef = useRef<string | null>(null);
+  useEffect(() => {
+    const normalizedStrategy = normalizeStrategyContextId(sniperStrategyMode);
+    if (lastSyncedStrategyModeRef.current === normalizedStrategy) return;
+    lastSyncedStrategyModeRef.current = normalizedStrategy;
+    if (loadSavedChartPresetForSymbol(symbol) === 'TREND_SR_WEEKLY_OUTLOOK') return;
+    const preset = resolveChartPresetForStrategy(normalizedStrategy);
+    applyStrategyChartPreset(preset, { silent: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sniperStrategyMode, symbol]);
 
   const [dailyHistoryTick, setDailyHistoryTick] = useState<number>(0);
 
@@ -1097,6 +1291,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   const [crosshairMode, setCrosshairMode] = useState<'FREE' | 'MAGNET' | 'OFF'>('FREE');
   const [autoFitPriceScale, setAutoFitPriceScale] = useState<boolean>(true);
   const [isIndicatorPillExpanded, setIsIndicatorPillExpanded] = useState<boolean>(false);
+  const [showMobileHudDetails, setShowMobileHudDetails] = useState<boolean>(false);
 
   // Final Chart Quality Enhancements State (all presentation/workspace only — zero trading logic side-effects)
   const chartInstanceIdRef = useRef<string>(`chart_${Math.random().toString(36).slice(2, 9)}`);
@@ -1938,25 +2133,25 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
 
     const computedMin = baseMid - halfSpan + yPanOffset;
     const computedMax = baseMid + halfSpan + yPanOffset;
-    if (priceScaleLocked && lockedPriceBoundsRef.current) {
-      return {
-        minPrice: lockedPriceBoundsRef.current.min,
-        maxPrice: lockedPriceBoundsRef.current.max,
-        maxVolume: vol * 1.35,
-        autoMinPrice: baseMin,
-        autoMaxPrice: baseMax,
-      };
-    }
-    lockedPriceBoundsRef.current = { min: computedMin, max: computedMax };
+    const finalMin = priceScaleLocked && lockedPriceBoundsRef.current ? lockedPriceBoundsRef.current.min : computedMin;
+    const finalMax = priceScaleLocked && lockedPriceBoundsRef.current ? lockedPriceBoundsRef.current.max : computedMax;
 
     return {
-      minPrice: computedMin,
-      maxPrice: computedMax,
+      minPrice: finalMin,
+      maxPrice: finalMax,
       maxVolume: vol * 1.35,
       autoMinPrice: baseMin,
       autoMaxPrice: baseMax,
     };
   }, [visibleCandles, enhancedCandles, markPrice, showBollinger, showLiveOrders, panOffset, activeLockedChartSignal, resolvedStagedRrPreview, chartOpenPositions, yScaleFactor, yPanOffset, priceScaleLocked]);
+
+  useEffect(() => {
+    if (priceScaleLocked && !lockedPriceBoundsRef.current) {
+      lockedPriceBoundsRef.current = { min: minPrice, max: maxPrice };
+    } else if (!priceScaleLocked) {
+      lockedPriceBoundsRef.current = null;
+    }
+  }, [priceScaleLocked]);
 
   // Dynamic ResizeObserver + devicePixelRatio sync so entering/exiting Full-Screen or rotating mobile never stretches or blurs candles
   const measureCanvasDimensions = useCallback(() => {
@@ -1966,7 +2161,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
     const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
     // Scale dimensions by high-DPI devicePixelRatio factor for razor-sharp SVG / canvas crispness on Retina displays
     const rawWidth = rect.width > 0 ? rect.width : (el.clientWidth || 960);
-    const rawHeight = rect.height > 0 ? rect.height : (el.clientHeight || (showRsi ? 420 : 370));
+    const rawHeight = rect.height > 0 ? rect.height : (el.clientHeight || (showRsi || showSqueezeMomentum ? 420 : 370));
     const nextWidth = Math.max(320, Math.round(rawWidth));
     const nextHeight = Math.max(180, Math.round(rawHeight));
     setCanvasMetrics((prev) => {
@@ -1975,7 +2170,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       }
       return { width: nextWidth, height: nextHeight, dpr };
     });
-  }, [showRsi]);
+  }, [showRsi, showSqueezeMomentum]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -2009,7 +2204,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       cancelAnimationFrame(rafId);
       clearTimeout(timerId);
     };
-  }, [isFullscreen, isExpandedPane, showRsi, measureCanvasDimensions]);
+  }, [isFullscreen, isExpandedPane, showRsi, showSqueezeMomentum, measureCanvasDimensions]);
 
   // Chart dimensions & layout coordinates (1:1 CSS pixel mapping via ResizeObserver for razor-sharp text & candles)
   const chartWidth = Math.max(320, canvasMetrics.width);
@@ -2019,14 +2214,27 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
   // Explicit bottom margin/padding reserved inside visible SVG height for the X-axis timeline row
   const paddingBottom = isMobileCompactCanvas ? 28 : 26;
   const timeAxisHeight = paddingBottom;
-  const rsiPlotHeight = showRsi ? Math.min(72, Math.max(36, Math.round(chartHeight * 0.16))) : 0;
-  const pricePlotHeight = showRsi
-    ? Math.max(96, chartHeight - rsiPlotHeight - paddingBottom - 8)
-    : Math.max(120, chartHeight - paddingBottom);
   const timeAxisTop = chartHeight - paddingBottom;
+  const rsiGap = showRsi ? 6 : 0;
+  const sqzGap = showSqueezeMomentum ? 6 : 0;
+  const desiredRsiHeight = showRsi ? Math.min(72, Math.max(36, Math.round(chartHeight * 0.16))) : 0;
+  const desiredSqzHeight = showSqueezeMomentum ? Math.min(76, Math.max(44, Math.round(chartHeight * 0.16))) : 0;
+  const availableSubBudget = Math.max(0, timeAxisTop - 96 - rsiGap - sqzGap - 2);
+  const totalDesiredSubPlots = desiredRsiHeight + desiredSqzHeight;
+  const subScale =
+    totalDesiredSubPlots > 0 && totalDesiredSubPlots > availableSubBudget
+      ? availableSubBudget / totalDesiredSubPlots
+      : 1;
+  const rsiPlotHeight = showRsi ? Math.max(24, Math.floor(desiredRsiHeight * subScale)) : 0;
+  const sqzPlotHeight = showSqueezeMomentum ? Math.max(28, Math.floor(desiredSqzHeight * subScale)) : 0;
+  const subPaneReserve = (showRsi ? rsiPlotHeight + rsiGap : 0) + (showSqueezeMomentum ? sqzPlotHeight + sqzGap : 0);
+  const pricePlotHeight = subPaneReserve > 0
+    ? Math.max(96, chartHeight - subPaneReserve - paddingBottom - 2)
+    : Math.max(120, chartHeight - paddingBottom);
   const volumePlotHeight = Math.min(64, Math.max(36, Math.round(pricePlotHeight * 0.18)));
   const volumePlotTop = pricePlotHeight - volumePlotHeight;
   const rsiPlotTop = pricePlotHeight + 6;
+  const sqzPlotTop = showRsi ? rsiPlotTop + rsiPlotHeight + 6 : pricePlotHeight + 6;
   const paddingRight = showPriceScale ? (isMobilePriceAxis ? 72 : 84) : 12; // right-hand price scale gutter width (collapses cleanly when hidden)
   const axisFontSize = isMobileCompactCanvas ? 11 : 12;
   const axisSubFontSize = isMobileCompactCanvas ? 9.5 : 10;
@@ -2082,6 +2290,30 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       return rsiPlotTop + rsiPlotHeight - (clamped / 100) * rsiPlotHeight;
     },
     [rsiPlotTop, rsiPlotHeight]
+  );
+
+  const sqzMaxAbs = useMemo(() => {
+    if (!showSqueezeMomentum || !visibleCandles || visibleCandles.length === 0) return 1;
+    let maxAbs = 0;
+    for (let i = 0; i < visibleCandles.length; i++) {
+      const v = visibleCandles[i].sqzValue;
+      if (v !== undefined && Number.isFinite(v)) {
+        const a = Math.abs(v);
+        if (a > maxAbs) maxAbs = a;
+      }
+    }
+    return maxAbs > 1e-6 ? maxAbs : 1;
+  }, [showSqueezeMomentum, visibleCandles]);
+
+  const sqzHeaderOffset = Math.min(14, Math.max(10, Math.round(sqzPlotHeight * 0.25)));
+  const sqzZeroY = sqzPlotTop + sqzHeaderOffset + Math.max(6, sqzPlotHeight - sqzHeaderOffset - 3) / 2;
+  const getSqzY = useCallback(
+    (val: number) => {
+      const usableHalf = Math.max(3, (sqzPlotHeight - sqzHeaderOffset - 3) / 2 - 2);
+      const ratio = Math.max(-1, Math.min(1, val / sqzMaxAbs));
+      return sqzZeroY - ratio * usableHalf;
+    },
+    [sqzZeroY, sqzPlotHeight, sqzHeaderOffset, sqzMaxAbs]
   );
 
   // Sentiment Score Projection (-100 to +100 mapped to lower-middle canvas)
@@ -3673,6 +3905,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
         showOrderBlocks,
         showDisplacement,
         showRsi,
+        showSqueezeMomentum,
         showVolume,
       ].filter(Boolean).length,
     [
@@ -3699,6 +3932,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       showOrderBlocks,
       showDisplacement,
       showRsi,
+      showSqueezeMomentum,
       showVolume,
     ]
   );
@@ -3813,15 +4047,15 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
       ref={chartWrapperRef}
       className={
         isFullscreen
-          ? 'fixed inset-0 w-screen h-[100dvh] z-[60] bg-[#060B14] flex flex-col select-none font-sans overflow-hidden pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]'
-          : 'panel-delta flex flex-col relative select-none font-sans overflow-hidden h-full trading-card'
+          ? 'fixed inset-0 w-[100vw] h-[100dvh] z-[60] bg-[#060B14] flex flex-col select-none font-sans overflow-y-auto overflow-x-hidden pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]'
+          : 'panel-delta flex flex-col flex-1 relative select-none font-sans overflow-x-hidden min-h-full trading-card'
       }
     >
       {/* ════════════════ TRADINGVIEW SINGLE COMPACT CHART HEADER BAR ════════════════ */}
       <div className="bg-[#0E1626] border-b border-[#23324B] shrink-0 select-none z-30 max-w-full">
-        <div className={`flex flex-wrap sm:flex-nowrap items-center justify-between gap-1.5 sm:gap-2 ${isFullscreen ? 'py-2 px-3' : 'py-1.5 px-3'} text-[11px] min-w-0 max-w-full`}>
+        <div className={`flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-1.5 gap-y-1 sm:gap-2 ${isFullscreen ? 'py-1.5 px-2 sm:py-2 sm:px-3' : 'py-1 px-2 sm:py-1.5 sm:px-3'} text-[11px] min-w-0 max-w-full`}>
           {/* Left: Symbol + Inline Timeframes + Active Overlays Pill */}
-          <div className="flex items-center gap-2 min-w-0 flex-1 overflow-x-auto no-scrollbar whitespace-nowrap font-mono-numbers max-w-full">
+          <div className="order-1 flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 overflow-x-auto no-scrollbar whitespace-nowrap font-mono-numbers max-w-full">
             {onSelectSymbol && !compactProDesk ? (
               <PerpetualPairSelector
                 selectedSymbol={symbol}
@@ -3850,7 +4084,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     key={tf}
                     type="button"
                     onClick={() => setTimeframe(tf)}
-                    className={`chip-compact ${isFullscreen ? 'min-h-[44px] md:min-h-0 md:h-8 min-w-[40px] md:min-w-[34px] px-2.5 md:px-2 border' : 'min-h-[44px] md:min-h-0 md:h-6 min-w-[40px] md:min-w-0 px-2.5 md:px-2'} rounded font-mono text-[11px] transition cursor-pointer ${
+                    className={`chip-compact ${isFullscreen ? 'py-1 md:py-0 md:h-8 min-w-[32px] md:min-w-[34px] px-2 border' : 'py-1 md:py-0 md:h-6 min-w-[30px] md:min-w-0 px-2'} rounded font-mono text-[11px] leading-tight transition cursor-pointer shrink-0 ${
                       activeTf
                         ? isFullscreen
                           ? 'bg-[#1B283E] border-[#38BDF8]/60 text-[#38BDF8] font-semibold'
@@ -3871,7 +4105,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
               const normMode = normalizeStrategyContextId(sniperStrategyMode);
               if (normMode === 'EMA_9_21_MOMENTUM_5M') {
                 const cprWidthPct = cprData ? Number(cprData.widthPct || 0) : 0;
-                const isNarrowCpr = cprWidthPct > 0 && cprWidthPct < 0.25;
+                const isNarrowCpr = cprWidthPct > 0 && cprWidthPct < 0.40;
                 return (
                   <div
                     data-testid="chart-strategy-mode-badge"
@@ -3882,7 +4116,17 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     }`}
                   >
                     <Activity className="w-3 h-3 shrink-0 text-[#38BDF8]" />
-                    <span>5M CPR · EMA 9/21</span>
+                    <span>EMA 9/21</span>
+                  </div>
+                );
+              }
+              if (normMode === 'PA_SNIPER_25') {
+                return (
+                  <div
+                    data-testid="chart-strategy-mode-badge"
+                    className={`inline-flex items-center gap-1.5 ${isFullscreen ? 'h-8 px-2.5 text-[11px]' : 'px-2 py-0.5 text-[10.5px]'} rounded-md border font-mono font-semibold shrink-0 bg-[#141E30] border-[#23324B] text-[#E2E8F0]`}
+                  >
+                    <span>$25 PA SNIPER · Pure PA</span>
                   </div>
                 );
               }
@@ -3892,7 +4136,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     data-testid="chart-strategy-mode-badge"
                     className={`inline-flex items-center gap-1.5 ${isFullscreen ? 'h-8 px-2.5 text-[11px]' : 'px-2 py-0.5 text-[10.5px]'} rounded-md border font-mono font-semibold shrink-0 bg-[#141E30] border-[#23324B] text-[#E2E8F0]`}
                   >
-                    <span>Camarilla + RSI</span>
+                    <span>$25 S/R Pivot</span>
                   </div>
                 );
               }
@@ -3921,6 +4165,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 else if (showEma9) activeTags.push('EMA 9');
                 else if (showEma21) activeTags.push('EMA 21');
                 if (showVwap) activeTags.push('VWAP');
+                if (showSqueezeMomentum) activeTags.push('SQZ');
                 if (activeTags.length === 0) activeTags.push(`${activeIndicatorCount} Overlays`);
                 return (
                   <button
@@ -3963,6 +4208,14 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                       VWAP: ${activeCandle.vwap.toFixed(markPrice >= 100 ? 1 : 3)}
                     </span>
                   )}
+                  {showSqueezeMomentum && activeCandle.sqzValue !== undefined && (
+                    <span className="px-1.5 py-0.5 rounded bg-[#1B283E] border border-[#23324B] text-[#E2E8F0]">
+                      SQZ: {activeCandle.sqzValue >= 0 ? '+' : ''}{activeCandle.sqzValue.toFixed(markPrice >= 100 ? 1 : 3)}{' '}
+                      <span className="text-[#94A3B8]">
+                        ({activeCandle.sqzState === 'ON' ? 'ON' : activeCandle.sqzState === 'OFF' ? 'OFF' : '--'})
+                      </span>
+                    </span>
+                  )}
                   {showCpr && cprData && (
                     <span className="px-1.5 py-0.5 rounded bg-[#1B283E] border border-[#5B68A6]/45 text-[#A9B5EC]">
                       CPR: ${cprData.pivot.toFixed(2)} ({cprData.regime})
@@ -3980,8 +4233,8 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             />
           </div>
 
-          {/* Right: Candles Dropdown, Indicators, Drawings, Replay, Workspace, Zoom Out, Zoom In, Backtest, Fullscreen */}
-          <div className="flex items-center gap-1.5 shrink-0">
+          {/* Tools: Horizontally scrollable compact strip on mobile, inline on sm+ */}
+          <div className="order-3 sm:order-2 flex items-center gap-1 sm:gap-1.5 w-full sm:w-auto overflow-x-auto no-scrollbar sm:overflow-visible whitespace-nowrap border-t border-[#23324B]/60 pt-1 sm:border-t-0 sm:pt-0 shrink-0">
             {/* Drawing Toolkit Toggle */}
             <button
               type="button"
@@ -4093,6 +4346,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                       showFib,
                       showVolume,
                       showRsi,
+                      showSqueezeMomentum,
                       showSentimentTrend,
                       showFvg,
                       showCrtSweeps,
@@ -4132,6 +4386,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     if (o.showFib !== undefined) setShowFib(o.showFib);
                     if (o.showVolume !== undefined) setShowVolume(o.showVolume);
                     if (o.showRsi !== undefined) setShowRsi(o.showRsi);
+                    if (o.showSqueezeMomentum !== undefined) setShowSqueezeMomentum(o.showSqueezeMomentum);
                     if (o.showSentimentTrend !== undefined) setShowSentimentTrend(o.showSentimentTrend);
                     if (o.showFvg !== undefined) setShowFvg(o.showFvg);
                     if (o.showCrtSweeps !== undefined) setShowCrtSweeps(o.showCrtSweeps);
@@ -4260,6 +4515,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <div className="grid grid-cols-2 gap-1">
                       {STRATEGY_CHART_PRESETS.map((preset) => {
                         const isActive = activeChartPreset === preset.id;
+                        const isWide = preset.id === 'TREND_SR_WEEKLY_OUTLOOK';
                         return (
                           <button
                             key={preset.id}
@@ -4267,11 +4523,14 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                             onClick={() => applyStrategyChartPreset(preset)}
                             title={preset.description}
                             className={`px-2 py-1.5 rounded text-[10px] font-mono font-semibold border transition cursor-pointer text-left truncate ${
+                              isWide ? 'col-span-2' : ''
+                            } ${
                               isActive
                                 ? 'bg-[#38BDF8]/15 border-[#38BDF8]/60 text-[#38BDF8]'
                                 : 'bg-[#0E1626] border-[#23324B] text-[#CBD5E1] hover:bg-[#1B283E]'
                             }`}
                           >
+                            {isWide ? '★ ' : ''}
                             {preset.label}
                           </button>
                         );
@@ -4292,6 +4551,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                         setShowEma50(false);
                         setShowEma200(false);
                         setShowVwap(true);
+                        setShowSqueezeMomentum(false);
                         setShowBollinger(false);
                         setShowCpr(true);
                         setShowVirginCpr(true);
@@ -4325,7 +4585,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showEma7d}
-                      onChange={(e) => setShowEma7d(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowEma7d(e.target.checked);
+                      }}
                       className="accent-emerald-500 rounded"
                     />
                   </label>
@@ -4334,7 +4597,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showEma9}
-                      onChange={(e) => setShowEma9(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowEma9(e.target.checked);
+                      }}
                       className="accent-emerald-500 rounded"
                     />
                   </label>
@@ -4343,7 +4609,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showEma21}
-                      onChange={(e) => setShowEma21(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowEma21(e.target.checked);
+                      }}
                       className="accent-amber-500 rounded"
                     />
                   </label>
@@ -4352,7 +4621,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showEma50}
-                      onChange={(e) => setShowEma50(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowEma50(e.target.checked);
+                      }}
                       className="accent-purple-500 rounded"
                     />
                   </label>
@@ -4361,7 +4633,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showEma200}
-                      onChange={(e) => setShowEma200(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowEma200(e.target.checked);
+                      }}
                       className="accent-orange-500 rounded"
                     />
                   </label>
@@ -4370,16 +4645,22 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showVwap}
-                      onChange={(e) => setShowVwap(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowVwap(e.target.checked);
+                      }}
                       className="accent-blue-500 rounded"
                     />
                   </label>
                   <label className="flex items-center justify-between px-2 py-1 rounded hover:bg-[#1B283E] cursor-pointer text-[#E2E8F0]">
-                    <span className="flex items-center gap-1.5 text-[#38BDF8] font-medium">Camarilla (H4/L4)</span>
+                    <span className="flex items-center gap-1.5 text-[#38BDF8] font-medium">Trend &amp; S/R Pivot Levels (1D)</span>
                     <input
                       type="checkbox"
                       checked={showCamarilla}
-                      onChange={(e) => setShowCamarilla(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowCamarilla(e.target.checked);
+                      }}
                       className="accent-blue-500 rounded"
                     />
                   </label>
@@ -4388,7 +4669,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showCpr}
-                      onChange={(e) => setShowCpr(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowCpr(e.target.checked);
+                      }}
                       className="accent-indigo-500 rounded"
                     />
                   </label>
@@ -4397,7 +4681,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showVirginCpr}
-                      onChange={(e) => setShowVirginCpr(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowVirginCpr(e.target.checked);
+                      }}
                       className="accent-purple-500 rounded"
                     />
                   </label>
@@ -4406,7 +4693,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showFib}
-                      onChange={(e) => setShowFib(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowFib(e.target.checked);
+                      }}
                       className="accent-amber-500 rounded"
                     />
                   </label>
@@ -4415,7 +4705,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showVpvr}
-                      onChange={(e) => setShowVpvr(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowVpvr(e.target.checked);
+                      }}
                       className="accent-amber-500 rounded"
                     />
                   </label>
@@ -4424,7 +4717,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showPatterns}
-                      onChange={(e) => setShowPatterns(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowPatterns(e.target.checked);
+                      }}
                       className="accent-emerald-500 rounded"
                     />
                   </label>
@@ -4433,7 +4729,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showBollinger}
-                      onChange={(e) => setShowBollinger(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowBollinger(e.target.checked);
+                      }}
                       className="accent-emerald-500 rounded"
                     />
                   </label>
@@ -4442,7 +4741,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showSentimentTrend}
-                      onChange={(e) => setShowSentimentTrend(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowSentimentTrend(e.target.checked);
+                      }}
                       className="accent-blue-500 rounded"
                     />
                   </label>
@@ -4528,7 +4830,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showLiveOrders}
-                      onChange={(e) => setShowLiveOrders(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowLiveOrders(e.target.checked);
+                      }}
                       className="accent-blue-500 rounded"
                     />
                   </label>
@@ -4537,7 +4842,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showCrtSweeps}
-                      onChange={(e) => setShowCrtSweeps(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowCrtSweeps(e.target.checked);
+                      }}
                       className="accent-amber-500 rounded"
                     />
                   </label>
@@ -4547,8 +4855,23 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showRsi}
-                      onChange={(e) => setShowRsi(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowRsi(e.target.checked);
+                      }}
                       className="accent-indigo-500 rounded"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between px-2 py-1 rounded hover:bg-[#1B283E] cursor-pointer text-[#E2E8F0]">
+                    <span className="flex items-center gap-1.5 text-[#22C55E] font-medium">Squeeze Momentum (LB)</span>
+                    <input
+                      type="checkbox"
+                      checked={showSqueezeMomentum}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowSqueezeMomentum(e.target.checked);
+                      }}
+                      className="accent-emerald-500 rounded"
                     />
                   </label>
                   <label className="flex items-center justify-between px-2 py-1 rounded hover:bg-[#1B283E] cursor-pointer text-[#E2E8F0]">
@@ -4556,7 +4879,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                     <input
                       type="checkbox"
                       checked={showVolume}
-                      onChange={(e) => setShowVolume(e.target.checked)}
+                      onChange={(e) => {
+                        setActiveChartPreset('CUSTOM');
+                        setShowVolume(e.target.checked);
+                      }}
                       className="accent-blue-500 rounded"
                     />
                   </label>
@@ -4822,18 +5148,6 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
 
-            {/* Backtest Trigger */}
-            {onOpenBacktest && (
-              <button
-                type="button"
-                onClick={onOpenBacktest}
-                className="chip-compact min-h-[34px] sm:min-h-0 h-7 px-2 inline-flex items-center rounded-md text-[11px] font-medium text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1B283E] transition whitespace-nowrap cursor-pointer shrink-0"
-                title="Open Historical Strategy Backtester"
-              >
-                Backtest
-              </button>
-            )}
-
             {/* Single / Split Chart Pane Toggle */}
             {onToggleExpandPane && !compactProDesk && (
               <button
@@ -4851,33 +5165,38 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             )}
             </>
             )}
-
-            {/* Fullscreen Chart Workspace Toggle */}
-            <button
-              type="button"
-              onClick={() => setIsFullscreen((prev) => !prev)}
-              className={`chip-compact ${
-                isFullscreen
-                  ? 'h-8 px-2.5 text-xs bg-[#1B283E] hover:bg-[#23324B] border border-[#38BDF8]/50 text-[#38BDF8]'
-                  : compactProDesk
-                  ? 'min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 h-7 w-7 justify-center text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1B283E]'
-                  : 'min-h-[34px] sm:min-h-0 h-7 px-2 text-[11px] text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1B283E]'
-              } inline-flex items-center gap-1 rounded-md font-medium transition whitespace-nowrap cursor-pointer shrink-0`}
-              title={isFullscreen ? 'Exit Fullscreen (Esc / F)' : 'Expand Chart to Fullscreen (F)'}
-              aria-label={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
-            >
-              {isFullscreen ? (
-                <>
-                  <Minimize2 className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
-                  <span>Exit Fullscreen</span>
-                </>
-              ) : compactProDesk ? (
-                <Maximize2 className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <span>Fullscreen</span>
-              )}
-            </button>
           </div>
+
+          {/* Pinned Right: Always-Visible Fullscreen Chart Workspace Toggle (Row 1 right on mobile & desktop) */}
+          <button
+            type="button"
+            onClick={() => setIsFullscreen((prev) => !prev)}
+            data-testid="chart-fullscreen-toggle"
+            className={`order-2 sm:order-3 chip-compact ${
+              isFullscreen
+                ? 'h-7 sm:h-8 px-2 sm:px-2.5 text-[11px] sm:text-xs bg-[#1B283E] hover:bg-[#23324B] border border-[#38BDF8]/60 text-[#38BDF8]'
+                : compactProDesk
+                ? 'h-7 w-7 justify-center border border-[#23324B] bg-[#141E30] text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1B283E]'
+                : 'h-7 w-7 sm:w-auto sm:px-2 justify-center border border-[#23324B] sm:border-transparent bg-[#141E30] sm:bg-transparent text-[11px] text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1B283E]'
+            } inline-flex items-center gap-1 rounded-md font-medium transition whitespace-nowrap cursor-pointer shrink-0`}
+            title={isFullscreen ? 'Exit Fullscreen (Esc / F)' : 'Expand Chart to Fullscreen (F)'}
+            aria-label={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+          >
+            {isFullscreen ? (
+              <>
+                <Minimize2 className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                <span className="sm:hidden">Exit</span>
+                <span className="hidden sm:inline">Exit Fullscreen</span>
+              </>
+            ) : compactProDesk ? (
+              <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <>
+                <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Fullscreen</span>
+              </>
+            )}
+          </button>
         </div>
       </div>
 
@@ -4915,8 +5234,6 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
           lockedPriceBoundsRef.current = null;
           handleResetZoom();
         }}
-        timeframe={timeframe}
-        onSelectTimeframe={(tf) => setTimeframe(tf)}
         mtfSyncEnabled={mtfSyncEnabled}
         onToggleMtfSync={() => setMtfSyncEnabled((p) => !p)}
         observedTrendLabel={
@@ -5021,34 +5338,16 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
         />
       )}
 
-      {/* ════════════════ STRATEGY BACKTEST OVERLAY HUD STRIP ════════════════ */}
-      {backtestTrade && (
-        <div className="bg-[#0E1626] border-b border-[#23324B] px-3 py-1 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-numbers shrink-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[#38BDF8] font-bold">BACKTEST</span>
-            <span className="text-[#E2E8F0] font-bold">{backtestTrade.id}</span>
-            <span className={backtestTrade.side === 'LONG' ? 'text-[#10B981] font-bold' : 'text-[#F87171] font-bold'}>
-              {backtestTrade.side} @ ${(backtestTrade.entryPrice * exchangeRate).toLocaleString()} → ${(backtestTrade.exitPrice * exchangeRate).toLocaleString()}
-            </span>
-            <span className={backtestTrade.realisedPnlUsd > 0 ? 'text-[#10B981] font-bold' : backtestTrade.realisedPnlUsd < 0 ? 'text-[#F87171] font-bold' : 'text-[#E2E8F0] font-bold'}>
-              ({backtestTrade.realisedPnlUsd > 0 ? `+$${backtestTrade.realisedPnlUsd}` : backtestTrade.realisedPnlUsd < 0 ? `-$${Math.abs(backtestTrade.realisedPnlUsd)}` : `$0.00`} · {backtestTrade.realisedR > 0 ? `+${backtestTrade.realisedR}R` : backtestTrade.realisedR < 0 ? `${backtestTrade.realisedR}R` : `0R`})
-            </span>
-          </div>
-          {onClearBacktestTrade && (
-            <button
-              onClick={onClearBacktestTrade}
-              className="px-2 py-0.5 rounded bg-[#141E30] hover:bg-[#1B283E] border border-[#23324B] text-[#E2E8F0] text-[10px] font-bold transition cursor-pointer"
-            >
-              ✕ Clear
-            </button>
-          )}
-        </div>
-      )}
-
       {/* ════════════════ TRADINGVIEW SVG CANVAS ════════════════ */}
       <div
         ref={containerRef}
-        className={`relative flex-1 min-h-[180px] overflow-hidden touch-none overscroll-contain w-full select-none [-webkit-user-select:none] [-webkit-touch-callout:none] bg-[#080E18] ${
+        className={`relative flex-1 ${
+          isFullscreen
+            ? activeChartPreset === 'TREND_SR_WEEKLY_OUTLOOK'
+              ? 'min-h-[380px] sm:min-h-[440px]'
+              : 'min-h-0'
+            : 'min-h-[340px] sm:min-h-[420px]'
+        } overflow-hidden touch-none overscroll-contain w-full select-none [-webkit-user-select:none] [-webkit-touch-callout:none] bg-[#080E18] ${
           activeDragMode === 'PAN_XY' || activeDragMode === 'PAN_X'
             ? 'cursor-grabbing'
             : activeDragMode === 'SCALE_Y' || hoverZone === 'PRICE_AXIS'
@@ -5265,8 +5564,95 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
         }}
       >
         {/* Top-Left Canvas OHLC, VWAP, RSI & EMA 9/21 Overlay HUD */}
+        {/* Mobile (<640px): Ultra-compact single-line O/H/L/C strip + tiny 'i' toggle for Vol/VWAP/RSI/EMA */}
         <div
-          className="pointer-events-none select-none absolute top-2 left-3 z-20 flex flex-col gap-0.5 px-2 py-1 rounded bg-[#060B14]/85 text-[11px] font-mono font-mono-numbers tabular-nums"
+          className="sm:hidden select-none absolute top-1 left-1.5 right-1.5 z-20 flex flex-col gap-0.5 pointer-events-none font-mono font-mono-numbers tabular-nums"
+          aria-label="Live OHLC Strip Mobile"
+        >
+          {activeCandle ? (
+            <>
+              <div className="flex items-center justify-between gap-1 px-1.5 py-0.5 rounded bg-[#060B14]/80 border border-[#23324B]/40 text-[9.5px] leading-none">
+                <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-x-auto no-scrollbar whitespace-nowrap">
+                  <span className="text-[#94A3B8]">
+                    O<span className={`ml-0.5 ${activeCandle.close >= activeCandle.open ? 'text-[#10B981]' : 'text-[#F87171]'}`}>
+                      {activeCandle.open.toLocaleString('en-US', { minimumFractionDigits: markPrice >= 100 ? 1 : 4, maximumFractionDigits: markPrice >= 100 ? 1 : 4 })}
+                    </span>
+                  </span>
+                  <span className="text-[#94A3B8]">
+                    H<span className={`ml-0.5 ${activeCandle.close >= activeCandle.open ? 'text-[#10B981]' : 'text-[#F87171]'}`}>
+                      {activeCandle.high.toLocaleString('en-US', { minimumFractionDigits: markPrice >= 100 ? 1 : 4, maximumFractionDigits: markPrice >= 100 ? 1 : 4 })}
+                    </span>
+                  </span>
+                  <span className="text-[#94A3B8]">
+                    L<span className={`ml-0.5 ${activeCandle.close >= activeCandle.open ? 'text-[#10B981]' : 'text-[#F87171]'}`}>
+                      {activeCandle.low.toLocaleString('en-US', { minimumFractionDigits: markPrice >= 100 ? 1 : 4, maximumFractionDigits: markPrice >= 100 ? 1 : 4 })}
+                    </span>
+                  </span>
+                  <span className="text-[#94A3B8]">
+                    C<span className={`ml-0.5 font-semibold ${activeCandle.close >= activeCandle.open ? 'text-[#10B981]' : 'text-[#F87171]'}`}>
+                      {activeCandle.close.toLocaleString('en-US', { minimumFractionDigits: markPrice >= 100 ? 1 : 4, maximumFractionDigits: markPrice >= 100 ? 1 : 4 })}
+                    </span>
+                  </span>
+                  <span className={candleDelta >= 0 ? 'text-[#10B981]' : 'text-[#F87171]'}>
+                    {candleDeltaPct >= 0 ? '+' : ''}{candleDeltaPct.toFixed(2)}%
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setShowMobileHudDetails((prev) => !prev);
+                  }}
+                  aria-label="Toggle indicator details"
+                  aria-expanded={showMobileHudDetails}
+                  title="Show/Hide Vol, VWAP, RSI & EMA"
+                  className={`pointer-events-auto shrink-0 inline-flex items-center justify-center w-4 h-4 rounded-full border transition cursor-pointer ${
+                    showMobileHudDetails
+                      ? 'bg-[#1B283E] border-[#38BDF8]/70 text-[#38BDF8]'
+                      : 'bg-[#0E1626] border-[#23324B] text-[#94A3B8] hover:text-[#E2E8F0]'
+                  }`}
+                >
+                  <Info className="w-2.5 h-2.5" />
+                </button>
+              </div>
+              {showMobileHudDetails && (
+                <div className="flex items-center gap-2 px-1.5 py-0.5 rounded bg-[#060B14]/90 border border-[#23324B]/50 text-[9.5px] leading-none overflow-x-auto no-scrollbar whitespace-nowrap">
+                  <span className="text-[#94A3B8]">
+                    Vol <span className="text-[#E2E8F0]">{formatCompactVolume(activeCandle.volume || 0)}</span>
+                  </span>
+                  {activeCandle.vwap !== undefined && (
+                    <span className="text-[#94A3B8]">
+                      VWAP <span className="text-[#38BDF8]">${activeCandle.vwap.toLocaleString('en-US', { minimumFractionDigits: markPrice >= 100 ? 1 : 4, maximumFractionDigits: markPrice >= 100 ? 1 : 4 })}</span>
+                    </span>
+                  )}
+                  {activeCandle.rsi !== undefined && (
+                    <span className="text-[#94A3B8]">
+                      RSI <span className="text-[#F59E0B] font-semibold">{activeCandle.rsi.toFixed(1)}</span>
+                    </span>
+                  )}
+                  {activeCandle.ema9 !== undefined && (
+                    <span className="text-[#94A3B8]">
+                      E9 <span className="text-[#E2E8F0]">${activeCandle.ema9.toLocaleString('en-US', { minimumFractionDigits: markPrice >= 100 ? 1 : 4, maximumFractionDigits: markPrice >= 100 ? 1 : 4 })}</span>
+                    </span>
+                  )}
+                  {activeCandle.ema21 !== undefined && (
+                    <span className="text-[#94A3B8]">
+                      E21 <span className="text-[#E2E8F0]">${activeCandle.ema21.toLocaleString('en-US', { minimumFractionDigits: markPrice >= 100 ? 1 : 4, maximumFractionDigits: markPrice >= 100 ? 1 : 4 })}</span>
+                    </span>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <span className="px-1.5 py-0.5 rounded bg-[#060B14]/80 text-[9.5px] text-[#64748B] self-start">
+              Streaming K-lines...
+            </span>
+          )}
+        </div>
+
+        {/* Desktop (>=640px): Full OHLC, VWAP, RSI & EMA 9/21 Overlay HUD */}
+        <div
+          className="hidden sm:flex pointer-events-none select-none absolute top-2 left-3 z-20 flex-col gap-0.5 px-2 py-1 rounded bg-[#060B14]/85 text-[11px] font-mono font-mono-numbers tabular-nums"
           aria-label="Live OHLC and Indicator HUD"
         >
           {activeCandle ? (
@@ -5441,7 +5827,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
                 onMouseDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  handleCloseChartPosition(pos.id || pos.symbol);
+                  handleCloseChartPosition(pos.id || pos.symbol, pos.symbol);
                 }}
                 title={`Close ${pos.symbol} ${pos.side} position`}
                 aria-label={`Close ${pos.symbol} ${pos.side} position`}
@@ -5566,6 +5952,54 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
           </div>
         )}
 
+        {/* Clean $25 PA SNIPER Overlay Toggle Strip (only visible in PA_SNIPER_25 mode) */}
+        {normalizeStrategyContextId(sniperStrategyMode) === 'PA_SNIPER_25' && paSniperOverlay && (
+          <div
+            data-testid="pa-sniper-overlay-toggles"
+            className="absolute top-2 left-2 z-20 flex items-center gap-1 font-mono text-[10px]"
+          >
+            <span className="px-1.5 py-0.5 rounded bg-[#080E18]/90 border border-[#23324B] text-[#94A3B8] font-semibold">
+              PA {paSniperOverlay.score.total}/100
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowPaSweepOverlay((v) => !v)}
+              className={`px-1.5 py-0.5 rounded border transition-colors ${
+                showPaSweepOverlay
+                  ? 'bg-[#0E1626]/95 border-[#F59E0B]/60 text-[#F59E0B] font-bold'
+                  : 'bg-[#080E18]/75 border-[#23324B] text-[#64748B]'
+              }`}
+              title="Toggle $25 PA SNIPER Liquidity Sweep & Reclaim overlay"
+            >
+              Sweep
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowPaFvgOverlay((v) => !v)}
+              className={`px-1.5 py-0.5 rounded border transition-colors ${
+                showPaFvgOverlay
+                  ? 'bg-[#0E1626]/95 border-[#10B981]/60 text-[#10B981] font-bold'
+                  : 'bg-[#080E18]/75 border-[#23324B] text-[#64748B]'
+              }`}
+              title="Toggle $25 PA SNIPER Active FVG overlay"
+            >
+              FVG
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowPaBosChochOverlay((v) => !v)}
+              className={`px-1.5 py-0.5 rounded border transition-colors ${
+                showPaBosChochOverlay
+                  ? 'bg-[#0E1626]/95 border-[#38BDF8]/60 text-[#38BDF8] font-bold'
+                  : 'bg-[#080E18]/75 border-[#23324B] text-[#64748B]'
+              }`}
+              title="Toggle $25 PA SNIPER BOS/CHoCH & Equilibrium overlay"
+            >
+              BOS/CHoCH
+            </button>
+          </div>
+        )}
+
         <svg
           viewBox={`0 0 ${chartWidth} ${chartHeight}`}
           className="block w-full h-full overflow-hidden touch-none overscroll-contain select-none [-webkit-user-select:none] [-webkit-touch-callout:none]"
@@ -5578,6 +6012,9 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             </clipPath>
             <clipPath id="chartRsiClip">
               <rect x="0" y={rsiPlotTop} width={Math.max(0, chartWidth - paddingRight)} height={Math.max(0, rsiPlotHeight + 2)} />
+            </clipPath>
+            <clipPath id="chartSqzClip">
+              <rect x="0" y={sqzPlotTop} width={Math.max(0, chartWidth - paddingRight)} height={Math.max(0, sqzPlotHeight + 2)} />
             </clipPath>
             {/* Bullish / Bearish Volume Gradients (TradingView subtle overlay opacity) */}
             <linearGradient id="volGradBullTv" x1="0" y1="0" x2="0" y2="1">
@@ -6764,6 +7201,379 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             </g>
           )}
 
+          {/* Dedicated Clean $25 PA SNIPER Overlay Layer (Sweeps, Active FVG, BOS/CHoCH, PD EQ 50%) */}
+          {normalizeStrategyContextId(sniperStrategyMode) === 'PA_SNIPER_25' && paSniperOverlay && (() => {
+            const plotRightX = chartWidth - paddingRight - 4;
+            const plotLeftX = 0;
+            const overlayStartX = Math.max(plotLeftX, plotRightX * 0.56);
+            const inRange = (p: number) => Number.isFinite(p) && p > 0 && p >= minPrice && p <= maxPrice;
+
+            const activeFvg = showPaFvgOverlay ? paSniperOverlay.activeFvg : null;
+            const sweep = showPaSweepOverlay && paSniperOverlay.sweep?.detected ? paSniperOverlay.sweep : null;
+            const chochOrBos = showPaBosChochOverlay
+              ? (paSniperOverlay.structure5m?.lastChoch ||
+                  paSniperOverlay.structure15m?.lastChoch ||
+                  paSniperOverlay.structure5m?.lastBos ||
+                  paSniperOverlay.structure15m?.lastBos ||
+                  null)
+              : null;
+            const drEq = showPaBosChochOverlay ? paSniperOverlay.structure15m?.dealingRange?.equilibrium ?? 0 : 0;
+
+            return (
+              <g id="pa-sniper-overlay-layer" clipPath="url(#chartPlotClip)">
+                {/* Dealing Range 50% Equilibrium Midline */}
+                {inRange(drEq) && (() => {
+                  const yEq = getY(drEq);
+                  return (
+                    <g>
+                      <line
+                        x1={overlayStartX}
+                        y1={yEq}
+                        x2={plotRightX}
+                        y2={yEq}
+                        stroke="#64748B"
+                        strokeWidth="1"
+                        strokeDasharray="2 4"
+                        strokeOpacity="0.65"
+                      />
+                      <text
+                        x={overlayStartX + 4}
+                        y={yEq - 4}
+                        fill="#94A3B8"
+                        fontSize="7.5"
+                        fontFamily="monospace"
+                        fontWeight="bold"
+                      >
+                        PD EQ 50%
+                      </text>
+                    </g>
+                  );
+                })()}
+
+                {/* Active FVG Zone + 50% Midpoint */}
+                {activeFvg && activeFvg.upper > activeFvg.lower && inRange(activeFvg.midpoint) && (() => {
+                  const isBull = activeFvg.direction === 'BULLISH';
+                  const color = isBull ? '#10B981' : '#F87171';
+                  const yTop = getY(Math.max(minPrice, Math.min(maxPrice, activeFvg.upper)));
+                  const yBot = getY(Math.max(minPrice, Math.min(maxPrice, activeFvg.lower)));
+                  const yMid = getY(activeFvg.midpoint);
+                  const rectY = Math.min(yTop, yBot);
+                  const rectH = Math.max(4, Math.abs(yBot - yTop));
+                  const width = Math.max(40, plotRightX - overlayStartX);
+                  return (
+                    <g>
+                      <rect
+                        x={overlayStartX}
+                        y={rectY}
+                        width={width}
+                        height={rectH}
+                        fill={isBull ? 'rgba(16, 185, 129, 0.14)' : 'rgba(248, 113, 113, 0.14)'}
+                        stroke={color}
+                        strokeWidth="0.9"
+                        strokeOpacity="0.7"
+                        rx="2"
+                      />
+                      <line
+                        x1={overlayStartX}
+                        y1={yMid}
+                        x2={plotRightX}
+                        y2={yMid}
+                        stroke={color}
+                        strokeWidth="0.9"
+                        strokeDasharray="3 3"
+                        strokeOpacity="0.85"
+                      />
+                      <g transform={`translate(${overlayStartX + 4}, ${Math.max(12, rectY - 11)})`}>
+                        <rect width={78} height={10} rx={2} fill="#080E18" fillOpacity={0.9} stroke={color} strokeWidth={0.7} />
+                        <text x={4} y={7.5} fill={color} fontSize="7" fontFamily="monospace" fontWeight="bold">
+                          {activeFvg.timeframe} FVG · {activeFvg.mitigationPct.toFixed(0)}%
+                        </text>
+                      </g>
+                    </g>
+                  );
+                })()}
+
+                {/* Liquidity Sweep Level & Reclaim Marker */}
+                {sweep && inRange(sweep.sweptLevel) && (() => {
+                  const ySw = getY(sweep.sweptLevel);
+                  const isBull = sweep.direction === 'BULLISH_SSL_SWEEP';
+                  const color = '#F59E0B';
+                  const tagText = `${isBull ? 'SSL' : 'BSL'} SWEEP${sweep.rejectedBackInside ? ' ✓' : ''}`;
+                  const tagW = tagText.length * 4.7 + 10;
+                  return (
+                    <g>
+                      <line
+                        x1={overlayStartX}
+                        y1={ySw}
+                        x2={plotRightX}
+                        y2={ySw}
+                        stroke={color}
+                        strokeWidth="1.2"
+                        strokeDasharray="5 3"
+                      />
+                      <circle
+                        cx={plotRightX - 6}
+                        cy={ySw}
+                        r={3.2}
+                        fill={sweep.rejectedBackInside ? '#10B981' : color}
+                        stroke="#080E18"
+                        strokeWidth="0.9"
+                      />
+                      <g transform={`translate(${plotRightX - tagW - 14}, ${isBull ? ySw + 3 : ySw - 13})`}>
+                        <rect width={tagW} height={10.5} rx={2} fill="#080E18" fillOpacity={0.92} stroke={color} strokeWidth={0.75} />
+                        <text x={5} y={7.8} fill={color} fontSize="7" fontFamily="monospace" fontWeight="bold">
+                          {tagText}
+                        </text>
+                      </g>
+                    </g>
+                  );
+                })()}
+
+                {/* BOS / CHoCH Break Level */}
+                {chochOrBos && inRange(chochOrBos.brokenLevel) && (() => {
+                  const yBrk = getY(chochOrBos.brokenLevel);
+                  const isBull = chochOrBos.direction === 'BULL';
+                  const color = '#38BDF8';
+                  const tagText = `${chochOrBos.kind} ${isBull ? '↑' : '↓'}`;
+                  return (
+                    <g>
+                      <line
+                        x1={overlayStartX + 18}
+                        y1={yBrk}
+                        x2={plotRightX}
+                        y2={yBrk}
+                        stroke={color}
+                        strokeWidth="1.25"
+                        strokeDasharray="3 2 1 2"
+                      />
+                      <g transform={`translate(${overlayStartX + 18}, ${isBull ? yBrk - 13 : yBrk + 3})`}>
+                        <rect width={44} height={10.5} rx={2} fill="#080E18" fillOpacity={0.92} stroke={color} strokeWidth={0.75} />
+                        <text x={22} y={7.8} fill={color} fontSize="7" fontFamily="monospace" fontWeight="bold" textAnchor="middle">
+                          {tagText}
+                        </text>
+                      </g>
+                    </g>
+                  );
+                })()}
+              </g>
+            );
+          })()}
+
+          {/* Dedicated Trend & S/R | Next Week Outlook Vector Overlay Layer (Zoom/Pan Aligned) */}
+          {activeChartPreset === 'TREND_SR_WEEKLY_OUTLOOK' && weeklyOutlookSnapshot && visibleCandles.length > 1 && (() => {
+            const plotRightX = chartWidth - paddingRight - 4;
+            const firstVis = visibleCandles[0];
+            const lastVis = visibleCandles[visibleCandles.length - 1];
+            const firstT = firstVis.time > 1e12 ? firstVis.time : firstVis.time * 1000;
+            const lastT = lastVis.time > 1e12 ? lastVis.time : lastVis.time * 1000;
+            const tSpan = Math.max(1, lastT - firstT);
+            const x0 = getCandleCenterX(0);
+            const xN = getCandleCenterX(visibleCandles.length - 1);
+            const xSpan = Math.max(1, xN - x0);
+            const timeToX = (timeMs: number) => x0 + ((timeMs - firstT) / tSpan) * xSpan;
+            const inRange = (p: number) => Number.isFinite(p) && p > 0 && p >= minPrice && p <= maxPrice;
+
+            return (
+              <g id="weekly-outlook-overlay-layer" clipPath="url(#chartPlotClip)">
+                {/* Supply & Demand Zones */}
+                {showSupplyDemandZones && weeklyOutlookSnapshot.supplyDemandZones.map((sd) => {
+                  if (sd.high < minPrice || sd.low > maxPrice) return null;
+                  const yTop = getY(Math.min(maxPrice, sd.high));
+                  const yBot = getY(Math.max(minPrice, sd.low));
+                  const xStart = Math.max(0, Math.min(plotRightX - 50, timeToX(sd.createdAtMs)));
+                  const isSup = sd.kind === 'SUPPLY';
+                  return (
+                    <g key={sd.id}>
+                      <rect
+                        x={xStart}
+                        y={Math.min(yTop, yBot)}
+                        width={Math.max(20, plotRightX - xStart)}
+                        height={Math.max(4, Math.abs(yBot - yTop))}
+                        fill={isSup ? 'rgba(168, 85, 247, 0.10)' : 'rgba(56, 189, 248, 0.10)'}
+                        stroke={isSup ? '#A78BFA' : '#38BDF8'}
+                        strokeWidth="0.6"
+                        strokeDasharray="2 3"
+                        strokeOpacity="0.65"
+                      />
+                    </g>
+                  );
+                })}
+
+                {/* Top 3 ATR-Clustered Support & Resistance Zones (Yellow #F59E0B) */}
+                {showSrZones && [...weeklyOutlookSnapshot.supportZones, ...weeklyOutlookSnapshot.resistanceZones].map((z) => {
+                  if (z.high < minPrice || z.low > maxPrice) return null;
+                  const yTop = getY(Math.min(maxPrice, z.high));
+                  const yBot = getY(Math.max(minPrice, z.low));
+                  const yMid = getY(Math.max(minPrice, Math.min(maxPrice, z.mid)));
+                  const isSup = z.kind === 'SUPPORT';
+                  const tagText = `${isSup ? 'SUP' : 'RES'} · ${z.touches}T`;
+                  return (
+                    <g key={z.id}>
+                      <rect
+                        x={0}
+                        y={Math.min(yTop, yBot)}
+                        width={plotRightX}
+                        height={Math.max(4, Math.abs(yBot - yTop))}
+                        fill="rgba(245, 158, 11, 0.10)"
+                        stroke="#F59E0B"
+                        strokeWidth="0.85"
+                        strokeOpacity="0.55"
+                      />
+                      <line
+                        x1={0}
+                        y1={yMid}
+                        x2={plotRightX}
+                        y2={yMid}
+                        stroke="#F59E0B"
+                        strokeWidth="0.85"
+                        strokeDasharray="4 4"
+                        strokeOpacity="0.7"
+                      />
+                      <g transform={`translate(6, ${Math.max(11, Math.min(yTop, yBot) - 10)})`}>
+                        <rect width={56} height={10} rx={2} fill="#080E18" fillOpacity={0.9} stroke="#F59E0B" strokeWidth={0.65} />
+                        <text x={28} y={7.5} fill="#F59E0B" fontSize="6.8" fontFamily="monospace" fontWeight="bold" textAnchor="middle">
+                          {tagText}
+                        </text>
+                      </g>
+                    </g>
+                  );
+                })}
+
+                {/* Weekly Pivot Points (PP, R1-R3, S1-S3 in Blue #38BDF8) */}
+                {showWeeklyPivots && weeklyOutlookSnapshot.weeklyPivots && (() => {
+                  const wp = weeklyOutlookSnapshot.weeklyPivots;
+                  const rows: Array<[string, number, string]> = [
+                    ['W-R3', wp.r3, '#38BDF8'],
+                    ['W-R2', wp.r2, '#38BDF8'],
+                    ['W-R1', wp.r1, '#38BDF8'],
+                    ['W-PP', wp.pp, '#38BDF8'],
+                    ['W-S1', wp.s1, '#38BDF8'],
+                    ['W-S2', wp.s2, '#38BDF8'],
+                    ['W-S3', wp.s3, '#38BDF8'],
+                  ];
+                  return rows.map(([lbl, price, col]) => {
+                    if (!inRange(price)) return null;
+                    const y = getY(price);
+                    return (
+                      <g key={lbl}>
+                        <line
+                          x1={0}
+                          y1={y}
+                          x2={plotRightX}
+                          y2={y}
+                          stroke={col}
+                          strokeWidth={lbl === 'W-PP' ? '1.3' : '0.85'}
+                          strokeDasharray={lbl === 'W-PP' ? '6 3' : '2 4'}
+                          strokeOpacity={lbl === 'W-PP' ? '0.9' : '0.6'}
+                        />
+                        <text
+                          x={plotRightX - 38}
+                          y={y - 2.5}
+                          fill={col}
+                          fontSize="7"
+                          fontFamily="monospace"
+                          fontWeight="bold"
+                        >
+                          {lbl}
+                        </text>
+                      </g>
+                    );
+                  });
+                })()}
+
+                {/* Previous Week High & Low (PWH / PWL) */}
+                {showPrevWeekExtremes && weeklyOutlookSnapshot.weeklyPivots && (() => {
+                  const { pwh, pwl } = weeklyOutlookSnapshot.weeklyPivots;
+                  return [
+                    { lbl: 'PWH', price: pwh, col: '#60A5FA' },
+                    { lbl: 'PWL', price: pwl, col: '#60A5FA' },
+                  ].map((item) => {
+                    if (!inRange(item.price)) return null;
+                    const y = getY(item.price);
+                    return (
+                      <g key={item.lbl}>
+                        <line
+                          x1={0}
+                          y1={y}
+                          x2={plotRightX}
+                          y2={y}
+                          stroke={item.col}
+                          strokeWidth="1.2"
+                          strokeDasharray="8 3"
+                          strokeOpacity="0.85"
+                        />
+                        <g transform={`translate(${plotRightX - 72}, ${y - 10.5})`}>
+                          <rect width={28} height={9.5} rx={2} fill="#080E18" fillOpacity={0.92} stroke={item.col} strokeWidth={0.7} />
+                          <text x={14} y={7.2} fill={item.col} fontSize="6.8" fontFamily="monospace" fontWeight="bold" textAnchor="middle">
+                            {item.lbl}
+                          </text>
+                        </g>
+                      </g>
+                    );
+                  });
+                })()}
+
+                {/* Auto Trendlines (Green Bullish / Red Bearish, extended right) */}
+                {showAutoTrendlines && weeklyOutlookSnapshot.trendlines.map((tl) => {
+                  const x1 = timeToX(tl.anchor1.timeMs);
+                  const y1 = getY(tl.anchor1.price);
+                  const endTimeMs = Math.max(lastT, tl.anchor2.timeMs) + tSpan * 0.12;
+                  const endPrice = tl.anchor1.price + tl.slopePerMs * (endTimeMs - tl.anchor1.timeMs);
+                  const x2 = timeToX(endTimeMs);
+                  const y2 = getY(endPrice);
+                  if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) {
+                    return null;
+                  }
+                  return (
+                    <g key={tl.id}>
+                      <line
+                        x1={x1}
+                        y1={y1}
+                        x2={x2}
+                        y2={y2}
+                        stroke={tl.color}
+                        strokeWidth="1.9"
+                        strokeOpacity="0.92"
+                      />
+                      <circle cx={x1} cy={y1} r={2.8} fill={tl.color} stroke="#080E18" strokeWidth="0.8" />
+                      <circle
+                        cx={timeToX(tl.anchor2.timeMs)}
+                        cy={getY(tl.anchor2.price)}
+                        r={2.8}
+                        fill={tl.color}
+                        stroke="#080E18"
+                        strokeWidth="0.8"
+                      />
+                    </g>
+                  );
+                })}
+
+                {/* Confirmed Breakout / Retest Markers */}
+                {showBreakoutRetest && weeklyOutlookSnapshot.breakoutsAndRetests.slice(0, 4).map((ev) => {
+                  if (!inRange(ev.levelPrice)) return null;
+                  const bx = Math.max(18, Math.min(plotRightX - 18, timeToX(ev.candleTimeMs)));
+                  const by = getY(ev.levelPrice);
+                  const isBull = ev.kind === 'BREAKOUT_UP' || ev.kind === 'RETEST_SUPPORT_HOLD';
+                  const color = isBull ? '#10B981' : '#F87171';
+                  const shortTag =
+                    ev.kind === 'BREAKOUT_UP'
+                      ? 'BRK↑'
+                      : ev.kind === 'BREAKDOWN_DOWN'
+                      ? 'BRK↓'
+                      : 'RET✓';
+                  return (
+                    <g key={ev.id} transform={`translate(${bx}, ${by})`}>
+                      <rect x={-16} y={isBull ? -16 : 5} width={32} height={10} rx={2} fill="#080E18" fillOpacity={0.95} stroke={color} strokeWidth={0.8} />
+                      <text x={0} y={isBull ? -8.5 : 12.5} fill={color} fontSize="6.8" fontFamily="monospace" fontWeight="bold" textAnchor="middle">
+                        {shortTag}
+                      </text>
+                    </g>
+                  );
+                })}
+              </g>
+            );
+          })()}
+
           {/* Displacement Candlestick Indicators (Closed-Bar) */}
           {showDisplacement && chartExperience === 'ANALYSIS' && candlestickIntelData.length > 0 && (
             <g id="displacement-layer" clipPath="url(#chartPlotClip)">
@@ -7477,6 +8287,147 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             </g>
           )}
 
+          {/* 7a. Squeeze Momentum Indicator [LazyBear] (20, 2.0, 20, 1.5) Sub-Pane */}
+          {showSqueezeMomentum && (
+            <g>
+              <line
+                x1="0"
+                y1={sqzPlotTop}
+                x2={chartWidth - paddingRight}
+                y2={sqzPlotTop}
+                stroke="#23324B"
+                strokeWidth="1"
+              />
+              {/* Zero line */}
+              <line
+                x1="0"
+                y1={sqzZeroY}
+                x2={chartWidth - paddingRight}
+                y2={sqzZeroY}
+                stroke="#334155"
+                strokeWidth="0.7"
+              />
+              <text
+                x={chartWidth - paddingRight + 4}
+                y={sqzZeroY + 3}
+                fill="#64748B"
+                fontSize="8"
+                fontFamily="JetBrains Mono"
+              >
+                0
+              </text>
+              <g clipPath="url(#chartSqzClip)">
+                {/* Histogram momentum bars */}
+                {visibleCandles.map((c, i) => {
+                  if (c.sqzValue === undefined || !Number.isFinite(c.sqzValue)) return null;
+                  const cx = getCandleCenterX(i);
+                  const valY = getSqzY(c.sqzValue);
+                  const topY = Math.min(valY, sqzZeroY);
+                  const barH = Math.max(1.2, Math.abs(valY - sqzZeroY));
+                  const barW = Math.max(1.5, Math.min(10, candleWidth * 0.66));
+                  const fillColor =
+                    c.sqzColor === 'LIME'
+                      ? '#22C55E'
+                      : c.sqzColor === 'GREEN'
+                        ? '#15803D'
+                        : c.sqzColor === 'RED'
+                          ? '#EF4444'
+                          : '#991B1B';
+                  return (
+                    <rect
+                      key={`sqz-bar-${c.time}`}
+                      x={cx - barW / 2}
+                      y={topY}
+                      width={barW}
+                      height={barH}
+                      fill={fillColor}
+                      fillOpacity={c.sqzColor === 'LIME' || c.sqzColor === 'RED' ? 0.92 : 0.78}
+                    />
+                  );
+                })}
+                {/* Squeeze compression / release dots on the zero line */}
+                {visibleCandles.map((c, i) => {
+                  if (!c.sqzState) return null;
+                  const cx = getCandleCenterX(i);
+                  const isOn = c.sqzState === 'ON';
+                  const isOff = c.sqzState === 'OFF';
+                  return (
+                    <circle
+                      key={`sqz-dot-${c.time}`}
+                      cx={cx}
+                      cy={sqzZeroY}
+                      r={Math.max(1.6, Math.min(2.4, candleWidth * 0.22))}
+                      fill={isOn ? '#020617' : isOff ? '#94A3B8' : '#38BDF8'}
+                      stroke={isOn ? '#64748B' : 'none'}
+                      strokeWidth={isOn ? 0.9 : 0}
+                    />
+                  );
+                })}
+              </g>
+              <text
+                x="8"
+                y={sqzPlotTop + 12}
+                fill="#94A3B8"
+                fontSize="9"
+                fontWeight="bold"
+                fontFamily="JetBrains Mono"
+              >
+                SQZ MOM [LB] (20,2.0,20,1.5):{' '}
+                <tspan
+                  fill={
+                    activeCandle?.sqzColor === 'LIME'
+                      ? '#22C55E'
+                      : activeCandle?.sqzColor === 'GREEN'
+                        ? '#15803D'
+                        : activeCandle?.sqzColor === 'RED'
+                          ? '#EF4444'
+                          : activeCandle?.sqzColor === 'MAROON'
+                            ? '#B91C1C'
+                            : '#64748B'
+                  }
+                >
+                  {activeCandle?.sqzValue !== undefined
+                    ? `${activeCandle.sqzValue >= 0 ? '+' : ''}${activeCandle.sqzValue.toFixed(markPrice >= 100 ? 2 : 4)}`
+                    : '--'}
+                </tspan>
+                {activeCandle?.sqzState && (
+                  <tspan fill={activeCandle.sqzState === 'ON' ? '#FBBF24' : '#94A3B8'}>
+                    {' '}
+                    · {activeCandle.sqzState === 'ON' ? 'SQZ ON' : activeCandle.sqzState === 'OFF' ? 'RELEASE' : 'NEUTRAL'}
+                  </tspan>
+                )}
+              </text>
+              {/* Accessible collapse toggle bounded inside the plot width */}
+              <g
+                role="button"
+                aria-label="Hide Squeeze Momentum sub-pane"
+                className="cursor-pointer"
+                onClick={() => {
+                  setActiveChartPreset('CUSTOM');
+                  setShowSqueezeMomentum(false);
+                }}
+              >
+                <rect
+                  x={Math.max(12, chartWidth - paddingRight - 22)}
+                  y={sqzPlotTop + 1}
+                  width="20"
+                  height="16"
+                  fill="transparent"
+                />
+                <text
+                  x={Math.max(18, chartWidth - paddingRight - 14)}
+                  y={sqzPlotTop + 12}
+                  fill="#64748B"
+                  fontSize="11"
+                  fontWeight="bold"
+                  className="hover:fill-[#E2E8F0]"
+                >
+                  ×
+                </text>
+              </g>
+            </g>
+          )}
+
           {/* 7b. STRATEGY BACKTESTER SIMULATED ENTRY AND EXIT OVERLAY */}
           {backtestTrade && visibleCandles && visibleCandles.length > 0 && (
             (() => {
@@ -7754,7 +8705,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             })()
           )}
 
-          {/* 7b-cam. CAMARILLA H3/H4/L3/L4 HORIZONTAL RAYS (concise labels & gutter prices solved below) */}
+          {/* 7b-cam. TREND & S/R PIVOT HORIZONTAL RAYS (concise labels & gutter prices solved below) */}
           {showCamarilla && (camarillaLevels || cprData) && (
             <g id="camarilla-levels-overlay" clipPath="url(#chartPlotClip)" className="font-mono-numbers select-none">
               {(() => {
@@ -9173,6 +10124,38 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = React.memo(({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Next Week Scenario-Based Outlook Panel (Visible only when TREND_SR_WEEKLY_OUTLOOK preset is active) */}
+      {activeChartPreset === 'TREND_SR_WEEKLY_OUTLOOK' && (
+        <WeeklyOutlookPanel
+          snapshot={weeklyOutlookSnapshot}
+          loading={weeklyOutlookLoading}
+          revealNonce={outlookRevealNonce}
+          onRefresh={() => setWeeklyOutlookRefreshNonce((n) => n + 1)}
+          toggles={{
+            showAutoTrendlines,
+            showSrZones,
+            showSupplyDemandZones,
+            showWeeklyPivots,
+            showPrevWeekExtremes,
+            showBreakoutRetest,
+            showStructureSwings,
+            showWeeklyPriceAlerts,
+            showWeeklyOutlook,
+          }}
+          onToggle={(key) => {
+            if (key === 'showAutoTrendlines') setShowAutoTrendlines((v) => !v);
+            else if (key === 'showSrZones') setShowSrZones((v) => !v);
+            else if (key === 'showSupplyDemandZones') setShowSupplyDemandZones((v) => !v);
+            else if (key === 'showWeeklyPivots') setShowWeeklyPivots((v) => !v);
+            else if (key === 'showPrevWeekExtremes') setShowPrevWeekExtremes((v) => !v);
+            else if (key === 'showBreakoutRetest') setShowBreakoutRetest((v) => !v);
+            else if (key === 'showStructureSwings') setShowStructureSwings((v) => !v);
+            else if (key === 'showWeeklyPriceAlerts') setShowWeeklyPriceAlerts((v) => !v);
+            else if (key === 'showWeeklyOutlook') setShowWeeklyOutlook((v) => !v);
+          }}
+        />
       )}
     </div>
   );

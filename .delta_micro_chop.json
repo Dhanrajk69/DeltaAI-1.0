@@ -1,0 +1,24 @@
+{
+  "PAPER": {
+    "bySymbol": {
+      "BTCUSD": {
+        "tradeTimestamps": [
+          1798364730248
+        ],
+        "lastSlHitAt": 0
+      }
+    },
+    "tradeTimestamps": [],
+    "lastSlHitAt": 0
+  },
+  "LIVE": {
+    "bySymbol": {
+      "BTCUSD": {
+        "tradeTimestamps": [],
+        "lastSlHitAt": 0
+      }
+    },
+    "tradeTimestamps": [],
+    "lastSlHitAt": 0
+  }
+}

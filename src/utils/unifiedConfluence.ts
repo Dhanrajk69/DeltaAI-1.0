@@ -376,8 +376,10 @@ export function formatUnifiedRiskCapLabels(
 
 import {
   CAMARILLA_SNAPBACK_PARAMS,
+  MICRO_15_RISK_RULES,
   computeRolling5mCprWidthPct,
   evaluateStrictMicro15EmaCross,
+  evaluateStrategyTargetRule,
   evaluateSwing50MtfBreakout,
   normalizeStrategyContextId,
   type StrategyContextId,
@@ -385,6 +387,8 @@ import {
 import { detectFairValueGaps, evaluateSmcFvgSweep, type Candle } from './fvgDetector';
 import { detectCandleRangeTheorySweeps } from './crtDetector';
 import { DEAD_CHOP_ADX_VETO_THRESHOLD, getPairSpec, toDeltaExchangeSymbol } from './pairSpecs';
+import { evaluatePaSniper12Gates } from './paSniperGate';
+import type { PaSniperEvaluation, PaSniperInput } from './paSniperEngine';
 
 export interface UnifiedGatesInput {
   symbol?: string;
@@ -392,14 +396,35 @@ export interface UnifiedGatesInput {
   candles5m: ReadonlyArray<any> | null | undefined;
   candles15m?: ReadonlyArray<any> | null | undefined;
   candles1h?: ReadonlyArray<any> | null | undefined;
+  candles4h?: ReadonlyArray<any> | null | undefined;
   cpr5mWidthPct?: number | null;
+  cprThresholdPct?: number | null;
   adx14?: number | null;
   rsi14?: number | null;
   atr5m?: number | null;
   markPrice?: number | null;
+  spreadPct?: number | null;
+  liquidityOk?: boolean;
+  nowMs?: number;
+  excludeFormingBar?: boolean;
+  skipStalenessCheck?: boolean;
+  previousSignal?: PaSniperInput['previousSignal'];
+  paConfig?: PaSniperInput['config'];
+  precomputedPaEval?: PaSniperEvaluation | null;
+  autoPilotEnabled?: boolean;
+  killSwitchActive?: boolean;
+  modeRestricted?: boolean;
+  modeRestrictionReason?: string;
+  hasConflictingPosition?: boolean;
+  conflictReason?: string;
+  smartTargetValid?: boolean;
+  smartTargetReason?: string;
+  signalCreatedAtMs?: number | null;
+  signalExpiresAtMs?: number | null;
   side: 'LONG' | 'SHORT';
   entryPrice: number;
   stopLossPrice: number;
+  takeProfitPrice?: number | null;
   walletBalance: number;
   contracts: number;
   lotSize?: number;
@@ -459,7 +484,7 @@ export interface UnifiedGateItem {
   pullbackTargetText?: string;
 }
 
-export type UnifiedStrategyBadge = '$15 MICRO' | '$25 SNAP' | '$50 SWING' | 'SMC FVG';
+export type UnifiedStrategyBadge = '$15 MICRO' | '$25 PA SNIPER' | '$25 SNAP' | '$50 SWING' | 'SMC FVG';
 
 export interface UnifiedGatesResult {
   strategyId: StrategyContextId;
@@ -474,6 +499,7 @@ export interface UnifiedGatesResult {
   blockCode: string | null;
   statusBannerLabel: string;
   strictMicroEval: any;
+  paSniperEval?: PaSniperEvaluation | null;
   sharedMetrics: {
     cpr5mWidthPct: number;
     adx14: number;
@@ -492,34 +518,165 @@ export interface UnifiedGatesResult {
   };
 }
 
+export type PositionAssetType = 'perpetual' | 'option';
+
+export function resolvePositionAssetType(pos: any): PositionAssetType {
+  if (!pos || typeof pos !== 'object') return 'perpetual';
+  const explicitType = String(pos?.type ?? pos?.assetType ?? '').trim().toLowerCase();
+  if (explicitType === 'option' || explicitType === 'options') return 'option';
+  if (pos?.isOption === true) return 'option';
+  const ctype = String(pos?.contract_type ?? pos?.product?.contract_type ?? '').trim().toLowerCase();
+  if (ctype === 'call_options' || ctype === 'put_options' || ctype.includes('option')) {
+    return 'option';
+  }
+  const rawSym = String(pos?.product_symbol || pos?.rawSymbol || pos?.symbol || '').trim().toUpperCase();
+  if (/^(C|P)-[A-Z0-9]+-\d+/i.test(rawSym) || rawSym.startsWith('C-') || rawSym.startsWith('P-')) {
+    return 'option';
+  }
+  if (explicitType === 'perpetual' || explicitType === 'perp' || explicitType === 'futures') {
+    return 'perpetual';
+  }
+  return 'perpetual';
+}
+
+export function extractOptionUnderlyingKey(symbolOrUnderlying: string | null | undefined): string {
+  const raw = String(symbolOrUnderlying || '').trim().toUpperCase();
+  if (!raw) return '';
+  if (raw.startsWith('C-') || raw.startsWith('P-')) {
+    const parts = raw.split('-');
+    if (parts[1]) return parts[1].replace(/(USDT|USD)$/i, '') || parts[1];
+  }
+  const stripped = raw.split(/[-/_]/)[0] || raw;
+  return stripped.replace(/(USDT|USD)$/i, '') || stripped;
+}
+
+export function matchesPositionTradingMode(
+  pos: any,
+  mode?: 'PAPER' | 'LIVE' | string | null,
+  assumeModeIfMissing: 'PAPER' | 'LIVE' = 'PAPER'
+): boolean {
+  if (!mode) return true;
+  const targetMode = String(mode).trim().toUpperCase() === 'LIVE' ? 'LIVE' : 'PAPER';
+  const rawPosMode = pos?.mode ?? pos?.tradingMode;
+  const resolvedPosMode = rawPosMode
+    ? String(rawPosMode).trim().toUpperCase() === 'LIVE'
+      ? 'LIVE'
+      : 'PAPER'
+    : assumeModeIfMissing;
+  return resolvedPosMode === targetMode;
+}
+
+export function formatPerSymbolLockConflictMessage(params: {
+  symbol: string;
+  assetType: PositionAssetType;
+  mode: 'PAPER' | 'LIVE' | string;
+}): string {
+  const sym = String(params.symbol || 'BTCUSD').trim().toUpperCase();
+  const modeLabel = String(params.mode || 'PAPER').trim().toUpperCase() === 'LIVE' ? 'LIVE' : 'PAPER';
+  const assetLabel = params.assetType === 'option' ? 'option' : 'perpetual';
+  return `Per-symbol lock: active ${sym} ${assetLabel} already open in ${modeLabel} mode`;
+}
+
+function hasPositivePositionSize(p: any): boolean {
+  if (!p) return false;
+  const rawSize = p?.size ?? p?.contracts ?? p?.remainingSize ?? p?.orderedQty ?? p?.filledQty;
+  if (rawSize !== undefined && rawSize !== null) {
+    return Math.abs(Number(rawSize)) > 0;
+  }
+  // Fallback for active lock records without numeric size fields
+  const st = String(p?.status || '').trim().toUpperCase();
+  return st === 'ACTIVE' || st === 'OPEN' || st === 'LOCKED' || Array.isArray(p?.legs);
+}
+
 /**
- * Per-symbol position check so an open leg on one symbol (e.g. AVAXUSDT)
- * never silently blocks an entry signal on an unrelated symbol (e.g. BTCUSD).
+ * Per-symbol Perpetual position check in the active mode.
+ * Never matched by open Option positions, unrelated perpetual symbols, or the opposite mode.
  */
 export function hasOpenPositionForSymbol(
   openPositions: ReadonlyArray<any> | null | undefined,
-  symbol: string | null | undefined
+  symbol: string | null | undefined,
+  mode?: 'PAPER' | 'LIVE' | string | null,
+  assumeModeIfMissing: 'PAPER' | 'LIVE' = 'PAPER'
 ): boolean {
   if (!Array.isArray(openPositions) || openPositions.length === 0) return false;
   const targetKey = toDeltaExchangeSymbol(symbol || '');
   if (!targetKey) return false;
   return openPositions.some((p: any) => {
     if (!p) return false;
-    const rawSym = String(p?.product_symbol || p?.rawSymbol || p?.symbol || '').toUpperCase();
+    if (resolvePositionAssetType(p) !== 'perpetual') return false;
+    if (!matchesPositionTradingMode(p, mode, assumeModeIfMissing)) return false;
+    const rawSym = String(p?.product_symbol || p?.rawSymbol || p?.symbol || '').trim().toUpperCase();
     if (!rawSym) return false;
-    if (
-      p?.isOption === true ||
-      p?.contract_type === 'call_options' ||
-      p?.contract_type === 'put_options' ||
-      /^(C|P)-[A-Z]+-\d+/i.test(rawSym)
-    ) {
-      return false;
-    }
-    const rawSize = p?.size ?? p?.contracts ?? p?.remainingSize;
-    if (rawSize !== undefined && rawSize !== null && Math.abs(Number(rawSize)) <= 0) {
-      return false;
-    }
+    if (!hasPositivePositionSize(p)) return false;
     return toDeltaExchangeSymbol(rawSym) === targetKey;
+  });
+}
+
+export const hasOpenPerpetualForSymbol = hasOpenPositionForSymbol;
+
+/**
+ * Per-contract / per-underlying Option position check in the active mode.
+ * Never matched by open Perpetual positions, unrelated option contracts/underlyings, or the opposite mode.
+ */
+export function hasOpenOptionForSymbol(
+  openPositions: ReadonlyArray<any> | null | undefined,
+  targetOptionSymbolOrUnderlying: string | null | undefined,
+  mode?: 'PAPER' | 'LIVE' | string | null,
+  assumeModeIfMissing: 'PAPER' | 'LIVE' = 'PAPER',
+  targetLegSymbols?: ReadonlyArray<string> | null
+): boolean {
+  if (!Array.isArray(openPositions) || openPositions.length === 0) return false;
+  const targetUpper = String(targetOptionSymbolOrUnderlying || '').trim().toUpperCase();
+  const normalizedTargetLegs = Array.isArray(targetLegSymbols)
+    ? targetLegSymbols.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean)
+    : [];
+  const isTargetContract =
+    /^(C|P)-[A-Z0-9]+-\d+/i.test(targetUpper) ||
+    targetUpper.startsWith('C-') ||
+    targetUpper.startsWith('P-');
+  const targetUnderlying = extractOptionUnderlyingKey(targetUpper || normalizedTargetLegs[0]);
+  if (!targetUpper && !targetUnderlying && normalizedTargetLegs.length === 0) return false;
+
+  return openPositions.some((p: any) => {
+    if (!p) return false;
+    if (resolvePositionAssetType(p) !== 'option') return false;
+    if (!matchesPositionTradingMode(p, mode, assumeModeIfMissing)) return false;
+    if (!hasPositivePositionSize(p)) return false;
+
+    const rawSym = String(p?.product_symbol || p?.rawSymbol || p?.symbol || '').trim().toUpperCase();
+    const legSyms: string[] = Array.isArray(p?.legs)
+      ? p.legs
+          .map((l: any) => String(l?.symbol || l?.product_symbol || '').trim().toUpperCase())
+          .filter(Boolean)
+      : [];
+    const posContractSyms = new Set<string>(
+      [rawSym, ...legSyms].filter(
+        (s) => /^(C|P)-[A-Z0-9]+-\d+/i.test(s) || s.startsWith('C-') || s.startsWith('P-')
+      )
+    );
+    const posUnderlying = extractOptionUnderlyingKey(
+      p?.underlying || rawSym || legSyms[0] || ''
+    );
+
+    if (normalizedTargetLegs.length > 0) {
+      if (normalizedTargetLegs.some((ts) => posContractSyms.has(ts))) return true;
+      // If both target and open position represent concrete option contracts and target is a single contract leg,
+      // another distinct option contract on the same underlying must remain independent.
+      if (normalizedTargetLegs.length === 1 && posContractSyms.size > 0) return false;
+      if (targetUnderlying && posUnderlying && posUnderlying === targetUnderlying) return true;
+      return false;
+    }
+
+    if (isTargetContract) {
+      if (posContractSyms.has(targetUpper)) return true;
+      // Underlying-level lock record with no explicit leg contract symbols
+      if (posContractSyms.size === 0 && targetUnderlying && posUnderlying === targetUnderlying) {
+        return true;
+      }
+      return false;
+    }
+
+    return Boolean(targetUnderlying && posUnderlying && posUnderlying === targetUnderlying);
   });
 }
 
@@ -535,7 +692,11 @@ export function isPerpPausedByRangeTheta(params: {
   serverDeadChopAdxVeto?: boolean | null;
 }): boolean {
   const strategyId = normalizeStrategyContextId(params.strategyMode);
-  if (strategyId === 'CAMARILLA_SNAPBACK_25' || strategyId === 'SMC_FVG_SWEEP') {
+  if (
+    strategyId === 'PA_SNIPER_25' ||
+    strategyId === 'CAMARILLA_SNAPBACK_25' ||
+    strategyId === 'SMC_FVG_SWEEP'
+  ) {
     return false;
   }
   const threshold =
@@ -657,6 +818,7 @@ function computeAdx14FromBars(bars: ReadonlyArray<Candle>): number {
 
 const STRATEGY_BADGE_MAP: Record<StrategyContextId, UnifiedStrategyBadge> = {
   EMA_9_21_MOMENTUM_5M: '$15 MICRO',
+  PA_SNIPER_25: '$25 PA SNIPER',
   CAMARILLA_SNAPBACK_25: '$25 SNAP',
   UNIFIED_MTF_PULLBACK: '$50 SWING',
   SMC_FVG_SWEEP: 'SMC FVG',
@@ -703,7 +865,6 @@ export function resolveUnifiedMicroGate01Direction(
   }
 
   const MICRO_CROSS_WINDOW_BARS = 3;
-  const isHealthyRsi = rsi14 >= 30 && rsi14 <= 70;
   const ema9Gt21 = strictEval.closedEma9 > strictEval.closedEma21;
   const ema9Lt21 = strictEval.closedEma9 < strictEval.closedEma21;
   const emaAlignedDirection: 'LONG' | 'SHORT' | 'NEUTRAL' = ema9Gt21
@@ -717,20 +878,27 @@ export function resolveUnifiedMicroGate01Direction(
     const aligned = isLong ? ema9Gt21 : ema9Lt21;
     const fresh = isLong ? strictEval.hasFreshBullCross : strictEval.hasFreshBearCross;
     const barsSince = isLong ? strictEval.barsSinceBullCross : strictEval.barsSinceBearCross;
+    const pullbackCont = isLong ? strictEval.hasPullbackContBull : strictEval.hasPullbackContBear;
     const bos = isLong ? strictEval.hasTrendBosBull : strictEval.hasTrendBosBear;
+    const rsiAllowed = isLong
+      ? rsi14 <= MICRO_15_RISK_RULES.microLongMaxRsi
+      : rsi14 >= MICRO_15_RISK_RULES.microShortMinRsi;
 
     if (fresh && aligned) {
-      return { passed: true, label: 'Cross Confirmed', priority: 3 };
+      return { passed: true, label: 'Cross Confirmed', priority: 4 };
     }
-    if (aligned && barsSince >= 1 && barsSince < MICRO_CROSS_WINDOW_BARS && isHealthyRsi) {
+    if (aligned && barsSince >= 1 && barsSince < MICRO_CROSS_WINDOW_BARS && rsiAllowed) {
       return {
         passed: true,
         label: `Crossed (${barsSince} ${barsSince === 1 ? 'bar' : 'bars'} ago)`,
-        priority: 2,
+        priority: 3,
       };
     }
     if (bos) {
-      return { passed: true, label: 'Trend BOS OK', priority: 1 };
+      return { passed: true, label: 'Trend BOS OK', priority: 2 };
+    }
+    if (pullbackCont && rsiAllowed) {
+      return { passed: true, label: 'Pullback Cont OK', priority: 1 };
     }
     return { passed: false, label: 'Waiting 5M Cross', priority: 0 };
   };
@@ -791,6 +959,126 @@ export function evaluateUnifiedGates(
       : input.strategyMode || 'EMA_9_21_MOMENTUM_5M';
   const strategyId = normalizeStrategyContextId(rawStrategyArg);
   const strategyBadge = STRATEGY_BADGE_MAP[strategyId];
+
+  // =========================================================================
+  // PA_SNIPER_25 — PURE PRICE ACTION 12-GATE PROFILE (ZERO INDICATORS)
+  // Completely bypasses ADX, RSI, EMA 9/21, ATR, and Camarilla pivots.
+  // =========================================================================
+  if (strategyId === 'PA_SNIPER_25') {
+    const paRiskLabels = formatUnifiedRiskCapLabels(input.dailyRiskCap, input.configuredMaxRiskPct);
+    const paSpec = getPairSpec(input.symbol || 'BTCUSD');
+    const paLast5m = Array.isArray(input.candles5m) && input.candles5m.length > 0
+      ? input.candles5m[input.candles5m.length - 1]
+      : null;
+    const paEntry = Number(input.entryPrice || input.markPrice || paLast5m?.close || 0);
+    const paSl = Number(input.stopLossPrice || 0);
+    const paSlPct = paEntry > 0 && paSl > 0 ? +((Math.abs(paEntry - paSl) / paEntry) * 100).toFixed(2) : 0.35;
+    const paRawLot = Number(input.lotSize ?? 0);
+    const paRawContracts = Number(input.contracts ?? 0);
+    const paCoinQty =
+      Number.isFinite(paRawLot) && paRawLot > 0
+        ? paRawLot
+        : Number.isFinite(paRawContracts) && paRawContracts > 0
+        ? +(paRawContracts * paSpec.contractSize).toFixed(6)
+        : 0;
+    const paEffContracts =
+      paCoinQty > 0 && paSpec.contractSize > 0
+        ? Math.max(1, Math.round(paCoinQty / paSpec.contractSize))
+        : Math.max(0, Math.round(paRawContracts));
+    const paLev = Math.max(1, Number(input.leverage || 10));
+    const paWallet = Math.max(0, Number(input.walletBalance || 0));
+    const paNotional = paEntry > 0 && paCoinQty > 0 ? paCoinQty * paEntry : 0;
+    const paMarginReq = paNotional > 0 ? +(paNotional / paLev).toFixed(2) : 0;
+    const paMarginUsagePct = paWallet > 0 ? +((paMarginReq / paWallet) * 100).toFixed(1) : 100;
+    const paMarginCapValid = paCoinQty > 0 && paWallet > 0 && paMarginReq / paWallet <= 0.35;
+
+    const cdNowMs = Number(input.cooldown?.nowMs ?? input.nowMs ?? Date.now());
+    const cdPairActive = Boolean(
+      input.cooldown?.pairCooldownUntilMs && input.cooldown.pairCooldownUntilMs > cdNowMs
+    );
+    const cdPostSlActive =
+      typeof input.cooldown?.postSlCooldownRemainingSec === 'number' &&
+      input.cooldown.postSlCooldownRemainingSec > 0;
+    const cdPostTpActive =
+      typeof input.cooldown?.postTpCooldownRemainingSec === 'number' &&
+      input.cooldown.postTpCooldownRemainingSec > 0;
+    const cooldownActive = cdPairActive || cdPostSlActive || cdPostTpActive;
+
+    const paRes = evaluatePaSniper12Gates({
+      symbol: input.symbol || 'BTCUSD',
+      candles4h: input.candles4h,
+      candles1h: input.candles1h,
+      candles15m: input.candles15m,
+      candles5m: input.candles5m,
+      markPrice: input.markPrice,
+      spreadPct: input.spreadPct,
+      liquidityOk: input.liquidityOk,
+      nowMs: input.nowMs,
+      excludeFormingBar: input.excludeFormingBar,
+      skipStalenessCheck: input.skipStalenessCheck,
+      previousSignal: input.previousSignal,
+      paConfig: input.paConfig,
+      precomputedEval: input.precomputedPaEval,
+      coinQty: paCoinQty,
+      effectiveContracts: paEffContracts,
+      walletBalance: paWallet,
+      marginRequiredUsd: paMarginReq,
+      marginUsagePct: paMarginUsagePct,
+      marginCapValid: paMarginCapValid,
+      isDailyLossBreakerClear: !input.dailyRiskCap.isDailyLossBreakerTripped,
+      dailyLossBreakerReason: input.dailyRiskCap.breakerReason,
+      dailyLossPct: input.dailyRiskCap.dailyLossPct,
+      daily3SlHalted: Boolean(input.cooldown?.daily3SlHalted),
+      cooldownActive,
+      cooldownReason: cooldownActive ? 'Post-SL/TP cooldown active' : undefined,
+      smartTargetValid: input.smartTargetValid,
+      smartTargetReason: input.smartTargetReason,
+      isAuthReady: input.isAuthReady !== false,
+      isFeedHealthy: input.isFeedHealthy !== false,
+      autoPilotEnabled: input.autoPilotEnabled,
+      killSwitchActive: input.killSwitchActive,
+      modeRestricted: input.modeRestricted,
+      modeRestrictionReason: input.modeRestrictionReason,
+      hasConflictingPosition: input.hasConflictingPosition,
+      conflictReason: input.conflictReason,
+      signalCreatedAtMs: input.signalCreatedAtMs,
+      signalExpiresAtMs: input.signalExpiresAtMs,
+    });
+
+    const fvgCeMid = paRes.evaluation.activeFvg ? paRes.evaluation.activeFvg.midpoint : null;
+
+    return {
+      strategyId,
+      strategyBadge,
+      gates: paRes.gates,
+      passedCount: paRes.passedCount,
+      totalCount: paRes.totalCount,
+      allPassed: paRes.allPassed,
+      allGatesPassed: paRes.allPassed,
+      overallStatus: paRes.overallStatus,
+      blockReason: paRes.blockReason,
+      blockCode: paRes.blockCode,
+      statusBannerLabel: paRes.statusBannerLabel,
+      strictMicroEval: null,
+      paSniperEval: paRes.evaluation,
+      sharedMetrics: {
+        cpr5mWidthPct: 0,
+        adx14: 0,
+        rsi14: 0,
+        atr5m: 0,
+        coinQty: paCoinQty,
+        effectiveContracts: paEffContracts,
+        marginRequiredUsd: paMarginReq,
+        marginUsagePct: paMarginUsagePct,
+        slPct: paRes.evaluation.entry5m.stopDistancePct || paSlPct,
+        riskCapLabels: paRiskLabels,
+        fvgCeMidpoint: fvgCeMid,
+        crtBias: 'NEUTRAL',
+        isRangeThetaAdxPause: false,
+        deadChopAdxThreshold: 0,
+      },
+    };
+  }
 
   const c5All = normalizeCandlesSecAsc(input.candles5m);
   const c15All = normalizeCandlesSecAsc(input.candles15m);
@@ -912,14 +1200,26 @@ export function evaluateUnifiedGates(
   const notionalUsd = entry > 0 && coinQty > 0 ? coinQty * entry : 0;
   const marginRequired = notionalUsd > 0 ? +(notionalUsd / leverage).toFixed(2) : 0;
   const marginUsagePct = wallet > 0 ? +((marginRequired / wallet) * 100).toFixed(1) : 100;
-  const marginCapValid = coinQty > 0 && wallet > 0 && marginRequired / wallet <= 0.35;
+  const marginCapValid = coinQty > 0 && wallet > 0 && marginRequired / wallet <= 0.5;
+  const targetRuleEval = evaluateStrategyTargetRule({
+    strategyMode: strategyId,
+    side: input.side,
+    entryPrice: entry,
+    stopLossPrice: sl > 0 ? sl : entry * (input.side === 'LONG' ? 1 - 0.0035 : 1 + 0.0035),
+    coinQty,
+    takeProfitPrice: input.takeProfitPrice,
+  });
+  const isTargetRulePassed =
+    !(typeof input.takeProfitPrice === 'number' && Number.isFinite(input.takeProfitPrice) && input.takeProfitPrice > 0) ||
+    targetRuleEval.passed;
   const isDailyLossBreakerClear = !input.dailyRiskCap.isDailyLossBreakerTripped;
   const isAuthReady = input.isAuthReady !== false;
   const isFeedHealthy = input.isFeedHealthy !== false;
-  const sharedRiskPassed = isDailyLossBreakerClear && isAuthReady && isFeedHealthy && marginCapValid;
+  const sharedRiskPassed =
+    isDailyLossBreakerClear && isAuthReady && isFeedHealthy && marginCapValid && isTargetRulePassed;
   const sharedRiskStatus: 'PASSED' | 'WAITING' | 'BLOCKED' = sharedRiskPassed
     ? 'PASSED'
-    : !isDailyLossBreakerClear || !isAuthReady
+    : !isDailyLossBreakerClear || !isAuthReady || !isTargetRulePassed
     ? 'BLOCKED'
     : !isFeedHealthy || coinQty <= 0 || wallet <= 0
     ? 'WAITING'
@@ -932,13 +1232,15 @@ export function evaluateUnifiedGates(
     : !isFeedHealthy
     ? input.marketDataHealth
       ? `DATA ${input.marketDataHealth}`
-      : `FEED ${input.activeSymbolGap ?? '>2.5s'}`
+      : `FEED ${input.activeSymbolGap ?? '>15s'}`
     : coinQty <= 0 || wallet <= 0
     ? 'MARGIN / SIZE CHECK'
     : !marginCapValid
-    ? `MARGIN ${marginUsagePct.toFixed(1)}% > 35%`
+    ? `MARGIN ${marginUsagePct.toFixed(1)}% > 50%`
+    : !isTargetRulePassed
+    ? `R:R ${targetRuleEval.effectiveRMultiple.toFixed(2)}R < ${targetRuleEval.ruleLabel}`
     : strategyId === 'EMA_9_21_MOMENTUM_5M'
-    ? `${riskCapLabels.shortBadge} · Min(2.0R,$15)`
+    ? `${riskCapLabels.shortBadge} · ${targetRuleEval.ruleLabel}`
     : `${riskCapLabels.shortBadge} · Mgn ${marginUsagePct.toFixed(1)}%`;
 
   const sharedRiskDetail = !isDailyLossBreakerClear
@@ -948,10 +1250,12 @@ export function evaluateUnifiedGates(
     : !isFeedHealthy
     ? input.marketDataRestrictionReason || 'Live market feed disconnected, stale (> 15s), or elevated packet gap.'
     : coinQty <= 0 || wallet <= 0
-    ? 'Positive wallet balance and contract quantity required (<= 35% margin cap).'
+    ? 'Positive wallet balance and contract quantity required (<= 50% margin cap).'
     : !marginCapValid
-    ? `Margin required $${marginRequired.toFixed(2)} (${marginUsagePct.toFixed(1)}%) exceeds Max 35% Margin Cap ($${(wallet * 0.35).toFixed(2)}).`
-    : `${effectiveContracts} cts (${coinQty} ${spec.baseAsset}) · ${riskCapLabels.titlePrefix} · SL ${slPct.toFixed(2)}% · Margin $${marginRequired.toFixed(2)} (${marginUsagePct.toFixed(1)}% <= 35% cap).`;
+    ? `Margin required $${marginRequired.toFixed(2)} (${marginUsagePct.toFixed(1)}%) exceeds Max 50% Margin Cap ($${(wallet * 0.5).toFixed(2)}).`
+    : !isTargetRulePassed
+    ? targetRuleEval.reason
+    : `${effectiveContracts} cts (${coinQty} ${spec.baseAsset}) · ${riskCapLabels.titlePrefix} · SL ${slPct.toFixed(2)}% · ${targetRuleEval.reason} · Margin $${marginRequired.toFixed(2)} (${marginUsagePct.toFixed(1)}% <= 50% cap).`;
 
   const makeSharedRiskGate = (index: string, id: string, label: string): UnifiedGateItem => ({
     index,
@@ -1003,15 +1307,23 @@ export function evaluateUnifiedGates(
     const hasSideTrendBos =
       strictEval.isValid &&
       (isLongSide ? strictEval.hasTrendBosBull : strictEval.hasTrendBosBear);
-    const isHealthyRsi = rsi14 >= 30 && rsi14 <= 70;
+    const hasSidePullbackCont =
+      strictEval.isValid &&
+      (isLongSide ? strictEval.hasPullbackContBull : strictEval.hasPullbackContBear);
+    const isRsiWithinAntiChaseCap = isLongSide
+      ? rsi14 <= MICRO_15_RISK_RULES.microLongMaxRsi
+      : rsi14 >= MICRO_15_RISK_RULES.microShortMinRsi;
     const inRecentCrossWindow =
       isEmaAligned && sideBarsSinceCross >= 1 && sideBarsSinceCross < MICRO_CROSS_WINDOW_BARS;
-    const hasCrossWindowAlignment = inRecentCrossWindow && isHealthyRsi;
+    const hasCrossWindowAlignment = inRecentCrossWindow && isRsiWithinAntiChaseCap;
+    const hasPullbackContinuation = hasSidePullbackCont && isRsiWithinAntiChaseCap;
 
     let gate01Label = 'Waiting 5M Cross';
     let gate01Passed = false;
     let gate01Detail =
-      'Awaiting closed 5M candle history for pure EMA 9/21 crossover, 3-bar cross window, or Trend BOS detection.';
+      `Awaiting closed 5M EMA 9/21 crossover, aligned pullback continuation near EMA 9/21 (RSI ${
+        isLongSide ? '<= 78' : '>= 22'
+      }), or Trend BOS.`;
 
     if (strictEval.isValid) {
       if (hasFreshSideCross && isEmaAligned) {
@@ -1031,7 +1343,9 @@ export function evaluateUnifiedGates(
           isLongSide ? '>' : '<'
         } EMA21 aligned (${sideBarsSinceCross} ${
           sideBarsSinceCross === 1 ? 'bar' : 'bars'
-        } ago inside Cross Window: ${MICRO_CROSS_WINDOW_BARS} bars) with healthy RSI(14) ${rsi14} (30–70) + Opposite 5M Cross Exit.`;
+        } ago inside Cross Window: ${MICRO_CROSS_WINDOW_BARS} bars) with RSI(14) ${rsi14} (${
+          isLongSide ? '<= 78' : '>= 22'
+        } anti-chase cap) + Opposite 5M Cross Exit.`;
       } else if (hasSideTrendBos) {
         gate01Passed = true;
         gate01Label = 'Trend BOS OK';
@@ -1040,14 +1354,22 @@ export function evaluateUnifiedGates(
         } EMA21 · RSI ${rsi14} · Vol ${
           strictEval.volumeRatio20 ?? 0
         }x) + Opposite 5M Cross Exit.`;
-      } else if (inRecentCrossWindow && !isHealthyRsi) {
+      } else if (hasPullbackContinuation) {
+        gate01Passed = true;
+        gate01Label = 'Pullback Cont OK';
+        gate01Detail = `Aligned trend (EMA9 ${
+          isLongSide ? '>' : '<'
+        } EMA21) pulled near EMA 9/21 and closed back in trend direction (RSI ${rsi14} ${
+          isLongSide ? '<= 78' : '>= 22'
+        }) + Opposite 5M Cross Exit.`;
+      } else if ((inRecentCrossWindow || hasSidePullbackCont) && !isRsiWithinAntiChaseCap) {
         gate01Passed = false;
-        gate01Label = `RSI ${rsi14.toFixed(0)} Out of 30–70`;
+        gate01Label = `RSI ${rsi14.toFixed(0)} Anti-Chase Cap`;
         gate01Detail = `EMA9 ${
           isLongSide ? '>' : '<'
-        } EMA21 crossed ${sideBarsSinceCross} ${
-          sideBarsSinceCross === 1 ? 'bar' : 'bars'
-        } ago (Cross Window: ${MICRO_CROSS_WINDOW_BARS} bars), but RSI(14) ${rsi14} is outside healthy 30–70 band.`;
+        } EMA21 ${
+          inRecentCrossWindow ? `crossed ${sideBarsSinceCross} bar(s) ago` : 'pullback continuation'
+        }, but RSI(14) ${rsi14} exceeded anti-chase cap (${isLongSide ? '<= 78' : '>= 22'}).`;
       } else if (isEmaAligned) {
         gate01Passed = false;
         gate01Label = 'Waiting 5M Cross';
@@ -1055,15 +1377,17 @@ export function evaluateUnifiedGates(
           sideBarsSinceCross < 99 ? `${sideBarsSinceCross} bars ago` : 'older than window';
         gate01Detail = `EMA9 ${
           isLongSide ? '>' : '<'
-        } EMA21 aligned, but cross (${ageText}) is outside Cross Window: ${MICRO_CROSS_WINDOW_BARS} bars — awaiting fresh cross or Trend BOS (Vol >= 1.2x, RSI ${
-          isLongSide ? '<= 70' : '>= 30'
-        }).`;
+        } EMA21 aligned (${ageText}) — awaiting fresh cross, pullback near EMA 9/21 closing in trend direction (RSI ${
+          isLongSide ? '<= 78' : '>= 22'
+        }), or Trend BOS.`;
       } else {
         gate01Passed = false;
         gate01Label = 'Waiting 5M Cross';
         gate01Detail = `Awaiting ${input.side} EMA9 ${
           isLongSide ? '>' : '<'
-        } EMA21 cross (Cross Window: ${MICRO_CROSS_WINDOW_BARS} bars, RSI 30–70) or Trend BOS (live EMA9 $${strictEval.closedEma9.toFixed(
+        } EMA21 cross, pullback continuation near EMA 9/21 (RSI ${
+          isLongSide ? '<= 78' : '>= 22'
+        }), or Trend BOS (live EMA9 $${strictEval.closedEma9.toFixed(
           2
         )} vs EMA21 $${strictEval.closedEma21.toFixed(2)}).`;
       }
@@ -1071,15 +1395,19 @@ export function evaluateUnifiedGates(
 
     const gate01Status: 'PASSED' | 'WAITING' | 'BLOCKED' = gate01Passed ? 'PASSED' : 'WAITING';
 
-    const cprNarrowOk = cpr5mWidthPct > 0 && cpr5mWidthPct < 0.25;
+    const maxMicroCpr =
+      typeof input.cprThresholdPct === 'number' && Number.isFinite(input.cprThresholdPct) && input.cprThresholdPct > 0
+        ? +Math.max(0.05, Math.min(1.5, input.cprThresholdPct)).toFixed(2)
+        : MICRO_15_RISK_RULES.max5mCprWidthPct; // default 0.40%
+    const cprNarrowOk = cpr5mWidthPct > 0 && cpr5mWidthPct < maxMicroCpr;
     const gate02Passed = !isRangeThetaAdxPause && cprNarrowOk;
     const adxTag = adx14 > 0 ? `ADX ${adx14.toFixed(1)}` : 'ADX';
     const gate02Readout = isRangeThetaAdxPause
       ? `RANGE_THETA (${adxTag} < ${resolvedDeadChopThreshold.toFixed(0)})`
       : cprNarrowOk
-      ? `CPR ${cpr5mWidthPct.toFixed(2)}% (<0.25% OK)`
+      ? `CPR ${cpr5mWidthPct.toFixed(2)}% (<${maxMicroCpr.toFixed(2)}% OK)`
       : cpr5mWidthPct > 0
-      ? `CPR ${cpr5mWidthPct.toFixed(2)}% (>=0.25%)`
+      ? `CPR ${cpr5mWidthPct.toFixed(2)}% (>=${maxMicroCpr.toFixed(2)}%)`
       : 'Waiting 5M CPR';
     const gate02Status: 'PASSED' | 'WAITING' | 'BLOCKED' = gate02Passed
       ? 'PASSED'
@@ -1089,14 +1417,14 @@ export function evaluateUnifiedGates(
     const gate02Detail = isRangeThetaAdxPause
       ? `BLOCKED: RANGE_THETA (${adxTag} < ${resolvedDeadChopThreshold.toFixed(1)}) pauses perpetual entries; route to Options Lab.`
       : gate02Passed
-      ? `Narrow 5M CPR (${cpr5mWidthPct.toFixed(2)}% < 0.25%) + trend ADX (${adx14 > 0 ? adx14.toFixed(1) : 'OK'}) confirms compressed breakout regime.`
-      : `5M CPR width (${cpr5mWidthPct.toFixed(2)}%) must be < 0.25% to trade $15 Micro crossovers.`;
+      ? `5M CPR (${cpr5mWidthPct.toFixed(2)}% < ${maxMicroCpr.toFixed(2)}%) + trend ADX (${adx14 > 0 ? adx14.toFixed(1) : 'OK'}) confirms intraday continuation regime.`
+      : `5M CPR width (${cpr5mWidthPct.toFixed(2)}%) >= ${maxMicroCpr.toFixed(2)}% — route to $50 SWING via Auto-Regime.`;
 
     gates = [
       {
         index: '01',
         id: 'micro-ema-cross',
-        label: '5M EMA 9/21 Crossover',
+        label: '5M EMA 9/21 Cross / Pullback',
         readout: gate01Label,
         detail: gate01Detail,
         passed: gate01Passed,
@@ -1105,7 +1433,7 @@ export function evaluateUnifiedGates(
       {
         index: '02',
         id: 'micro-narrow-cpr',
-        label: 'Narrow 5M CPR & ADX Regime',
+        label: `5M CPR (<${maxMicroCpr.toFixed(2)}%) & ADX Regime`,
         readout: gate02Readout,
         detail: gate02Detail,
         passed: gate02Passed,
@@ -1130,12 +1458,14 @@ export function evaluateUnifiedGates(
     const closeSlack = Math.max(atr5m * 0.1, Math.max(refPrice, 1) * 0.0003);
     const testBullLevel = (lvl: number) =>
       lvl > 0 &&
-      ((lastClosed5m && lastClosed5m.low <= lvl + zoneTol && lastClosed5m.close >= lvl - closeSlack) ||
-        (refPrice > 0 && refPrice <= lvl * 1.0035));
+      (lastClosed5m
+        ? lastClosed5m.low <= lvl + zoneTol && lastClosed5m.close >= lvl - closeSlack
+        : refPrice > 0 && refPrice <= lvl * 1.0035);
     const testBearLevel = (lvl: number) =>
       lvl > 0 &&
-      ((lastClosed5m && lastClosed5m.high >= lvl - zoneTol && lastClosed5m.close <= lvl + closeSlack) ||
-        (refPrice > 0 && refPrice >= lvl * 0.9965));
+      (lastClosed5m
+        ? lastClosed5m.high >= lvl - zoneTol && lastClosed5m.close <= lvl + closeSlack
+        : refPrice > 0 && refPrice >= lvl * 0.9965);
 
     const zoneTested =
       input.side === 'LONG'
@@ -1149,9 +1479,24 @@ export function evaluateUnifiedGates(
       ? 'PASSED'
       : 'WAITING';
 
-    const gate02Passed = adx14 > 0 && adx14 < CAMARILLA_SNAPBACK_PARAMS.maxAdx;
-    const gate02Status: 'PASSED' | 'WAITING' | 'BLOCKED' =
-      adx14 <= 0 ? 'WAITING' : gate02Passed ? 'PASSED' : 'BLOCKED';
+    const snapV2 = (input.camSnapbackEval as any)?.snapbackV2;
+    const isSnapV2VolBlocked = Boolean(snapV2?.volatilityBlocked);
+    const isSnapV2ExhaustQualified = Boolean(
+      snapV2?.pathway === 'REGIME_B_TREND_EXHAUSTION' &&
+        snapV2?.entryApproved &&
+        snapV2?.direction === input.side
+    );
+
+    const gate02Passed =
+      !isSnapV2VolBlocked &&
+      ((adx14 > 0 && adx14 < CAMARILLA_SNAPBACK_PARAMS.maxAdx) || isSnapV2ExhaustQualified);
+    const gate02Status: 'PASSED' | 'WAITING' | 'BLOCKED' = isSnapV2VolBlocked
+      ? 'BLOCKED'
+      : adx14 <= 0
+      ? 'WAITING'
+      : gate02Passed
+      ? 'PASSED'
+      : 'BLOCKED';
 
     const gate03Passed =
       input.side === 'LONG'
@@ -1246,36 +1591,46 @@ export function evaluateUnifiedGates(
       {
         index: '01',
         id: 'snap-camarilla-htf',
-        label: 'Camarilla L3/H3 + 1H HTF Guard',
+        label: 'Trend & S/R Pivot + 1H HTF Guard',
         readout: htfBearishLongBlocked
           ? 'Blocked: 1H HTF Guard'
           : zoneTested
-          ? `${input.side === 'LONG' ? 'L3' : 'H3'} Zone + 1H OK`
-          : `Waiting ${input.side === 'LONG' ? 'L3' : 'H3'} Zone`,
+          ? `${input.side === 'LONG' ? 'S/R Support' : 'S/R Resistance'} + 1H OK`
+          : `Waiting ${input.side === 'LONG' ? 'S/R Support' : 'S/R Resistance'}`,
         detail: htfBearishLongBlocked
           ? 'BLOCKED: Below 1H EMA50 or Bearish 1H CRT — LONG fades suppressed until 1H reclaims EMA50.'
           : zoneTested
-          ? `Closed 5M test confirmed near Camarilla ${input.side === 'LONG' ? `L3 ($${l3.toFixed(2)})` : `H3 ($${h3.toFixed(2)})`} with 1H HTF Guard clear.`
-          : `Awaiting price test of Camarilla ${input.side === 'LONG' ? `L3 ($${l3.toFixed(2)})` : `H3 ($${h3.toFixed(2)})`}.`,
+          ? `Closed 5M test confirmed near Trend & S/R pivot ${input.side === 'LONG' ? `L3 ($${l3.toFixed(2)})` : `H3 ($${h3.toFixed(2)})`} with 1H HTF Guard clear.`
+          : `Awaiting price test of Trend & S/R pivot ${input.side === 'LONG' ? `L3 ($${l3.toFixed(2)})` : `H3 ($${h3.toFixed(2)})`}.`,
         passed: gate01Passed,
         status: gate01Status,
       },
       {
         index: '02',
         id: 'snap-adx-range',
-        label: 'ADX(14) < 18 Range Regime',
-        readout:
-          adx14 <= 0
-            ? 'Waiting ADX (<18)'
-            : gate02Passed
-            ? `ADX ${adx14.toFixed(1)} (<18 OK)`
-            : `ADX ${adx14.toFixed(1)} (>=18)`,
-        detail:
-          adx14 <= 0
-            ? 'Awaiting 15M/5M candle history to compute ADX(14).'
-            : gate02Passed
-            ? `Live ADX(14) = ${adx14.toFixed(1)} (< 18.0) confirms low-volatility Camarilla range regime.`
-            : `Live ADX(14) = ${adx14.toFixed(1)} >= 18.0 — Camarilla Snapback disabled in trending markets.`,
+        label: 'ADX(14) Dual-Regime Guard',
+        readout: isSnapV2VolBlocked
+          ? 'HIGH VOLATILITY / NO TRADE'
+          : isSnapV2ExhaustQualified
+          ? `ADX ${adx14.toFixed(1)} · EXHAUSTION OK`
+          : adx14 <= 0
+          ? 'Waiting ADX (<18)'
+          : gate02Passed
+          ? `ADX ${adx14.toFixed(1)} (<18 OK)`
+          : adx14 < 25
+          ? `ADX ${adx14.toFixed(1)} · TRANSITION`
+          : `ADX ${adx14.toFixed(1)} (>=25 · NO CT)`,
+        detail: isSnapV2VolBlocked
+          ? snapV2?.blockReason || 'Global volatility protection blocked new S/R Pivot entries.'
+          : isSnapV2ExhaustQualified
+          ? `Regime B Trend Exhaustion qualified (sweep + displacement + CHoCH + RSI/divergence).`
+          : adx14 <= 0
+          ? 'Awaiting 15M/5M candle history to compute ADX(14).'
+          : gate02Passed
+          ? `Regime A Range Reversal active: ADX(14) = ${adx14.toFixed(1)} (< 18.0).`
+          : adx14 < 25
+          ? `Regime C Transition / Wait (ADX ${adx14.toFixed(1)} in 18–25) — forced entries blocked.`
+          : `Strong Trend Protection (ADX ${adx14.toFixed(1)} >= 25) — ordinary countertrend S/R Pivot entries blocked.`,
         passed: gate02Passed,
         status: gate02Status,
       },
@@ -1300,7 +1655,7 @@ export function evaluateUnifiedGates(
           ? `Reversal ${patternTag} OK`
           : `Waiting ${input.side === 'LONG' ? 'PIN+/ENG+' : 'PIN-/ENG-'}`,
         detail: reversalPassed
-          ? `Closed 5M ${patternTag} reversal pattern confirmed off Camarilla boundary.`
+          ? `Closed 5M ${patternTag} reversal pattern confirmed off Trend & S/R pivot boundary.`
           : `Waiting for closed 5M pin-bar or engulfing rejection (${input.side === 'LONG' ? 'PIN+ / ENG+' : 'PIN- / ENG-'}).`,
         passed: reversalPassed,
         status: gate04StatusPlaceholder(reversalPassed),
@@ -1334,7 +1689,17 @@ export function evaluateUnifiedGates(
         passed: gate06Passed,
         status: gate06Status,
       },
-      makeSharedRiskGate('07', 'snap-margin-risk', 'Margin & Risk Buffer'),
+      isSnapV2VolBlocked
+        ? {
+            index: '07',
+            id: 'snap-margin-risk',
+            label: 'Margin & Risk Buffer',
+            readout: 'VOLATILITY BLOCKED',
+            detail: snapV2?.blockReason || 'Unsafe volatility — new entries blocked; open positions preserved.',
+            passed: false,
+            status: 'BLOCKED' as const,
+          }
+        : makeSharedRiskGate('07', 'snap-margin-risk', 'Margin & Risk Buffer'),
     ];
   } else if (strategyId === 'UNIFIED_MTF_PULLBACK') {
     const closes15m = c15Closed.map((c) => c.close);
@@ -1363,9 +1728,14 @@ export function evaluateUnifiedGates(
       ? 'PASSED'
       : 'WAITING';
 
-    const gate02Passed = adx14 >= 22;
+    const swingCprThreshold =
+      typeof input.cprThresholdPct === 'number' && Number.isFinite(input.cprThresholdPct) && input.cprThresholdPct > 0
+        ? +Math.max(0.05, Math.min(1.5, input.cprThresholdPct)).toFixed(2)
+        : MICRO_15_RISK_RULES.max5mCprWidthPct; // default 0.40%
+    const swingWideCprOk = cpr5mWidthPct > 0 && cpr5mWidthPct >= swingCprThreshold;
+    const gate02Passed = !isRangeThetaAdxPause && (adx14 >= 22 || swingWideCprOk);
     const gate02Status: 'PASSED' | 'WAITING' | 'BLOCKED' =
-      adx14 <= 0 ? 'WAITING' : gate02Passed ? 'PASSED' : 'BLOCKED';
+      adx14 <= 0 && cpr5mWidthPct <= 0 ? 'WAITING' : gate02Passed ? 'PASSED' : 'BLOCKED';
 
     const swingEval =
       c15Closed.length >= 25 && c1hClosed.length >= 22
@@ -1423,21 +1793,25 @@ export function evaluateUnifiedGates(
       {
         index: '02',
         id: 'swing-adx-22',
-        label: 'ADX(14) >= 22 Trend Momentum',
+        label: `ADX(14) >= 22 or 5M CPR >= ${swingCprThreshold.toFixed(2)}%`,
         readout: isRangeThetaAdxPause
           ? `RANGE_THETA (${adx14 > 0 ? `ADX ${adx14.toFixed(1)}` : 'ADX'} < ${resolvedDeadChopThreshold.toFixed(0)})`
-          : adx14 <= 0
-          ? 'Waiting ADX (>=22)'
           : gate02Passed
-          ? `ADX ${adx14.toFixed(1)} (>=22 OK)`
-          : `ADX ${adx14.toFixed(1)} (<22)`,
+          ? swingWideCprOk && adx14 < 22
+            ? `CPR ${cpr5mWidthPct.toFixed(2)}% (>=${swingCprThreshold.toFixed(2)}% OK)`
+            : `ADX ${adx14.toFixed(1)} (>=22 OK)`
+          : adx14 <= 0 && cpr5mWidthPct <= 0
+          ? 'Waiting ADX / CPR'
+          : `ADX ${adx14.toFixed(1)} (<22) · CPR ${cpr5mWidthPct.toFixed(2)}%`,
         detail: isRangeThetaAdxPause
           ? `BLOCKED: RANGE_THETA (ADX ${adx14 > 0 ? adx14.toFixed(1) : '<'} < ${resolvedDeadChopThreshold.toFixed(1)}) — Perpetual entries paused; route to Options Lab.`
+          : swingWideCprOk && adx14 < 22
+          ? `5M CPR ${cpr5mWidthPct.toFixed(2)}% >= ${swingCprThreshold.toFixed(2)}% qualifies $50 Swing regime (direction confirmed separately by 15M/1H stack).`
           : adx14 <= 0
           ? 'Awaiting 15M candle history for ADX(14).'
           : gate02Passed
-          ? `Live ADX(14) = ${adx14.toFixed(1)} >= 22.0 confirms institutional trend momentum.`
-          : `Live ADX(14) = ${adx14.toFixed(1)} < 22.0 minimum required for $50 Swing.`,
+          ? `Live ADX(14) = ${adx14.toFixed(1)} >= 22.0 confirms institutional trend momentum (direction confirmed separately by 15M/1H stack).`
+          : `Live ADX(14) = ${adx14.toFixed(1)} < 22.0 and 5M CPR ${cpr5mWidthPct.toFixed(2)}% < ${swingCprThreshold.toFixed(2)}%.`,
         passed: gate02Passed,
         status: isRangeThetaAdxPause ? 'BLOCKED' : gate02Status,
       },
@@ -1589,6 +1963,8 @@ export function evaluateUnifiedGates(
     ? 'RANGE_THETA_ADX_PAUSE'
     : !marginCapValid
     ? 'MARGIN_CAP'
+    : !isTargetRulePassed
+    ? 'RR_TARGET_BELOW_MIN'
     : firstBlocked
     ? 'GATE_BLOCKED'
     : 'WAITING_GATES';

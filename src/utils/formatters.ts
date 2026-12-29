@@ -606,6 +606,7 @@ export function resolveTradeOutcomeStatusBadge(trade: {
 
 export type CanonicalStrategyCode =
   | 'MTF_50'
+  | 'PA_SNIPER_25'
   | 'CAMARILLA_25'
   | 'EMA_15'
   | 'POCKET_6'
@@ -614,7 +615,7 @@ export type CanonicalStrategyCode =
 
 export interface CanonicalStrategyMeta {
   code: CanonicalStrategyCode;
-  name: '$50 Target' | '$25 Target' | '$15 Target' | '$6 Pocket' | 'Options Lab' | 'Manual Desk';
+  name: '$50 Target' | '$25 PA SNIPER' | '$25 Target' | '$15 Target' | '$6 Pocket' | 'Options Lab' | 'Manual Desk';
   badgeLabel: string;
   badgeClass: string;
 }
@@ -722,7 +723,22 @@ export function classifyCanonicalTradeStrategy(trade: {
     };
   }
 
-  // 4. Explicit $25 Target · Camarilla
+  // 4. Explicit $25 PA SNIPER — Pure Price Action
+  if (
+    combined.includes('PA SNIPER') ||
+    combined.includes('PA_SNIPER') ||
+    combined.includes('PA25') ||
+    combined.includes('PURE PRICE ACTION')
+  ) {
+    return {
+      code: 'PA_SNIPER_25',
+      name: '$25 PA SNIPER',
+      badgeLabel: '$25 PA SNIPER · Pure PA',
+      badgeClass: 'bg-[#1B283E] text-[#38BDF8] border-[#38BDF8]/40',
+    };
+  }
+
+  // 4b. Legacy $25 Target · Camarilla
   if (
     combined.includes('$25 TARGET') ||
     combined.includes('$25 CAMARILLA') ||
@@ -736,7 +752,7 @@ export function classifyCanonicalTradeStrategy(trade: {
     return {
       code: 'CAMARILLA_25',
       name: '$25 Target',
-      badgeLabel: '$25 Target · Camarilla',
+      badgeLabel: '$25 Target · Trend & S/R',
       badgeClass: 'bg-[#1B283E] text-[#38BDF8] border-[#38BDF8]/40',
     };
   }
@@ -792,7 +808,7 @@ export function classifyCanonicalTradeStrategy(trade: {
       return {
         code: 'CAMARILLA_25',
         name: '$25 Target',
-        badgeLabel: '$25 Target · Camarilla',
+        badgeLabel: '$25 Target · Trend & S/R',
         badgeClass: 'bg-[#1B283E] text-[#38BDF8] border-[#23324B]',
       };
     }
@@ -817,7 +833,7 @@ export function classifyCanonicalTradeStrategy(trade: {
     return {
       code: 'CAMARILLA_25',
       name: '$25 Target',
-      badgeLabel: '$25 Target · Camarilla',
+      badgeLabel: '$25 Target · Trend & S/R',
       badgeClass: 'bg-[#1B283E] text-[#38BDF8] border-[#23324B]',
     };
   }

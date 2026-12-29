@@ -75,6 +75,9 @@ export interface CamarillaSniperHubProps {
   harvestTargetHit?: boolean;
   cycleWindowRemaining?: string;
   isTransitionWindow?: boolean;
+  harvestWindowPauseEnabled?: boolean;
+  setHarvestWindowPauseEnabled?: (val: boolean) => void;
+  isHarvestWindowClockActive?: boolean;
   manualLotSize?: number | null;
   setManualLotSize?: (lot: number | null) => void;
   pendingLimitOrder?: PendingLimitOrderDisplay | null;
@@ -84,6 +87,7 @@ export interface CamarillaSniperHubProps {
   candles5m?: any[];
   candles15m?: any[];
   candles1h?: any[];
+  candles4h?: any[];
   serverGateEvaluation?: any;
   activeSymbolGap?: number;
 }

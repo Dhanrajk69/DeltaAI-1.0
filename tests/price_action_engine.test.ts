@@ -7,7 +7,7 @@ import {
   analyzeCandlestickIntelligence,
   evaluatePriceActionIntelligence,
 } from '../src/utils/priceActionEngine';
-import { STRATEGY_CHART_PRESETS } from '../src/utils/chartPresets';
+import { STRATEGY_CHART_PRESETS, resolveChartPresetForStrategy } from '../src/utils/chartPresets';
 import type { OhlcCandle } from '../src/utils/aiMatrixEngine';
 
 function buildBaseCandles(): OhlcCandle[] {
@@ -95,11 +95,52 @@ test('detects causal HH/HL/LH/LL swing labels and BOS/CHoCH events', () => {
   assert.ok(ms.bosEvents.length + ms.chochEvents.length >= 1);
 });
 
-test('defines all 4 required presentation-only strategy chart presets', () => {
+test('defines all 5 required presentation-only strategy chart presets', () => {
   const ids = STRATEGY_CHART_PRESETS.map((p) => p.id);
-  assert.deepEqual(ids, ['MICRO_15', 'SNAPBACK_25', 'SWING_50', 'SMC_FVG_SWEEP']);
+  assert.deepEqual(ids, ['MICRO_15', 'SNAPBACK_25', 'SWING_50', 'SMC_FVG_SWEEP', 'TREND_SR_WEEKLY_OUTLOOK']);
   for (const preset of STRATEGY_CHART_PRESETS) {
     assert.ok(preset.label.length > 0);
     assert.ok(preset.overlays.showLiveOrders === true);
   }
+
+  const micro = resolveChartPresetForStrategy('EMA_9_21_MOMENTUM_5M');
+  assert.equal(micro.id, 'MICRO_15');
+  assert.equal(micro.overlays.showEma9, true);
+  assert.equal(micro.overlays.showEma21, true);
+  assert.equal(micro.overlays.showVwap, true);
+  assert.equal(micro.overlays.showCpr, true);
+  assert.equal(micro.overlays.showVolume, true);
+  assert.equal(micro.overlays.showLiveOrders, true);
+  assert.equal(micro.overlays.showCamarilla, false);
+
+  const snap = resolveChartPresetForStrategy('CAMARILLA_SNAPBACK_25');
+  assert.equal(snap.id, 'SNAPBACK_25');
+  assert.equal(snap.overlays.showCamarilla, false);
+  assert.equal(snap.overlays.showRsi, false);
+  assert.equal(snap.overlays.showVwap, false);
+  assert.equal(snap.overlays.showFvg, true);
+  assert.equal(snap.overlays.showBosChoch, true);
+  assert.equal(snap.overlays.showLiquidityCritical, true);
+  assert.equal(snap.overlays.showStructureSwings, true);
+  assert.equal(snap.overlays.showLiveOrders, true);
+  assert.equal(snap.overlays.showEma9, false);
+
+  const swing = resolveChartPresetForStrategy('UNIFIED_MTF_PULLBACK');
+  assert.equal(swing.id, 'SWING_50');
+  assert.equal(swing.overlays.showEma9, true);
+  assert.equal(swing.overlays.showEma21, true);
+  assert.equal(swing.overlays.showEma50, true);
+  assert.equal(swing.overlays.showBosChoch, true);
+  assert.equal(swing.overlays.showStructureSwings, true);
+  assert.equal(swing.overlays.showLiveOrders, true);
+  assert.equal(swing.overlays.showCamarilla, false);
+
+  const smc = resolveChartPresetForStrategy('SMC_FVG_SWEEP');
+  assert.equal(smc.id, 'SMC_FVG_SWEEP');
+  assert.equal(smc.overlays.showFvg, true);
+  assert.equal(smc.overlays.showLiquidityCritical, true);
+  assert.equal(smc.overlays.showOrderBlocks, true);
+  assert.equal(smc.overlays.showBosChoch, true);
+  assert.equal(smc.overlays.showLiveOrders, true);
+  assert.equal(smc.overlays.showEma9, false);
 });

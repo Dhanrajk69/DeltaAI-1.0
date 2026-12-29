@@ -16,7 +16,7 @@ import type {
 } from '../types.ts';
 
 export const AI_DATA_PROCESSOR_PRIMARY_MODEL = 'gemini-2.5-flash';
-export const AI_DATA_PROCESSOR_FALLBACK_MODEL = 'gemini-2.5-flash';
+export const AI_DATA_PROCESSOR_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 
 /**
  * Canonical System Instruction defining the AI's role as an institutional

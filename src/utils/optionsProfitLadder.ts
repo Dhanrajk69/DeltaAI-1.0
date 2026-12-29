@@ -440,6 +440,35 @@ export function getProfitSentimentTextClass(sentiment: ProfitSentiment): string 
   }
 }
 
+export function resolveAuthoritativeOptionBasketNetPnlUsd(
+  position: Pick<OptionStrategyPosition, 'mode' | 'unrealisedPnlUsd' | 'legs'> | null | undefined,
+  payoffMetrics: Pick<OptionsPayoffMetrics, 'estimatedNetPnlUsd'> | null | undefined,
+  isPositionActive: boolean
+): number {
+  if (!isPositionActive || !position) return 0;
+  const legs = Array.isArray(position.legs) ? position.legs : [];
+  const hasLiveLegQuotes = legs.some(
+    (l) =>
+      Number(l.entryPremium ?? l.premiumEntry ?? 0) > 0 &&
+      Number(l.markPremium ?? l.premiumCurrent ?? 0) > 0
+  );
+  const isExchangeLive =
+    position.mode === 'LIVE' || legs.some((l) => l.pnlSource === 'EXCHANGE_LIVE');
+  const rawUnrealised = Number(position.unrealisedPnlUsd);
+  const estNet = Number(payoffMetrics?.estimatedNetPnlUsd);
+
+  if (isExchangeLive && Number.isFinite(rawUnrealised) && (Math.abs(rawUnrealised) > 0.001 || !hasLiveLegQuotes)) {
+    return +rawUnrealised.toFixed(2);
+  }
+  if (hasLiveLegQuotes && Number.isFinite(estNet)) {
+    return +estNet.toFixed(2);
+  }
+  if (Number.isFinite(rawUnrealised) && Math.abs(rawUnrealised) > 0.001) {
+    return +rawUnrealised.toFixed(2);
+  }
+  return Number.isFinite(estNet) ? +estNet.toFixed(2) : 0;
+}
+
 export function buildOptionsProfitLadder(
   position: OptionStrategyPosition,
   currentSpot: number,
@@ -454,7 +483,6 @@ export function buildOptionsProfitLadder(
     entryUnderlyingPrice,
     maxProfitTargetPercent,
     currentProfitPercent,
-    unrealisedPnlUsd,
     maxProfitUsd,
     maxRiskUsd,
   } = position;
@@ -602,11 +630,6 @@ export function buildOptionsProfitLadder(
   const unitLabel = (n: number) => (n === 1 ? 'ct' : 'cts');
   const isSmallLot = optionLots < 3;
 
-  const computedMidPnlUsd = authoritativePayoff.estimatedNetPnlUsd;
-  const hasLiveLegQuotes = legs.some(
-    (l) => Number(l.entryPremium ?? l.premiumEntry ?? 0) > 0 && Number(l.markPremium ?? l.premiumCurrent ?? 0) > 0
-  );
-
   // Unified Options Lab Execution Policy:
   // NO STOP LOSS (Defined Risk / Hold Until Expiry) · NO PARTIAL LEG SCALING · NO T-12H FORCED EXIT.
   // Track combined Net Strategy PnL across all legs toward the configured Profit Target;
@@ -657,12 +680,13 @@ export function buildOptionsProfitLadder(
     },
   ];
 
-  // Live profit starts strictly at $0.00 when inactive / awaiting fill
-  const liveProfitUsd = isPositionActive
-    ? Number.isFinite(unrealisedPnlUsd) && (Math.abs(unrealisedPnlUsd) > 0.001 || !hasLiveLegQuotes)
-      ? +unrealisedPnlUsd.toFixed(2)
-      : +computedMidPnlUsd.toFixed(2)
-    : 0;
+  // Live profit starts strictly at $0.00 when inactive / awaiting fill.
+  // Uses the single authoritative fee-inclusive unrealized net P&L helper shared with Active Paper MTM.
+  const liveProfitUsd = resolveAuthoritativeOptionBasketNetPnlUsd(
+    position,
+    authoritativePayoff,
+    isPositionActive
+  );
   const liveProfitInr = +(liveProfitUsd * rate).toFixed(2);
   const netStrategyPnlPct =
     isPositionActive && safeMaxProfitUsd > 0

@@ -30,6 +30,15 @@ export interface OptionsLabRiskGatesCompactProps {
   emergencyTriggered: boolean;
   emergencyReasons?: string[];
   lockLifecycleState?: string;
+  isSingleLeg?: boolean;
+  singleLegDirectionalApproved?: boolean;
+  riskCapPct?: number;
+  spreadGuardBlocked?: boolean;
+  maxLegSpreadPct?: number | null;
+  gate1PassedOverride?: boolean;
+  gate2PassedOverride?: boolean;
+  gate1DetailOverride?: string;
+  gate2DetailOverride?: string;
 }
 
 export const OptionsLabRiskGatesCompact: React.FC<OptionsLabRiskGatesCompactProps> = React.memo(({
@@ -51,15 +60,39 @@ export const OptionsLabRiskGatesCompact: React.FC<OptionsLabRiskGatesCompactProp
   emergencyTriggered,
   emergencyReasons = [],
   lockLifecycleState = 'IDLE',
+  isSingleLeg = false,
+  singleLegDirectionalApproved = false,
+  riskCapPct = 1,
+  spreadGuardBlocked = false,
+  maxLegSpreadPct = null,
+  gate1PassedOverride,
+  gate2PassedOverride,
+  gate1DetailOverride,
+  gate2DetailOverride,
 }) => {
   const safeCprWidth = Number.isFinite(cprWidthPct) ? cprWidthPct : 0;
   const isNarrowCpr = safeCprWidth > 0 && safeCprWidth < 0.25;
   const isWideCpr = safeCprWidth >= 0.45;
-  const gate1Pass = Boolean(allowCprAutoPilot || isNarrowCpr || isWideCpr);
+  const gate1Pass =
+    typeof gate1PassedOverride === 'boolean'
+      ? gate1PassedOverride
+      : Boolean(
+          isSingleLeg
+            ? singleLegDirectionalApproved
+            : allowCprAutoPilot
+        );
 
-  const gate2Pass = Boolean(
-    !isLiveUnverified && !isHardNoTradeBlocked && basketLots >= 1 && legsCount >= 2
-  );
+  const minRequiredLegs = isSingleLeg ? 1 : 2;
+  const gate2Pass =
+    typeof gate2PassedOverride === 'boolean'
+      ? gate2PassedOverride
+      : Boolean(
+          !isLiveUnverified &&
+            !isHardNoTradeBlocked &&
+            !spreadGuardBlocked &&
+            basketLots >= 1 &&
+            legsCount >= minRequiredLegs
+        );
 
   const modeAuthPass = tradingMode === 'PAPER' || !isLiveUnverified;
   const marginOk =
@@ -74,28 +107,42 @@ export const OptionsLabRiskGatesCompact: React.FC<OptionsLabRiskGatesCompactProp
     {
       id: 'cpr-regime',
       index: '01',
-      label: 'CPR Width Regime',
+      label: isSingleLeg ? 'Directional / CPR' : 'CPR Width Regime',
       status: gate1Pass ? 'PASSED' : 'WARNING',
-      readout: isNarrowCpr
+      readout: isSingleLeg
+        ? gate1Pass
+          ? 'Dir Setup OK'
+          : `Dir Standby (${safeCprWidth.toFixed(2)}%)`
+        : isNarrowCpr && gate1Pass
         ? `${safeCprWidth.toFixed(2)}% Spread`
-        : isWideCpr
+        : isWideCpr && gate1Pass
         ? `${safeCprWidth.toFixed(2)}% Condor`
         : `Neutral ${safeCprWidth.toFixed(2)}%`,
-      detail: 'Narrow < 0.25% Debit Spread vs Wide >= 0.45% Iron Condor',
+      detail:
+        gate1DetailOverride ||
+        (isSingleLeg
+          ? 'Evaluates bullish/bearish directional setup for defined-risk Long Call / Long Put'
+          : 'Narrow < 0.25% Debit Spread vs Wide >= 0.45% Iron Condor'),
     },
     {
       id: 'all-leg-cap',
       index: '02',
-      label: 'All-Leg & 1% Cap',
+      label: isSingleLeg ? `Defined Risk (${riskCapPct}% Cap)` : 'All-Leg & 1% Cap',
       status: gate2Pass ? 'PASSED' : 'BLOCKED',
       readout: gate2Pass
-        ? `${legsCount}L · ${basketLots} Lot`
+        ? `${legsCount}L · ${basketLots} Lot${typeof maxLegSpreadPct === 'number' ? ` · ${maxLegSpreadPct.toFixed(1)}% Spd` : ''}`
+        : spreadGuardBlocked
+        ? `Spread >1.5%${typeof maxLegSpreadPct === 'number' ? ` (${maxLegSpreadPct.toFixed(1)}%)` : ''}`
         : isLiveUnverified
         ? 'API Keys Req'
         : isHardNoTradeBlocked
         ? 'Blocked'
         : 'Risk Hold',
-      detail: 'Simultaneous all-leg dispatch with deterministic risk cap',
+      detail:
+        gate2DetailOverride ||
+        (isSingleLeg
+          ? `Defined-risk single-leg sizing strictly capped at ${riskCapPct}% equity (max loss = premium paid)`
+          : 'Simultaneous all-leg dispatch with Spread Guard <= 1.5% and 1% risk cap'),
     },
     {
       id: 'mode-auth',
@@ -226,7 +273,7 @@ export const OptionsLabRiskGatesCompact: React.FC<OptionsLabRiskGatesCompactProp
         <div className="rounded bg-[#060B14] border border-[#23324B] px-2 py-1.5 min-w-0">
           <div className="text-[8.5px] text-[#94A3B8] uppercase truncate">Mgn Req</div>
           <div className="text-[11px] font-bold text-[#38BDF8] tabular-nums truncate">
-            ${marginRequiredUsd.toFixed(0)}
+            ${marginRequiredUsd.toFixed(2)}
           </div>
         </div>
         <div className="rounded bg-[#060B14] border border-[#23324B] px-2 py-1.5 min-w-0">

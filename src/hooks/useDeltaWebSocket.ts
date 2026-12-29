@@ -203,6 +203,12 @@ export function useDeltaWebSocket(options: UseDeltaWebSocketOptions = {}) {
             if (data.upstreamUrl) {
               setGatewayUrl(`${data.upstreamUrl} (via /ws/delta)`);
             }
+            if (Array.isArray(data.markets) && data.markets.length > 0) {
+              const hsNow = Date.now();
+              pendingLastTickRef.current = hsNow;
+              lastPacketArrivalRef.current = hsNow;
+              pendingDirtyRef.current = true;
+            }
             if (Array.isArray(data.markets) && onTickerUpdate) {
               for (const m of data.markets) {
                 if (m && m.symbol && m.markPrice) {

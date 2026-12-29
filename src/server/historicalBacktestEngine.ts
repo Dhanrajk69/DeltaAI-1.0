@@ -1,12 +1,18 @@
 import fs from 'fs';
 import path from 'path';
 import type { WarehouseSignalRecord } from './analyticsWarehouse.ts';
-import { runUnifiedStrategyBacktest } from '../utils/backtestEngine.ts';
+import {
+  DEFAULT_BE_TRIGGER_R,
+  DEFAULT_MAX_FEE_RATIO,
+  evaluateFeeEfficiencyGate,
+  runUnifiedStrategyBacktest,
+} from '../utils/backtestEngine.ts';
 
 export type HistoricalResolution = '1m' | '5m' | '15m' | '1h' | '4h' | '1d';
 export type HistoricalBacktestStrategyMode =
   | 'AI_AUTO_REGIME_ROUTER'
   | 'UNIFIED_MTF_PULLBACK'
+  | 'PA_SNIPER_25'
   | 'CAMARILLA_SNAPBACK_25'
   | 'EMA_9_21_MOMENTUM_5M'
   | 'SMC_FVG_SWEEP'
@@ -40,7 +46,7 @@ export interface BacktestTradeRecord {
   symbol: string;
   side: 'LONG' | 'SHORT';
   strategyMode: HistoricalBacktestStrategyMode;
-  executedStrategyLabel?: '$50 Target · 15m MTF' | '$25 Target · Camarilla' | '$15 Target · 5m EMA' | 'Warehouse Signal' | string;
+  executedStrategyLabel?: '$50 Target · 15m MTF' | '$25 PA SNIPER' | '$25 Target · Camarilla' | '$15 Target · 5m EMA' | 'Warehouse Signal' | string;
   entryTime: number; // UNIX seconds
   exitTime: number; // UNIX seconds
   entryTimeIso: string;
@@ -71,6 +77,36 @@ export interface BacktestEquityPoint {
   drawdownPct: number;
 }
 
+export interface BacktestSkippedTradeRecord {
+  id: string;
+  time: number; // UNIX seconds
+  timeIso: string;
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  strategyMode: HistoricalBacktestStrategyMode;
+  executedStrategyLabel: string;
+  reason: 'SKIPPED_HIGH_FEE_DRAG';
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  contracts: number;
+  expectedGrossRewardUsd: number;
+  estimatedEntryFeeUsd: number;
+  estimatedExitFeeUsd: number;
+  estimatedGstUsd: number;
+  estimatedSlippageUsd: number;
+  roundTripCostUsd: number;
+  feeRatio: number;
+  feeRatioPct: number;
+  maxFeeRatio: number;
+}
+
+export interface FeeEfficiencyGateSummary {
+  enabled: boolean;
+  maxFeeRatio: number;
+  skippedCount: number;
+}
+
 export interface HistoricalBacktestSummary {
   symbol: string;
   timeframe: HistoricalResolution;
@@ -84,11 +120,18 @@ export interface HistoricalBacktestSummary {
   netProfitUsd: number;
   netProfitInr: number;
   returnPct: number;
+  grossProfitUsd?: number;
+  totalDragUsd?: number;
+  feeDragPct?: number;
   totalTrades: number;
   wins: number;
   losses: number;
   winRatePct: number;
   profitFactor: number;
+  avgR?: number;
+  beStopCount?: number;
+  slHitCount?: number;
+  tpHitCount?: number;
   maxDrawdownPct: number;
   maxDrawdownUsd: number;
   sharpeRatio: number;
@@ -98,6 +141,10 @@ export interface HistoricalBacktestSummary {
   avgWinUsd: number;
   avgLossUsd: number;
   expectancyUsd: number;
+  beTriggerR?: number;
+  feeEfficiencyGate?: FeeEfficiencyGateSummary;
+  skippedHighFeeCount?: number;
+  skippedTrades?: BacktestSkippedTradeRecord[];
   signalsMatchedCount?: number;
   usdInrRate: number;
   note?: string;
@@ -497,10 +544,26 @@ export function runHistoricalBacktest(params: {
   gstRate?: number;
   slippageBps?: number;
   usdInrRate?: number;
+  enableFeeEfficiencyGate?: boolean;
+  maxFeeRatio?: number;
+  beTriggerR?: number;
 }): HistoricalBacktestSummary {
   const symbol = normalizeDeltaHistoricalSymbol(params.symbol);
   const candles = [...params.candles].sort((a, b) => a.time - b.time);
-  if (params.strategyMode !== 'WAREHOUSE_SIGNALS_REPLAY') {
+  const enableFeeEfficiencyGate = Boolean(params.enableFeeEfficiencyGate);
+  const maxFeeRatio =
+    typeof params.maxFeeRatio === 'number' && Number.isFinite(params.maxFeeRatio) && params.maxFeeRatio > 0
+      ? Math.max(0.01, Math.min(1.0, params.maxFeeRatio))
+      : DEFAULT_MAX_FEE_RATIO;
+  const beTriggerR =
+    typeof params.beTriggerR === 'number' && Number.isFinite(params.beTriggerR) && params.beTriggerR > 0
+      ? Math.max(0.5, Math.min(3.0, params.beTriggerR))
+      : DEFAULT_BE_TRIGGER_R;
+
+  if (
+    params.strategyMode !== 'WAREHOUSE_SIGNALS_REPLAY' &&
+    params.strategyMode !== 'CAMARILLA_CPR_SNIPER'
+  ) {
     return runUnifiedStrategyBacktest({
       symbol: params.symbol,
       timeframe: params.timeframe,
@@ -514,6 +577,9 @@ export function runHistoricalBacktest(params: {
       gstRate: params.gstRate,
       slippageBps: params.slippageBps,
       usdInrRate: params.usdInrRate,
+      enableFeeEfficiencyGate,
+      maxFeeRatio,
+      beTriggerR,
     });
   }
 
@@ -557,6 +623,21 @@ export function runHistoricalBacktest(params: {
       avgWinUsd: 0,
       avgLossUsd: 0,
       expectancyUsd: 0,
+      grossProfitUsd: 0,
+      totalDragUsd: 0,
+      feeDragPct: 0,
+      avgR: 0,
+      beStopCount: 0,
+      slHitCount: 0,
+      tpHitCount: 0,
+      beTriggerR,
+      feeEfficiencyGate: {
+        enabled: enableFeeEfficiencyGate,
+        maxFeeRatio,
+        skippedCount: 0,
+      },
+      skippedHighFeeCount: 0,
+      skippedTrades: [],
       usdInrRate,
       note: 'Insufficient historical OHLCV candles returned for this range.',
       equityCurve: [],
@@ -610,7 +691,8 @@ export function runHistoricalBacktest(params: {
     initialStopLoss: number;
     tp1Price: number;
     tp2Price: number;
-    takeProfit: number; // TP3 (3.2R)
+    takeProfit: number; // TP3 (3.5R)
+    beTriggerPrice: number;
     feeBePrice: number;
     movedToBe: boolean;
     tp1Booked: boolean;
@@ -635,6 +717,7 @@ export function runHistoricalBacktest(params: {
   let cooldownUntilIdx = 0;
 
   const trades: BacktestTradeRecord[] = [];
+  const skippedTrades: BacktestSkippedTradeRecord[] = [];
   const rawEquityCurve: BacktestEquityPoint[] = [];
   const dailyEndEquity = new Map<string, number>();
 
@@ -772,6 +855,10 @@ export function runHistoricalBacktest(params: {
           closeOpenTrade(bar, openTrade.takeProfit, 'TP_HIT', true);
           cooldownUntilIdx = i + 1;
         } else {
+          if (!openTrade.movedToBe && bar.high >= openTrade.beTriggerPrice) {
+            openTrade.stopLoss = Math.max(openTrade.stopLoss, openTrade.feeBePrice);
+            openTrade.movedToBe = true;
+          }
           if (!openTrade.tp1Booked && bar.high >= openTrade.tp1Price) {
             bookReplayPartialLeg(openTrade.tp1Price, 0.5);
             openTrade.tp1Booked = true;
@@ -810,6 +897,10 @@ export function runHistoricalBacktest(params: {
           closeOpenTrade(bar, openTrade.takeProfit, 'TP_HIT', true);
           cooldownUntilIdx = i + 1;
         } else {
+          if (!openTrade.movedToBe && bar.low <= openTrade.beTriggerPrice) {
+            openTrade.stopLoss = Math.min(openTrade.stopLoss, openTrade.feeBePrice);
+            openTrade.movedToBe = true;
+          }
           if (!openTrade.tp1Booked && bar.low <= openTrade.tp1Price) {
             bookReplayPartialLeg(openTrade.tp1Price, 0.5);
             openTrade.tp1Booked = true;
@@ -958,31 +1049,77 @@ export function runHistoricalBacktest(params: {
         );
         const contracts = Math.max(1, Math.min(riskContracts, Math.max(1, maxMarginContracts)));
         const sign = entryCandidate.side === 'LONG' ? 1 : -1;
-
-        openTrade = {
-          side: entryCandidate.side,
-          entryTime: bar.time,
+        const tp1Price = entryPrice + sign * (stopDist * 1.5);
+        const tp2Price = entryPrice + sign * (stopDist * 2.5);
+        const takeProfit = entryPrice + sign * (stopDist * 3.5);
+        const blendedTargetPx =
+          0.5 * tp1Price + 0.3 * tp2Price + 0.2 * takeProfit;
+        const feeGate = evaluateFeeEfficiencyGate({
+          enabled: enableFeeEfficiencyGate,
+          maxFeeRatio,
           entryPrice,
-          stopLoss: entryCandidate.stopLoss,
-          initialStopLoss: entryCandidate.stopLoss,
-          tp1Price: entryPrice + sign * (stopDist * 1.5),
-          tp2Price: entryPrice + sign * (stopDist * 2.5),
-          takeProfit: entryPrice + sign * (stopDist * 3.5),
-          feeBePrice: entryPrice * (1 + sign * 0.0028),
-          movedToBe: false,
-          tp1Booked: false,
-          tp2Booked: false,
-          remainingFraction: 1,
-          partialGrossUsd: 0,
-          partialFeeUsd: 0,
-          partialGstUsd: 0,
-          partialNetUsd: 0,
-          realizedExitNotionalWeighted: 0,
+          targetExitPrice: blendedTargetPx,
           contracts,
-          riskPerUnitWithFees,
-          signalId: entryCandidate.signalId,
-          grade: entryCandidate.grade,
-        };
+          contractValue: contractVal,
+          entryFeeRate: makerFeeRate,
+          exitFeeRate: makerFeeRate,
+          gstRate,
+          slippageRate,
+          includeEntrySlippage: false,
+          includeExitSlippage: false,
+        });
+
+        if (feeGate.skipped) {
+          skippedTrades.push({
+            id: `skip-${skippedTrades.length + 1}-${bar.time}`,
+            time: bar.time,
+            timeIso: new Date(bar.time * 1000).toISOString(),
+            symbol,
+            side: entryCandidate.side,
+            strategyMode: params.strategyMode,
+            executedStrategyLabel: 'Warehouse Signal',
+            reason: 'SKIPPED_HIGH_FEE_DRAG',
+            entryPrice: +entryPrice.toFixed(entryPrice >= 100 ? 2 : 4),
+            stopLoss: +entryCandidate.stopLoss.toFixed(entryCandidate.stopLoss >= 100 ? 2 : 4),
+            takeProfit: +takeProfit.toFixed(takeProfit >= 100 ? 2 : 4),
+            contracts,
+            expectedGrossRewardUsd: feeGate.expectedGrossRewardUsd,
+            estimatedEntryFeeUsd: feeGate.estimatedEntryFeeUsd,
+            estimatedExitFeeUsd: feeGate.estimatedExitFeeUsd,
+            estimatedGstUsd: feeGate.estimatedGstUsd,
+            estimatedSlippageUsd: feeGate.estimatedSlippageUsd,
+            roundTripCostUsd: feeGate.roundTripCostUsd,
+            feeRatio: feeGate.feeRatio,
+            feeRatioPct: feeGate.feeRatioPct,
+            maxFeeRatio,
+          });
+        } else {
+          openTrade = {
+            side: entryCandidate.side,
+            entryTime: bar.time,
+            entryPrice,
+            stopLoss: entryCandidate.stopLoss,
+            initialStopLoss: entryCandidate.stopLoss,
+            tp1Price,
+            tp2Price,
+            takeProfit,
+            beTriggerPrice: entryPrice + sign * (stopDist * beTriggerR),
+            feeBePrice: entryPrice * (1 + sign * 0.0028),
+            movedToBe: false,
+            tp1Booked: false,
+            tp2Booked: false,
+            remainingFraction: 1,
+            partialGrossUsd: 0,
+            partialFeeUsd: 0,
+            partialGstUsd: 0,
+            partialNetUsd: 0,
+            realizedExitNotionalWeighted: 0,
+            contracts,
+            riskPerUnitWithFees,
+            signalId: entryCandidate.signalId,
+            grade: entryCandidate.grade,
+          };
+        }
       }
     }
 
@@ -1037,6 +1174,22 @@ export function runHistoricalBacktest(params: {
   const totalFeesUsd = +trades.reduce((acc, t) => acc + t.feeUsd, 0).toFixed(4);
   const totalGstUsd = +trades.reduce((acc, t) => acc + t.gstUsd, 0).toFixed(4);
   const totalSlippageUsd = +trades.reduce((acc, t) => acc + t.slippageUsd, 0).toFixed(4);
+  const grossProfitUsd = +trades.reduce((acc, t) => acc + t.grossPnlUsd, 0).toFixed(2);
+  const totalDragUsd = +(totalFeesUsd + totalGstUsd + totalSlippageUsd).toFixed(2);
+  const feeDragPct =
+    grossProfitUsd > 0
+      ? +((totalDragUsd / grossProfitUsd) * 100).toFixed(1)
+      : totalDragUsd > 0
+      ? 999.9
+      : 0;
+  const avgR =
+    totalTrades > 0
+      ? +(trades.reduce((acc, t) => acc + t.rMultiple, 0) / totalTrades).toFixed(2)
+      : 0;
+  const beStopCount = trades.filter((t) => t.exitReason === 'BE_STOP').length;
+  const slHitCount = trades.filter((t) => t.exitReason === 'SL_HIT').length;
+  const tpHitCount = trades.filter((t) => t.exitReason === 'TP_HIT').length;
+
   const netProfitUsd = +(equity - initialCapitalUsd).toFixed(2);
   const netProfitInr = +(netProfitUsd * usdInrRate).toFixed(2);
   const returnPct = +((netProfitUsd / initialCapitalUsd) * 100).toFixed(2);
@@ -1079,11 +1232,18 @@ export function runHistoricalBacktest(params: {
     netProfitUsd,
     netProfitInr,
     returnPct,
+    grossProfitUsd,
+    totalDragUsd,
+    feeDragPct,
     totalTrades,
     wins,
     losses,
     winRatePct,
     profitFactor,
+    avgR,
+    beStopCount,
+    slHitCount,
+    tpHitCount,
     maxDrawdownPct: +maxDrawdownPct.toFixed(2),
     maxDrawdownUsd: +maxDrawdownUsd.toFixed(2),
     sharpeRatio,
@@ -1093,6 +1253,14 @@ export function runHistoricalBacktest(params: {
     avgWinUsd,
     avgLossUsd,
     expectancyUsd,
+    beTriggerR,
+    feeEfficiencyGate: {
+      enabled: enableFeeEfficiencyGate,
+      maxFeeRatio,
+      skippedCount: skippedTrades.length,
+    },
+    skippedHighFeeCount: skippedTrades.length,
+    skippedTrades,
     signalsMatchedCount:
       params.strategyMode === 'WAREHOUSE_SIGNALS_REPLAY' ? signalsMatchedCount : undefined,
     usdInrRate,

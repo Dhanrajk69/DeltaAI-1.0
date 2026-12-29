@@ -592,7 +592,7 @@ function buildDeterministicFallbackOutput(params: {
   ];
 
   const assumptions: string[] = [
-    'Deterministic strategy gates ($15 Micro, $25 Snapback, $50 Swing, SMC FVG Sweep) retain sole authority over trade entry permission.',
+    'Deterministic strategy gates ($15 Micro, $25 PA SNIPER, $50 Swing, SMC FVG Sweep) retain sole authority over trade entry permission.',
     'Estimated liquidation clusters assume symmetric leverage density around current ATR multiples unless exchange liquidation prints are present.',
   ];
 

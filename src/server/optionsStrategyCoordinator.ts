@@ -6,6 +6,7 @@ import type {
 } from '../types';
 import { estimateOptionsLegFeeUsd } from '../utils/optionsStrategyPayoffEngine';
 import {
+  findActiveOptionsLock,
   isOptionsLockActive,
   loadEngineState,
   releaseOptionsLockAtomic,
@@ -13,6 +14,7 @@ import {
   updateOptionsLockState,
   type OptionsStrategyLockState,
 } from './engineStateStore';
+import { extractOptionUnderlyingKey } from '../utils/unifiedConfluence';
 import { recordOptionsTradeDna } from './optionsTradeDnaStore';
 
 export interface CoordinatorExitLegInput {
@@ -23,6 +25,9 @@ export interface CoordinatorExitLegInput {
   entryPrice?: number;
   exitRefPrice?: number;
   contractValue?: number;
+  optionType?: 'CALL' | 'PUT';
+  strike?: number;
+  expiry?: string;
 }
 
 export interface CoordinatedExitResult {
@@ -184,6 +189,7 @@ export async function executeCoordinatedAllLegExit(params: {
   mode: 'PAPER' | 'LIVE';
   strategyName: string;
   strategyGroupId?: string | null;
+  underlying?: string | null;
   reason: string;
   fallbackLegs?: CoordinatorExitLegInput[];
   paperSpotPrice?: number;
@@ -197,18 +203,40 @@ export async function executeCoordinatedAllLegExit(params: {
   const { deps, mode, strategyName, reason } = params;
   const nowMs = Date.now();
   const currentState = loadEngineState(deps.dataDir, nowMs);
-  const lock = currentState.optionsStrategyLock;
-
-  // Freeze entries/modifications immediately during exit sequence
-  updateOptionsLockState(
-    deps.dataDir,
-    {
-      status: 'LOCKED',
-      lifecycleState: 'EXIT_PENDING',
-      lastError: null,
-    },
-    nowMs
+  const fallbackUnderlying = extractOptionUnderlyingKey(
+    params.underlying || params.fallbackLegs?.[0]?.symbol || strategyName
   );
+  const rawMatchedLock = findActiveOptionsLock(
+    currentState,
+    mode,
+    fallbackUnderlying || undefined,
+    params.fallbackLegs?.map((l) => l.symbol)
+  );
+  const lock =
+    rawMatchedLock ||
+    (currentState.optionsStrategyLock?.mode === mode ? currentState.optionsStrategyLock : null);
+  const lockUnderlying = extractOptionUnderlyingKey(
+    params.underlying || lock?.underlying || fallbackUnderlying || 'BTC'
+  );
+  const lockScope = {
+    mode,
+    underlying: lockUnderlying || null,
+    strategyGroupId: params.strategyGroupId || lock?.strategyGroupId || null,
+  };
+
+  // Freeze entries/modifications immediately during exit sequence ONLY for matching mode lock
+  if (lock) {
+    updateOptionsLockState(
+      deps.dataDir,
+      {
+        status: 'LOCKED',
+        lifecycleState: 'EXIT_PENDING',
+        lastError: null,
+      },
+      nowMs,
+      lockScope
+    );
+  }
 
   // PAPER MODE EXIT: record Trade DNA cleanly & release persistent lock
   if (mode === 'PAPER') {
@@ -255,22 +283,22 @@ export async function executeCoordinatedAllLegExit(params: {
     const netRealized = +(grossPnl - totalFees).toFixed(4);
     const dnaRecord: OptionsTradeDnaRecord = {
       dnaId: `optdna-${crypto.randomBytes(5).toString('hex')}`,
-      strategyGroupId: params.strategyGroupId || lock.strategyGroupId || `paper-${nowMs}`,
+      strategyGroupId: params.strategyGroupId || lock?.strategyGroupId || `paper-${nowMs}`,
       strategyName: strategyName as OptionStrategyName,
       mode: 'PAPER',
-      underlying: lock.underlying || 'BTC',
-      expiry: lock.expiry || '0-DTE',
-      expiryMode: inferExpiryModeFromSymbol(legs[0]?.symbol, lock.expiry),
-      openedAt: params.openedAt || lock.acquiredAt || nowMs,
+      underlying: lock?.underlying || lockUnderlying || 'BTC',
+      expiry: lock?.expiry || '0-DTE',
+      expiryMode: inferExpiryModeFromSymbol(legs[0]?.symbol, lock?.expiry),
+      openedAt: params.openedAt || lock?.acquiredAt || nowMs,
       closedAt: nowMs,
       lifecycleState: 'CLOSED',
       entrySpot: params.paperSpotPrice || 0,
       exitSpot: params.paperSpotPrice || 0,
       legs: dnaLegs,
-      maxPossibleNetProfitUsd: params.maxPossibleNetProfitUsd ?? lock.maxPossibleNetProfitUsd ?? null,
-      targetBasis: params.targetBasis || lock.targetBasis || 'PCT_OF_MAX_PROFIT',
-      configuredTargetPct: params.configuredTargetPct ?? lock.targetPct ?? 50,
-      configuredTargetUsd: params.configuredTargetUsd ?? lock.targetUsd ?? null,
+      maxPossibleNetProfitUsd: params.maxPossibleNetProfitUsd ?? lock?.maxPossibleNetProfitUsd ?? null,
+      targetBasis: params.targetBasis || lock?.targetBasis || 'PCT_OF_MAX_PROFIT',
+      configuredTargetPct: params.configuredTargetPct ?? lock?.targetPct ?? 50,
+      configuredTargetUsd: params.configuredTargetUsd ?? lock?.targetUsd ?? null,
       triggerReason: reason,
       partialFillsCount: 0,
       recoveryTriggered: false,
@@ -279,10 +307,10 @@ export async function executeCoordinatedAllLegExit(params: {
       realizedNetPnlUsd: netRealized,
       roiPctOfMargin: 0,
       volatilityRegime: params.volatilityRegime || 'NORMAL',
-      configSnapshot: (lock.configSnapshot as Record<string, unknown>) || {},
+      configSnapshot: (lock?.configSnapshot as Record<string, unknown>) || {},
     };
     recordOptionsTradeDna(deps.dataDir, dnaRecord);
-    releaseOptionsLockAtomic(deps.dataDir, 'CLOSED', nowMs);
+    releaseOptionsLockAtomic(deps.dataDir, 'CLOSED', nowMs, lockScope);
 
     return {
       ok: true,
@@ -314,15 +342,27 @@ export async function executeCoordinatedAllLegExit(params: {
   // LIVE MODE COORDINATED EXIT
   await cancelOpenOptionOrders(deps);
 
-  let legsToClose = await fetchOpenOptionLegsFromExchange(deps);
+  const targetLegSymSet = new Set(
+    [
+      ...(params.fallbackLegs || []).map((l) => String(l.symbol || '').trim().toUpperCase()),
+      ...((lock?.legs || []).map((l) => String(l.symbol || '').trim().toUpperCase())),
+    ].filter(Boolean)
+  );
+  const matchesExitScope = (l: CoordinatorExitLegInput) => {
+    const symUp = String(l.symbol || '').trim().toUpperCase();
+    if (targetLegSymSet.size > 0) return targetLegSymSet.has(symUp);
+    if (lockUnderlying) return extractOptionUnderlyingKey(symUp) === lockUnderlying;
+    return true;
+  };
+
+  let legsToClose = (await fetchOpenOptionLegsFromExchange(deps)).filter(matchesExitScope);
   if (legsToClose.length === 0 && params.fallbackLegs && params.fallbackLegs.length > 0) {
     // Only use fallback legs if exchange returned 0 due to transient empty list when lock knows legs exist
-    // First re-verify once cleanly before closing
     legsToClose = params.fallbackLegs.filter((l) => l.contracts > 0);
   }
 
   const closeBatchTs = Date.now();
-  const attemptNum = (lock.recoveryAttempts || 0) + 1;
+  const attemptNum = (lock?.recoveryAttempts || 0) + 1;
   const results: CoordinatedExitResult['results'] = [];
 
   if (legsToClose.length > 0) {
@@ -393,12 +433,19 @@ export async function executeCoordinatedAllLegExit(params: {
   }
 
   // Reconcile flat confirmation on exchange BEFORE releasing lock
-  updateOptionsLockState(deps.dataDir, {
-    status: 'LOCKED',
-    lifecycleState: 'RECONCILING',
-  });
+  updateOptionsLockState(
+    deps.dataDir,
+    {
+      status: 'LOCKED',
+      lifecycleState: 'RECONCILING',
+    },
+    Date.now(),
+    lockScope
+  );
 
-  const residualOpenLegs = await fetchOpenOptionLegsFromExchange(deps).catch(() => []);
+  const residualOpenLegs = (await fetchOpenOptionLegsFromExchange(deps).catch(() => [])).filter(
+    matchesExitScope
+  );
   const anyExplicitFailure = results.some((r) => !r.ok);
   const residualCount = residualOpenLegs.length;
 
@@ -431,21 +478,26 @@ export async function executeCoordinatedAllLegExit(params: {
             .map((r) => `${r.symbol}:${r.error || r.state}`)
             .join(', ')})`;
 
-    updateOptionsLockState(deps.dataDir, {
-      status: 'LOCKED',
-      lifecycleState: 'RECOVERY_REQUIRED',
-      recoveryAttempts: attemptNum,
-      lastError: recoveryErr,
-      legs: residualOpenLegs.map((l, idx) => ({
-        legId: `rec-${idx + 1}`,
-        symbol: l.symbol,
-        productId: l.productId,
-        side: l.isShort ? 'sell' : 'buy',
-        orderedQty: l.contracts,
-        filledQty: l.contracts,
-        status: 'FAILED',
-      })),
-    });
+    updateOptionsLockState(
+      deps.dataDir,
+      {
+        status: 'LOCKED',
+        lifecycleState: 'RECOVERY_REQUIRED',
+        recoveryAttempts: attemptNum,
+        lastError: recoveryErr,
+        legs: residualOpenLegs.map((l, idx) => ({
+          legId: `rec-${idx + 1}`,
+          symbol: l.symbol,
+          productId: l.productId,
+          side: l.isShort ? 'sell' : 'buy',
+          orderedQty: l.contracts,
+          filledQty: l.contracts,
+          status: 'FAILED',
+        })),
+      },
+      Date.now(),
+      lockScope
+    );
 
     return {
       ok: false,
@@ -467,13 +519,13 @@ export async function executeCoordinatedAllLegExit(params: {
   // Confirmed 0 open option positions on exchange -> record Trade DNA & release lock
   const dnaRecord: OptionsTradeDnaRecord = {
     dnaId: `optdna-${crypto.randomBytes(5).toString('hex')}`,
-    strategyGroupId: params.strategyGroupId || lock.strategyGroupId || `live-${nowMs}`,
+    strategyGroupId: params.strategyGroupId || lock?.strategyGroupId || `live-${nowMs}`,
     strategyName: strategyName as OptionStrategyName,
     mode: 'LIVE',
-    underlying: lock.underlying || 'BTC',
-    expiry: lock.expiry || '0-DTE',
-    expiryMode: inferExpiryModeFromSymbol(legsToClose[0]?.symbol, lock.expiry),
-    openedAt: params.openedAt || lock.acquiredAt || nowMs,
+    underlying: lock?.underlying || lockUnderlying || 'BTC',
+    expiry: lock?.expiry || '0-DTE',
+    expiryMode: inferExpiryModeFromSymbol(legsToClose[0]?.symbol, lock?.expiry),
+    openedAt: params.openedAt || lock?.acquiredAt || nowMs,
     closedAt: nowMs,
     lifecycleState: 'CLOSED',
     entrySpot: 0,
@@ -506,22 +558,22 @@ export async function executeCoordinatedAllLegExit(params: {
         partialFillOccurred: false,
       };
     }),
-    maxPossibleNetProfitUsd: lock.maxPossibleNetProfitUsd ?? null,
-    targetBasis: lock.targetBasis || 'PCT_OF_MAX_PROFIT',
-    configuredTargetPct: lock.targetPct ?? 50,
-    configuredTargetUsd: lock.targetUsd ?? null,
+    maxPossibleNetProfitUsd: lock?.maxPossibleNetProfitUsd ?? null,
+    targetBasis: lock?.targetBasis || 'PCT_OF_MAX_PROFIT',
+    configuredTargetPct: lock?.targetPct ?? 50,
+    configuredTargetUsd: lock?.targetUsd ?? null,
     triggerReason: reason,
     partialFillsCount: 0,
-    recoveryTriggered: (lock.recoveryAttempts || 0) > 0,
+    recoveryTriggered: (lock?.recoveryAttempts || 0) > 0,
     grossRealizedPnlUsd: +grossPnl.toFixed(4),
     totalFeesAndGstUsd: +totalFees.toFixed(4),
     realizedNetPnlUsd,
     roiPctOfMargin: 0,
     volatilityRegime: params.volatilityRegime || 'NORMAL',
-    configSnapshot: (lock.configSnapshot as Record<string, unknown>) || {},
+    configSnapshot: (lock?.configSnapshot as Record<string, unknown>) || {},
   };
   recordOptionsTradeDna(deps.dataDir, dnaRecord);
-  releaseOptionsLockAtomic(deps.dataDir, 'CLOSED', nowMs);
+  releaseOptionsLockAtomic(deps.dataDir, 'CLOSED', nowMs, lockScope);
 
   return {
     ok: true,
@@ -574,14 +626,28 @@ export function acquirePaperOptionsLock(params: {
       side: l.isShort ? 'sell' : 'buy',
       orderedQty: l.contracts,
       filledQty: l.contracts,
+      entryPrice: l.entryPrice,
+      contractValue: l.contractValue,
+      optionType: l.optionType,
+      strike: l.strike,
+      expiry: l.expiry,
       status: 'FILLED',
     })),
   });
 
   if (attempt.acquired) {
-    const activeLock = updateOptionsLockState(params.dataDir, {
-      lifecycleState: 'POSITION_ACTIVE',
-    });
+    const activeLock = updateOptionsLockState(
+      params.dataDir,
+      {
+        lifecycleState: 'POSITION_ACTIVE',
+      },
+      Date.now(),
+      {
+        mode: 'PAPER',
+        underlying: params.underlying,
+        strategyGroupId: params.strategyGroupId,
+      }
+    );
     return { acquired: true, lock: activeLock };
   }
   return attempt;
@@ -589,9 +655,194 @@ export function acquirePaperOptionsLock(params: {
 
 export function getPersistedOptionsStateSnapshot(dataDir: string) {
   const st = loadEngineState(dataDir);
+  const locksByKey = st.optionsLocksByKey || {};
+  const anyActiveLock = Object.values(locksByKey).some((l) => isOptionsLockActive(l));
+  const anyRecoveryRequired = Object.values(locksByKey).some(
+    (l) => l.lifecycleState === 'RECOVERY_REQUIRED'
+  );
   return {
     lock: st.optionsStrategyLock,
-    isLocked: isOptionsLockActive(st.optionsStrategyLock),
-    recoveryRequired: st.optionsStrategyLock.lifecycleState === 'RECOVERY_REQUIRED',
+    locksByKey,
+    isLocked: anyActiveLock || isOptionsLockActive(st.optionsStrategyLock),
+    recoveryRequired:
+      anyRecoveryRequired || st.optionsStrategyLock.lifecycleState === 'RECOVERY_REQUIRED',
+  };
+}
+
+export interface OrphanedPaperOptionReconciliationResult {
+  purgedGroups: Array<{
+    strategyGroupId: string;
+    underlying: string;
+    reason: 'MISSING_OR_INVALID_LEGS' | 'NO_MATCHING_AUDIT_FILL_RECORD';
+  }>;
+  flaggedGroups: Array<{
+    strategyGroupId: string;
+    underlying: string;
+    reason: 'NO_MATCHING_AUDIT_FILL_RECORD';
+  }>;
+  checkedCount: number;
+}
+
+function isValidPaperLockLeg(leg: any): boolean {
+  if (!leg || typeof leg !== 'object') return false;
+  const sym = String(leg.symbol || '').trim().toUpperCase();
+  if (!sym || sym.length < 4) return false;
+  const qty = Number(leg.filledQty ?? leg.orderedQty ?? leg.contracts ?? 0);
+  if (!Number.isFinite(qty) || qty <= 0) return false;
+  const entry = Number(leg.entryPrice ?? leg.entryPremium ?? 0);
+  if (!Number.isFinite(entry) || entry <= 0) return false;
+  const mult = Number(leg.contractValue ?? 0);
+  if (leg.contractValue !== undefined && (!Number.isFinite(mult) || mult <= 0)) return false;
+  return true;
+}
+
+function auditLogMatchesPaperGroup(logs: ReadonlyArray<any>, groupId: string): boolean {
+  const cleanId = String(groupId || '').trim();
+  if (!cleanId) return false;
+  return logs.some((entry) => {
+    if (!entry || typeof entry !== 'object') return false;
+    const entryMode = String(entry.mode || '').toUpperCase();
+    if (entryMode && entryMode !== 'PAPER') return false;
+    const type = String(entry.type || '').toUpperCase();
+    const title = String(entry.title || '').toUpperCase();
+    const isExecutionRecord =
+      type === 'EXECUTION' ||
+      type === 'OPTIONS_CPR_PAPER_DEPLOYED' ||
+      title.includes('EXECUTED [PAPER]');
+    if (!isExecutionRecord) return false;
+    const explicitGroup = String(entry.strategyGroupId || entry.groupId || '').trim();
+    if (explicitGroup && explicitGroup === cleanId) return true;
+    const combinedText = `${entry.title || ''} ${entry.message || ''} ${entry.description || ''}`;
+    return combinedText.includes(cleanId);
+  });
+}
+
+/**
+ * Startup reconciliation strictly scoped to PAPER mode (NEVER touches LIVE locks):
+ * - Safely purges any active PAPER option group missing valid legs.
+ * - Flags (or optionally purges) any active PAPER option group missing a matching EXECUTED [PAPER] audit fill record.
+ */
+export function reconcileOrphanedPaperOptionLocks(
+  dataDir: string,
+  opts?: {
+    paperAuditLogs?: ReadonlyArray<any>;
+    appendAuditLog?: (entry: Record<string, any>) => any;
+    purgeMissingAudit?: boolean;
+    nowMs?: number;
+  }
+): OrphanedPaperOptionReconciliationResult {
+  const nowMs = opts?.nowMs ?? Date.now();
+  const state = loadEngineState(dataDir, nowMs);
+  const paperLocks: OptionsStrategyLockState[] = [];
+  const seenIds = new Set<string>();
+
+  const collectIfActivePaper = (lock?: OptionsStrategyLockState | null) => {
+    if (!lock || lock.mode !== 'PAPER' || !isOptionsLockActive(lock, 'PAPER')) return;
+    const dedupeKey = `${lock.strategyGroupId || 'NO_GROUP'}::${lock.underlying || 'BTC'}`;
+    if (seenIds.has(dedupeKey)) return;
+    seenIds.add(dedupeKey);
+    paperLocks.push(lock);
+  };
+
+  for (const l of Object.values(state.optionsLocksByKey || {})) {
+    collectIfActivePaper(l);
+  }
+  collectIfActivePaper(state.optionsStrategyLock);
+
+  const purgedGroups: OrphanedPaperOptionReconciliationResult['purgedGroups'] = [];
+  const flaggedGroups: OrphanedPaperOptionReconciliationResult['flaggedGroups'] = [];
+  const hasAuditLogs = Array.isArray(opts?.paperAuditLogs);
+
+  for (const lock of paperLocks) {
+    const gid = String(lock.strategyGroupId || '').trim() || `paper-orphan-${nowMs}`;
+    const underlying = extractOptionUnderlyingKey(lock.underlying || lock.legs?.[0]?.symbol || 'BTC') || 'BTC';
+    const hasValidLegs =
+      Array.isArray(lock.legs) && lock.legs.length > 0 && lock.legs.every(isValidPaperLockLeg);
+
+    if (!hasValidLegs) {
+      releaseOptionsLockAtomic(dataDir, 'CLOSED', nowMs, {
+        mode: 'PAPER',
+        strategyGroupId: lock.strategyGroupId || undefined,
+        underlying,
+      });
+      purgedGroups.push({
+        strategyGroupId: gid,
+        underlying,
+        reason: 'MISSING_OR_INVALID_LEGS',
+      });
+      const msg = `Purged orphaned PAPER option group ${gid} (${underlying}) during startup reconciliation: missing or invalid legs.`;
+      opts?.appendAuditLog?.({
+        id: `opt-log-paper-orphan-purged-${gid}`,
+        engine: 'OPTIONS',
+        category: 'OPTIONS_LAB',
+        type: 'RISK_TRIGGER',
+        title: `RECONCILED [PAPER] PURGED ORPHAN OPTION GROUP (${underlying})`,
+        message: msg,
+        description: msg,
+        symbol: `${underlying}USD`,
+        strategyGroupId: gid,
+        groupId: gid,
+        mode: 'PAPER',
+        timestamp: nowMs,
+      });
+      continue;
+    }
+
+    if (hasAuditLogs && !auditLogMatchesPaperGroup(opts!.paperAuditLogs!, gid)) {
+      if (opts?.purgeMissingAudit) {
+        releaseOptionsLockAtomic(dataDir, 'CLOSED', nowMs, {
+          mode: 'PAPER',
+          strategyGroupId: lock.strategyGroupId || undefined,
+          underlying,
+        });
+        purgedGroups.push({
+          strategyGroupId: gid,
+          underlying,
+          reason: 'NO_MATCHING_AUDIT_FILL_RECORD',
+        });
+        const msg = `Purged orphaned PAPER option group ${gid} (${underlying}) missing matching EXECUTED [PAPER] audit record.`;
+        opts?.appendAuditLog?.({
+          id: `opt-log-paper-orphan-purged-${gid}`,
+          engine: 'OPTIONS',
+          category: 'OPTIONS_LAB',
+          type: 'RISK_TRIGGER',
+          title: `RECONCILED [PAPER] PURGED UN-AUDITED OPTION GROUP (${underlying})`,
+          message: msg,
+          description: msg,
+          symbol: `${underlying}USD`,
+          strategyGroupId: gid,
+          groupId: gid,
+          mode: 'PAPER',
+          timestamp: nowMs,
+        });
+      } else {
+        flaggedGroups.push({
+          strategyGroupId: gid,
+          underlying,
+          reason: 'NO_MATCHING_AUDIT_FILL_RECORD',
+        });
+        const msg = `Flagged active PAPER option group ${gid} (${underlying}, ${lock.legs?.length || 0} legs): no matching EXECUTED [PAPER] fill record found in Audit. Use Close Entire Strategy or Reset Paper Data to clear.`;
+        opts?.appendAuditLog?.({
+          id: `opt-log-paper-orphan-flag-${gid}`,
+          engine: 'OPTIONS',
+          category: 'OPTIONS_LAB',
+          type: 'RISK_TRIGGER',
+          title: `ORPHAN AUDIT CHECK [PAPER] (${underlying} · ${gid})`,
+          message: msg,
+          description: msg,
+          symbol: `${underlying}USD`,
+          strategyGroupId: gid,
+          groupId: gid,
+          mode: 'PAPER',
+          timestamp: nowMs,
+        });
+      }
+    }
+  }
+
+  return {
+    purgedGroups,
+    flaggedGroups,
+    checkedCount: paperLocks.length,
   };
 }

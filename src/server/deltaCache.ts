@@ -467,6 +467,8 @@ interface ThrottledTask {
  *   PUT /v2/orders/bracket, PUT /v2/orders, DELETE /v2/orders*) always jump ahead
  *   of routine balance/position/order polls.
  */
+export const DELTA_THROTTLE_TASK_TIMEOUT_MS = 32_000; // Hard outer cap per throttled task to prevent head-of-line stall
+
 class DeltaPriorityThrottler {
   private readonly highQueue: ThrottledTask[] = [];
   private readonly normalQueue: ThrottledTask[] = [];
@@ -475,6 +477,7 @@ class DeltaPriorityThrottler {
   private isDraining = false;
   private totalDispatched = 0;
   private totalHighPriorityDispatched = 0;
+  private totalTaskTimeouts = 0;
 
   private pruneWindow(now: number): void {
     const cutoff = now - 1000;
@@ -514,7 +517,23 @@ class DeltaPriorityThrottler {
         if (nextTask.priority === 'HIGH') {
           this.totalHighPriorityDispatched += 1;
         }
-        await nextTask.run();
+        let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            nextTask.run(),
+            new Promise<void>((resolve) => {
+              timeoutHandle = setTimeout(() => {
+                this.totalTaskTimeouts += 1;
+                console.warn(
+                  `[DeltaThrottler] Outer task guard released hung request (${nextTask.label}) after ${DELTA_THROTTLE_TASK_TIMEOUT_MS}ms.`
+                );
+                resolve();
+              }, DELTA_THROTTLE_TASK_TIMEOUT_MS);
+            }),
+          ]);
+        } finally {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+        }
       }
     } finally {
       this.isDraining = false;
@@ -534,6 +553,23 @@ class DeltaPriorityThrottler {
     label = 'delta-api'
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const safeResolve = (v: T) => {
+        if (!settled) {
+          settled = true;
+          resolve(v);
+        }
+      };
+      const safeReject = (e: any) => {
+        if (!settled) {
+          settled = true;
+          reject(e);
+        }
+      };
+      const timeoutTimer = setTimeout(() => {
+        safeReject(new Error(`Delta throttler request timeout (${label})`));
+      }, DELTA_THROTTLE_TASK_TIMEOUT_MS + 1000);
+
       const item: ThrottledTask = {
         priority,
         label,
@@ -541,9 +577,11 @@ class DeltaPriorityThrottler {
         run: async () => {
           try {
             const value = await taskFn();
-            resolve(value);
+            clearTimeout(timeoutTimer);
+            safeResolve(value);
           } catch (err) {
-            reject(err);
+            clearTimeout(timeoutTimer);
+            safeReject(err);
           }
         },
       };
@@ -567,6 +605,8 @@ class DeltaPriorityThrottler {
       recentRequestsLast1s: this.recentDispatchTimestamps.length,
       totalDispatched: this.totalDispatched,
       totalHighPriorityDispatched: this.totalHighPriorityDispatched,
+      totalTaskTimeouts: this.totalTaskTimeouts,
+      taskTimeoutMs: DELTA_THROTTLE_TASK_TIMEOUT_MS,
     };
   }
 }

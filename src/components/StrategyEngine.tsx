@@ -712,8 +712,8 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
     });
 
     const msg = isLong
-      ? `Camarilla LONG Confirmed (PASS): Entry $${camarillaTargets.entryPrice.toLocaleString()} (>= H4 $${camarilla.h4.toLocaleString()}), SL $${camarillaTargets.stopLoss.toLocaleString()} (< H3 $${camarilla.h3.toLocaleString()}), H5 $${camarilla.h5.toLocaleString()}, H6 $${camarilla.h6.toLocaleString()}.`
-      : `Camarilla SHORT Confirmed (PASS): Entry $${camarillaTargets.entryPrice.toLocaleString()} (<= L4 $${camarilla.l4.toLocaleString()}), SL $${camarillaTargets.stopLoss.toLocaleString()} (> L3 $${camarilla.l3.toLocaleString()}), L5 $${camarilla.l5.toLocaleString()}, L6 $${camarilla.l6.toLocaleString()}.`;
+      ? `Trend & S/R LONG Confirmed (PASS): Entry $${camarillaTargets.entryPrice.toLocaleString()} (>= H4 $${camarilla.h4.toLocaleString()}), SL $${camarillaTargets.stopLoss.toLocaleString()} (< H3 $${camarilla.h3.toLocaleString()}), H5 $${camarilla.h5.toLocaleString()}, H6 $${camarilla.h6.toLocaleString()}.`
+      : `Trend & S/R SHORT Confirmed (PASS): Entry $${camarillaTargets.entryPrice.toLocaleString()} (<= L4 $${camarilla.l4.toLocaleString()}), SL $${camarillaTargets.stopLoss.toLocaleString()} (> L3 $${camarilla.l3.toLocaleString()}), L5 $${camarilla.l5.toLocaleString()}, L6 $${camarilla.l6.toLocaleString()}.`;
 
     setValidatorStatus({
       validated: res?.approved !== false,
@@ -1059,18 +1059,6 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
                 <Crosshair className="w-3.5 h-3.5" />
                 <span>Load into Cockpit</span>
               </button>
-              {latestDispatchedSignal.targetVehicle.includes('Spread') && onNavigateToOptionsLab && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedAsset(latestDispatchedSignal.symbol);
-                    onNavigateToOptionsLab();
-                  }}
-                  className="btn-delta btn-toggle-active"
-                >
-                  <span>Options Lab ↗</span>
-                </button>
-              )}
             </div>
           </div>
         </CollapsibleTierPanel>
@@ -1164,6 +1152,9 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
         harvestTargetHit={baseSniper.harvestTargetHit}
         cycleWindowRemaining={baseSniper.cycleWindowRemaining}
         isTransitionWindow={baseSniper.isTransitionWindow}
+        harvestWindowPauseEnabled={baseSniper.harvestWindowPauseEnabled}
+        setHarvestWindowPauseEnabled={baseSniper.setHarvestWindowPauseEnabled}
+        isHarvestWindowClockActive={baseSniper.isHarvestWindowClockActive}
         manualLotSize={baseSniper.manualLotSize}
         setManualLotSize={baseSniper.setManualLotSize}
         pendingLimitOrder={baseSniper.pendingLimitOrder}
@@ -1173,6 +1164,7 @@ const StrategyEngineInner: React.FC<StrategyEngineProps & { baseSniper: any }> =
         candles5m={baseSniper.candles5m}
         candles15m={baseSniper.candles15m}
         candles1h={baseSniper.candles1h}
+        candles4h={baseSniper.candles4h}
       />
     </div>
   );
